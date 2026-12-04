@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.3
 
 - Review the exact PR head even when GitHub’s pull-request ref is missing or lags after a push. If the expected commit cannot be fetched and verified, `codex-review` reports neutral `head_ref_stale` instead of a workspace export failure.
 
