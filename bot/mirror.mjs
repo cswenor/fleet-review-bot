@@ -80,8 +80,16 @@ export class Mirror {
       fetch: true, env: { GIT_CONFIG_COUNT: '1',
         GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${auth}` },
     });
-    await fetch('--prune', 'origin', '+refs/heads/main:refs/heads/main', `+${ref}:${ref}`);
-    if ((await this.git('rev-parse', '--verify', `${ref}^{commit}`)).trim() === headSha) return;
+    const main = '+refs/heads/main:refs/heads/main';
+    try {
+      await fetch('--prune', 'origin', main, `+${ref}:${ref}`);
+      if ((await this.git('rev-parse', '--verify', `${ref}^{commit}`)).trim() === headSha) return;
+    } catch (error) {
+      if (error.message !== 'Mirror git command failed') throw error;
+      // When the pull ref is missing, the combined fetch may not refresh main.
+      // Require a fresh trusted main before attempting to recover the head.
+      await fetch('--prune', 'origin', main);
+    }
 
     // The PR API and its Git ref can converge at different times after a push.
     // Only a full object ID is safe as a fetch refspec; never retarget the PR ref.

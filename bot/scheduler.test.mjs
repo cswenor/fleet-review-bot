@@ -1128,7 +1128,7 @@ test('unverified fallback head completes the expected check as neutral with a st
   assert.equal(patches.length, 1);
   assert.equal(patches[0].path, `/repos/${f.github.repo}/check-runs/${failed.check_run_id}`);
   assert.equal(patches[0].body.conclusion, 'neutral');
-  assert.match(patches[0].body.output.summary, /^head_ref_stale: GitHub’s pull-request ref did not match/u);
+  assert.match(patches[0].body.output.summary, /^head_ref_stale: GitHub’s pull-request ref was missing or did not match/u);
   assert.deepEqual(f.calls, [], 'an unverified head never reaches the runner');
 });
 

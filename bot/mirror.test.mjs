@@ -148,6 +148,16 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal((await mirror.git('rev-parse', 'refs/pull/7/head')).trim(), stale);
   await assert.rejects(prepare('f'.repeat(40), 'unavailable'), { code: 'head_ref_stale' });
   await assert.rejects(readFile(join(root, 'work', 'unavailable', 'job.json')), { code: 'ENOENT' });
+
+  git('update-ref', '-d', 'refs/pull/7/head');
+  await writeFile(join(source, 'feature.txt'), 'ref not yet published\n');
+  const missing = commit('Expected head without a pull ref');
+  git('switch', '-q', 'main');
+  await writeFile(join(source, 'README.md'), 'Updated main\n');
+  const updatedMain = commit('Refresh main while pull ref is missing');
+  assert.equal((await prepare(missing, 'missing-ref')).base_sha, base);
+  assert.equal(await readFile(join(root, 'work', 'missing-ref', 'repo', 'feature.txt'), 'utf8'), 'ref not yet published\n');
+  assert.equal((await mirror.git('rev-parse', 'main')).trim(), updatedMain);
 });
 
 test('unavailable prior Git object declines carry so the current head can receive full review', async (t) => {
