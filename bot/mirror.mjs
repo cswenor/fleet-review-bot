@@ -72,14 +72,39 @@ export class Mirror {
     return (await this.command([`--git-dir=${this.gitDir}`, ...args],
       { encoding: args[0] === 'show' ? 'buffer' : 'utf8' })).stdout;
   }
-  async fetchHead(pr) {
+  async fetchHead(pr, headSha) {
     const token = await this.github.token();
     const auth = Buffer.from(`x-access-token:${token}`).toString('base64');
-    await this.command([`--git-dir=${this.gitDir}`, 'fetch', '--prune', 'origin',
-      '+refs/heads/main:refs/heads/main', `+refs/pull/${pr}/head:refs/pull/${pr}/head`], {
+    const ref = `refs/pull/${pr}/head`;
+    const fetch = (...args) => this.command([`--git-dir=${this.gitDir}`, 'fetch', '--no-tags', ...args], {
       fetch: true, env: { GIT_CONFIG_COUNT: '1',
         GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${auth}` },
     });
+    const main = '+refs/heads/main:refs/heads/main';
+    try {
+      await fetch('--prune', 'origin', main, `+${ref}:${ref}`);
+      if ((await this.git('rev-parse', '--verify', `${ref}^{commit}`)).trim() === headSha) return;
+    } catch (error) {
+      if (error.message !== 'Mirror git command failed') throw error;
+      // When the pull ref is missing, the combined fetch may not refresh main.
+      // Require a fresh trusted main before attempting to recover the head.
+      await fetch('--prune', 'origin', main);
+    }
+
+    // The PR API and its Git ref can converge at different times after a push.
+    // Only a full object ID is safe as a fetch refspec; never retarget the PR ref.
+    if (!/^[0-9a-f]{40}$/u.test(headSha)) throw new Error('Invalid review head SHA');
+    let fetched;
+    try {
+      await fetch('origin', headSha);
+      fetched = (await this.git('rev-parse', '--verify', 'FETCH_HEAD^{commit}')).trim();
+    } catch (error) {
+      if (error.message !== 'Mirror git command failed') throw error;
+      throw Object.assign(new Error('Could not fetch the expected PR head', { cause: error }), { code: 'head_ref_stale' });
+    }
+    if (fetched !== headSha) {
+      throw Object.assign(new Error('Fetched PR head does not match the expected SHA'), { code: 'head_ref_stale' });
+    }
   }
   async closure(pr) {
     const ids = new Map(pr.findings.filter((finding) => finding.comment_id).map((finding) => [finding.comment_id, finding.id]));
@@ -122,11 +147,8 @@ export class Mirror {
         || prior.verdict.reason || !prior.reportText) return null;
       if (!matchesReviewRoute(prior, this.reviewModel, this.reviewThinking)) return null;
       try { await lstat(this.gitDir); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
-      await this.fetchHead(row.pr);
-      if ((await this.git('rev-parse', `refs/pull/${row.pr}/head`)).trim() !== row.head_sha) {
-        throw new Error('Head superseded during fetch');
-      }
-      const mainSha = (await this.git('rev-parse', 'main')).trim();
+      await this.fetchHead(row.pr, row.head_sha);
+      const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
       const signal = AbortSignal.timeout(this.timeouts.git);
       let proven;
       try {
@@ -168,11 +190,9 @@ export class Mirror {
         await this.command(['init', '--bare', this.gitDir]);
         await this.git('remote', 'add', 'origin', `https://github.com/${this.github.repo}.git`);
       }
-      await this.fetchHead(row.pr);
-      const fetched = (await this.git('rev-parse', `refs/pull/${row.pr}/head`)).trim();
-      if (fetched !== row.head_sha) throw new Error('Head superseded during fetch');
-      const baseSha = (await this.git('merge-base', 'main', row.head_sha)).trim();
-      const mainSha = (await this.git('rev-parse', 'main')).trim();
+      await this.fetchHead(row.pr, row.head_sha);
+      const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
+      const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       const policy = await this.policyReceipt(mainSha);
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
       const prior = { prior_head_sha: previous?.head_sha ?? null, findings };

@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, rm, mkdir } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, mkdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadReviewPolicy, loadThresholds, Mirror } from './mirror.mjs';
@@ -83,26 +83,85 @@ test('fetch authentication is scoped to child environment, never argv or persist
   const auth = Buffer.from(`x-access-token:${token}`).toString('base64');
   const calls = [];
   const mirror = new Mirror({ github: { token: async () => token },
-    executeImpl: async (...args) => { calls.push(args); return { stdout: '' }; } });
-  await mirror.fetchHead(7);
-  const [command, args, options] = calls[0];
-  assert.equal(command, 'git'); assert.equal(args.includes('fetch'), true);
-  assert.equal(JSON.stringify(args).includes(token), false); assert.equal(JSON.stringify(args).includes(auth), false);
-  assert.equal(args.includes('-c'), false);
-  assert.equal(options.env.GIT_CONFIG_COUNT, '3');
-  assert.equal(options.env.GIT_CONFIG_KEY_0, 'http.https://github.com/.extraheader');
-  assert.equal(options.env.GIT_CONFIG_VALUE_0, 'AUTHORIZATION: basic ' + auth);
-  assert.equal(options.env.GIT_TERMINAL_PROMPT, '0');
-  await mirror.git('rev-parse', 'main');
-  assert.equal(calls[1][2].env.GIT_CONFIG_COUNT, '2');
-  assert.equal(JSON.stringify(calls[1][2].env).includes(auth), false, 'authentication must not bleed into other git operations');
-  assert.equal(options.timeout, 120000); assert.equal(options.killSignal, 'SIGKILL');
-  assert.equal(calls[1][2].timeout, 30000);
-  assert.equal(options.env.GIT_CONFIG_KEY_1, 'http.lowSpeedLimit');
-  assert.equal(options.env.GIT_CONFIG_VALUE_1, '1000');
-  assert.equal(options.env.GIT_CONFIG_KEY_2, 'http.lowSpeedTime');
-  assert.equal(options.env.GIT_CONFIG_VALUE_2, '30');
+    executeImpl: async (...args) => {
+      calls.push(args);
+      return { stdout: args[1].at(-1) === 'FETCH_HEAD^{commit}' ? headSha : mainSha };
+    } });
+  await mirror.fetchHead(7, headSha);
+  for (const [command, args, options] of [calls[0], calls[2]]) {
+    assert.equal(command, 'git'); assert.equal(args.includes('fetch'), true);
+    assert.equal(JSON.stringify(args).includes(token), false); assert.equal(JSON.stringify(args).includes(auth), false);
+    assert.equal(args.includes('-c'), false);
+    assert.equal(options.env.GIT_CONFIG_COUNT, '3');
+    assert.equal(options.env.GIT_CONFIG_KEY_0, 'http.https://github.com/.extraheader');
+    assert.equal(options.env.GIT_CONFIG_VALUE_0, 'AUTHORIZATION: basic ' + auth);
+    assert.equal(options.env.GIT_TERMINAL_PROMPT, '0');
+    assert.equal(options.timeout, 120000); assert.equal(options.killSignal, 'SIGKILL');
+    assert.equal(options.env.GIT_CONFIG_KEY_1, 'http.lowSpeedLimit');
+    assert.equal(options.env.GIT_CONFIG_VALUE_1, '1000');
+    assert.equal(options.env.GIT_CONFIG_KEY_2, 'http.lowSpeedTime');
+    assert.equal(options.env.GIT_CONFIG_VALUE_2, '30');
+  }
+  for (const [, , options] of [calls[1], calls[3]]) {
+    assert.equal(options.env.GIT_CONFIG_COUNT, '2');
+    assert.equal(JSON.stringify(options.env).includes(auth), false, 'authentication must not bleed into other git operations');
+    assert.equal(options.timeout, 30000);
+  }
 });
+
+test('real mirror exports the exact API head even while the pull ref lags', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'lagging-pull-ref-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, 'origin');
+  await mkdir(join(source, '.omp'), { recursive: true });
+  await mkdir(join(source, '.github'));
+  const git = (...args) => execFileSync('git', args, { cwd: source, encoding: 'utf8',
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const commit = (subject) => {
+    git('add', '.');
+    git('-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'commit', '-qm', subject);
+    return git('rev-parse', 'HEAD');
+  };
+  git('init', '-q', '--initial-branch=main');
+  await writeFile(join(source, '.github/review-policy.md'), 'Review criteria\n');
+  await writeFile(join(source, '.omp/config.yml'), 'modelRoles:\n  review: openai-codex/gpt-6.2-sol:medium\n');
+  await writeFile(join(source, '.omp/unadvised-review.yml'), 'modelFallback: false\n');
+  const base = commit('Trusted main');
+  git('switch', '-qc', 'feature');
+  await writeFile(join(source, 'feature.txt'), 'old\n');
+  const stale = commit('Stale PR head');
+  git('update-ref', 'refs/pull/7/head', stale);
+  git('switch', '-qc', 'rebased', base);
+  await writeFile(join(source, 'feature.txt'), 'rebased\n');
+  const current = commit('Expected PR head');
+  const mirror = new Mirror({ github: { repo: 'example-org/example-project', token: async () => 'fixture-token' },
+    stateRoot: root, workRoot: join(root, 'work') });
+  await mirror.command(['init', '--bare', mirror.gitDir]);
+  await mirror.git('remote', 'add', 'origin', `file://${source}`);
+
+  const prepare = (head_sha, run_id) => mirror.prepare({ pr: 7, base_ref: 'main', head_sha, run_id },
+    { base: { ref: 'main' }, title: 'Review fixture' }, [], null, null);
+  assert.equal((await prepare(stale, 'matching')).base_sha, base);
+  assert.equal(await readFile(join(root, 'work', 'matching', 'repo', 'feature.txt'), 'utf8'), 'old\n');
+  await mirror.git('update-ref', 'refs/tags/main', base);
+  assert.equal((await prepare(current, 'rebased')).base_sha, base);
+  assert.equal(await readFile(join(root, 'work', 'rebased', 'repo', 'feature.txt'), 'utf8'), 'rebased\n');
+  assert.equal((await mirror.git('rev-parse', 'refs/pull/7/head')).trim(), stale);
+  await assert.rejects(prepare('f'.repeat(40), 'unavailable'), { code: 'head_ref_stale' });
+  await assert.rejects(readFile(join(root, 'work', 'unavailable', 'job.json')), { code: 'ENOENT' });
+
+  git('update-ref', '-d', 'refs/pull/7/head');
+  await writeFile(join(source, 'feature.txt'), 'ref not yet published\n');
+  const missing = commit('Expected head without a pull ref');
+  git('switch', '-q', 'main');
+  await writeFile(join(source, '.github/review-policy.md'), 'Updated main review criteria\n');
+  commit('Refresh main while pull ref is missing');
+  const recovered = await prepare(missing, 'missing-ref');
+  assert.equal(recovered.base_sha, base);
+  assert.equal(recovered.policy.review_policy_text, 'Updated main review criteria\n');
+  assert.equal(await readFile(join(root, 'work', 'missing-ref', 'repo', 'feature.txt'), 'utf8'), 'ref not yet published\n');
+});
+
 test('unavailable prior Git object declines carry so the current head can receive full review', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'carry-mirror-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -113,7 +172,7 @@ test('unavailable prior Git object declines carry so the current head can receiv
     throw new Error('old object absent');
   } });
   mirror.fetchHead = async () => {};
-  mirror.git = async (...args) => args.at(-1) === 'main' ? mainSha : headSha;
+  mirror.git = async () => mainSha;
   const prior = { base_ref: 'main', head_sha: 'c'.repeat(40), base_sha: 'd'.repeat(40), result_json: JSON.stringify({
     result: { pass: true, evidence: { servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium' } },
     review_route: { model: 'openai-codex/gpt-6.2-sol', thinking: 'medium' },
