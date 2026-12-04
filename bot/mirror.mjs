@@ -76,7 +76,7 @@ export class Mirror {
     const token = await this.github.token();
     const auth = Buffer.from(`x-access-token:${token}`).toString('base64');
     const ref = `refs/pull/${pr}/head`;
-    const fetch = (...args) => this.command([`--git-dir=${this.gitDir}`, 'fetch', ...args], {
+    const fetch = (...args) => this.command([`--git-dir=${this.gitDir}`, 'fetch', '--no-tags', ...args], {
       fetch: true, env: { GIT_CONFIG_COUNT: '1',
         GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${auth}` },
     });
@@ -96,7 +96,7 @@ export class Mirror {
     if (!/^[0-9a-f]{40}$/u.test(headSha)) throw new Error('Invalid review head SHA');
     let fetched;
     try {
-      await fetch('--no-tags', 'origin', headSha);
+      await fetch('origin', headSha);
       fetched = (await this.git('rev-parse', '--verify', 'FETCH_HEAD^{commit}')).trim();
     } catch (error) {
       if (error.message !== 'Mirror git command failed') throw error;
@@ -148,7 +148,7 @@ export class Mirror {
       if (!matchesReviewRoute(prior, this.reviewModel, this.reviewThinking)) return null;
       try { await lstat(this.gitDir); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
       await this.fetchHead(row.pr, row.head_sha);
-      const mainSha = (await this.git('rev-parse', 'main')).trim();
+      const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
       const signal = AbortSignal.timeout(this.timeouts.git);
       let proven;
       try {
@@ -191,8 +191,8 @@ export class Mirror {
         await this.git('remote', 'add', 'origin', `https://github.com/${this.github.repo}.git`);
       }
       await this.fetchHead(row.pr, row.head_sha);
-      const baseSha = (await this.git('merge-base', 'main', row.head_sha)).trim();
-      const mainSha = (await this.git('rev-parse', 'main')).trim();
+      const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
+      const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       const policy = await this.policyReceipt(mainSha);
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
       const prior = { prior_head_sha: previous?.head_sha ?? null, findings };

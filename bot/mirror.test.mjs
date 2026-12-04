@@ -143,6 +143,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     { base: { ref: 'main' }, title: 'Review fixture' }, [], null, null);
   assert.equal((await prepare(stale, 'matching')).base_sha, base);
   assert.equal(await readFile(join(root, 'work', 'matching', 'repo', 'feature.txt'), 'utf8'), 'old\n');
+  await mirror.git('update-ref', 'refs/tags/main', base);
   assert.equal((await prepare(current, 'rebased')).base_sha, base);
   assert.equal(await readFile(join(root, 'work', 'rebased', 'repo', 'feature.txt'), 'utf8'), 'rebased\n');
   assert.equal((await mirror.git('rev-parse', 'refs/pull/7/head')).trim(), stale);
@@ -153,11 +154,12 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await writeFile(join(source, 'feature.txt'), 'ref not yet published\n');
   const missing = commit('Expected head without a pull ref');
   git('switch', '-q', 'main');
-  await writeFile(join(source, 'README.md'), 'Updated main\n');
-  const updatedMain = commit('Refresh main while pull ref is missing');
-  assert.equal((await prepare(missing, 'missing-ref')).base_sha, base);
+  await writeFile(join(source, '.github/review-policy.md'), 'Updated main review criteria\n');
+  commit('Refresh main while pull ref is missing');
+  const recovered = await prepare(missing, 'missing-ref');
+  assert.equal(recovered.base_sha, base);
+  assert.equal(recovered.policy.review_policy_text, 'Updated main review criteria\n');
   assert.equal(await readFile(join(root, 'work', 'missing-ref', 'repo', 'feature.txt'), 'utf8'), 'ref not yet published\n');
-  assert.equal((await mirror.git('rev-parse', 'main')).trim(), updatedMain);
 });
 
 test('unavailable prior Git object declines carry so the current head can receive full review', async (t) => {
@@ -170,7 +172,7 @@ test('unavailable prior Git object declines carry so the current head can receiv
     throw new Error('old object absent');
   } });
   mirror.fetchHead = async () => {};
-  mirror.git = async (...args) => args.at(-1) === 'main' ? mainSha : headSha;
+  mirror.git = async () => mainSha;
   const prior = { base_ref: 'main', head_sha: 'c'.repeat(40), base_sha: 'd'.repeat(40), result_json: JSON.stringify({
     result: { pass: true, evidence: { servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium' } },
     review_route: { model: 'openai-codex/gpt-6.2-sol', thinking: 'medium' },
