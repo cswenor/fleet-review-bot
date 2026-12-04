@@ -99,6 +99,9 @@ export class Publisher {
     if (!row.check_run_id) return;
     // An uncertain terminal PATCH must not leave an older output receipt reusable.
     this.#forgetOutput(row);
+    if (summary === 'head_ref_stale') {
+      summary = 'head_ref_stale: GitHub’s pull-request ref did not match the expected head, and the bot could not verify that commit by fetching its SHA. Re-run the check on the current head.';
+    }
     await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(),
       output: { title: `codex-review ${conclusion} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } });

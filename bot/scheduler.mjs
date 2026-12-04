@@ -719,6 +719,7 @@ export class Scheduler {
       if (error.message !== 'publication_cancelled' && publishing) this.recordPollFailure(row, error, 'publication_start_failed');
       const reason = error.code === 'mirror_timeout' || error.message === 'mirror_timeout' || error.cause?.message === 'mirror_timeout' ? 'mirror_timeout'
         : error.message === 'github_timeout' ? 'github_timeout'
+        : error.code === 'head_ref_stale' ? 'head_ref_stale'
         : error.code === 'workspace_too_large' ? 'workspace_too_large'
         : error.message === 'policy_unavailable' ? 'policy_unavailable'
         : error.message === 'verdict_unavailable' ? 'verdict_unavailable' : 'workspace_export_failed';

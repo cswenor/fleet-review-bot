@@ -1096,7 +1096,7 @@ test('stalled mirror fetch aborts, records neutral timeout, and leaves serialize
       assert.equal(options.killSignal, 'SIGKILL');
       options.signal.addEventListener('abort', () => { killed = true; reject(new Error('aborted')); }, { once: true });
     }) });
-  f.scheduler.mirror.prepare = async () => mirror.fetchHead(1);
+  f.scheduler.mirror.prepare = (row) => mirror.fetchHead(row.pr, row.head_sha);
   const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });
   const hold = setTimeout(() => {}, 100);
   try {
@@ -1108,6 +1108,28 @@ test('stalled mirror fetch aborts, records neutral timeout, and leaves serialize
     assert.equal(f.store.review(row.id).reason, 'mirror_timeout');
     assert.equal(f.store.review(row.id).conclusion, 'neutral');
   } finally { clearTimeout(hold); }
+});
+
+test('unverified fallback head completes the expected check as neutral with a stale-ref summary', async (t) => {
+  const f = await fixture(t);
+  const patches = [];
+  const publisher = new Publisher({ github: { ...f.github, request: async (method, path, body) => {
+    patches.push({ method, path, body });
+  } }, store: f.store });
+  f.scheduler.publisher.terminal = publisher.terminal.bind(publisher);
+  const mirror = new Mirror({ github: { token: async () => 'fixture-token' },
+    executeImpl: async (_command, args) => ({ stdout: args.includes('rev-parse') ? sha('a') : '' }) });
+  f.scheduler.mirror.prepare = (row) => mirror.fetchHead(row.pr, row.head_sha);
+  const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });
+  await f.scheduler.start(row);
+  const failed = f.store.review(row.id);
+  assert.equal(failed.reason, 'head_ref_stale');
+  assert.equal(failed.status, 'failed');
+  assert.equal(patches.length, 1);
+  assert.equal(patches[0].path, `/repos/${f.github.repo}/check-runs/${failed.check_run_id}`);
+  assert.equal(patches[0].body.conclusion, 'neutral');
+  assert.match(patches[0].body.output.summary, /^head_ref_stale: GitHub’s pull-request ref did not match/u);
+  assert.deepEqual(f.calls, [], 'an unverified head never reaches the runner');
 });
 
 test('workspace budget rejection produces controlled neutral workspace_too_large', async (t) => {
