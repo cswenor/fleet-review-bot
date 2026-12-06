@@ -633,32 +633,32 @@ export class Scheduler {
     return this.store.get('SELECT id FROM rerequests WHERE head_sha=? AND satisfied_by_review_id IS NULL AND moot_at IS NULL', head);
   }
 
+  #matchingFindingLedger(completed, findings) {
+    // Publication intent writes SQLite before completion. A cancelled review's
+    // edits cannot authorize either settlement or narrowing a new review.
+    const unresolved = completed.filter((finding) => finding.status !== 'resolved');
+    const byId = new Map(unresolved.map((finding) => [finding.id, finding]));
+    return unresolved.length === findings.length && findings.every((finding) => {
+      const source = byId.get(finding.id);
+      return source?.severity === finding.severity && source?.status === finding.status
+        && (source.deferred_to ?? null) === finding.deferred_to;
+    });
+  }
+
   async #settleDeferrals(row, carried, findings, commentsSince) {
-    // Publication intent writes the finding ledger before review completion. A
-    // cancelled review's edits cannot override the verified completed evidence.
-    const blocking = (finding) => finding.severity === 'blocking' && finding.status !== 'resolved';
-    const original = new Map(carried.findings.map((finding) => [finding.id, finding]));
-    if (!findings.some(openFinding) || carried.findings.some(blocking) || findings.some((finding) => {
-      const source = original.get(finding.id);
-      return blocking(finding) || source?.severity !== finding.severity || source?.status !== finding.status
-        || (source?.deferred_to ?? null) !== finding.deferred_to;
-    })) return null;
+    if (!findings.some(openFinding) || findings.some((finding) => finding.severity === 'blocking')) return null;
     const replies = await this.mirror.closure({ number: row.pr, findings, commentsSince });
-    // SQLite has already assigned IDs, even to findings originally marked new.
-    const candidates = findings.map((finding) => openFinding(finding) && minorFinding(finding)
+    // Use the completed review's finding evidence; SQLite supplies comment
+    // anchors but not a competing set of findings to merge into the receipt.
+    const candidates = carried.findings.map((finding) => openFinding(finding) && minorFinding(finding)
       ? { ...finding, status: 'still_open' } : finding);
-    const settled = applyDeferrals(candidates, findings, replies);
+    const settled = applyDeferrals(candidates, carried.findings, replies);
     if (settled.some(openFinding)) return null;
-    // Retain resolved entries and their reasons from the completed receipt.
-    for (const finding of settled) original.set(finding.id, { ...original.get(finding.id), ...finding });
-    const merged = [...original.values()];
-    if (merged.some((finding) => openFinding(finding)
-      || (finding.severity === 'blocking' && finding.status !== 'resolved'))) return null;
 
     carried.carry.kind = 'deferral_settlement';
     carried.policy = carried.carry.policy;
     carried.replies = [...carried.replies, ...replies];
-    carried.findings = merged;
+    carried.findings = settled;
     delete carried.findingsAssigned;
     return carried;
   }
@@ -731,8 +731,10 @@ export class Scheduler {
       // Show every comment since the review that last judged the open findings started.
       const judged = findings.map((finding) => this.store.review(finding.last_review_id)?.started_at).filter(Number.isFinite);
       const commentsSince = judged.length ? Math.min(...judged) : previous?.finished_at ?? null;
-      const carried = sameHead && proof && !this.#unsatisfiedRerequest(row.head_sha)
-        ? await this.#settleDeferrals(row, proof, findings, commentsSince) : mergeMain ? proof : null;
+      const sameHeadProof = sameHead && Array.isArray(proof?.findings) && this.#matchingFindingLedger(proof.findings, findings)
+        ? proof : null;
+      const carried = sameHeadProof && !this.#unsatisfiedRerequest(row.head_sha)
+        ? await this.#settleDeferrals(row, sameHeadProof, findings, commentsSince) : mergeMain ? proof : null;
       if (carried) {
         if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
         await this.attachCi(row, carried);
@@ -747,8 +749,8 @@ export class Scheduler {
         }
       }
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
-      const sameHeadProof = sameHead && !this.#unsatisfiedRerequest(row.head_sha) ? proof : null;
-      const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince, sameHeadProof);
+      const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince,
+        sameHeadProof && !this.#unsatisfiedRerequest(row.head_sha) ? sameHeadProof : null);
       if (preparation.revoked || this.store.review(row.id).status !== 'running' || this.store.review(row.id).run_id !== run_id) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
       if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;

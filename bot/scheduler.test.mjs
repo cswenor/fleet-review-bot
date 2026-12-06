@@ -1383,7 +1383,7 @@ test('a cancelled review cannot downgrade a completed blocking finding into a de
   assert.equal(f.store.findings(1).find((finding) => finding.id === target).deferred_to, null);
 });
 
-for (const scenario of ['missing-task', 'minors-only', 'blocking', 'policy-drift', 'revision-drift', 'new-head',
+for (const scenario of ['missing-task', 'minors-only', 'blocking', 'cancelled-resolution', 'policy-drift', 'revision-drift', 'new-head',
   'rerequest-pending', 'rerequest-during-closure', 'rerequest-during-run', 'rerequested',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
@@ -1394,6 +1394,13 @@ for (const scenario of ['missing-task', 'minors-only', 'blocking', 'policy-drift
     if (scenario === 'rerequest-pending') request();
     if (scenario === 'revision-drift') f.scheduler.revision = sha('f');
     if (scenario === 'policy-drift') f.scheduler.mirror.carry = async () => null;
+    if (scenario === 'cancelled-resolution') {
+      const otherHead = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('b'), due: 0, reason: 'synchronize' }, 900000);
+      const cancelled = f.store.update(otherHead.id, { status: 'running' });
+      const blocker = f.store.findings(1).find((finding) => finding.id === target);
+      f.store.publicationIntent(cancelled, { ...verdictReport(f), head_sha: sha('b'), findings: [{ ...blocker, status: 'resolved' }] });
+      await f.scheduler.cancel(1, 'superseded');
+    }
     f.github.paginate = async (path) => {
       if (path.endsWith('/issues/1/comments') && scenario === 'missing-task') {
         return [{ user: { login: 'author', type: 'User' }, body: `${target}: follow-up\nTASK-183`,
@@ -1417,11 +1424,12 @@ for (const scenario of ['missing-task', 'minors-only', 'blocking', 'policy-drift
     const fresh = verdictReport(f);
     const liveFinding = previous.find((finding) => finding.id === target);
     const minorsOnly = scenario === 'minors-only';
+    const rediscovered = scenario === 'cancelled-resolution';
     const resolutions = previous.map((finding) => ({ ...finding, status: finding.id === target && minorsOnly ? 'resolved' : 'still_open' }));
     fresh.priorFindings = previous;
     fresh.priorFindingIds = previous.map((finding) => finding.id);
     fresh.findings = [...applyDeferrals(resolutions, previous, []), reviewFinding('P2', 'New minor'), reviewFinding('P3', 'New nit')];
-    if (!minorsOnly) fresh.findings.push(reviewFinding('blocking', 'New correctness defect'));
+    if (!minorsOnly && !rediscovered) fresh.findings.push(reviewFinding('blocking', 'New correctness defect'));
     f.scheduler.verdict.evaluate = async (review) => ({
       decision: review.findings.some((finding) => ['new', 'still_open'].includes(finding.status)) ? 'block' : 'approve',
     });
@@ -1439,9 +1447,11 @@ for (const scenario of ['missing-task', 'minors-only', 'blocking', 'policy-drift
     const published = JSON.parse(completed.result_json);
     const demote = ['missing-task', 'minors-only', 'blocking'].includes(scenario);
     assert.equal(completed.conclusion, minorsOnly ? 'success' : 'failure');
-    assert.equal(published.findings.find((finding) => finding.id === target).status, minorsOnly ? 'resolved' : 'still_open');
-    assert.equal(f.store.findings(1).find((finding) => finding.id === target).severity, liveFinding.severity);
-    assert.equal(f.store.findings(1).find((finding) => finding.title === 'New correctness defect')?.severity, minorsOnly ? undefined : 'blocking');
+    assert.equal(published.findings.find((finding) => finding.id === target)?.status,
+      rediscovered ? undefined : minorsOnly ? 'resolved' : 'still_open');
+    assert.equal(f.store.findings(1).find((finding) => finding.id === target).severity, liveFinding?.severity ?? 'P2');
+    assert.equal(f.store.findings(1).find((finding) => finding.title === 'New correctness defect')?.severity,
+      minorsOnly || rediscovered ? undefined : 'blocking');
     assert.equal(f.store.findings(1).some((finding) => finding.title === 'New minor'), !demote);
     assert.equal(f.store.findings(1).some((finding) => finding.title === 'New nit'), !demote);
     assert.deepEqual(published.suggestions, demote ? [
