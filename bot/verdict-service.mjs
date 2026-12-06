@@ -45,9 +45,9 @@ export class VerdictService {
       const hasPrior = unsettledPriors(review).length > 0;
       const decision = decide({ answers: review.verdict.answers, thresholds, model: review.verdict.model,
         structuredFindings: review.findings, hasPrior });
-      // The old score covered a different set of prior IDs. Only ask the judge
-      // again when the surviving prior resolutions cannot pass on that score.
-      if (review.carry?.kind === 'deferral_settlement' && hasPrior && decision === 'ambiguous') return this.evaluate(review);
+      // Prior IDs may have changed, or the trusted judge pin may have rotated.
+      // Rejudge settled findings rather than starting another code review.
+      if (review.carry?.kind === 'deferral_settlement' && decision === 'ambiguous') return this.evaluate(review);
       return { ...review.verdict, thresholds, decision };
     } catch {
       return { decision: 'ambiguous', reason: 'verdict_unavailable', request_ids: [] };

@@ -1316,8 +1316,10 @@ function sameHeadPrior(f, { priorResolution = false, previousHead = sha('c'), bl
   return { target, other, report };
 }
 
-for (const priorResolution of [false, true]) {
-  test(`same-head deferral settlement ${priorResolution ? 'rejudges surviving prior resolutions' : 'needs neither runner nor judge'}`, async (t) => {
+for (const variant of ['no-prior', 'surviving-prior', 'judge-rotation']) {
+  test(`same-head deferral settlement: ${variant}`, async (t) => {
+    const priorResolution = variant === 'surviving-prior';
+    const judgeRotation = variant === 'judge-rotation';
     const f = await fixture(t);
     const { target, other, report } = sameHeadPrior(f, { priorResolution });
     const author = { id: 42, login: 'author', type: 'User' };
@@ -1326,12 +1328,13 @@ for (const priorResolution of [false, true]) {
     ] : other && path.endsWith('/issues/1/comments') ? [
       { user: author, body: `${other}: TASK-184`, created_at: new Date(900000).toISOString() },
     ] : [];
-    f.scheduler.mirror.thresholds = async () => ({ priorResolvedMin: 0.8, calibratedModel: 'jev-1.13.0' });
+    const calibratedModel = judgeRotation ? 'jev-1.14.0' : 'jev-1.13.0';
+    f.scheduler.mirror.thresholds = async () => ({ priorResolvedMin: 0.8, model: calibratedModel, calibratedModel });
     const judged = [];
     f.scheduler.verdict = new VerdictService({ mirror: f.scheduler.mirror, judgeToken: 'fixture-judge',
       judgeImpl: async ({ body }) => {
         judged.push(body.state);
-        return { model: 'jev-1.13.0', requestId: 'settled', answers: { ...report.verdict.answers, prior_resolved: { noul: 1 } } };
+        return { model: body.model, requestId: 'settled', answers: { ...report.verdict.answers, prior_resolved: { noul: 1 } } };
       } });
     const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'comment_rereview' });
     await f.scheduler.start(row);
@@ -1343,7 +1346,7 @@ for (const priorResolution of [false, true]) {
     assert.deepEqual([tracked.status, tracked.deferred_to, tracked.comment_id], ['deferred', 'TASK-183', 501]);
     assert.equal(findings.find((finding) => finding.title === 'Tracked earlier').deferred_to, 'TASK-11');
     assert.deepEqual(judged.map((state) => state.prior_findings.map((finding) => finding.id)),
-      priorResolution ? [[report.priorFindings[0].id]] : []);
+      priorResolution ? [[report.priorFindings[0].id]] : judgeRotation ? [[]] : []);
     if (priorResolution) {
       assert.equal(findings.find((finding) => finding.id === other).deferred_to, 'TASK-184');
       assert.equal(findings.find((finding) => finding.title === 'Fixed earlier').status, 'resolved');
@@ -1359,6 +1362,26 @@ for (const priorResolution of [false, true]) {
     assert.equal(f.store.active(1).reason, 'comment_rereview');
   });
 }
+
+test('a cancelled review cannot downgrade a completed blocking finding into a deferral', async (t) => {
+  const f = await fixture(t);
+  const { target } = sameHeadPrior(f, { blocking: true });
+  const cancelled = publicationRow(f);
+  const report = verdictReport(f);
+  const blocker = f.store.findings(1).find((finding) => finding.id === target);
+  report.findings = [{ ...blocker, severity: 'P2', status: 'still_open' }];
+  f.store.publicationIntent(cancelled, report);
+  await f.scheduler.cancel(1, 'superseded');
+  f.github.paginate = async (path) => path.endsWith('/pulls/1/comments') ? [
+    { in_reply_to_id: 501, user: { login: 'author', type: 'User' }, body: 'TASK-183' },
+  ] : [];
+  f.scheduler.verdict.carry = async () => ({ decision: 'approve' });
+  const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'comment_rereview' });
+  await f.scheduler.start(row);
+  assert.equal(f.store.review(row.id).status, 'running');
+  assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
+  assert.equal(f.store.findings(1).find((finding) => finding.id === target).deferred_to, null);
+});
 
 for (const scenario of ['missing-task', 'minors-only', 'blocking', 'policy-drift', 'revision-drift', 'new-head',
   'rerequest-pending', 'rerequest-during-closure', 'rerequest-during-run', 'rerequested',

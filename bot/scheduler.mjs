@@ -634,14 +634,22 @@ export class Scheduler {
   }
 
   async #settleDeferrals(row, carried, findings, commentsSince) {
-    if (!findings.some(openFinding) || findings.some((finding) => finding.severity === 'blocking')) return null;
+    // Publication intent writes the finding ledger before review completion. A
+    // cancelled review's edits cannot override the verified completed evidence.
+    const blocking = (finding) => finding.severity === 'blocking' && finding.status !== 'resolved';
+    const original = new Map(carried.findings.map((finding) => [finding.id, finding]));
+    if (!findings.some(openFinding) || carried.findings.some(blocking) || findings.some((finding) => {
+      const source = original.get(finding.id);
+      return blocking(finding) || source?.severity !== finding.severity || source?.status !== finding.status
+        || (source?.deferred_to ?? null) !== finding.deferred_to;
+    })) return null;
     const replies = await this.mirror.closure({ number: row.pr, findings, commentsSince });
     // SQLite has already assigned IDs, even to findings originally marked new.
     const candidates = findings.map((finding) => openFinding(finding) && minorFinding(finding)
       ? { ...finding, status: 'still_open' } : finding);
     const settled = applyDeferrals(candidates, findings, replies);
     if (settled.some(openFinding)) return null;
-    const original = new Map(carried.findings.map((finding) => [finding.id, finding]));
+    // Retain resolved entries and their reasons from the completed receipt.
     for (const finding of settled) original.set(finding.id, { ...original.get(finding.id), ...finding });
     const merged = [...original.values()];
     if (merged.some((finding) => openFinding(finding)
