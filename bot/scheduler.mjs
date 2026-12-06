@@ -640,8 +640,8 @@ export class Scheduler {
     const byId = new Map(unresolved.map((finding) => [finding.id, finding]));
     return unresolved.length === findings.length && findings.every((finding) => {
       const source = byId.get(finding.id);
-      return source?.severity === finding.severity && source?.status === finding.status
-        && (source.deferred_to ?? null) === finding.deferred_to;
+      return source && ['severity', 'status', 'file', 'line', 'title', 'scenario', 'category', 'stock_replacement',
+        'introduced_by_pr', 'deferred_to'].every((field) => (source[field] ?? null) === finding[field]);
     });
   }
 
@@ -656,6 +656,9 @@ export class Scheduler {
     if (settled.some(openFinding)) return null;
 
     carried.carry.kind = 'deferral_settlement';
+    const newlyDeferred = new Set(settled.filter((finding, i) => finding.status === 'deferred'
+      && candidates[i].status !== 'deferred').map((finding) => finding.id));
+    carried.carry.narrowedPriorScore = carried.priorFindings.some((finding) => minorFinding(finding) && newlyDeferred.has(finding.id));
     carried.policy = carried.carry.policy;
     carried.replies = [...carried.replies, ...replies];
     carried.findings = settled;

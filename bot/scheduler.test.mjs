@@ -1316,12 +1316,13 @@ function sameHeadPrior(f, { priorResolution = false, previousHead = sha('c'), bl
   return { target, other, report };
 }
 
-for (const variant of ['no-prior', 'surviving-prior', 'judge-rotation']) {
+for (const variant of ['no-prior', 'surviving-prior', 'passing-old-score', 'judge-rotation']) {
   test(`same-head deferral settlement: ${variant}`, async (t) => {
-    const priorResolution = variant === 'surviving-prior';
+    const priorResolution = ['surviving-prior', 'passing-old-score'].includes(variant);
     const judgeRotation = variant === 'judge-rotation';
     const f = await fixture(t);
     const { target, other, report } = sameHeadPrior(f, { priorResolution });
+    if (variant === 'passing-old-score') report.verdict.answers.prior_resolved.noul = 1;
     const author = { id: 42, login: 'author', type: 'User' };
     f.github.paginate = async (path) => path.endsWith('/pulls/1/comments') ? [
       { in_reply_to_id: 501, user: author, body: 'Track this separately in TASK-183' },
@@ -1383,22 +1384,24 @@ test('a cancelled review cannot downgrade a completed blocking finding into a de
   assert.equal(f.store.findings(1).find((finding) => finding.id === target).deferred_to, null);
 });
 
-for (const scenario of ['missing-task', 'minors-only', 'blocking', 'cancelled-resolution', 'policy-drift', 'revision-drift', 'new-head',
+for (const scenario of ['missing-task', 'minors-only', 'blocking', 'cancelled-resolution', 'cancelled-rewrite', 'policy-drift', 'revision-drift', 'new-head',
   'rerequest-pending', 'rerequest-during-closure', 'rerequest-during-run', 'rerequested',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
     const f = await fixture(t);
     const { target } = sameHeadPrior(f, { previousHead: scenario === 'new-head' ? sha('b') : sha('c'),
-      blocking: scenario === 'blocking' });
+      blocking: scenario === 'blocking', priorResolution: scenario === 'cancelled-rewrite' });
     const request = () => f.store.receiveDelivery('check-rerequest', 'check_run', rerequestPayload(f), 1000000);
     if (scenario === 'rerequest-pending') request();
     if (scenario === 'revision-drift') f.scheduler.revision = sha('f');
     if (scenario === 'policy-drift') f.scheduler.mirror.carry = async () => null;
-    if (scenario === 'cancelled-resolution') {
+    if (['cancelled-resolution', 'cancelled-rewrite'].includes(scenario)) {
       const otherHead = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('b'), due: 0, reason: 'synchronize' }, 900000);
       const cancelled = f.store.update(otherHead.id, { status: 'running' });
       const blocker = f.store.findings(1).find((finding) => finding.id === target);
-      f.store.publicationIntent(cancelled, { ...verdictReport(f), head_sha: sha('b'), findings: [{ ...blocker, status: 'resolved' }] });
+      const finding = scenario === 'cancelled-resolution' ? { ...blocker, status: 'resolved' }
+        : { ...blocker, file: 'b.mjs', scenario: 'Different defect' };
+      f.store.publicationIntent(cancelled, { ...verdictReport(f), head_sha: sha('b'), findings: [finding] });
       await f.scheduler.cancel(1, 'superseded');
     }
     f.github.paginate = async (path) => {
@@ -1424,8 +1427,9 @@ for (const scenario of ['missing-task', 'minors-only', 'blocking', 'cancelled-re
     const fresh = verdictReport(f);
     const liveFinding = previous.find((finding) => finding.id === target);
     const minorsOnly = scenario === 'minors-only';
-    const rediscovered = scenario === 'cancelled-resolution';
-    const resolutions = previous.map((finding) => ({ ...finding, status: finding.id === target && minorsOnly ? 'resolved' : 'still_open' }));
+    const rediscovered = ['cancelled-resolution', 'cancelled-rewrite'].includes(scenario);
+    const resolutions = previous.map((finding) => ({ ...finding,
+      status: finding.id === target && (minorsOnly || rediscovered) ? 'resolved' : 'still_open' }));
     fresh.priorFindings = previous;
     fresh.priorFindingIds = previous.map((finding) => finding.id);
     fresh.findings = [...applyDeferrals(resolutions, previous, []), reviewFinding('P2', 'New minor'), reviewFinding('P3', 'New nit')];
@@ -1448,7 +1452,7 @@ for (const scenario of ['missing-task', 'minors-only', 'blocking', 'cancelled-re
     const demote = ['missing-task', 'minors-only', 'blocking'].includes(scenario);
     assert.equal(completed.conclusion, minorsOnly ? 'success' : 'failure');
     assert.equal(published.findings.find((finding) => finding.id === target)?.status,
-      rediscovered ? undefined : minorsOnly ? 'resolved' : 'still_open');
+      scenario === 'cancelled-resolution' ? undefined : minorsOnly || rediscovered ? 'resolved' : 'still_open');
     assert.equal(f.store.findings(1).find((finding) => finding.id === target).severity, liveFinding?.severity ?? 'P2');
     assert.equal(f.store.findings(1).find((finding) => finding.title === 'New correctness defect')?.severity,
       minorsOnly || rediscovered ? undefined : 'blocking');
