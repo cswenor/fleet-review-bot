@@ -5,7 +5,7 @@ import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
 import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
-import { sanitize } from './evidence.mjs';
+import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
 import { applyDeferrals } from './verdict.mjs';
 import { validJob } from './runner.mjs';
@@ -139,13 +139,15 @@ export class Mirror {
       '--full-index', '--binary', baseSha, headSha], { encoding: 'buffer', signal });
     return fingerprintDiff(result.stdout);
   }
-  carry(row, previous) {
+  carry(row, previous, pr) {
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || previous?.base_ref !== 'main' || !previous.result_json) return null;
       const prior = JSON.parse(previous.result_json);
       if (!prior.result?.pass || !['approve', 'block'].includes(prior.verdict?.decision)
         || prior.verdict.reason || !prior.reportText) return null;
       if (!matchesReviewRoute(prior, this.reviewModel, this.reviewThinking)) return null;
+      if (row.head_sha === previous.head_sha
+        && (!pr || prior.pr_context_sha256 !== prContextDigest(pr))) return null;
       try { await lstat(this.gitDir); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
       await this.fetchHead(row.pr, row.head_sha);
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
@@ -172,6 +174,7 @@ export class Mirror {
         prior_review: { check_run_id: previous.check_run_id, head_sha: previous.head_sha },
         carried_forward_from: previous.head_sha, source_review_head: prior.source_review_head ?? previous.head_sha,
         carry: { main_sha: mainSha, policy, patch_fingerprint: 'sha256-normalized-hunk-offsets' }, publication_state: 'pending' };
+      delete review.sameHeadRereview;
       delete review.postedReviewId;
       delete review.approval;
       delete review.waitingForHuman;
@@ -180,7 +183,7 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
-  prepare(row, pr, findings, previous, commentsSince) {
+  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -203,7 +206,13 @@ export class Mirror {
       await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking: this.reviewThinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
-        policy, review_route: { model: this.reviewModel, thinking: this.reviewThinking } };
+        policy, review_route: { model: this.reviewModel, thinking: this.reviewThinking },
+        pr_context_sha256: prContextDigest(pr) };
+      // Prepare fetches again; do not reuse authority from a different snapshot.
+      if (sameHeadProof && baseSha === sameHeadProof.base_sha && mainSha === sameHeadProof.carry.main_sha
+        && metadata.pr_context_sha256 === sameHeadProof.pr_context_sha256) {
+        metadata.sameHeadRereview = true;
+      }
       await writeFile(join(outDir, 'metadata.json'), JSON.stringify(metadata), { flag: 'wx', mode: 0o644 });
       return metadata;
     });

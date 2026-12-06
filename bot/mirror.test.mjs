@@ -139,13 +139,36 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await mirror.command(['init', '--bare', mirror.gitDir]);
   await mirror.git('remote', 'add', 'origin', `file://${source}`);
 
+  const pr = { base: { ref: 'main' }, title: 'Review fixture', body: 'Original requirement' };
   const prepare = (head_sha, run_id) => mirror.prepare({ pr: 7, base_ref: 'main', head_sha, run_id },
-    { base: { ref: 'main' }, title: 'Review fixture' }, [], null, null);
+    pr, [], null, null);
   assert.equal((await prepare(stale, 'matching')).base_sha, base);
   assert.equal(await readFile(join(root, 'work', 'matching', 'repo', 'feature.txt'), 'utf8'), 'old\n');
   await mirror.git('update-ref', 'refs/tags/main', base);
-  assert.equal((await prepare(current, 'rebased')).base_sha, base);
+  const snapshot = await prepare(current, 'rebased');
+  assert.equal(snapshot.base_sha, base);
   assert.equal(await readFile(join(root, 'work', 'rebased', 'repo', 'feature.txt'), 'utf8'), 'rebased\n');
+  const original = {
+    base_ref: 'main', head_sha: current, base_sha: base, result_json: JSON.stringify({
+      policy: await mirror.policyReceipt(base), review_route: { model: mirror.reviewModel, thinking: mirror.reviewThinking },
+      pr_context_sha256: snapshot.pr_context_sha256,
+      result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: mirror.reviewThinking } },
+      verdict: { decision: 'block' }, reportText: 'Minor finding.',
+    }),
+  };
+  const sameHead = { pr: 7, base_ref: 'main', head_sha: current };
+  const proof = await mirror.carry(sameHead, original, pr);
+  assert.equal(proof.carried_forward_from, current);
+  const prepareRereview = (run_id, context = pr) => mirror.prepare({ ...sameHead, run_id },
+    context, [], original, null, proof);
+  assert.equal((await prepareRereview('same-head')).sameHeadRereview, true);
+  const edited = { ...pr, body: 'Corrected requirement' };
+  assert.equal(await mirror.carry(sameHead, original, edited), null);
+  assert.equal(await mirror.carry(sameHead, original, { ...pr, title: 'Different title' }), null);
+  const legacy = JSON.parse(original.result_json);
+  delete legacy.pr_context_sha256;
+  assert.equal(await mirror.carry(sameHead, { ...original, result_json: JSON.stringify(legacy) }, pr), null);
+  assert.equal((await prepareRereview('edited-body', edited)).sameHeadRereview, undefined);
   assert.equal((await mirror.git('rev-parse', 'refs/pull/7/head')).trim(), stale);
   await assert.rejects(prepare('f'.repeat(40), 'unavailable'), { code: 'head_ref_stale' });
   await assert.rejects(readFile(join(root, 'work', 'unavailable', 'job.json')), { code: 'ENOENT' });
@@ -160,6 +183,11 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal(recovered.base_sha, base);
   assert.equal(recovered.policy.review_policy_text, 'Updated main review criteria\n');
   assert.equal(await readFile(join(root, 'work', 'missing-ref', 'repo', 'feature.txt'), 'utf8'), 'ref not yet published\n');
+  assert.equal(await mirror.carry(sameHead, original, pr), null, 'trusted policy drift invalidates exact-head reuse');
+  assert.equal((await prepareRereview('policy-drift')).sameHeadRereview, undefined, 'a stale proof cannot narrow a new run');
+  git('switch', '-q', 'rebased');
+  git('update-ref', 'refs/heads/main', current);
+  assert.equal(await mirror.carry(sameHead, original, pr), null, 'changed base patch invalidates exact-head reuse even with identical policy');
 });
 
 test('unavailable prior Git object declines carry so the current head can receive full review', async (t) => {

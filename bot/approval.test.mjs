@@ -9,6 +9,7 @@ import { GitHubBudget } from './github-budget.mjs';
 import { Store } from './store.mjs';
 import { Approval } from './approval.mjs';
 import { createAdmission } from './server.mjs';
+import { prContextDigest } from './evidence.mjs';
 
 const HEAD = 'a'.repeat(40);
 const BOT = { id: 1002, login: 'example-review[bot]', type: 'Bot' };
@@ -65,6 +66,20 @@ const budgetRefusal = () => Object.assign(new Error('fixture budget exhausted'),
 const restartApproval = (f) => {
   f.approval = new Approval({ store: f.store, github: f.github, mode: 'approve', admit: async () => true, now: () => 124 });
 };
+
+for (const scope of [{ sameHeadRereview: true }, { carry: { kind: 'deferral_settlement' } }]) {
+  test(`description edits during approval send veto ${Object.keys(scope)[0]}`, async (t) => {
+    const f = await fixture(t);
+    Object.assign(f.report, scope, { pr_context_sha256: prContextDigest(f.pr) });
+    const request = f.github.request;
+    f.github.request = async (method, ...args) => {
+      if (method === 'POST') f.pr.body = 'New requirements';
+      return request(method, ...args);
+    };
+    assert.equal((await approve(f)).outcome, 'failed:pr_context_changed');
+    assert.equal(posts(f).length, 0);
+  });
+}
 
 for (const [method, nth, reserved] of [
   ['GET', 1, false], ['GET', 2, true], ['GET', 3, true],

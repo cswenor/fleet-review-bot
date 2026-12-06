@@ -1,5 +1,6 @@
 import { BUILDER_BOT, REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
+import { prContextDigest, requiresCurrentPrContext } from './evidence.mjs';
 
 const DISABLE = `mutation($input: DisablePullRequestAutoMergeInput!) {
   disablePullRequestAutoMerge(input: $input) { pullRequest { id } }
@@ -11,6 +12,7 @@ export const builderUser = (user) => user?.id === BUILDER_BOT.id && user?.login 
 const AUTHORIZATION_ERRORS = new Set([
   'publication_cancelled', 'approval_admission_failed', 'approval_closed', 'approval_draft',
   'approval_target_changed', 'approval_head_changed', 'approval_conflicts', 'approval_identity_missing',
+  'pr_context_changed',
 ]);
 
 export function effectiveHumanReviews(reviews) {
@@ -37,7 +39,7 @@ export class Approval {
       throw new Error('Invalid approval App/repository binding');
     }
   }
-  async live(row, guard) {
+  async live(row, guard, review) {
     await guard();
     const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`, undefined, guard);
     await guard();
@@ -48,6 +50,9 @@ export class Approval {
       || pr.base?.repo?.full_name !== this.github.repo) throw new Error('approval_head_changed');
     if (pr.mergeable === false) throw new Error('approval_conflicts');
     if (typeof pr.node_id !== 'string' || !pr.node_id) throw new Error('approval_identity_missing');
+    if (review && requiresCurrentPrContext(review) && prContextDigest(pr) !== review.pr_context_sha256) {
+      throw new Error('pr_context_changed');
+    }
     return pr;
   }
   async find(row, marker = null, guard = async () => {}) {
@@ -96,7 +101,7 @@ export class Approval {
       await guard();
       if (this.mode !== 'approve' || !await this.admit()) throw new Error('approval_admission_failed');
       await guard();
-      await this.live(row, guard);
+      await this.live(row, guard, review);
     };
     const marker = `<!-- codex-review approval ${row.publication_id} -->`;
     let existing = this.store.approval(row.publication_id);
@@ -146,7 +151,7 @@ export class Approval {
         approvalBlocked = 'human_reviews_unavailable';
       }
       if (!approvalBlocked) {
-        await this.live(row, guard);
+        await this.live(row, guard, review);
         sendAuthorized = true;
         return;
       }
@@ -165,7 +170,7 @@ export class Approval {
       }
     };
     try {
-      const pr = await this.live(row, guard);
+      const pr = await this.live(row, guard, review);
       // Read failures precede reservation/mutation, so reconciliation can safely retry.
       if (await this.humanChangesRequested(row, guard)) {
         this.log({ event: 'approval_skipped', pr: row.pr, skipped: 'human_changes_requested' });
@@ -174,11 +179,11 @@ export class Approval {
       this.store.reserveApproval(row, pr.node_id, this.now());
       reserved = true;
       // Approval owns no merge request. Legacy owned requests are disarmed by disable().
-      await this.live(row, guard);
+      await this.live(row, guard, review);
       stage = 'approval_unconfirmed';
       let approved = await this.find(row, null, guard);
       if (!approved) {
-        await this.live(row, guard);
+        await this.live(row, guard, review);
         try {
           postStarted = true;
           approved = await this.github.request('POST', reviewPath, {
