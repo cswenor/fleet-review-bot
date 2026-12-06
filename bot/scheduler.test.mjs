@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { Store } from './store.mjs';
 import { Scheduler } from './scheduler.mjs';
 import { Publisher } from './publish.mjs';
-import { Mirror } from './mirror.mjs';
+import { Mirror, prContextDigest } from './mirror.mjs';
 import { Approval } from './approval.mjs';
 import { Shepherd } from './shepherd.mjs';
 import { minimalPayload } from './webhook.mjs';
@@ -1295,6 +1295,7 @@ function sameHeadPrior(f, { priorResolution = false, previousHead = sha('c'), bl
       ...old.slice(0, 1).map((finding) => ({ ...finding, status: 'resolved', resolution_reason: 'Added the missing guard' })),
       ...(priorResolution ? [reviewFinding('P3', 'Needs another follow-up')] : []),
       { ...tracked, status: 'deferred', deferred_to: 'TASK-11' }],
+    pr_context_sha256: prContextDigest({}),
     verdict: { decision: 'block', model: 'jev-1.13.0', answers: {
       blocking_defect: { noul: 0.1 }, most_severe: { probabilities: { blocking: 0.1, non_blocking: 0.8, none: 0.1 } },
       prior_resolved: { noul: 0.2 },
@@ -1386,6 +1387,7 @@ test('a cancelled review cannot downgrade a completed blocking finding into a de
 
 for (const scenario of ['missing-task', 'minors-only', 'blocking', 'cancelled-resolution', 'cancelled-rewrite', 'policy-drift', 'revision-drift', 'new-head',
   'rerequest-pending', 'rerequest-during-closure', 'rerequest-during-run', 'rerequested',
+  'description-during-closure', 'description-during-run',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
     const f = await fixture(t);
@@ -1404,6 +1406,9 @@ for (const scenario of ['missing-task', 'minors-only', 'blocking', 'cancelled-re
       f.store.publicationIntent(cancelled, { ...verdictReport(f), head_sha: sha('b'), findings: [finding] });
       await f.scheduler.cancel(1, 'superseded');
     }
+    let body;
+    const requestPr = f.github.request;
+    f.github.request = async (...args) => ({ ...await requestPr(...args), body });
     f.github.paginate = async (path) => {
       if (path.endsWith('/issues/1/comments') && scenario === 'missing-task') {
         return [{ user: { login: 'author', type: 'User' }, body: `${target}: follow-up\nTASK-183`,
@@ -1411,15 +1416,19 @@ for (const scenario of ['missing-task', 'minors-only', 'blocking', 'cancelled-re
       }
       if (!path.endsWith('/pulls/1/comments')) return [];
       if (scenario === 'rerequest-during-closure') request();
+      if (scenario === 'description-during-closure') body = 'Updated requirements';
       return [{ in_reply_to_id: 501, user: { login: 'author', type: 'User' },
-        body: ['missing-task', 'minors-only', 'rerequest-during-run'].includes(scenario) ? 'Please reconsider' : 'TASK-183' }];
+        body: ['missing-task', 'minors-only', 'rerequest-during-run', 'description-during-run'].includes(scenario)
+          ? 'Please reconsider' : 'TASK-183' }];
     };
     const reason = ['rerequested', 'opened', 'synchronize', 'reconcile', 'upgrade_rereview'].includes(scenario)
       ? scenario : 'comment_rereview';
     const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason });
     // The mirror-preparation contract is independently exercised with real Git in mirror.test.mjs.
     let preparedProof;
-    f.scheduler.mirror.prepare = async (_row, _pr, _findings, _previous, _since, proof) => {
+    let preparedBody;
+    f.scheduler.mirror.prepare = async (_row, pr, _findings, _previous, _since, proof) => {
+      preparedBody = pr.body;
       preparedProof = proof;
       return { base_sha: sha('d') };
     };
@@ -1437,7 +1446,8 @@ for (const scenario of ['missing-task', 'minors-only', 'blocking', 'cancelled-re
     f.scheduler.verdict.evaluate = async (review) => ({
       decision: review.findings.some((finding) => ['new', 'still_open'].includes(finding.status)) ? 'block' : 'approve',
     });
-    f.scheduler.mirror.result = async () => ({ ...fresh, sameHeadRereview: Boolean(preparedProof) });
+    f.scheduler.mirror.result = async () => ({ ...fresh, sameHeadRereview: Boolean(preparedProof),
+      pr_context_sha256: prContextDigest({ body: preparedBody }) });
     f.scheduler.runner = async (method) => {
       f.calls.push([method]);
       return method === 'GET' ? Response.json({ state: 'exited' }) : { status: 202 };
@@ -1446,8 +1456,15 @@ for (const scenario of ['missing-task', 'minors-only', 'blocking', 'cancelled-re
     assert.equal(f.store.review(row.id).status, 'running');
     assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
     if (scenario === 'rerequest-during-run') request();
+    if (scenario === 'description-during-run') body = 'Updated requirements';
     await f.scheduler.poll(f.store.review(row.id));
     const completed = f.store.review(row.id);
+    if (scenario === 'description-during-run') {
+      assert.equal(completed.conclusion, 'neutral');
+      assert.equal(f.store.active(1)?.reason, 'pr_context_changed');
+      return;
+    }
+    if (scenario === 'description-during-closure') assert.equal(preparedBody, 'Updated requirements');
     const published = JSON.parse(completed.result_json);
     const demote = ['missing-task', 'minors-only', 'blocking'].includes(scenario);
     assert.equal(completed.conclusion, minorsOnly ? 'success' : 'failure');

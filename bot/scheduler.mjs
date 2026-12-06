@@ -17,6 +17,7 @@ import { prepareInOrder } from './read-preparation.mjs';
 import { withGitHubPriority } from './github-budget.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
 import { applyDeferrals } from './verdict.mjs';
+import { prContextDigest } from './mirror.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
 // A comment this long before a review started was visible when the review read the PR (clock-skew margin).
@@ -681,7 +682,7 @@ export class Scheduler {
   }
   async #startNow(row) {
     if (this.frozenCarrier(row.pr)) return;
-    const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`);
+    let pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`);
     if (!this.queuedDue(row)) return;
     row = this.store.review(row.id);
     if (row.base_ref !== 'main' || pr.base?.ref !== 'main'
@@ -741,8 +742,10 @@ export class Scheduler {
       if (carried) {
         if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
         await this.attachCi(row, carried);
-        if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
-        if (!this.#unsatisfiedRerequest(row.head_sha)) {
+        pr = await this.#executionPr(row);
+        if (!pr || preparation.revoked || this.pendingCommentRereview(row)) return;
+        if (!this.#unsatisfiedRerequest(row.head_sha)
+          && (!sameHeadProof || prContextDigest(pr) === sameHeadProof.pr_context_sha256)) {
           row = this.store.update(row.id, { base_sha: carried.base_sha });
           if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
           this.store.publicationIntent(row, carried);
@@ -752,8 +755,13 @@ export class Scheduler {
         }
       }
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
+      if (sameHead && !carried) {
+        pr = await this.#executionPr(row);
+        if (!pr || preparation.revoked) return;
+      }
       const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince,
-        sameHeadProof && !this.#unsatisfiedRerequest(row.head_sha) ? sameHeadProof : null);
+        sameHeadProof && !this.#unsatisfiedRerequest(row.head_sha)
+          && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null);
       if (preparation.revoked || this.store.review(row.id).status !== 'running' || this.store.review(row.id).run_id !== run_id) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
       if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
@@ -822,6 +830,9 @@ export class Scheduler {
     if (!await this.publicationFence(row)) throw new Error('publication_cancelled');
   }
   async executionFence(row) {
+    return Boolean(await this.#executionPr(row));
+  }
+  async #executionPr(row) {
     if (this.frozenCarrier(row.pr)) return false;
     const eligible = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off'
       && ['queued', 'running', 'publishing'].includes(this.store.review(row.id)?.status)
@@ -831,7 +842,7 @@ export class Scheduler {
     if (!eligible()) return false;
     if (row.base_ref === 'main' && this.store.review(row.id)?.base_ref === 'main' && pr.base?.ref === 'main'
       && pr.state === 'open' && pr.head.sha === row.head_sha && (!pr.draft || row.allow_draft)
-      && pr.head.repo?.full_name === this.github.repo) return true;
+      && pr.head.repo?.full_name === this.github.repo) return pr;
     const reason = pr.state !== 'open' ? 'closed' : 'superseded';
     this.pendingCancels.set(row.id, reason);
     this.serialize(() => {
@@ -905,7 +916,12 @@ export class Scheduler {
       && review.findings.some((finding) => finding.status !== 'new' && !review.priorFindingIds.includes(finding.id))) {
       return this.serialize(() => this.fail(row, 'finding_identity_invalid'));
     }
-    if (!await this.executionFence(row)) return;
+    const pr = await this.#executionPr(row);
+    if (!pr) return;
+    if (review.sameHeadRereview && prContextDigest(pr) !== review.pr_context_sha256) {
+      await this.releaseRun(row);
+      return this.serialize(() => this.fail(row, 'pr_context_changed', true));
+    }
     if (review.result.pass && row.reason === 'comment_rereview' && review.sameHeadRereview
       && !this.#unsatisfiedRerequest(row.head_sha)) {
       review.findings = review.findings.filter((finding) => {
@@ -1079,6 +1095,12 @@ export class Scheduler {
       review.waitingForHuman = review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews >= 1;
     }
     await this.checkpoint(row);
+    if (row.reason === 'comment_rereview'
+      && (review.sameHeadRereview || review.carry?.kind === 'deferral_settlement')) {
+      const pr = await this.#executionPr(row);
+      if (!pr) return;
+      if (prContextDigest(pr) !== review.pr_context_sha256) return this.fail(row, 'pr_context_changed', true);
+    }
     this.store.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
     const conclusion = await this.publisher.completed(row, review, review.diff, () => this.checkpoint(row));
     await this.checkpoint(row);

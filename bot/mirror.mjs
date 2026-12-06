@@ -44,7 +44,7 @@ export function loadThresholds({ git, mainSha }) {
         .every((key) => Number.isFinite(value[key]) && value[key] >= 0 && value[key] <= 1) });
 }
 
-function prContextDigest(pr) {
+export function prContextDigest(pr) {
   return createHash('sha256').update(JSON.stringify([pr.title, pr.body ?? ''])).digest('hex');
 }
 
