@@ -15,7 +15,11 @@ export async function canCarryForward({ git, patchFingerprint, mainSha, priorHea
   const version = /^git version (\d+)\.(\d+)/u.exec(await git('--version'));
   if (!version || Number(version[1]) < 2 || (Number(version[1]) === 2 && Number(version[2]) < 39)) return false;
   try { await git('patch-id', '--verbatim'); } catch { return false; }
-  if (headSha === priorHead) return true;
+  if (headSha === priorHead) {
+    const newBase = (await git('merge-base', mainSha, headSha)).trim();
+    return newBase === priorBase
+      || await patchFingerprint(priorBase, priorHead) === await patchFingerprint(newBase, headSha);
+  }
   const commits = (await git('rev-list', '--first-parent', `${priorHead}..${headSha}`)).trim()
     .split('\n').filter(Boolean).reverse();
   if (!commits.length) return false;

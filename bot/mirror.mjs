@@ -180,7 +180,7 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
-  prepare(row, pr, findings, previous, commentsSince) {
+  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -204,6 +204,10 @@ export class Mirror {
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
         policy, review_route: { model: this.reviewModel, thinking: this.reviewThinking } };
+      // Prepare fetches again; do not reuse authority from a different snapshot.
+      if (sameHeadProof && baseSha === sameHeadProof.base_sha && mainSha === sameHeadProof.carry.main_sha) {
+        metadata.sameHeadRereview = true;
+      }
       await writeFile(join(outDir, 'metadata.json'), JSON.stringify(metadata), { flag: 'wx', mode: 0o644 });
       return metadata;
     });

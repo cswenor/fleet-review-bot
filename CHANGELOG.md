@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- On unchanged-head comment rereviews, settle tracked P2/P3 deferrals without rerunning the reviewer when all findings are settled. If a fresh reviewer is needed on the same verified inputs, new P2/P3s become suggestions; prior findings and new blocking findings retain their authority. Check-run rerequests still get full reviews.
+
 ## 0.1.3
 
 - Review the exact PR head even when GitHub’s pull-request ref is missing or lags after a push. If the expected commit cannot be fetched and verified, `codex-review` reports neutral `head_ref_stale` instead of a workspace export failure.

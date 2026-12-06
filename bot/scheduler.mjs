@@ -16,12 +16,15 @@ import { invalidateInformational } from './informational-cache.mjs';
 import { prepareInOrder } from './read-preparation.mjs';
 import { withGitHubPriority } from './github-budget.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
+import { applyDeferrals } from './verdict.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
 // A comment this long before a review started was visible when the review read the PR (clock-skew margin).
 const COMMENT_COVERAGE_MARGIN_MS = 30000;
-// Only these review reasons may carry evidence forward instead of running a fresh reviewer.
+// Reasons eligible for merge-main carry, which does not read comments.
 const CARRY_REASONS = ['synchronize', 'reconcile'];
+const openFinding = (finding) => ['new', 'still_open'].includes(finding.status);
+const minorFinding = (finding) => ['P2', 'P3'].includes(finding.severity);
 
 class PriorityDiscoveryUnavailable extends Error {
   constructor(cause) {
@@ -449,7 +452,7 @@ export class Scheduler {
     if (active?.head_sha === head && !this.commentSeen(operation, active)) active = this.#holdCommentStart(active);
     if (active?.head_sha === head && active.status === 'queued') {
       // A review that has not started yet reads the reply; a later reply pushes the debounce.
-      // The reply needs a fresh reviewer, so the queued review may no longer carry evidence forward.
+      // The reply needs to be read, so merge-main carry is no longer sufficient.
       this.store.update(active.id, { due_at: operation.due,
         ...(CARRY_REASONS.includes(active.reason) ? { reason: 'comment_rereview' } : {}) });
       if (this.shepherd) this.statusDue.add(pr.number);
@@ -465,11 +468,14 @@ export class Scheduler {
     if (this.shepherd) this.statusDue.add(pr.number);
     return done('queued');
   }
-  // A review covers a comment only when a fresh reviewer started after the comment existed.
+  // Merge-main carry does not read comments; a deferral settlement does.
   commentSeen(operation, row) {
     if (!Number.isFinite(operation.created_at) || row?.started_at == null
       || operation.created_at >= row.started_at - COMMENT_COVERAGE_MARGIN_MS) return false;
-    if (row.result_json) return !JSON.parse(row.result_json).carried_forward_from;
+    if (row.result_json) {
+      const review = JSON.parse(row.result_json);
+      return !review.carried_forward_from || review.carry?.kind === 'deferral_settlement';
+    }
     return !CARRY_REASONS.includes(row.reason);
   }
   // A comment request is decided only when its delivery is processed; until then it fences
@@ -622,6 +628,32 @@ export class Scheduler {
       && !this.pendingCancels.has(row.id) && !this.pendingCommentRereview(current)
       && this.mode !== 'off' && this.admission?.state?.mode !== 'off';
   }
+
+  #unsatisfiedRerequest(head) {
+    return this.store.get('SELECT id FROM rerequests WHERE head_sha=? AND satisfied_by_review_id IS NULL AND moot_at IS NULL', head);
+  }
+
+  async #settleDeferrals(row, carried, findings, commentsSince) {
+    if (!findings.some(openFinding) || findings.some((finding) => finding.severity === 'blocking')) return null;
+    const replies = await this.mirror.closure({ number: row.pr, findings, commentsSince });
+    // SQLite has already assigned IDs, even to findings originally marked new.
+    const candidates = findings.map((finding) => openFinding(finding) && minorFinding(finding)
+      ? { ...finding, status: 'still_open' } : finding);
+    const settled = applyDeferrals(candidates, findings, replies);
+    if (settled.some(openFinding)) return null;
+    const original = new Map(carried.findings.map((finding) => [finding.id, finding]));
+    for (const finding of settled) original.set(finding.id, { ...original.get(finding.id), ...finding });
+    const merged = [...original.values()];
+    if (merged.some((finding) => openFinding(finding)
+      || (finding.severity === 'blocking' && finding.status !== 'resolved'))) return null;
+
+    carried.carry.kind = 'deferral_settlement';
+    carried.policy = carried.carry.policy;
+    carried.replies = [...carried.replies, ...replies];
+    carried.findings = merged;
+    delete carried.findingsAssigned;
+    return carried;
+  }
   #holdCommentStart(row) {
     const lease = this.preparing.get(row.id);
     const current = this.store.review(row.id);
@@ -681,27 +713,34 @@ export class Scheduler {
       statusSettled = true;
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const previous = this.store.latest(row.pr);
-      const canCarry = CARRY_REASONS.includes(row.reason) && previous && previous.head_sha !== row.head_sha
-        && !this.store.get('SELECT id FROM rerequests WHERE head_sha=? AND satisfied_by_review_id IS NULL AND moot_at IS NULL', row.head_sha)
-        && (this.revision === null || previous.bot_revision === this.revision);
-      const carried = canCarry ? await this.mirror.carry(row, previous) : null;
-      if (carried) {
-        if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
-        row = this.store.update(row.id, { base_sha: carried.base_sha });
-        await this.attachCi(row, carried);
-        if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
-        if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
-        this.store.publicationIntent(row, carried);
-        this.refill().catch((error) => this.recordPollFailure(row, error, 'review_refill_failed'));
-        await this.serialize(() => this.publishNow(this.store.review(row.id), carried));
-        return;
-      }
+      const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
+      const mergeMain = CARRY_REASONS.includes(row.reason) && previous?.head_sha !== row.head_sha;
+      const proof = previous && (sameHead || mergeMain)
+        && (this.revision === null || previous.bot_revision === this.revision)
+        && !this.#unsatisfiedRerequest(row.head_sha) ? await this.mirror.carry(row, previous) : null;
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const findings = this.store.findings(row.pr, true);
-      // Evidence answers the open findings; show every comment since the review that last judged them started.
+      // Show every comment since the review that last judged the open findings started.
       const judged = findings.map((finding) => this.store.review(finding.last_review_id)?.started_at).filter(Number.isFinite);
       const commentsSince = judged.length ? Math.min(...judged) : previous?.finished_at ?? null;
-      const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince);
+      const carried = sameHead && proof && !this.#unsatisfiedRerequest(row.head_sha)
+        ? await this.#settleDeferrals(row, proof, findings, commentsSince) : mergeMain ? proof : null;
+      if (carried) {
+        if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
+        await this.attachCi(row, carried);
+        if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
+        if (!this.#unsatisfiedRerequest(row.head_sha)) {
+          row = this.store.update(row.id, { base_sha: carried.base_sha });
+          if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
+          this.store.publicationIntent(row, carried);
+          this.refill().catch((error) => this.recordPollFailure(row, error, 'review_refill_failed'));
+          await this.serialize(() => this.publishNow(this.store.review(row.id), carried));
+          return;
+        }
+      }
+      if (preparation.revoked || this.pendingCommentRereview(row)) return;
+      const sameHeadProof = sameHead && !this.#unsatisfiedRerequest(row.head_sha) ? proof : null;
+      const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince, sameHeadProof);
       if (preparation.revoked || this.store.review(row.id).status !== 'running' || this.store.review(row.id).run_id !== run_id) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
       if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
@@ -854,6 +893,15 @@ export class Scheduler {
       return this.serialize(() => this.fail(row, 'finding_identity_invalid'));
     }
     if (!await this.executionFence(row)) return;
+    if (review.result.pass && row.reason === 'comment_rereview' && review.sameHeadRereview
+      && !this.#unsatisfiedRerequest(row.head_sha)) {
+      review.findings = review.findings.filter((finding) => {
+        if (finding.status !== 'new' || !minorFinding(finding)) return true;
+        review.suggestions.push({ file: finding.file, line: finding.line,
+          text: `${finding.severity}: ${finding.title}\n\n${finding.scenario}` });
+        return false;
+      });
+    }
     this.store.publicationIntent(row, review);
     // Full intent is durable independently of the serialized publisher backlog.
     await this.releaseRun(row);

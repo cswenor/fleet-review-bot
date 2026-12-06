@@ -42,9 +42,13 @@ export class VerdictService {
   async carry(review) {
     try {
       const thresholds = await this.mirror.thresholds(review.carry.main_sha);
-      return { ...review.verdict, thresholds,
-        decision: decide({ answers: review.verdict.answers, thresholds, model: review.verdict.model,
-          structuredFindings: review.findings, hasPrior: unsettledPriors(review).length > 0 }) };
+      const hasPrior = unsettledPriors(review).length > 0;
+      const decision = decide({ answers: review.verdict.answers, thresholds, model: review.verdict.model,
+        structuredFindings: review.findings, hasPrior });
+      // The old score covered a different set of prior IDs. Only ask the judge
+      // again when the surviving prior resolutions cannot pass on that score.
+      if (review.carry?.kind === 'deferral_settlement' && hasPrior && decision === 'ambiguous') return this.evaluate(review);
+      return { ...review.verdict, thresholds, decision };
     } catch {
       return { decision: 'ambiguous', reason: 'verdict_unavailable', request_ids: [] };
     }
