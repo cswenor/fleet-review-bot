@@ -728,7 +728,7 @@ export class Scheduler {
       const mergeMain = CARRY_REASONS.includes(row.reason) && previous?.head_sha !== row.head_sha;
       const proof = previous && (sameHead || mergeMain)
         && (this.revision === null || previous.bot_revision === this.revision)
-        && !this.#unsatisfiedRerequest(row.head_sha) ? await this.mirror.carry(row, previous) : null;
+        && !this.#unsatisfiedRerequest(row.head_sha) ? await this.mirror.carry(row, previous, pr) : null;
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const findings = this.store.findings(row.pr, true);
       // Show every comment since the review that last judged the open findings started.
