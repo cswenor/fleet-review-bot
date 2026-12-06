@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { Store } from './store.mjs';
 import { Scheduler } from './scheduler.mjs';
 import { Publisher } from './publish.mjs';
-import { Mirror, prContextDigest } from './mirror.mjs';
+import { Mirror } from './mirror.mjs';
+import { prContextDigest } from './evidence.mjs';
 import { Approval } from './approval.mjs';
 import { Shepherd } from './shepherd.mjs';
 import { minimalPayload } from './webhook.mjs';
@@ -1364,6 +1365,37 @@ for (const variant of ['no-prior', 'surviving-prior', 'passing-old-score', 'judg
     assert.equal(f.store.active(1).reason, 'comment_rereview');
   });
 }
+
+test('a late description edit vetoes a settlement check and never commits its tracking reference', async (t) => {
+  const f = await fixture(t);
+  const { target } = sameHeadPrior(f);
+  const request = f.github.request;
+  const checks = [];
+  let edited = false;
+  f.github.request = async (method, path, body, guard) => {
+    if (method === 'GET') return { ...await request(method, path), body: edited ? 'New requirements' : undefined };
+    if (method === 'PATCH' && body.status === 'completed') {
+      if (body.conclusion === 'success') edited = true;
+      await guard?.('before_send');
+      checks.push(body.conclusion);
+    }
+    return {};
+  };
+  const publisher = new Publisher({ github: f.github, store: f.store });
+  f.scheduler.publisher.completed = publisher.completed.bind(publisher);
+  f.scheduler.verdict.carry = async () => ({ decision: 'approve' });
+  f.github.paginate = async (path) => path.endsWith('/pulls/1/comments') ? [
+    { in_reply_to_id: 501, user: { login: 'author', type: 'User' }, body: 'Track this separately in TASK-183' },
+  ] : [];
+  const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'comment_rereview' });
+  await f.scheduler.start(row);
+  assert.equal(edited, true);
+  assert.deepEqual(checks, []);
+  assert.equal(f.store.review(row.id).conclusion, 'neutral');
+  const finding = f.store.findings(1).find((candidate) => candidate.id === target);
+  assert.deepEqual([finding.status, finding.deferred_to, finding.comment_id], ['new', null, 501]);
+  assert.equal(f.store.active(1)?.reason, 'pr_context_changed');
+});
 
 test('a cancelled review cannot downgrade a completed blocking finding into a deferral', async (t) => {
   const f = await fixture(t);

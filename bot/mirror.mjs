@@ -5,7 +5,7 @@ import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
 import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
-import { sanitize } from './evidence.mjs';
+import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
 import { applyDeferrals } from './verdict.mjs';
 import { validJob } from './runner.mjs';
@@ -42,10 +42,6 @@ export function loadThresholds({ git, mainSha }) {
       && value.calibratedModel === value.model
       && ['block', 'approveBlockingMax', 'approveSevereMax', 'priorResolvedMin']
         .every((key) => Number.isFinite(value[key]) && value[key] >= 0 && value[key] <= 1) });
-}
-
-export function prContextDigest(pr) {
-  return createHash('sha256').update(JSON.stringify([pr.title, pr.body ?? ''])).digest('hex');
 }
 
 export class Mirror {
@@ -178,6 +174,7 @@ export class Mirror {
         prior_review: { check_run_id: previous.check_run_id, head_sha: previous.head_sha },
         carried_forward_from: previous.head_sha, source_review_head: prior.source_review_head ?? previous.head_sha,
         carry: { main_sha: mainSha, policy, patch_fingerprint: 'sha256-normalized-hunk-offsets' }, publication_state: 'pending' };
+      delete review.sameHeadRereview;
       delete review.postedReviewId;
       delete review.approval;
       delete review.waitingForHuman;

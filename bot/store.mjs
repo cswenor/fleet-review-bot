@@ -290,7 +290,9 @@ export class Store {
         return;
       }
       const intent = JSON.parse(JSON.stringify(review));
-      if (intent.result.pass && !intent.findingsAssigned) {
+      // Settlement only changes existing IDs. Commit those deferrals with the
+      // completed row, never while a publication can still be abandoned.
+      if (intent.result.pass && !intent.findingsAssigned && intent.carry?.kind !== 'deferral_settlement') {
         intent.findings = this.saveFindings(current, intent.findings);
         intent.findingsAssigned = true;
       }

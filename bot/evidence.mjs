@@ -1,4 +1,13 @@
+import { createHash } from 'node:crypto';
 import { APPROVER_NAMES } from './identity.mjs';
+
+export function prContextDigest(pr) {
+  return createHash('sha256').update(JSON.stringify([pr.title, pr.body ?? ''])).digest('hex');
+}
+
+export function requiresCurrentPrContext(review) {
+  return review.sameHeadRereview || review.carry?.kind === 'deferral_settlement';
+}
 
 export function sanitize(text, { secrets = [], limit = 65000 } = {}) {
   let result = String(text ?? '');
