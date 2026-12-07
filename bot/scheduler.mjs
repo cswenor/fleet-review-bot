@@ -282,7 +282,7 @@ export class Scheduler {
         appId: this.github?.appId, now: this.now(),
       })) {
         if (operation.reason === 'rerequested') operation.deliveryId = id;
-        if (operation.type === 'fastCiCompleted') this.#invalidateFastCi(operation.head_sha);
+        if (operation.type === 'fastCiChanged') this.#invalidateFastCi(operation.head_sha);
         if (['enqueue', 'reuseVerdict', 'commentRereview'].includes(operation.type)) pending.push(operation);
         const cancelled = this.noteCancellation(operation);
         if (cancelled !== null) marked.push(cancelled);
@@ -333,7 +333,7 @@ export class Scheduler {
     }
   }
   #invalidateFastCi(head) {
-    // A completion invalidates live evidence; its webhook conclusion does not establish a pass.
+    // A check change invalidates live evidence; its webhook does not establish a pass.
     this.fastCiRetry.delete(head);
     for (const preparation of this.preparing.values()) {
       if (preparation.head_sha === head) preparation.fastCiInvalidated = true;
@@ -342,7 +342,7 @@ export class Scheduler {
 
   async apply(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
-    if (operation.type === 'fastCiCompleted') {
+    if (operation.type === 'fastCiChanged') {
       this.#invalidateFastCi(operation.head_sha);
       return;
     }
@@ -470,7 +470,7 @@ export class Scheduler {
     if (active?.head_sha === head && active.status === 'queued') {
       // An explicit command requires reading discussion unless a full manual check rerun already will.
       this.store.update(active.id, { due_at: operation.due,
-        ...(!active.allow_draft ? { reason: 'comment_rereview' } : {}) });
+        ...(!this.#canRerunDraft(active) ? { reason: 'comment_rereview', allow_draft: 0 } : {}) });
       if (this.shepherd) this.statusDue.add(pr.number);
       return done('absorbed');
     }

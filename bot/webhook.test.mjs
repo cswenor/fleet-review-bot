@@ -161,14 +161,15 @@ test('minimal comment payloads keep only the command, never other comment text',
     routeEvent('issue_comment', issueComment('Fixed per a.rb:3 token=s3cret\n/rereview'), { now: 10 }));
 });
 
-test('only configured fast check completions can request an exact-head recheck', () => {
+test('only configured fast check creation and completion request an exact-head recheck', () => {
   const check = { repository: { full_name: 'example-org/example-project' }, action: 'completed',
     check_run: { id: 8, name: 'Fast / lint', status: 'completed', conclusion: 'success', head_sha: sha } };
   const options = { fastCiChecks: new Set(['Fast / lint']) };
   const routed = (payload, config) => routeEvent('check_run', minimalPayload(payload), config);
-  assert.deepEqual(routed(check, options), [{ type: 'fastCiCompleted', head_sha: sha }]);
+  assert.deepEqual(routed(check, options), [{ type: 'fastCiChanged', head_sha: sha }]);
   assert.deepEqual(routed(check), []);
-  assert.deepEqual(routed({ ...check, action: 'created' }, options), []);
+  assert.deepEqual(routed({ ...check, action: 'created' }, options), [{ type: 'fastCiChanged', head_sha: sha }]);
+  assert.deepEqual(routed({ ...check, action: 'rerequested' }, options), []);
   assert.deepEqual(routed({ ...check, check_run: { ...check.check_run, name: 'Fast / lint extra' } }, options), []);
   assert.deepEqual(routed({ ...check, check_run: { ...check.check_run, head_sha: null } }, options), []);
 });

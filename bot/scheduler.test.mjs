@@ -219,7 +219,7 @@ for (const during of ['workspace export', 'final PR read']) {
   });
 }
 
-test('a configured failure accepted during the final PR read fences dispatch before serialized processing', async t => {
+for (const action of ['created', 'completed']) test(`a configured check ${action} during the final PR read fences dispatch before serialized processing`, async t => {
   const f = await fastCiFixture(t, ['Fast / lint']);
   const row = await f.push();
   f.state.checks = [fastRun(10, 'Fast / lint')];
@@ -231,17 +231,18 @@ test('a configured failure accepted during the final PR read fences dispatch bef
       const entered = Promise.withResolvers();
       busy = f.scheduler.serialize(() => { entered.resolve(); return release.promise; });
       await entered.promise;
-      const failed = fastRun(11, 'Fast / lint', 'failure');
-      f.state.checks.push(failed);
-      f.store.receiveDelivery('completed-during-final-pr', 'check_run',
-        minimalPayload(f.webhook('completed', failed)), f.scheduler.now());
-      processing = f.scheduler.processDelivery('completed-during-final-pr');
+      const newRun = action === 'created'
+        ? fastRun(11, 'Fast / lint', null, row.head_sha, 'queued') : fastRun(11, 'Fast / lint', 'failure');
+      f.state.checks.push(newRun);
+      f.store.receiveDelivery('check-during-final-pr', 'check_run',
+        minimalPayload(f.webhook(action, newRun)), f.scheduler.now());
+      processing = f.scheduler.processDelivery('check-during-final-pr');
     }
     return request(...args);
   };
   try {
     await f.scheduler.executionPump();
-    assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='completed-during-final-pr'").state, 'received');
+    assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='check-during-final-pr'").state, 'received');
     assert.equal(f.store.review(row.id).status, 'queued');
     assert.deepEqual(f.posts(), []);
   } finally {
@@ -1920,7 +1921,7 @@ function sameHeadPrior(f, { priorResolution = false, previousHead = sha('c'), bl
   return { target, other, report };
 }
 
-for (const variant of ['no-prior', 'surviving-prior', 'passing-old-score', 'judge-rotation']) {
+for (const variant of ['no-prior', 'surviving-prior', 'passing-old-score', 'judge-rotation', 'moot-native']) {
   test(`same-head deferral settlement: ${variant}`, async (t) => {
     const priorResolution = ['surviving-prior', 'passing-old-score'].includes(variant);
     const judgeRotation = variant === 'judge-rotation';
@@ -1943,6 +1944,13 @@ for (const variant of ['no-prior', 'surviving-prior', 'passing-old-score', 'judg
       } });
     const pr = await f.github.request('GET');
     f.github.request = async () => ({ ...pr, number: 1, user: author });
+    if (variant === 'moot-native') {
+      const request = f.store.recordRerequest('moot-native', sha('c'), f.scheduler.now());
+      f.store.bindRerequest(request.id, 1, { verified: true });
+      f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0,
+        reason: 'rerequested', allowDraft: true }, f.scheduler.now());
+      f.store.run('UPDATE rerequests SET moot_at=? WHERE id=?', f.scheduler.now(), request.id);
+    }
     const body = { action: 'created', repository: { full_name: f.github.repo },
       issue: { number: 1, pull_request: true }, comment: { id: 902, user: author,
         created_at: new Date(f.scheduler.now()).toISOString(), body: '/rereview' } };

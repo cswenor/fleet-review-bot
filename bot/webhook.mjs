@@ -71,9 +71,9 @@ export function routeEvent(name, payload, { appId = REVIEW_APP_ID, now = Date.no
     return [{ type: 'enqueue', head_sha: payload.check_run.head_sha,
       branch: payload.check_run.check_suite?.head_branch, due: now, reason: 'rerequested', allowDraft: true }];
   }
-  if (name === 'check_run' && payload.action === 'completed'
+  if (name === 'check_run' && ['created', 'completed'].includes(payload.action)
     && fastCiChecks?.has(payload.check_run?.name) && /^[a-f0-9]{40}$/u.test(payload.check_run.head_sha ?? '')) {
-    return [{ type: 'fastCiCompleted', head_sha: payload.check_run.head_sha }];
+    return [{ type: 'fastCiChanged', head_sha: payload.check_run.head_sha }];
   }
   if (name === 'workflow_run' && payload.action === 'completed') {
     const run = payload.workflow_run;
