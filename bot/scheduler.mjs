@@ -282,6 +282,7 @@ export class Scheduler {
         appId: this.github?.appId, now: this.now(),
       })) {
         if (operation.reason === 'rerequested') operation.deliveryId = id;
+        if (operation.type === 'fastCiCompleted') this.#invalidateFastCi(operation.head_sha);
         if (['enqueue', 'reuseVerdict', 'commentRereview'].includes(operation.type)) pending.push(operation);
         const cancelled = this.noteCancellation(operation);
         if (cancelled !== null) marked.push(cancelled);
@@ -331,14 +332,18 @@ export class Scheduler {
       }
     }
   }
+  #invalidateFastCi(head) {
+    // A completion invalidates live evidence; its webhook conclusion does not establish a pass.
+    this.fastCiRetry.delete(head);
+    for (const preparation of this.preparing.values()) {
+      if (preparation.head_sha === head) preparation.fastCiInvalidated = true;
+    }
+  }
+
   async apply(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
     if (operation.type === 'fastCiCompleted') {
-      // Wake the normal execution pump. The delivery is not evidence that CI passed.
-      this.fastCiRetry.delete(operation.head_sha);
-      for (const preparation of this.preparing.values()) {
-        if (preparation.head_sha === operation.head_sha) preparation.fastCiInvalidated = true;
-      }
+      this.#invalidateFastCi(operation.head_sha);
       return;
     }
     if (operation.type !== 'ignore') this.dirtySweep({ pr: operation.pr, headSha: operation.head_sha });
@@ -581,6 +586,12 @@ export class Scheduler {
     for (const row of rows) {
       if (this.frozenCarrier(row.pr)) continue;
       if (row.status === 'running' && row.fast_ci_admission === 'preparing') continue;
+      if (row.allow_draft && !this.#canRerunDraft(row)) {
+        this.store.update(row.id, { status: 'cancelled', reason: 'native_rerequest_origin_unverified',
+          conclusion: 'cancelled', finished_at: this.now() });
+        if (row.run_id) { try { await this.runner('DELETE', row.run_id); } catch { /* Runner may also have restarted. */ } }
+        continue;
+      }
       if (row.result_json || row.execution_exit_json) {
         resumes.push(this.poll(row).catch((error) => {
           if (error.message !== 'publication_cancelled') this.recordPollFailure(row, error, 'publication_resume_failed');
@@ -589,12 +600,6 @@ export class Scheduler {
       }
       if (row.status === 'publishing') {
         await this.fail(row, 'review_evidence_failed');
-        continue;
-      }
-      if (row.allow_draft && !this.#canRerunDraft(row)) {
-        this.store.update(row.id, { status: 'cancelled', reason: 'native_rerequest_origin_unverified',
-          conclusion: 'cancelled', finished_at: this.now() });
-        if (row.run_id) { try { await this.runner('DELETE', row.run_id); } catch { /* Runner may also have restarted. */ } }
         continue;
       }
       this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion: 'neutral', finished_at: this.now() });
@@ -1200,9 +1205,9 @@ export class Scheduler {
     if (this.frozenCarrier(row.pr)) throw new Error('publication_cancelled');
     const persisted = this.store.review(row.id);
     if (!persisted?.result_json || !this.reviewRouteMatches(JSON.parse(persisted.result_json))) throw new Error('publication_cancelled');
-    if (row.base_ref !== 'main' || this.store.review(row.id)?.base_ref !== 'main'
-      || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(row)
-      || this.store.review(row.id)?.status !== 'completed' || this.store.active(row.pr)
+    if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
+      || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(persisted)
+      || persisted.status !== 'completed' || this.store.active(row.pr)
       || this.store.latest(row.pr)?.id !== row.id) throw new Error('publication_cancelled');
   }
   async approveCompleted(row, review) {

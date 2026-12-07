@@ -219,24 +219,35 @@ for (const during of ['workspace export', 'final PR read']) {
   });
 }
 
-test('a configured failure delivery during the final PR read invalidates the passing CI proof', async t => {
+test('a configured failure accepted during the final PR read fences dispatch before serialized processing', async t => {
   const f = await fastCiFixture(t, ['Fast / lint']);
   const row = await f.push();
   f.state.checks = [fastRun(10, 'Fast / lint')];
   const request = f.github.request;
+  const release = Promise.withResolvers();
+  let busy, processing;
   f.github.request = async (...args) => {
     if (f.state.reads.length === 2) {
+      const entered = Promise.withResolvers();
+      busy = f.scheduler.serialize(() => { entered.resolve(); return release.promise; });
+      await entered.promise;
       const failed = fastRun(11, 'Fast / lint', 'failure');
       f.state.checks.push(failed);
       f.store.receiveDelivery('completed-during-final-pr', 'check_run',
         minimalPayload(f.webhook('completed', failed)), f.scheduler.now());
-      await f.scheduler.processDelivery('completed-during-final-pr');
+      processing = f.scheduler.processDelivery('completed-during-final-pr');
     }
     return request(...args);
   };
-  await f.scheduler.executionPump();
-  assert.equal(f.store.review(row.id).status, 'queued');
-  assert.deepEqual(f.posts(), []);
+  try {
+    await f.scheduler.executionPump();
+    assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='completed-during-final-pr'").state, 'received');
+    assert.equal(f.store.review(row.id).status, 'queued');
+    assert.deepEqual(f.posts(), []);
+  } finally {
+    release.resolve();
+    await Promise.all([busy, processing]);
+  }
 });
 
 test('a head update during the last fast-CI read does not dispatch the superseded review', async t => {
@@ -365,6 +376,8 @@ test('a legacy misbound check cannot bypass CI, block discovery, or reapprove an
   await f.scheduler.processDelivery('misbound-legacy');
   assert.equal(f.store.active(b.number), undefined);
   assert.equal(f.scheduler.hasPendingEnqueue(f.store.review(legacy.id)), true);
+  assert.equal(f.scheduler.hasPendingEnqueue(f.store.update(legacy.id, { fast_ci_admission: 'passed' })), true,
+    'parking an unattributed rerun must also fence an older gated verdict');
   assert.equal(f.scheduler.presentationPending(a), false);
   await f.scheduler.reconcileReview(a);
   f.state.checks = [fastRun(10, 'Fast / lint', 'failure')];
@@ -447,12 +460,17 @@ test('upgrade recovery does not restart an unverified legacy native rerun alread
   const [pr] = f.prs;
   const running = await f.push();
   f.store.update(running.id, { status: 'running', reason: 'rerequested', allow_draft: 1, run_id: 'legacy-run' });
+  const report = verdictReport(f);
+  f.store.publicationIntent(f.store.review(running.id), report);
+  f.scheduler.poll = async () => { assert.fail('unverified legacy publication must not resume'); };
   const terminal = await f.push(2);
   f.store.update(terminal.id, { status: 'failed', reason: 'restart_terminal_pending', allow_draft: 1 });
   await f.scheduler.recover();
   await f.scheduler.executionPump();
   assert.equal(f.store.active(pr.number), undefined);
   assert.equal(f.store.active(2), undefined);
+  assert.equal(f.store.review(running.id).status, 'cancelled');
+  assert.equal(JSON.parse(f.store.review(running.id).result_json).head_sha, report.head_sha);
   assert.equal(f.calls.filter(([method]) => method === 'DELETE').length, 1);
   assert.deepEqual(f.posts(), []);
 });
