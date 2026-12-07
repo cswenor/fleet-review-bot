@@ -98,13 +98,13 @@ async function walkCheckout(root, visit, prefix = '') {
 export async function exportWorkspace(options) {
   let ownsCheckout = false;
   try { return await exportWorkspaceData(options, () => { ownsCheckout = true; }); }
-  catch (error) {
+  catch (cause) {
     if (ownsCheckout) await rm(resolve(options.outDir, 'repo'), { recursive: true, force: true });
+    const error = cause instanceof WorkspaceExportError ? cause : new WorkspaceExportError('git workspace export', cause);
     if (ownsCheckout && options.deltaBase && error.code === 'workspace_too_large') {
       return exportWorkspace({ ...options, deltaBase: undefined });
     }
-    if (error instanceof WorkspaceExportError) throw error;
-    throw new WorkspaceExportError('git workspace export', error);
+    throw error;
   }
 }
 

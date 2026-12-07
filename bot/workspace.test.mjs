@@ -292,4 +292,12 @@ test('delta inspection credits changed source, including deletions absent from b
   assert.equal(inspectable.delta, false);
   assert.ok(inspectable.inspectionTargets['unchanged.mjs'].includes('review/head/unchanged.mjs'));
   await assert.rejects(readFile(join(inspectable.reviewDir, 'delta.patch')), { code: 'ENOENT' });
+
+  await writeFile(join(source, 'budget.bin'), Buffer.alloc(128 * 1024));
+  git('add', 'budget.bin'); git('commit', '-qm', 'Add budget-heavy prior blob'); const budgetBase = git('rev-parse', 'HEAD');
+  git('rm', 'budget.bin'); git('commit', '-qm', 'Remove prior blob');
+  const narrowBudget = await exportWorkspace({ ...options, headSha: git('rev-parse', 'HEAD'), deltaBase: budgetBase,
+    maxExportBytes: 64 * 1024, outDir: join(source, 'over-budget-delta') });
+  assert.equal(narrowBudget.delta, false);
+  assert.ok(narrowBudget.inspectionTargets['unchanged.mjs'].includes('review/head/unchanged.mjs'));
 });

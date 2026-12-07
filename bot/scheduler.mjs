@@ -1232,18 +1232,18 @@ export class Scheduler {
     this.approvalCheckpoint(row);
     const alreadyApproved = ['approved', 'merged_direct'].includes(this.store.approvalForReview(row.id)?.outcome);
     const receipt = await this.approval.run(row, review, async () => this.approvalCheckpoint(row));
-    if (!receipt) {
-      if (requiresCurrentPrContext(review)) {
-        const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`);
-        if (pr.state === 'open' && pr.base?.ref === 'main' && pr.head.sha === row.head_sha
-          && (!pr.draft || row.allow_draft) && prContextDigest(pr) !== review.pr_context_sha256) {
-          this.approvalCheckpoint(row);
-          await this.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref, due: this.now(),
-            reason: 'pr_context_changed', allowDraft: Boolean(row.allow_draft) });
-        }
+    if (requiresCurrentPrContext(review) && (!receipt || alreadyApproved
+      || ['approved', 'failed:pr_context_changed'].includes(receipt.outcome))) {
+      const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`);
+      if (pr.state === 'open' && pr.base?.ref === 'main' && pr.head.sha === row.head_sha
+        && (!pr.draft || row.allow_draft) && prContextDigest(pr) !== review.pr_context_sha256) {
+        this.approvalCheckpoint(row);
+        await this.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref, due: this.now(),
+          reason: 'pr_context_changed', allowDraft: Boolean(row.allow_draft) });
+        return;
       }
-      return;
     }
+    if (!receipt) return;
     review.approval = { ...receipt, branch_update: this.mergeLaneEnabled
       ? this.store.failedUpdate(row.pr, row.head_sha)?.outcome ?? null : null };
     this.store.update(row.id, { result_json: JSON.stringify(review) });
@@ -1627,6 +1627,9 @@ export class Scheduler {
     if (!row || row.status !== 'completed' || !row.result_json) return { state: 'wait', reason: 'review_pending' };
     const review = JSON.parse(row.result_json);
     if (!review.result?.pass || review.verdict?.reason || review.verdict?.decision !== 'approve') return { state: 'blocked' };
+    if (requiresCurrentPrContext(review) && prContextDigest(pr) !== review.pr_context_sha256) {
+      return { state: 'blocked', reason: 'pr_context_changed' };
+    }
     try { this.approvalCheckpoint(row); } catch { return { state: 'wait', reason: 'approval_checkpoint' }; }
     const humans = [...effectiveHumanReviews(await this.github.paginate(`/repos/${this.github.repo}/pulls/${pr.number}/reviews`, undefined, undefined, options)).values()];
     if (humans.some((human) => human.state === 'CHANGES_REQUESTED')) return { state: 'blocked' };

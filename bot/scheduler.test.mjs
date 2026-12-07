@@ -2252,13 +2252,17 @@ function completedApprovalRow(f) {
   return { row: f.store.update(row.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(report) }), report };
 }
 
-test('a PR edit between a carried check and native approval queues fresh exact-head review', async (t) => {
+for (const reserved of [false, true]) test(`a changed PR queues fresh review after approval veto (reserved=${reserved})`, async (t) => {
   const f = await fixture(t);
   const { pr, reviews } = nativeApprovalFixture(f);
   const { row, report } = completedApprovalRow(f);
   report.carried_forward_from = sha('a');
   report.pr_context_sha256 = prContextDigest(pr);
   f.store.update(row.id, { result_json: JSON.stringify(report) });
+  if (reserved) {
+    f.store.reserveApproval({ ...row, publication_id: row.id }, pr.node_id, f.scheduler.now());
+    f.store.updateApproval(row.id, { outcome: 'failed:pr_context_changed' }, f.scheduler.now());
+  }
   pr.body = 'New requirements after check completion';
   await f.scheduler.approveCompleted(row, report);
   assert.equal(reviews.length, 0);
@@ -2307,6 +2311,19 @@ test('recognized fast-green deferred CI prepares a source but never grants final
   f.run.conclusion = 'success';
   assert.equal((await f.scheduler.prepareReadiness(f.inspection)).native, 'native');
   assert.equal((await f.scheduler.mergeReadiness(f.inspection)).state, 'ready');
+});
+
+test('a PR edit invalidates live merge authorization even with an existing native approval', async (t) => {
+  const f = await preparationFixture(t);
+  f.run.conclusion = 'success';
+  f.report.carried_forward_from = sha('a');
+  f.report.pr_context_sha256 = prContextDigest(f.pr);
+  f.store.update(f.row.id, { result_json: JSON.stringify(f.report) });
+  assert.equal((await f.scheduler.mergeReadiness(f.inspection)).state, 'ready');
+  f.pr.body = 'New requirements after bot approval';
+  assert.deepEqual(await f.scheduler.mergeReadiness(f.inspection), { state: 'blocked', reason: 'pr_context_changed' });
+  await f.scheduler.approveCompleted(f.row, f.report);
+  assert.equal(f.store.active(f.pr.number)?.reason, 'pr_context_changed');
 });
 
 for (const scenario of ['unknown', 'cancelled', 'fast-red', 'untrusted', 'queued']) {
