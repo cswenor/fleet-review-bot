@@ -686,13 +686,14 @@ export class Scheduler {
     lease.revoked = true;
     return queued;
   }
-  #requiresFastCi(row) {
-    if (this.fastCiChecks.size === 0) return false;
-    // A migrated request may have been bound by SHA alone. Only an attributed
-    // native request (including its runner retries) grants the bypass.
-    return !row.allow_draft || !this.store.get(`SELECT id FROM rerequests WHERE pr=? AND head_sha=?
+  #canRerunDraft(row) {
+    // A migrated request may have been bound by SHA alone.
+    return Boolean(row.allow_draft && this.store.get(`SELECT id FROM rerequests WHERE pr=? AND head_sha=?
       AND id<=? AND origin_verified=1 AND satisfied_by_review_id IS NULL AND moot_at IS NULL AND parked=0`,
-    row.pr, row.head_sha, row.rerequest_watermark);
+    row.pr, row.head_sha, row.rerequest_watermark));
+  }
+  #requiresFastCi(row) {
+    return this.fastCiChecks.size > 0 && !this.#canRerunDraft(row);
   }
   async #fastCiPassed(row) {
     const retry = { at: this.now() + FAST_CI_RECHECK_MS };
@@ -734,7 +735,7 @@ export class Scheduler {
     if (!this.queuedDue(row)) return;
     row = this.store.review(row.id);
     if (row.base_ref !== 'main' || pr.base?.ref !== 'main'
-      || pr.state !== 'open' || pr.head.sha !== row.head_sha || (pr.draft && !row.allow_draft)
+      || pr.state !== 'open' || pr.head.sha !== row.head_sha || (pr.draft && !this.#canRerunDraft(row))
       || pr.head.repo?.full_name !== this.github.repo) {
       return this.serialize(() => {
         if (this.store.active(row.pr)?.id === row.id) {
@@ -839,6 +840,10 @@ export class Scheduler {
       // after it, with no publication write between the final reads and dispatch.
       if (needsFastCi && !await this.executionFence(row)) return;
       if (!currentPreparation()) return;
+      if (!needsFastCi && this.#requiresFastCi(row)) {
+        this.#requeuePreparation(row);
+        return;
+      }
       if (needsFastCi) this.store.update(row.id, { fast_ci_admission: 'passed' });
       if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
       runnerRequested = true;
@@ -925,7 +930,7 @@ export class Scheduler {
     const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`);
     if (!eligible()) return false;
     if (row.base_ref === 'main' && this.store.review(row.id)?.base_ref === 'main' && pr.base?.ref === 'main'
-      && pr.state === 'open' && pr.head.sha === row.head_sha && (!pr.draft || row.allow_draft)
+      && pr.state === 'open' && pr.head.sha === row.head_sha && (!pr.draft || this.#canRerunDraft(row))
       && pr.head.repo?.full_name === this.github.repo) return pr;
     const reason = pr.state !== 'open' ? 'closed' : 'superseded';
     this.pendingCancels.set(row.id, reason);
@@ -1782,10 +1787,15 @@ export class Scheduler {
         }).length;
       if (occupied() >= this.concurrency) return [];
       const now = this.now();
-      for (const [head, retry] of this.fastCiRetry) if (retry.at <= now) this.fastCiRetry.delete(head);
-      let queued = this.store.all("SELECT * FROM reviews WHERE status='queued' AND due_at<=? ORDER BY created_at,id", this.now())
-        .filter((row) => !this.frozenCarrier(row.pr) && !this.starting.has(row.id) && !this.pendingCancels.has(row.id)
-          && (!this.#requiresFastCi(row) || !this.fastCiRetry.has(row.head_sha)));
+      const candidates = this.store.all("SELECT * FROM reviews WHERE status='queued' AND due_at<=? ORDER BY created_at,id", now);
+      const queuedHeads = new Set(candidates.map(row => row.head_sha));
+      for (const [head, retry] of this.fastCiRetry) {
+        if (retry.at <= now && !queuedHeads.has(head)) this.fastCiRetry.delete(head);
+      }
+      const retryAt = new Map(candidates.map(row => [row.id,
+        this.fastCiRetry.has(row.head_sha) && this.#requiresFastCi(row) ? this.fastCiRetry.get(row.head_sha).at : 0]));
+      let queued = candidates.filter((row) => !this.frozenCarrier(row.pr) && !this.starting.has(row.id)
+        && !this.pendingCancels.has(row.id) && retryAt.get(row.id) <= now);
       if (!queued.length) return [];
       let open = [];
       // This process-local latch gates only broad review-priority discovery. A
@@ -1809,7 +1819,8 @@ export class Scheduler {
         if (!queued.length) return [];
       }
       const priorities = new Map(open.map((pr) => [pr.number, mergePriority(pr) ?? Infinity]));
-      queued.sort((a, b) => (priorities.get(a.pr) ?? Infinity) - (priorities.get(b.pr) ?? Infinity));
+      queued.sort((a, b) => retryAt.get(a.id) - retryAt.get(b.id)
+        || (priorities.get(a.pr) ?? Infinity) - (priorities.get(b.pr) ?? Infinity));
       const starts = [];
       for (const row of queued) {
         if (this.mode === 'off' || this.admission?.state?.mode === 'off') break;

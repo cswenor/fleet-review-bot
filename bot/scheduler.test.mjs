@@ -132,6 +132,43 @@ test('periodic reconciliation releases a held review after a missed webhook; unr
   assert.equal(f.posts().filter(([, url]) => url.includes(`/runs/${held.id}-`)).length, 1);
 });
 
+test('a slower red backlog cannot starve the first probe of an unrelated green head', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  f.scheduler.concurrency = 1;
+  const held = await f.push();
+  const green = await f.push(2);
+  f.state.checks = [fastRun(20, 'Fast / lint', 'success', green.head_sha)];
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(held.id).status, 'queued');
+  f.setNow(1300000);
+  await f.scheduler.executionPump();
+  assert.deepEqual(f.state.reads, [held.head_sha, green.head_sha, green.head_sha]);
+  assert.equal(f.posts().length, 1);
+});
+
+test('an original head restored during preparation cannot use a now-moot rerun to bypass red CI', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const [pr] = f.prs;
+  const old = await f.push();
+  const check = { id: old.check_run_id, app: { id: f.github.appId }, name: 'codex-review', head_sha: old.head_sha };
+  f.store.receiveDelivery('moot-during-prepare', 'check_run', minimalPayload(f.webhook('rerequested', check)), f.scheduler.now());
+  await f.scheduler.processDelivery('moot-during-prepare');
+  const manual = f.store.active(pr.number);
+  const prepare = f.scheduler.mirror.prepare;
+  f.scheduler.mirror.prepare = async (...args) => {
+    pr.head.sha = sha('e');
+    f.setNow(1300000);
+    await f.scheduler.reconcileRerequests();
+    pr.head.sha = old.head_sha;
+    return prepare(...args);
+  };
+  f.state.checks = [fastRun(10, 'Fast / lint', 'failure')];
+  await f.scheduler.executionPump();
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(manual.id).status, 'queued');
+  assert.deepEqual(f.posts(), []);
+});
+
 for (const tied of [false, true]) {
   test(`completion order cannot hide the most recent failure behind a newer green attempt (timestamps tied: ${tied})`, async t => {
     const f = await fastCiFixture(t, ['Fast / lint']);
@@ -328,6 +365,11 @@ test('a queued legacy rerun with a SHA-only binding cannot escape the CI gate af
   assert.equal(f.store.review(queued.id).status, 'queued');
   assert.equal(f.store.active(a.number), undefined);
   assert.deepEqual(f.posts(), []);
+  b.draft = true;
+  f.state.checks = [fastRun(11, 'Fast / lint')];
+  f.setNow(1300000);
+  await f.scheduler.executionPump();
+  assert.deepEqual(f.posts(), [], 'green CI must not grant an unverified legacy row access to a draft');
 });
 
 test('a fresh gated command can approve after an earlier manual request parked awaiting a human', async t => {
