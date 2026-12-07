@@ -36,7 +36,7 @@ Fleet's planned `fleet review-bot` commands will drive this contract; those comm
 | Runner policy | Mount per-instance `reviewer-models.yml` and `reviewer-overlay.yml` read-only at `/opt/pr-review-bot/config`; stock policy disables fallback, advisors and saved-reset spending. When upgrading to v0.1.2, also update the mounted `reviewer-models.yml`: its explicit Sol 6.2 metadata lets isolated runners resolve the model without provider credentials |
 | Builder CLI | `scripts/builder/builder.mjs gh ...` uses `REVIEW_BOT_BUILDER_REAL_GH` for the installed real gh executable; mark builder checkouts with `git config review-bot.builder true` to require Builder App credentials and refuse `gh auth`. Unmarked checkouts retain ordinary gh identity |
 | Limits | `REVIEW_CONCURRENCY=2`, `RETENTION_DAYS=180`, `RECONCILE_INTERVAL_MS=60000`; deployment owner selects capacity and budgets |
-| Fast CI | `REVIEW_FAST_CI_CHECKS` is an optional comma-separated list of exact PR check-run names. The latest run of each name must succeed on the current head before the bot starts the reviewer. Leave empty to disable; do not list checks that depend on the review itself |
+| Fast CI | `REVIEW_FAST_CI_CHECKS` is an optional comma-separated list of exact check-run names. The latest run of each name must succeed on the current head before the bot starts the reviewer. Leave empty to disable |
 | Native mode | Explicitly set `MERGE_LANE_ENABLED=false`, `MERGE_BATCH_ENABLED=false`; configure GitHub rulesets, not a second custom merger |
 | Legacy opt-in | Builder client/key environment, `MERGE_BATCH_MAX_SIZE` (1–5), `MERGE_BATCH_COLLECT_SECONDS` (0–900); not needed by supported native mode |
 
@@ -46,6 +46,11 @@ Finding replies are read as evidence, not treated as review requests. Push a fix
 post an explicit `/rereview` PR comment, or re-run the `codex-review` check.
 Only the check rerun bypasses the fast CI gate for a model run. An explicit
 comment can still settle verified same-head deferrals without the reviewer.
+
+Give the fast PR jobs repository-unique check names: the bot selects by exact name
+and head SHA, not by workflow or App. Do not list checks that depend on the
+review itself. The bot reads GitHub again just before launching the reviewer;
+GitHub and the runner do not share an atomic start transaction.
 
 ## Merge hold gate
 

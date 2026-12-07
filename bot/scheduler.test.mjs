@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, writeFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from './store.mjs';
@@ -66,7 +66,7 @@ async function fastCiFixture(t, fastCiChecks = ['Fast / lint', 'Fast / test']) {
     return f.scheduler.handle({ type: 'enqueue', pr: pr.number, head_sha: pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' });
   };
   const webhook = (action, check_run) => ({ repository: { full_name: f.github.repo }, action, check_run });
-  return { ...f, state, push, webhook, posts: () => f.calls.filter(([method]) => method === 'POST') };
+  return { ...f, state, prs, push, webhook, posts: () => f.calls.filter(([method]) => method === 'POST') };
 }
 
 test('signed check completion wakes a red review only after every latest run on its head is green', async t => {
@@ -129,19 +129,61 @@ test('periodic reconciliation releases a held review after a missed webhook; unr
   assert.equal(f.posts().filter(([, url]) => url.includes(`/runs/${held.id}-`)).length, 1);
 });
 
-test('a newly pending fast check during workspace export holds the review again', async t => {
+for (const during of ['workspace export', 'final PR read']) {
+  test(`a newly pending fast check during ${during} holds and discards the unused workspace`, async t => {
+    const f = await fastCiFixture(t, ['Fast / lint']);
+    const row = await f.push();
+    f.state.checks = [fastRun(10, 'Fast / lint')];
+    let exported = false;
+    const supersede = () => {
+      f.state.checks.push(fastRun(11, 'Fast / lint', null, row.head_sha, 'in_progress'));
+    };
+    const request = f.github.request;
+    f.github.request = async (...args) => {
+      if (exported && during === 'final PR read') supersede();
+      return request(...args);
+    };
+    f.scheduler.mirror.prepare = async (preparing) => {
+      await mkdir(join(f.root, 'work', preparing.run_id));
+      exported = true;
+      if (during === 'workspace export') supersede();
+      return { base_sha: sha('d') };
+    };
+    await f.scheduler.executionPump();
+    assert.deepEqual(f.posts(), []);
+    assert.equal(f.store.review(row.id).status, 'queued');
+    assert.deepEqual(await readdir(join(f.root, 'work')), []);
+  });
+}
+
+test('a failed progress PATCH cannot lose an already admitted fast-CI review', async t => {
   const f = await fastCiFixture(t, ['Fast / lint']);
   const row = await f.push();
   f.state.checks = [fastRun(10, 'Fast / lint')];
-  const prepare = f.scheduler.mirror.prepare;
-  f.scheduler.mirror.prepare = async (...args) => {
-    f.state.checks.push(fastRun(11, 'Fast / lint', null, row.head_sha, 'in_progress'));
-    return prepare(...args);
-  };
+  f.scheduler.publisher.started = async () => { throw new Error('progress status unavailable'); };
   await f.scheduler.executionPump();
-  assert.equal(f.store.review(row.id).status, 'queued');
-  assert.deepEqual(f.posts(), []);
+  assert.equal(f.posts().length, 1);
+  assert.equal(f.store.review(row.id).status, 'running');
 });
+
+for (const sharedHead of [false, true]) {
+  test(`a durable manual rerun supersedes an automatic row that already has its watermark (shared head: ${sharedHead})`, async t => {
+    const f = await fastCiFixture(t, ['Fast / lint']);
+    if (sharedHead) f.prs[1].head.sha = f.prs[0].head.sha;
+    const old = await f.push();
+    await f.scheduler.cancel(1, 'closed');
+    const check = { id: old.check_run_id, app: { id: f.github.appId }, name: 'codex-review', head_sha: old.head_sha };
+    f.store.receiveDelivery('manual-first', 'check_run', minimalPayload(f.webhook('rerequested', check)), f.scheduler.now());
+    const automatic = await f.push();
+    f.state.checks = [fastRun(10, 'Fast / lint', 'failure')];
+    await f.scheduler.processDelivery('manual-first');
+    await f.scheduler.executionPump();
+    assert.equal(f.store.review(automatic.id).status, 'cancelled');
+    assert.equal(f.store.active(1).reason, 'rerequested');
+    assert.equal(f.store.active(2), undefined);
+    assert.equal(f.posts().length, 1);
+  });
+}
 
 test('a fast check delivery cannot jump a GitHub budget deadline, but a manual rerequest bypasses red CI', async t => {
   const f = await fastCiFixture(t, ['Fast / lint']);

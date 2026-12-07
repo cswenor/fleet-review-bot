@@ -733,6 +733,7 @@ export class Scheduler {
     const preparation = { run_id, revoked: false };
     this.preparing.set(row.id, preparation);
     let runnerRequested = false;
+    let workspacePrepared = false;
     const needsFastCi = this.#requiresFastCi(row);
     let statusFailed = false;
     const markStarted = async () => {
@@ -786,27 +787,37 @@ export class Scheduler {
         this.#requeuePreparation(row);
         return;
       }
-      if (preparation.revoked || this.pendingCancels.has(row.id) || this.pendingCommentRereview(row)
-        || this.store.review(row.id).status !== 'running') return;
+      const currentPreparation = () => {
+        const current = this.store.review(row.id);
+        return current.status === 'running' && current.run_id === run_id && !preparation.revoked
+          && !this.pendingCancels.has(row.id) && !this.pendingCommentRereview(row);
+      };
+      if (!currentPreparation()) return;
       const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince,
         sameHeadProof && !this.#unsatisfiedRerequest(row.head_sha)
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null);
-      if (preparation.revoked || this.store.review(row.id).status !== 'running' || this.store.review(row.id).run_id !== run_id) return;
+      workspacePrepared = true;
+      if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
-      if (needsFastCi) {
-        // A re-run can supersede green while workspace export is in flight.
-        if (!await this.#fastCiPassed(row)) {
-          this.#requeuePreparation(row);
-          return;
-        }
-        await markStarted();
+      if (!await this.executionFence(row) || !currentPreparation()) return;
+      if (needsFastCi && !await this.#fastCiPassed(row)) {
+        this.#requeuePreparation(row);
+        return;
       }
-      if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
+      if (!currentPreparation()) return;
       if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
       runnerRequested = true;
       const response = await this.runner('POST', run_id);
       if (response.status !== 202) throw new Error('runner_start_failed');
       if (this.store.review(row.id).status !== 'running') await this.runner('DELETE', run_id);
+      else if (needsFastCi) {
+        // Keep the GitHub check queued through the last live CI read. A progress
+        // PATCH after dispatch must never fail or retry an already admitted run.
+        try { await markStarted(); }
+        catch (error) {
+          if (error.message !== 'publication_cancelled') this.recordPollFailure(row, error, 'review_start_status_failed');
+        }
+      }
     } catch (error) {
       if (preparation.revoked) return;
       if (!runnerRequested && error.message === 'publication_cancelled' && this.pendingCommentRereview(row)) return;
@@ -824,6 +835,10 @@ export class Scheduler {
     } finally {
       if (!runnerRequested && this.pendingCommentRereview(row)) this.#requeuePreparation(row);
       if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
+      if (needsFastCi && workspacePrepared && !runnerRequested) {
+        try { await rm(join(this.workRoot, run_id), { recursive: true, force: true }); }
+        catch (error) { this.log({ event: 'unstarted_workspace_cleanup_failed', review: row.id, cause: safeErrorCause(error) }); }
+      }
     }
   }
   deferStart(row, error) {
@@ -831,8 +846,8 @@ export class Scheduler {
     const current = this.store.review(row.id);
     if (current && ['queued', 'running'].includes(current.status) && !this.pendingCancels.has(row.id)
       && !current.result_json && !current.execution_exit_json) {
-      // All GitHub work precedes the local runner POST. A rate window must not
-      // consume an attempt or strand a model that was never started.
+      // The runner has not been called. A rate window must not consume an
+      // attempt or strand a model that was never started.
       this.store.update(row.id, { status: 'queued', due_at: Math.max(current.due_at, error.retryAt),
         run_id: null, started_at: null });
     }
@@ -1027,6 +1042,15 @@ export class Scheduler {
       this.now() + Math.min(600000, 60000 * 2 ** Math.min(request.attempts, 4)), request.id);
     let number = request.pr;
     if (number === null) {
+      // Resolve the actual bot check first; more than one PR can share a head.
+      const checkId = this.store.get("SELECT json_extract(payload_json,'$.check_run.id') AS id FROM deliveries WHERE id=?",
+        request.delivery_id)?.id;
+      if (Number.isSafeInteger(checkId) && checkId > 0) {
+        number = this.store.get('SELECT pr FROM reviews WHERE check_run_id=? AND head_sha=? ORDER BY id DESC LIMIT 1',
+          checkId, request.head_sha)?.pr ?? null;
+      }
+    }
+    if (number === null) {
       const linked = await this.github.paginate(`/repos/${this.github.repo}/commits/${request.head_sha}/pulls`);
       const matching = linked.filter((pr) => pr.state === 'open' && pr.head.sha === request.head_sha
         && pr.head.repo?.full_name === this.github.repo && pr.base?.ref === 'main');
@@ -1047,7 +1071,9 @@ export class Scheduler {
     request = this.store.bindRerequest(request.id, number);
     if (request.satisfied_by_review_id !== null || request.parked) return false;
     const active = this.store.active(number);
-    if (active?.head_sha === request.head_sha && active.rerequest_watermark >= request.id) return false;
+    // An automatic row queued after delivery intake can have the watermark
+    // without having granted the explicit fast CI bypass.
+    if (active?.head_sha === request.head_sha && active.allow_draft && active.rerequest_watermark >= request.id) return false;
     await this.enqueue({ pr: number, head_sha: request.head_sha, base_ref: pr.base.ref, due: this.now(), reason, allowDraft: true });
     this.store.processedDelivery(request.delivery_id, this.now());
     if (this.reconcileCounts) this.reconcileCounts.recovered++;
