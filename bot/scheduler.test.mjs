@@ -384,7 +384,7 @@ test('upgrading retires a misbound queued rerun before it can dispatch on a gree
   const request = f.store.recordRerequest('before-upgrade', a.head.sha, f.scheduler.now());
   f.store.bindRerequest(request.id, b.number);
   const legacy = f.store.enqueue({ pr: b.number, head_sha: a.head.sha, base_ref: 'main', due: 0,
-    reason: 'rerequest_recovered', allowDraft: true }, f.scheduler.now());
+    reason: 'restart', allowDraft: true }, f.scheduler.now());
   f.store.run('UPDATE rerequests SET moot_at=? WHERE id=?', f.scheduler.now(), request.id);
   f.store.run('ALTER TABLE rerequests DROP COLUMN origin_verified');
   const upgraded = new Store(join(f.root, 'state.sqlite'));

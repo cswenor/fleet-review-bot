@@ -123,7 +123,7 @@ test('legacy review CHECK migration preserves all columns, rows, indexes and tri
   for (const [index, status] of ['queued', 'running', 'completed', 'cancelled', 'failed'].entries()) {
     const id = index + 1;
     legacy.prepare(`INSERT INTO reviews VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-      id, id, `${id}`.repeat(40), 'a'.repeat(40), status, `reason-${id}`, id, id % 2,
+      id, id, `${id}`.repeat(40), 'a'.repeat(40), status, `reason-${id}`, id, status !== 'queued' ? id % 2 : 0,
       100 + id, 200 + id, `run-${id}`, status === 'completed' ? 'success' : null,
       status === 'completed' ? '{"result":{"pass":true},"receipt":"canonical"}' : null,
       '{"verdict":"retained"}', 300 + id, 400 + id, 500 + id, id, 600 + id, 'main',
