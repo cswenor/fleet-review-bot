@@ -43,14 +43,17 @@ Fleet's planned `fleet review-bot` commands will drive this contract; those comm
 The current protocol targets the `main` base branch. Each instance is single-repository; webhook repository identity and installation grants must match it. Approval mode degrades to advisory if gateway/judge readiness is unavailable; inspect `/health` rather than assuming requested mode became effective. `/health` includes image revision and merge-lane state. Verify the deployed image digest separately.
 
 Finding replies are read as evidence, not treated as review requests. Push a fix,
-post an explicit `/rereview` PR comment, or re-run the `codex-review` check.
-Only the check rerun bypasses the fast CI gate for a model run. An explicit
-comment can still settle verified same-head deferrals without the reviewer.
-Results already bound to known GitHub checks remain intact. If a legacy check
-cannot be tied to a PR with a trusted receipt (for example after a database
-restore), post `/rereview` on the intended PR to request a fresh verdict. An
-unattributed request cannot reapprove an older result or bypass CI for a
-different PR.
+post an explicit `/rereview` PR comment, or re-run a `codex-review` check whose
+receipt identifies the PR. Only the check rerun bypasses the fast CI gate for a
+model run. An explicit comment can still settle verified same-head deferrals
+without the reviewer.
+
+Pre-upgrade checks with numeric external IDs cannot be rerun after upgrading,
+even with fast CI off. The old format does not identify a PR, and a restored
+database can reuse its numeric IDs. Existing results remain intact. Post
+`/rereview` on the intended PR to request a fresh verdict; its new check
+supports native reruns. An unattributed request cannot reapprove an older
+result or bypass CI for a different PR.
 
 Before upgrading an instance from numeric check IDs, let in-flight check
 creation finish and persist its GitHub response. An old queued check without
