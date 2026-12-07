@@ -93,19 +93,11 @@ const issueComment = (body, overrides = {}) => ({ action: 'created', repository:
   issue: { number: 7, pull_request: { url: 'https://api.github.com/repos/example-org/example-project/pulls/7' } },
   comment: { id: 901, created_at: '2026-10-10T20:00:00Z', body, user: { id: 42, login: 'author', type: 'User' } }, ...overrides });
 
-test('finding replies and /rereview commands route to a comment re-review', () => {
+test('only explicit PR comment commands route to a comment re-review', () => {
   const created = Date.parse('2026-10-10T20:00:00Z');
-  assert.deepEqual(routeEvent('pull_request_review_comment', reviewComment(), { now: 10 }), [{ type: 'commentRereview', pr: 7,
-    trigger: 'finding_reply', comment_id: 900, in_reply_to_id: 500, created_at: created,
-    commenter: { id: 42, login: 'author' }, due: 60010 }]);
+  assert.deepEqual(routeEvent('pull_request_review_comment', reviewComment(), { now: 10 }), []);
   assert.deepEqual(routeEvent('issue_comment', issueComment('Answered F1.\r\n  /rereview  \n'), { now: 10 }), [{ type: 'commentRereview',
     pr: 7, trigger: 'command', comment_id: 901, created_at: created, commenter: { id: 42, login: 'author' }, due: 10 }]);
-  assert.deepEqual(routeEvent('pull_request_review_comment', reviewComment({ in_reply_to_id: undefined })), []);
-  assert.deepEqual(routeEvent('pull_request_review_comment', reviewComment({ user: { id: 1, login: 'b[bot]', type: 'Bot' } })), []);
-  const fork = reviewComment(); fork.pull_request = structuredClone(fork.pull_request);
-  fork.pull_request.head.repo.full_name = 'other/repo';
-  assert.deepEqual(routeEvent('pull_request_review_comment', fork), []);
-  assert.deepEqual(routeEvent('pull_request_review_comment', { ...reviewComment(), action: 'edited' }), []);
   for (const body of ['please /rereview', '/rereview now', '', undefined]) {
     assert.deepEqual(routeEvent('issue_comment', issueComment(body)), [], String(body));
   }
@@ -116,32 +108,26 @@ test('finding replies and /rereview commands route to a comment re-review', () =
   assert.equal(isRereviewCommand('/rereview'), true);
 });
 
-test('builder-bot finding replies and /rereview route, but an impostor bot is ignored', () => {
+test('builder-bot commands route, but inline replies and impostor commands do not', () => {
   const user = { id: 1003, login: 'builder[bot]', type: 'Bot' };
   const created = Date.parse('2026-10-10T20:00:00Z');
-  assert.deepEqual(routeEvent('pull_request_review_comment', reviewComment({ user }), { now: 10 }), [
-    { type: 'commentRereview', pr: 7, trigger: 'finding_reply', comment_id: 900, in_reply_to_id: 500,
-      created_at: created, commenter: { id: user.id, login: user.login }, due: 60010 },
-  ]);
+  assert.deepEqual(routeEvent('pull_request_review_comment', reviewComment({ user }), { now: 10 }), []);
   const command = issueComment('/rereview'); command.comment.user = user;
   assert.deepEqual(routeEvent('issue_comment', command, { now: 10 }), [
     { type: 'commentRereview', pr: 7, trigger: 'command', comment_id: 901,
       created_at: created, commenter: { id: user.id, login: user.login }, due: 10 },
   ]);
   const impostor = { id: 1, login: 'builder[bot]', type: 'Bot' };
-  assert.deepEqual(routeEvent('pull_request_review_comment', reviewComment({ user: impostor })), []);
   command.comment.user = impostor;
   assert.deepEqual(routeEvent('issue_comment', command), []);
 });
 
-test('a builder-App PR comment citing findings routes a debounced builder answer; humans and other bots do not', () => {
+test('a builder-App PR comment citing findings is ignored unless it includes the explicit command', () => {
   const builder = { id: 1003, login: 'builder[bot]', type: 'Bot' };
   const body = 'Re review-bot **F2** (`a.mjs:55`, token=s3cret): not applicable. See F2 and F10.';
   const builderComment = issueComment(body); builderComment.comment.user = builder;
   const routed = routeEvent('issue_comment', builderComment, { now: 10 });
-  assert.deepEqual(routed, [{ type: 'commentRereview', pr: 7, trigger: 'builder_answer', findings: ['F2', 'F10'],
-    comment_id: 901, created_at: Date.parse('2026-10-10T20:00:00Z'),
-    commenter: { id: builder.id, login: builder.login }, due: 60010 }]);
+  assert.deepEqual(routed, []);
   assert.deepEqual(routeEvent('issue_comment', issueComment(body), { now: 10 }), []);
   for (const user of [{ id: 1002, login: 'example-review[bot]', type: 'Bot' },
     { id: 1, login: 'builder[bot]', type: 'Bot' }]) {
@@ -156,14 +142,14 @@ test('a builder-App PR comment citing findings routes a debounced builder answer
   assert.equal(operations[0].trigger, 'command');
   assert.equal(operations[0].due, 10);
   const minimal = minimalPayload(builderComment);
-  assert.equal(minimal.comment.body, 'F2 F10');
+  assert.equal(minimal.comment, undefined);
   assert.doesNotMatch(JSON.stringify(minimal), /s3cret|applicable/u);
   assert.deepEqual(routeEvent('issue_comment', minimal, { now: 10 }), routed);
 });
 
 test('minimal comment payloads keep only the command, never other comment text', () => {
   const reply = minimalPayload(reviewComment());
-  assert.equal(reply.comment.body, '');
+  assert.equal(reply.comment, undefined);
   assert.doesNotMatch(JSON.stringify(reply), /s3cret|Evidence/u);
   assert.deepEqual(routeEvent('pull_request_review_comment', reply, { now: 10 }),
     routeEvent('pull_request_review_comment', reviewComment(), { now: 10 }));
@@ -173,4 +159,16 @@ test('minimal comment payloads keep only the command, never other comment text',
   assert.doesNotMatch(JSON.stringify(command), /s3cret/u);
   assert.deepEqual(routeEvent('issue_comment', command, { now: 10 }),
     routeEvent('issue_comment', issueComment('Fixed per a.rb:3 token=s3cret\n/rereview'), { now: 10 }));
+});
+
+test('only configured fast check completions can request an exact-head recheck', () => {
+  const check = { repository: { full_name: 'example-org/example-project' }, action: 'completed',
+    check_run: { id: 8, name: 'Fast / lint', status: 'completed', conclusion: 'success', head_sha: sha } };
+  const options = { fastCiChecks: new Set(['Fast / lint']) };
+  const routed = (payload, config) => routeEvent('check_run', minimalPayload(payload), config);
+  assert.deepEqual(routed(check, options), [{ type: 'fastCiCompleted', head_sha: sha }]);
+  assert.deepEqual(routed(check), []);
+  assert.deepEqual(routed({ ...check, action: 'created' }, options), []);
+  assert.deepEqual(routed({ ...check, check_run: { ...check.check_run, name: 'Fast / lint extra' } }, options), []);
+  assert.deepEqual(routed({ ...check, check_run: { ...check.check_run, head_sha: null } }, options), []);
 });

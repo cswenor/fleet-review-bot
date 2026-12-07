@@ -119,7 +119,6 @@ export class Store {
       CREATE TABLE IF NOT EXISTS update_attempts(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,main_sha TEXT NOT NULL,
         outcome TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(pr,head_sha,main_sha));
       CREATE TABLE IF NOT EXISTS upgrade_rereviews(id INTEGER PRIMARY KEY,pr INTEGER,head_sha TEXT,created_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS comment_rereview_counts(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,used INTEGER NOT NULL,PRIMARY KEY(pr,head_sha));
       CREATE TABLE IF NOT EXISTS native_ci_failures(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,
         run_id INTEGER NOT NULL,run_attempt INTEGER NOT NULL,job_id INTEGER NOT NULL,
         reason TEXT NOT NULL,recorded_at INTEGER NOT NULL,PRIMARY KEY(pr,head_sha));
@@ -552,12 +551,6 @@ export class Store {
   upgradeRereviewsSince(since) {
     return this.get('SELECT count(*) AS n FROM upgrade_rereviews WHERE created_at>?', since).n;
   }
-  commentRereviews(pr, head) {
-    return this.get('SELECT used FROM comment_rereview_counts WHERE pr=? AND head_sha=?', pr, head)?.used ?? 0;
-  }
-  findingByComment(pr, commentId) {
-    return this.get('SELECT finding_id FROM findings WHERE pr=? AND comment_id=?', pr, commentId);
-  }
   enqueue({ pr, head_sha, base_ref, due, reason, allowDraft = false, attempt = 1, ambiguousRereviews = 0 }, now) {
     if (base_ref !== 'main') throw new Error('Unsupported review target');
     return this.transaction(() => {
@@ -568,11 +561,6 @@ export class Store {
       this.run('UPDATE reviews SET publication_id=? WHERE id=?', id, id);
       if (reason === 'upgrade_rereview') {
         this.run('INSERT INTO upgrade_rereviews(id,pr,head_sha,created_at) VALUES(?,?,?,?)', id, pr, head_sha, now);
-      }
-      // Counted in the enqueue transaction and never decremented, so cancelled or failed reviews still count.
-      if (reason === 'comment_rereview') {
-        this.run(`INSERT INTO comment_rereview_counts(pr,head_sha,used) VALUES(?,?,1)
-          ON CONFLICT(pr,head_sha) DO UPDATE SET used=used+1`, pr, head_sha);
       }
       return this.review(id);
     });

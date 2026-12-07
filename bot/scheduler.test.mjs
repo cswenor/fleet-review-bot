@@ -20,7 +20,7 @@ import { VerdictService } from './verdict-service.mjs';
 import { applyDeferrals } from './verdict.mjs';
 const sha = (letter) => letter.repeat(40);
 const builder = { id: 1003, login: 'builder[bot]' };
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'review-scheduler-'));
   await mkdir(join(root, 'work')); await mkdir(join(root, 'sessions'));
   const store = new Store(join(root, 'state.sqlite'));
@@ -37,9 +37,148 @@ async function fixture(t) {
   }) };
   const fetchImpl = async (url, options) => { calls.push([options.method, url]); return { status: 202, ok: true }; };
   const scheduler = new Scheduler({ store, github, publisher, mirror, verdict, fetchImpl, now: () => now,
-    workRoot: join(root, 'work'), sessionsRoot: join(root, 'sessions') });
+    workRoot: join(root, 'work'), sessionsRoot: join(root, 'sessions'), ...options });
   return { root, store, scheduler, calls, github, setNow: (value) => { now = value; } };
 }
+
+const fastRun = (id, name, conclusion = 'success', head_sha = sha('c'), status = 'completed') =>
+  ({ id, name, status, conclusion, head_sha });
+
+async function fastCiFixture(t, fastCiChecks = ['Fast / lint', 'Fast / test']) {
+  const f = await fixture(t, { fastCiChecks, mergeLaneEnabled: false });
+  const prs = [
+    { number: 1, state: 'open', draft: false, head: { sha: sha('c'), repo: { full_name: f.github.repo } }, base: { ref: 'main' } },
+    { number: 2, state: 'open', draft: false, head: { sha: sha('b'), repo: { full_name: f.github.repo } }, base: { ref: 'main' } },
+  ];
+  const state = { checks: [], reads: [], error: null };
+  f.github.request = async (_method, path) => prs[Number(path.split('/').at(-1)) - 1];
+  f.github.paginate = async (path, key) => {
+    if (path.includes('/pulls?')) return prs;
+    if (path.endsWith('/pulls')) return prs.filter(pr => path.endsWith(`/${pr.head.sha}/pulls`));
+    const [, head] = /\/commits\/([a-f0-9]{40})\/check-runs\?filter=all$/u.exec(path);
+    assert.equal(key, 'check_runs');
+    state.reads.push(head);
+    if (state.error) throw state.error;
+    return state.checks;
+  };
+  const push = async (number = 1) => {
+    const pr = prs[number - 1];
+    return f.scheduler.handle({ type: 'enqueue', pr: pr.number, head_sha: pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' });
+  };
+  const webhook = (action, check_run) => ({ repository: { full_name: f.github.repo }, action, check_run });
+  return { ...f, state, push, webhook, posts: () => f.calls.filter(([method]) => method === 'POST') };
+}
+
+test('signed check completion wakes a red review only after every latest run on its head is green', async t => {
+  const f = await fastCiFixture(t);
+  const row = await f.push();
+  const secret = 'fixture-fast-ci-secret';
+  const server = createWebhookServer({ store: f.store, scheduler: f.scheduler, secret });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  let delivery = 0;
+  const complete = async run => {
+    const body = JSON.stringify(f.webhook('completed', run));
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+      headers: { 'x-github-event': 'check_run', 'x-github-delivery': `fast-${++delivery}`,
+        'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
+    assert.equal(response.status, 202);
+    await f.scheduler.operations;
+  };
+  const lintGreen = fastRun(10, 'Fast / lint');
+  const lintRed = fastRun(11, 'Fast / lint', 'failure');
+  const testWrongHead = fastRun(30, 'Fast / test', 'success', sha('b'));
+  f.state.checks = [lintRed, lintGreen, testWrongHead];
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(row.id).status, 'queued');
+  assert.deepEqual(f.posts(), []);
+  await complete(testWrongHead);
+  await f.scheduler.executionPump();
+  assert.deepEqual(f.state.reads, [row.head_sha], 'wrong head cannot wake the held review');
+  const testGreen = fastRun(31, 'Fast / test');
+  await complete(testGreen);
+  await f.scheduler.executionPump();
+  assert.deepEqual(f.posts(), [], 'webhook payload alone cannot prove live success');
+  f.state.checks.push(testGreen);
+  await complete(testGreen);
+  await f.scheduler.executionPump();
+  assert.deepEqual(f.posts(), [], 'older green lint does not supersede latest lint failure');
+  const lintRerun = fastRun(12, 'Fast / lint');
+  f.state.checks.push(lintRerun);
+  await complete(lintRerun);
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(row.id).status, 'running');
+  assert.equal(f.posts().length, 1);
+});
+
+test('periodic reconciliation releases a held review after a missed webhook; unrelated work can start meanwhile', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  f.scheduler.concurrency = 1;
+  const held = await f.push();
+  const other = await f.push(2);
+  f.state.checks = [fastRun(20, 'Fast / lint', 'success', sha('b'))];
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(held.id).status, 'queued');
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(other.id).status, 'running');
+  await f.scheduler.cancel(2, 'closed');
+  f.state.checks.push(fastRun(21, 'Fast / lint'));
+  f.setNow(1300000);
+  await f.scheduler.tick();
+  assert.equal(f.store.review(held.id).status, 'running');
+  assert.equal(f.posts().filter(([, url]) => url.includes(`/runs/${held.id}-`)).length, 1);
+});
+
+test('a newly pending fast check during workspace export holds the review again', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const row = await f.push();
+  f.state.checks = [fastRun(10, 'Fast / lint')];
+  const prepare = f.scheduler.mirror.prepare;
+  f.scheduler.mirror.prepare = async (...args) => {
+    f.state.checks.push(fastRun(11, 'Fast / lint', null, row.head_sha, 'in_progress'));
+    return prepare(...args);
+  };
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(row.id).status, 'queued');
+  assert.deepEqual(f.posts(), []);
+});
+
+test('a fast check delivery cannot jump a GitHub budget deadline, but a manual rerequest bypasses red CI', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const row = await f.push();
+  const failed = fastRun(10, 'Fast / lint', 'failure');
+  f.state.error = new GitHubBudgetDeferred('review', 1120000, 'fixture');
+  await f.scheduler.executionPump();
+  const deliver = async (id, action, check) => {
+    f.store.receiveDelivery(id, 'check_run', minimalPayload(f.webhook(action, check)), f.scheduler.now());
+    await f.scheduler.processDelivery(id);
+  };
+  f.setNow(1060000);
+  f.state.error = null;
+  f.state.checks = [failed];
+  await deliver('completed', 'completed', failed);
+  await f.scheduler.executionPump();
+  assert.deepEqual(f.state.reads, [row.head_sha], 'budget retry still fences GitHub reads');
+  f.setNow(1120000);
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(row.id).status, 'queued');
+  assert.deepEqual(f.posts(), []);
+  const reads = f.state.reads.length;
+  await deliver('manual', 'rerequested', { id: row.check_run_id, app: { id: f.github.appId }, name: 'codex-review', head_sha: row.head_sha });
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(row.id).status, 'cancelled');
+  assert.equal(f.store.active(1).reason, 'rerequested');
+  assert.equal(f.posts().length, 1);
+  assert.equal(f.state.reads.length, reads);
+});
+
+test('an instance without configured checks never reads fast CI before starting', async t => {
+  const f = await fastCiFixture(t, []);
+  await f.push();
+  await f.scheduler.executionPump();
+  assert.equal(f.posts().length, 1);
+  assert.deepEqual(f.state.reads, []);
+});
 
 
 test('reconcile metrics retain PR phases across real nested reads and mutations', async (t) => {
@@ -1322,7 +1461,7 @@ for (const variant of ['no-prior', 'surviving-prior', 'passing-old-score', 'judg
   test(`same-head deferral settlement: ${variant}`, async (t) => {
     const priorResolution = ['surviving-prior', 'passing-old-score'].includes(variant);
     const judgeRotation = variant === 'judge-rotation';
-    const f = await fixture(t);
+    const f = await fixture(t, { fastCiChecks: ['Fast CI'] });
     const { target, other, report } = sameHeadPrior(f, { priorResolution });
     if (variant === 'passing-old-score') report.verdict.answers.prior_resolved.noul = 1;
     const author = { id: 42, login: 'author', type: 'User' };
@@ -1339,7 +1478,14 @@ for (const variant of ['no-prior', 'surviving-prior', 'passing-old-score', 'judg
         judged.push(body.state);
         return { model: body.model, requestId: 'settled', answers: { ...report.verdict.answers, prior_resolved: { noul: 1 } } };
       } });
-    const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'comment_rereview' });
+    const pr = await f.github.request('GET');
+    f.github.request = async () => ({ ...pr, number: 1, user: author });
+    const body = { action: 'created', repository: { full_name: f.github.repo },
+      issue: { number: 1, pull_request: true }, comment: { id: 902, user: author,
+        created_at: new Date(f.scheduler.now()).toISOString(), body: '/rereview' } };
+    f.store.receiveDelivery('deferral-command', 'issue_comment', minimalPayload(body), f.scheduler.now());
+    await f.scheduler.processDelivery('deferral-command');
+    const row = f.store.active(1);
     await f.scheduler.start(row);
     const completed = f.store.review(row.id);
     assert.equal(completed.conclusion, 'success');
@@ -2681,27 +2827,10 @@ function commentFixture(f) {
   f.store.run("INSERT INTO findings(pr,finding_id,first_review_id,last_review_id,status,comment_id) VALUES(1,'F1',1,1,'new',500)");
   const outcomes = [];
   f.scheduler.log = (entry) => { if (entry.event === 'comment_rereview') outcomes.push(entry.outcome); };
-  const reply = (overrides = {}) => f.scheduler.handle({ type: 'commentRereview', pr: 1, trigger: 'finding_reply', comment_id: 900,
-    in_reply_to_id: 500, created_at: 1000000, commenter: { id: 42, login: 'author' }, due: 1060000, ...overrides });
-  const command = (overrides = {}) => reply({ trigger: 'command', in_reply_to_id: undefined, due: 1000000, ...overrides });
-  const answer = (overrides = {}) => reply({ trigger: 'builder_answer', in_reply_to_id: undefined,
-    findings: ['F1'], commenter: builder, ...overrides });
-  return { pr, outcomes, reply, command, answer };
+  const command = (overrides = {}) => f.scheduler.handle({ type: 'commentRereview', pr: 1, trigger: 'command',
+    created_at: 1000000, commenter: { id: 42, login: 'author' }, due: 1000000, ...overrides });
+  return { pr, outcomes, command };
 }
-test('an author finding reply queues one debounced comment re-review and later replies push it', async (t) => {
-  const f = await fixture(t), c = commentFixture(f);
-  await c.reply();
-  const row = f.store.active(1);
-  assert.equal(row.reason, 'comment_rereview');
-  assert.equal(row.head_sha, sha('c'));
-  assert.equal(row.due_at, 1060000);
-  await c.reply({ comment_id: 901, due: 1070000 });
-  assert.equal(f.store.counts().queued, 1);
-  assert.equal(f.store.active(1).id, row.id);
-  assert.equal(f.store.active(1).due_at, 1070000);
-  assert.equal(f.store.commentRereviews(1, sha('c')), 1);
-  assert.deepEqual(c.outcomes, ['queued', 'absorbed']);
-});
 test('an approver /rereview on another author\'s PR queues immediately', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
   await c.command({ commenter: { id: 1004, login: 'example-owner' } });
@@ -2716,72 +2845,49 @@ test('the builder bot /rereview on a legacy author PR queues immediately', async
   assert.equal(f.store.active(1).due_at, 1000000);
   assert.deepEqual(c.outcomes, ['queued']);
 });
-test('a builder answer on a builder-authored PR queues one debounced re-review under the per-head limit', async (t) => {
+test('persisted builder prose and inline author replies neither enqueue nor fence execution; a command does', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
   c.pr.user = { ...builder };
-  await c.answer();
-  const row = f.store.active(1);
-  assert.equal(row.reason, 'comment_rereview');
-  assert.equal(row.due_at, 1060000);
-  assert.equal(f.store.commentRereviews(1, sha('c')), 1);
-  f.store.update(row.id, { status: 'cancelled', reason: 'superseded' });
-  for (let index = 0; index < 2; index++) {
-    await c.command({ commenter: builder });
-    f.store.update(f.store.active(1).id, { status: 'cancelled', reason: 'superseded' });
+  const repo = { full_name: f.github.repo };
+  const comment = { id: 902, created_at: new Date(1000000).toISOString(),
+    body: 'F1: track separately in TASK-183.', user: { ...builder, type: 'Bot' } };
+  const check = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' });
+  for (const [event, input] of [
+    ['issue_comment', { issue: { number: 1, pull_request: true }, comment }],
+    ['pull_request_review_comment', { pull_request: c.pr, comment: { ...comment, in_reply_to_id: 500 } }],
+  ]) {
+    f.store.receiveDelivery(event, event, minimalPayload({ action: 'created', repository: repo, ...input }), 1000000);
+    assert.equal(f.scheduler.hasPendingEnqueue(check), false);
+    await f.scheduler.processDelivery(event);
+    assert.equal(f.store.active(1).reason, 'opened');
+    assert.equal(f.store.active(1).due_at, 0);
   }
-  await c.answer();
-  assert.equal(f.store.commentRereviews(1, sha('c')), 3);
-  assert.equal(f.store.get('SELECT count(*) AS n FROM reviews').n, 3);
-  assert.deepEqual(c.outcomes, ['queued', 'queued', 'queued', 'limited']);
-});
-test('builder answers need a builder-authored PR, the real builder App and an open cited finding', async (t) => {
-  const f = await fixture(t), c = commentFixture(f);
-  await c.answer();
-  c.pr.user = { ...builder };
-  await c.answer({ commenter: { id: 1, login: 'builder[bot]' } });
-  await c.answer({ commenter: { id: 1002, login: 'example-review[bot]' } });
-  await c.answer({ findings: ['F9'] });
-  f.store.run("UPDATE findings SET status='resolved' WHERE pr=1 AND finding_id='F1'");
-  await c.answer();
-  assert.deepEqual(c.outcomes, ['unauthorized', 'unauthorized', 'unauthorized', 'not_a_finding', 'not_a_finding']);
-  assert.equal(f.store.get('SELECT count(*) AS n FROM reviews').n, 0);
-});
-test('a persisted builder evidence comment delivery queues the re-review', async (t) => {
-  const f = await fixture(t), c = commentFixture(f);
-  c.pr.user = { ...builder };
-  f.store.receiveDelivery('comment-b', 'issue_comment', minimalPayload({ action: 'created', repository: { full_name: f.github.repo },
-    issue: { number: 1, pull_request: { url: 'x' } }, comment: { id: 902, created_at: new Date(1000000).toISOString(),
-      body: 'Re review-bot **F1** (`a.mjs:3`): not applicable.', user: { ...builder, type: 'Bot' } } }), 1000000);
-  await f.scheduler.processDelivery('comment-b');
-  assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='comment-b'").state, 'processed');
+  f.store.receiveDelivery('explicit', 'issue_comment', minimalPayload({ action: 'created', repository: repo,
+    issue: { number: 1, pull_request: true }, comment: { ...comment, body: `${comment.body}\n/rereview` } }), 1000000);
+  assert.equal(f.scheduler.hasPendingEnqueue(check), true);
+  await f.scheduler.processDelivery('explicit');
   assert.equal(f.store.active(1).reason, 'comment_rereview');
-  assert.deepEqual(c.outcomes, ['queued']);
+  assert.deepEqual(c.outcomes, ['absorbed']);
 });
-test('unauthorized commenters, non-finding replies, drafts and non-main targets never queue', async (t) => {
+test('unauthorized commenters, drafts and non-main targets never queue', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
   await c.command({ commenter: { id: 99, login: 'other' } });
   await c.command({ commenter: { id: 1004, login: 'impostor' } });
-  await c.reply({ in_reply_to_id: 999 });
   c.pr.draft = true; await c.command();
   c.pr.draft = false; c.pr.base.ref = 'release'; await c.command();
   c.pr.base.ref = 'main'; c.pr.head.repo.full_name = 'other/repo'; await c.command();
   assert.equal(f.store.get('SELECT count(*) AS n FROM reviews').n, 0);
-  assert.deepEqual(c.outcomes, ['unauthorized', 'unauthorized', 'not_a_finding', 'ineligible', 'ineligible', 'ineligible']);
+  assert.deepEqual(c.outcomes, ['unauthorized', 'unauthorized', 'ineligible', 'ineligible', 'ineligible']);
 });
-test('comment re-reviews are capped per head, and cancelled or failed reviews still count', async (t) => {
+test('explicit commands are not capped on the same head after attempts fail', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
-  for (let index = 0; index < 3; index++) {
+  for (let index = 0; index < 5; index++) {
     await c.command();
-    f.store.update(f.store.active(1).id, { status: index === 2 ? 'failed' : 'cancelled', reason: 'superseded' });
+    const row = f.store.active(1);
+    assert.equal(row.head_sha, sha('c'));
+    f.store.update(row.id, { status: 'failed' });
   }
-  await c.command();
-  assert.equal(f.store.active(1), undefined);
-  assert.equal(f.store.get('SELECT count(*) AS n FROM reviews').n, 3);
-  assert.equal(c.outcomes.at(-1), 'limited');
-  c.pr.head.sha = sha('d');
-  await c.command();
-  assert.equal(f.store.active(1).head_sha, sha('d'));
-  assert.equal(c.outcomes.at(-1), 'queued');
+  assert.deepEqual(c.outcomes, Array(5).fill('queued'));
 });
 test('a running review that already saw the comment covers it; a later comment replaces it', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
@@ -2797,15 +2903,14 @@ test('a running review that already saw the comment covers it; a later comment r
   assert.equal(f.store.active(1).status, 'queued');
   assert.equal(c.outcomes.at(-1), 'queued');
 });
-test('a reply absorbed into a queued carry-eligible review forces a fresh reviewer', async (t) => {
+test('a command absorbed into a queued carry-eligible review forces a fresh reviewer', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
   const previous = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('b'), due: 0, reason: 'opened' }, 1);
   f.store.update(previous.id, { status: 'completed', conclusion: 'success', result_json: '{}', started_at: 1, finished_at: 2 });
   const queued = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 1000000, reason: 'synchronize' });
-  await c.reply();
+  await c.command();
   assert.equal(c.outcomes.at(-1), 'absorbed');
   assert.equal(f.store.review(queued.id).reason, 'comment_rereview');
-  assert.equal(f.store.commentRereviews(1, sha('c')), 0);
   f.scheduler.mirror.carry = () => assert.fail('An answered finding needs a fresh reviewer');
   f.setNow(f.store.review(queued.id).due_at);
   await f.scheduler.start(f.store.review(queued.id));
@@ -3110,37 +3215,6 @@ for (const newerWork of [false, true]) {
   });
 }
 
-for (const boundary of ['discovery', 'fresh_pr', 'queued_check']) {
-  test(`live finding-reply debounce wins during ${boundary}`, async t => {
-    const f = await queuedReviews(t, [{ pr: 1, created: 1 }]);
-    const row = f.store.active(1);
-    f.prs.get(1).user = { id: 42, login: 'author' };
-    f.store.run("INSERT INTO findings(pr,finding_id,comment_id) VALUES(1,'F1',77)");
-    const entered = Promise.withResolvers(), release = Promise.withResolvers();
-    const request = f.github.request, paginate = f.github.paginate, queued = f.scheduler.publisher.queued;
-    let paused = false;
-    const pause = async () => { if (!paused) { paused = true; entered.resolve(); await release.promise; } };
-    if (boundary === 'discovery') f.github.paginate = async (...args) => { await pause(); return paginate(...args); };
-    if (boundary === 'fresh_pr') f.github.request = async (...args) => { await pause(); return request(...args); };
-    if (boundary === 'queued_check') f.scheduler.publisher.queued = async (...args) => { await pause(); return queued(...args); };
-    const pump = f.scheduler.executionPump();
-    await entered.promise;
-    await f.scheduler.commentRereview({ pr: 1, trigger: 'finding_reply', in_reply_to_id: 77,
-      commenter: { id: 42 }, due: 1060000 });
-    release.resolve();
-    await pump;
-    const live = f.store.review(row.id);
-    assert.equal(live.status, 'queued');
-    assert.equal(live.due_at, 1060000);
-    assert.equal(live.run_id, null);
-    assert.equal(live.started_at, null);
-    assert.deepEqual(f.started, []);
-    assert.deepEqual(f.calls, []);
-    f.setNow(1060000);
-    await f.scheduler.executionPump();
-    assert.deepEqual(f.started, [1]);
-  });
-}
 
 for (const boundary of ['lookup', 'post']) {
   test(`enqueue and pump share one canonical queued check during ${boundary}`, async t => {
@@ -3552,14 +3626,12 @@ test('accepted queued POST under shared backoff is adopted after cancellation re
   assert.equal(reopened.all('SELECT id FROM reviews').length, 1);
 });
 
-async function pendingReplyFixture(t) {
+async function pendingCommandFixture(t) {
   const f = await queuedReviews(t, [1, 3].map(pr => ({ pr, created: pr })), 2);
   f.prs.set(2, { ...structuredClone(f.prs.get(3)), number: 2, user: { id: 42, login: 'author' } });
   const previous = f.store.enqueue({ pr: 2, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
   f.store.update(previous.id, { status: 'completed', conclusion: 'success', result_json: '{}', started_at: 1, finished_at: 2 });
   const queued = f.store.enqueue({ pr: 2, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'synchronize' }, 2);
-  f.store.run(`INSERT INTO findings(pr,finding_id,first_review_id,last_review_id,status,comment_id)
-    VALUES(2,'F1',?,?,'new',500)`, previous.id, previous.id);
   const outcomes = [];
   f.scheduler.log = entry => { if (entry.event === 'comment_rereview') outcomes.push(entry.outcome); };
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
@@ -3571,11 +3643,11 @@ async function pendingReplyFixture(t) {
   f.store.publicationIntent(publishing, report);
   const publication = f.scheduler.serialize(() => f.scheduler.publishNow(f.store.review(publishing.id), report));
   await entered.promise;
-  const receive = ({ id = 'pending-finding-reply', author = true, finding = true, pr = 2, createdAt = f.scheduler.now() } = {}) => {
-    f.store.receiveDelivery(id, 'pull_request_review_comment', minimalPayload({
-      action: 'created', repository: { full_name: f.github.repo }, pull_request: f.prs.get(pr),
-      comment: { id: 901, in_reply_to_id: finding ? 500 : 999, created_at: new Date(createdAt).toISOString(),
-        body: 'This finding is answered.', user: { id: author ? 42 : 99, login: author ? 'author' : 'other', type: 'User' } },
+  const receive = ({ id = 'pending-command', author = true, pr = 2, createdAt = f.scheduler.now() } = {}) => {
+    f.store.receiveDelivery(id, 'issue_comment', minimalPayload({
+      action: 'created', repository: { full_name: f.github.repo }, issue: { number: pr, pull_request: true },
+      comment: { id: 901, created_at: new Date(createdAt).toISOString(),
+        body: '/rereview', user: { id: author ? 42 : 99, login: author ? 'author' : 'other', type: 'User' } },
     }), f.scheduler.now());
     return id;
   };
@@ -3586,8 +3658,8 @@ for (const [boundary, decideFirst] of [
   ...['queued', 'pr_read', 'queued_check', 'start_status', 'carry', 'carry_ci', 'prepare'].map(boundary => [boundary, false]),
   ...['start_status', 'carry', 'carry_ci', 'prepare'].map(boundary => [boundary, true]),
 ]) {
-  test(`durable finding reply holds the same review at ${boundary}, delivery decides before preparation=${decideFirst}`, async t => {
-    const f = await pendingReplyFixture(t);
+  test(`durable command holds the same review at ${boundary}, delivery decides before preparation=${decideFirst}`, async t => {
+    const f = await pendingCommandFixture(t);
     const entered = Promise.withResolvers(), release = Promise.withResolvers();
     t.after(() => release.resolve());
     let held = false;
@@ -3638,8 +3710,7 @@ for (const [boundary, decideFirst] of [
         assert.equal(absorbedBeforePreparation.status, 'queued', 'delivery must revoke exact provisional execution without awaiting it');
         assert.equal(absorbedBeforePreparation.run_id, null);
         assert.equal(absorbedBeforePreparation.reason, 'comment_rereview');
-        assert.equal(absorbedBeforePreparation.due_at, 1060000);
-        assert.equal(f.store.commentRereviews(2, sha('c')), 0);
+        assert.equal(absorbedBeforePreparation.due_at, 1000000);
       }
       release.resolve();
     }
@@ -3649,47 +3720,41 @@ for (const [boundary, decideFirst] of [
     assert.equal(heldRow.run_id, null);
     assert.equal(heldRow.started_at, null);
     assert.equal(heldRow.reason, decideFirst ? 'comment_rereview' : 'synchronize', 'authorization owns carry policy, not the pending fence');
-    assert.equal(heldRow.due_at, decideFirst ? 1060000 : 0);
-    assert.deepEqual(posts, [3], 'a pending reply fences only its PR while publication blocks serialized delivery');
-    assert.equal(f.store.commentRereviews(2, sha('c')), 0);
-    assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='pending-finding-reply'").state, decideFirst ? 'processed' : 'received');
+    assert.equal(heldRow.due_at, decideFirst ? 1000000 : 0);
+    assert.deepEqual(posts, [3], 'a pending command fences only its PR while publication blocks serialized delivery');
+    assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='pending-command'").state, decideFirst ? 'processed' : 'received');
     const carryAttempts = carries.length;
     f.releasePublication();
     await Promise.all([f.publication, delivery]);
     const absorbed = f.store.review(f.queued.id);
     assert.equal(f.store.active(2).id, f.queued.id);
     assert.equal(absorbed.reason, 'comment_rereview');
-    assert.equal(absorbed.due_at, 1060000);
+    assert.equal(absorbed.due_at, 1000000);
     assert.deepEqual(f.outcomes, ['absorbed']);
-    assert.equal(f.store.commentRereviews(2, sha('c')), 0);
     assert.equal(f.store.all('SELECT id FROM reviews WHERE pr=2').length, 2, 'no replacement review or comment budget is consumed');
     f.setNow(1060000);
     await Promise.all(await f.scheduler.refill());
     assert.deepEqual(posts, [3, 2]);
-    assert.equal(carries.length, carryAttempts, 'the absorbed reply disables carry before the eventual start');
+    assert.equal(carries.length, carryAttempts, 'the absorbed command disables carry before the eventual start');
   });
 }
 
-for (const rejected of ['unauthorized', 'not_a_finding']) {
-  test(`undecided ${rejected} reply holds only until serialized authorization rejects it`, async t => {
-    const f = await pendingReplyFixture(t);
-    const delivery = f.scheduler.processDelivery(f.receive({ author: rejected !== 'unauthorized', finding: rejected !== 'not_a_finding' }));
-    await Promise.all(await f.scheduler.refill());
-    assert.equal(f.store.review(f.queued.id).status, 'queued');
-    assert.equal(f.store.active(3).status, 'running');
-    f.releasePublication();
-    await Promise.all([f.publication, delivery]);
-    assert.deepEqual(f.outcomes, [rejected]);
-    assert.equal(f.store.review(f.queued.id).reason, 'synchronize');
-    assert.equal(f.store.review(f.queued.id).due_at, 0);
-    assert.equal(f.store.commentRereviews(2, sha('c')), 0);
-    await Promise.all(await f.scheduler.refill());
-    assert.equal(f.store.review(f.queued.id).status, 'running', 'a rejected comment cannot leave a permanent false hold');
-  });
-}
+test('an undecided unauthorized command holds only until serialized authorization rejects it', async t => {
+  const f = await pendingCommandFixture(t);
+  const delivery = f.scheduler.processDelivery(f.receive({ author: false }));
+  await Promise.all(await f.scheduler.refill());
+  assert.equal(f.store.review(f.queued.id).status, 'queued');
+  assert.equal(f.store.active(3).status, 'running');
+  f.releasePublication();
+  await Promise.all([f.publication, delivery]);
+  assert.deepEqual(f.outcomes, ['unauthorized']);
+  assert.equal(f.store.review(f.queued.id).reason, 'synchronize');
+  await Promise.all(await f.scheduler.refill());
+  assert.equal(f.store.review(f.queued.id).status, 'running', 'a rejected command cannot leave a permanent false hold');
+});
 
-test('received finding reply fences queued execution across restart before delivery processing', async t => {
-  const f = await pendingReplyFixture(t);
+test('a received command fences queued execution across restart before delivery processing', async t => {
+  const f = await pendingCommandFixture(t);
   f.receive();
   f.releasePublication();
   await f.publication;
@@ -3704,19 +3769,18 @@ test('received finding reply fences queued execution across restart before deliv
       return { ok: true, status: method === 'POST' ? 202 : 200 };
     } });
   await restarted.recover();
-  assert.deepEqual(posts, [3], 'startup refill must honor the durable reply without any in-memory processDelivery marker');
+  assert.deepEqual(posts, [3], 'startup refill must honor the durable command without any in-memory processDelivery marker');
   assert.equal(reopened.review(f.queued.id).status, 'queued');
-  assert.equal(reopened.get("SELECT state FROM deliveries WHERE id='pending-finding-reply'").state, 'received');
-  await restarted.processDelivery('pending-finding-reply');
+  assert.equal(reopened.get("SELECT state FROM deliveries WHERE id='pending-command'").state, 'received');
+  await restarted.processDelivery('pending-command');
   assert.equal(reopened.active(2).id, f.queued.id);
   assert.equal(reopened.review(f.queued.id).reason, 'comment_rereview');
-  assert.equal(reopened.review(f.queued.id).due_at, 1060000);
-  assert.equal(reopened.commentRereviews(2, sha('c')), 0);
+  assert.equal(reopened.review(f.queued.id).due_at, 1000000);
 });
 
 for (const control of ['unrelated', 'covered', 'runner_post']) {
-  test(`pending reply cannot roll back ${control} execution`, async t => {
-    const f = await pendingReplyFixture(t);
+  test(`pending command cannot roll back ${control} execution`, async t => {
+    const f = await pendingCommandFixture(t);
     const entered = Promise.withResolvers(), release = Promise.withResolvers();
     t.after(() => release.resolve());
     if (control === 'covered') f.store.update(f.queued.id, { reason: 'opened' });
@@ -3750,11 +3814,9 @@ for (const control of ['unrelated', 'covered', 'runner_post']) {
     if (control === 'runner_post') {
       assert.equal(f.store.review(f.queued.id).status, 'cancelled', 'a genuinely launched review uses normal cancellation, never provisional rollback');
       assert.notEqual(f.store.active(2).id, f.queued.id);
-      assert.equal(f.store.commentRereviews(2, sha('c')), 1);
     } else {
       assert.equal(f.store.active(2).id, f.queued.id);
       assert.equal(f.store.active(2).status, 'running');
-      assert.equal(f.store.commentRereviews(2, sha('c')), 0);
       assert.deepEqual(f.outcomes, [control === 'covered' ? 'covered' : 'unauthorized']);
     }
   });

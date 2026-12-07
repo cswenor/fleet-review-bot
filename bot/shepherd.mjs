@@ -8,7 +8,6 @@ export { HUMAN_APPROVERS } from './identity.mjs';
 
 export const STATUS_MARKER = '<!-- codex-review status -->';
 export const NEEDS_UPDATE_LABEL = 'needs-update';
-export const COMMENT_REREVIEWS_PER_HEAD = 3;
 
 // Renovate and other bot authors own their branches and keep them current;
 // the review bot updates only human- and builder-App-authored branches.
@@ -18,8 +17,7 @@ export const botMayUpdateBranch = (pr) => !pr.head?.ref?.startsWith('renovate/')
 export const renovatePr = (pr) => pr.head?.ref?.startsWith('renovate/') === true;
 
 export function statusLines({ number, conflicting, behindBy, update, active, review, failedReason, botApproved,
-  reviewApproved = false, changesRequestedBy = [], ci, autoMerge, gate, mergeSelected = false, botUpdatesBranch = true, renovateBranch = false, batch = [],
-  commentRereviewsLeft = COMMENT_REREVIEWS_PER_HEAD }) {
+  reviewApproved = false, changesRequestedBy = [], ci, autoMerge, gate, mergeSelected = false, botUpdatesBranch = true, renovateBranch = false, batch = [] }) {
   const lines = [];
   const holds = [];
   if (gate?.held) holds.push('**`hold` label.** The required `merge-gate` check fails until the label is removed.');
@@ -37,12 +35,10 @@ export function statusLines({ number, conflicting, behindBy, update, active, rev
   if (update === 'failed:workflows') lines.push("**Behind `main`.** Can't update automatically (this update includes workflow changes); merge `main` into the branch and push.");
   else if (update?.startsWith('failed:')) lines.push(`**Behind \`main\`.** Can't update automatically (GitHub refused the bot's branch update: \`${update}\`); merge \`main\` into the branch and push.`);
   if (active) lines.push(`**Review in progress** for this head (codex-review \`${active}\`).`);
-  else if (review?.result?.pass === false || review?.verdict?.reason || (!review && failedReason)) lines.push(`**codex-review could not complete** (\`${review?.result?.reasons?.[0] ?? review?.verdict?.reason ?? failedReason}\`). ${commentRereviewsLeft > 0 ? 'Comment `/rereview` (or re-run the codex-review check).' : 'Re-run the codex-review check.'}`);
+  else if (review?.result?.pass === false || review?.verdict?.reason || (!review && failedReason)) lines.push(`**codex-review could not complete** (\`${review?.result?.reasons?.[0] ?? review?.verdict?.reason ?? failedReason}\`). Comment \`/rereview\` or re-run the codex-review check.`);
   else if (review?.verdict?.decision === 'block') {
     const findings = review.findings.filter((finding) => !['resolved', 'deferred'].includes(finding.status));
-    const next = commentRereviewsLeft > 0
-      ? `Push a fix, or reply on each finding with fixing-code file:line evidence (required for P0/P1); P2/P3 may instead be deferred with a TASK reference and reason. The bot re-reviews this head about a minute after a reply from the PR author or ${APPROVER_NAMES}. Comment \`/rereview\` to re-review now (${commentRereviewsLeft} automatic re-review(s) left for this head).`
-      : 'Push a fix, or reply on each finding with fixing-code file:line evidence (required for P0/P1); P2/P3 may instead be deferred with a TASK reference and reason. Re-run the codex-review check (automatic re-reviews for this head are used up).';
+    const next = 'Push a fix, or reply with fixing-code file:line evidence (required for P0/P1) and then comment `/rereview`. P2/P3 may instead be deferred with a TASK reference and reason. You can also re-run the codex-review check.';
     lines.push(`**${findings.length} codex-review finding(s) to fix or answer:** ${findings.map((finding) => finding.id).join(', ')}. ${next}`);
   } else if (review?.verdict?.decision === 'ambiguous' && review.waitingForHuman === true && !reviewApproved) lines.push(`**Needs a human approval** from ${APPROVER_NAMES} (not the author): codex-review stayed ambiguous after its re-review.`);
   else if (!review) lines.push('**Waiting for codex-review** on this head.');

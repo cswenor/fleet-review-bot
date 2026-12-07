@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { resolvePullRequests, routeEvent } from './webhook.mjs';
 import { RUN_ID } from './runner.mjs';
 import { builderUser, effectiveHumanReviews } from './approval.mjs';
-import { botMayUpdateBranch, COMMENT_REREVIEWS_PER_HEAD, HUMAN_APPROVERS, renovatePr, statusBody } from './shepherd.mjs';
+import { botMayUpdateBranch, HUMAN_APPROVERS, renovatePr, statusBody } from './shepherd.mjs';
 import { mergeGate } from './merge-gate.mjs';
 import { prContextDigest, requiresCurrentPrContext, sanitize } from './evidence.mjs';
 import { BatchLane } from './batch-lane.mjs';
@@ -19,6 +19,7 @@ import { matchesReviewRoute } from './transcript.mjs';
 import { applyDeferrals } from './verdict.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
+const FAST_CI_RECHECK_MS = 60000;
 // A comment this long before a review started was visible when the review read the PR (clock-skew margin).
 const COMMENT_COVERAGE_MARGIN_MS = 30000;
 // Reasons eligible for merge-main carry, which does not read comments.
@@ -60,7 +61,8 @@ export class Scheduler {
   constructor({ store, github, publisher, mirror, verdict, approval, admission, fetchImpl = fetch, runnerUrl = 'http://runner:8081', mode = 'advisory',
     concurrency = 2, retentionDays = 180, workRoot = '/work', sessionsRoot = '/sessions', now = Date.now, log = () => {},
     shepherd = null, approvalGate = null, revision = null, batchAuthor = null, batchMirror = null, batchMaxSize = 5,
-    batchCollectSeconds = 180, batchEnabled = false, mergeLaneEnabled = true, batchReadProof, batchConfirmTree, readMergeDrain = async () => null, reconcileIntervalMs = 60000 }) {
+    batchCollectSeconds = 180, batchEnabled = false, mergeLaneEnabled = true, batchReadProof, batchConfirmTree, readMergeDrain = async () => null,
+    reconcileIntervalMs = 60000, fastCiChecks = [] }) {
     if (typeof mergeLaneEnabled !== 'boolean') throw new Error('Invalid mergeLaneEnabled');
     if (!Number.isInteger(reconcileIntervalMs) || reconcileIntervalMs < 60000 || reconcileIntervalMs > 300000) throw new Error('Invalid reconcile interval (60000–300000 ms)');
     Object.assign(this, { store, github, publisher, mirror, verdict, approval, admission, fetch: fetchImpl, runnerUrl, mode, concurrency,
@@ -85,6 +87,8 @@ export class Scheduler {
     this.releasedRuns = new Set();
     this.ciDisplay = new Map();
     this.sweepSeen = new Map();
+    this.fastCiChecks = new Set(fastCiChecks);
+    this.fastCiRetry = new Map();
     this.presentationPreparations = 0;
     this.disarmSweep = null;
     this.reconcileSoonAt = null;
@@ -215,7 +219,7 @@ export class Scheduler {
       || (event === 'workflow_run' && payload.workflow_run?.name === 'CI')) this.dirtySweep({ pr, headSha });
   }
   deliveryOperations(event, payload, options) {
-    return routeEvent(event, payload, options).map(operation => operation.type === 'mergeChanged'
+    return routeEvent(event, payload, { ...options, fastCiChecks: this.fastCiChecks }).map(operation => operation.type === 'mergeChanged'
       ? { ...operation, pr: payload.pull_request?.number ?? payload.number } : operation);
   }
   noteCancellation(operation) {
@@ -328,6 +332,11 @@ export class Scheduler {
   }
   async apply(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
+    if (operation.type === 'fastCiCompleted') {
+      // Wake the normal execution pump. The delivery is not evidence that CI passed.
+      this.fastCiRetry.delete(operation.head_sha);
+      return;
+    }
     if (operation.type !== 'ignore') this.dirtySweep({ pr: operation.pr, headSha: operation.head_sha });
     if (operation.pr !== undefined || operation.head_sha) {
       invalidateInformational(this.github, { pr: operation.pr, headSha: operation.head_sha });
@@ -433,37 +442,23 @@ export class Scheduler {
       return done('ineligible');
     }
     const commenter = operation.commenter ?? {};
-    const builderAnswer = operation.trigger === 'builder_answer';
-    // A builder answer counts only from the builder App on its own PR; the review bot and other bots never qualify.
-    const authorized = builderAnswer ? builderUser(commenter) && builderUser(pr.user)
-      : (commenter.id !== undefined && commenter.id === pr.user?.id)
-        || HUMAN_APPROVERS.some((user) => user.id === commenter.id && user.login === commenter.login)
-        || builderUser(commenter);
+    const authorized = (commenter.id !== undefined && commenter.id === pr.user?.id)
+      || HUMAN_APPROVERS.some((user) => user.id === commenter.id && user.login === commenter.login)
+      || builderUser(commenter);
     if (!authorized) return done('unauthorized');
-    if (operation.trigger === 'finding_reply' && !this.store.findingByComment(pr.number, operation.in_reply_to_id)) {
-      return done('not_a_finding');
-    }
-    if (builderAnswer) {
-      const open = new Set(this.store.findings(pr.number, true).map((finding) => finding.id));
-      if (!operation.findings?.some((id) => open.has(id))) return done('not_a_finding');
-    }
+    this.fastCiRetry.delete(pr.head.sha);
     const head = pr.head.sha;
     let active = this.store.active(pr.number);
-    if (active?.head_sha === head && !this.commentSeen(operation, active)) active = this.#holdCommentStart(active);
+    if (active?.head_sha === head && !this.commentSeen(operation, active)) active = this.#requeuePreparation(active);
     if (active?.head_sha === head && active.status === 'queued') {
-      // A review that has not started yet reads the reply; a later reply pushes the debounce.
-      // The reply needs to be read, so merge-main carry is no longer sufficient.
+      // An explicit command requires reading discussion unless a full manual check rerun already will.
       this.store.update(active.id, { due_at: operation.due,
-        ...(CARRY_REASONS.includes(active.reason) ? { reason: 'comment_rereview' } : {}) });
+        ...(!active.allow_draft ? { reason: 'comment_rereview' } : {}) });
       if (this.shepherd) this.statusDue.add(pr.number);
       return done('absorbed');
     }
     if (active?.head_sha === head && ['running', 'publishing'].includes(active.status) && this.commentSeen(operation, active)) return done('covered');
     if (!active && this.commentSeen(operation, this.store.latest(pr.number, head))) return done('covered');
-    if (this.store.commentRereviews(pr.number, head) >= COMMENT_REREVIEWS_PER_HEAD) {
-      if (this.shepherd) this.statusDue.add(pr.number);
-      return done('limited');
-    }
     await this.enqueue({ pr: pr.number, head_sha: head, base_ref: 'main', due: operation.due, reason: 'comment_rereview' });
     if (this.shepherd) this.statusDue.add(pr.number);
     return done('queued');
@@ -483,7 +478,7 @@ export class Scheduler {
   pendingCommentRereview(row) {
     const review = this.store.review(row.review_id ?? row.id);
     return this.store.all(`SELECT event,payload_json FROM deliveries WHERE state='received'
-      AND event IN ('issue_comment','pull_request_review_comment') AND payload_json IS NOT NULL`)
+      AND event='issue_comment' AND payload_json IS NOT NULL`)
       .some((delivery) => routeEvent(delivery.event, JSON.parse(delivery.payload_json))
         .some((operation) => operation.type === 'commentRereview' && operation.pr === row.pr
           && !this.commentSeen(operation, review)));
@@ -665,7 +660,7 @@ export class Scheduler {
     delete carried.findingsAssigned;
     return carried;
   }
-  #holdCommentStart(row) {
+  #requeuePreparation(row) {
     const lease = this.preparing.get(row.id);
     const current = this.store.review(row.id);
     if (!lease || lease.revoked || current?.status !== 'running' || current.run_id !== lease.run_id
@@ -675,6 +670,31 @@ export class Scheduler {
     const queued = this.store.update(row.id, { status: 'queued', run_id: null, started_at: null });
     lease.revoked = true;
     return queued;
+  }
+  #requiresFastCi(row) {
+    // The durable check-rerequest flag also survives local restart/runner retries.
+    return this.fastCiChecks.size > 0 && !row.allow_draft;
+  }
+  async #fastCiPassed(row) {
+    const retry = { at: this.now() + FAST_CI_RECHECK_MS };
+    this.fastCiRetry.set(row.head_sha, retry);
+    let runs;
+    try {
+      runs = await this.github.paginate(`/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?filter=all`, 'check_runs');
+    } catch (error) {
+      if (error.retryAt) throw error;
+      this.log({ event: 'fast_ci_unavailable', pr: row.pr, cause: safeErrorCause(error) });
+      return false;
+    }
+    const latest = new Map();
+    for (const run of runs) {
+      if (run.head_sha === row.head_sha && this.fastCiChecks.has(run.name)
+        && Number.isSafeInteger(run.id) && run.id > (latest.get(run.name)?.id ?? 0)) latest.set(run.name, run);
+    }
+    const passed = latest.size === this.fastCiChecks.size && [...latest.values()]
+      .every((run) => run.status === 'completed' && run.conclusion === 'success');
+    if (passed && this.fastCiRetry.get(row.head_sha) === retry) this.fastCiRetry.delete(row.head_sha);
+    return passed;
   }
   start(row) {
     return withGitHubPriority(this.reviewGitHubPriority(row), () => withoutRequestMetrics(() => this.#startNow(row)));
@@ -713,15 +733,19 @@ export class Scheduler {
     const preparation = { run_id, revoked: false };
     this.preparing.set(row.id, preparation);
     let runnerRequested = false;
-    let statusSettled = false;
-    try {
+    const needsFastCi = this.#requiresFastCi(row);
+    let statusFailed = false;
+    const markStarted = async () => {
       const status = this.publisher.started(row, async () => {
         if (preparation.revoked || !await this.executionFence(row) || preparation.revoked) throw new Error('publication_cancelled');
       });
       this.startStatus.set(row.id, status);
       try { await status; }
+      catch (error) { statusFailed = true; throw error; }
       finally { this.startStatus.delete(row.id); }
-      statusSettled = true;
+    };
+    try {
+      if (!needsFastCi) await markStarted();
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const previous = this.store.latest(row.pr);
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
@@ -758,11 +782,25 @@ export class Scheduler {
         pr = await this.#executionPr(row);
         if (!pr || preparation.revoked) return;
       }
+      if (needsFastCi && !await this.#fastCiPassed(row)) {
+        this.#requeuePreparation(row);
+        return;
+      }
+      if (preparation.revoked || this.pendingCancels.has(row.id) || this.pendingCommentRereview(row)
+        || this.store.review(row.id).status !== 'running') return;
       const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince,
         sameHeadProof && !this.#unsatisfiedRerequest(row.head_sha)
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null);
       if (preparation.revoked || this.store.review(row.id).status !== 'running' || this.store.review(row.id).run_id !== run_id) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
+      if (needsFastCi) {
+        // A re-run can supersede green while workspace export is in flight.
+        if (!await this.#fastCiPassed(row)) {
+          this.#requeuePreparation(row);
+          return;
+        }
+        await markStarted();
+      }
       if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
       if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
       runnerRequested = true;
@@ -772,7 +810,7 @@ export class Scheduler {
     } catch (error) {
       if (preparation.revoked) return;
       if (!runnerRequested && error.message === 'publication_cancelled' && this.pendingCommentRereview(row)) return;
-      if (!statusSettled) throw error;
+      if (statusFailed) throw error;
       const publishing = this.store.review(row.id)?.status === 'publishing';
       if (error.retryAt && !publishing) { this.deferStart(row, error); return; }
       if (error.message !== 'publication_cancelled' && publishing) this.recordPollFailure(row, error, 'publication_start_failed');
@@ -784,7 +822,7 @@ export class Scheduler {
         : error.message === 'verdict_unavailable' ? 'verdict_unavailable' : 'workspace_export_failed';
       if (!publishing || ['github_timeout', 'mirror_timeout'].includes(reason)) await this.serialize(() => this.fail(row, reason));
     } finally {
-      if (!runnerRequested && this.pendingCommentRereview(row)) this.#holdCommentStart(row);
+      if (!runnerRequested && this.pendingCommentRereview(row)) this.#requeuePreparation(row);
       if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
     }
   }
@@ -1582,7 +1620,6 @@ export class Scheduler {
       ci: presentation ? presentation.ci : await this.latestCi(head, { display: true }), autoMerge: Boolean(pr.auto_merge), gate: mergeGate(pr), secrets: this.shepherd.secrets,
       batch: [...nativeStatus, ...this.batchLane.statusLines(pr.number, batch)],
       mergeSelected: this.store.activeMergeBatch()?.members.some((member) => member.pr === pr.number) ?? false,
-      commentRereviewsLeft: Math.max(0, COMMENT_REREVIEWS_PER_HEAD - this.store.commentRereviews(pr.number, head)),
     }), this.batchLane.statusJournal(pr.number, batch), guard).catch((error) => {
       if (error.message === 'publication_cancelled') throw error;
       if (error.code === 'github_budget_deferred') {
@@ -1625,7 +1662,7 @@ export class Scheduler {
     }
     // Unprocessed comment deliveries are durable approval fences (pendingCommentRereview); keep them.
     this.store.run(`DELETE FROM deliveries WHERE received_at<?
-      AND NOT (state='received' AND event IN ('issue_comment','pull_request_review_comment'))`, this.now() - 7 * 86400000);
+      AND NOT (state='received' AND event='issue_comment')`, this.now() - 7 * 86400000);
   }
   async refill() {
     if (this.refilling) return this.refilling;
@@ -1638,8 +1675,11 @@ export class Scheduler {
           return !this.frozenCarrier(row?.pr) && !['running', 'publishing', 'completed'].includes(row?.status);
         }).length;
       if (occupied() >= this.concurrency) return [];
+      const now = this.now();
+      for (const [head, retry] of this.fastCiRetry) if (retry.at <= now) this.fastCiRetry.delete(head);
       let queued = this.store.all("SELECT * FROM reviews WHERE status='queued' AND due_at<=? ORDER BY created_at,id", this.now())
-        .filter((row) => !this.frozenCarrier(row.pr) && !this.starting.has(row.id) && !this.pendingCancels.has(row.id));
+        .filter((row) => !this.frozenCarrier(row.pr) && !this.starting.has(row.id) && !this.pendingCancels.has(row.id)
+          && (!this.#requiresFastCi(row) || !this.fastCiRetry.has(row.head_sha)));
       if (!queued.length) return [];
       let open = [];
       // This process-local latch gates only broad review-priority discovery. A
