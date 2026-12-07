@@ -158,8 +158,15 @@ export class Store {
       this.db.exec('ALTER TABLE rerequests ADD COLUMN parked INTEGER NOT NULL DEFAULT 0');
     }
     if (!this.all('PRAGMA table_info(rerequests)').some((column) => column.name === 'origin_verified')) {
-      this.db.exec(`ALTER TABLE rerequests ADD COLUMN origin_verified INTEGER NOT NULL DEFAULT 0;
-        UPDATE rerequests SET pr=NULL WHERE satisfied_by_review_id IS NULL AND moot_at IS NULL;`);
+      this.db.exec(`BEGIN IMMEDIATE;
+        ALTER TABLE rerequests ADD COLUMN origin_verified INTEGER NOT NULL DEFAULT 0;
+        UPDATE reviews SET status='cancelled',reason='legacy_rerequest_origin_unverified',
+          conclusion='cancelled',finished_at=unixepoch()*1000
+          WHERE status='queued' AND allow_draft=1 AND (reason='rerequested' OR EXISTS (
+            SELECT 1 FROM rerequests WHERE pr=reviews.pr AND head_sha=reviews.head_sha
+              AND satisfied_by_review_id IS NULL AND moot_at IS NULL));
+        UPDATE rerequests SET pr=NULL WHERE satisfied_by_review_id IS NULL AND moot_at IS NULL;
+        COMMIT;`);
     }
     const findingColumns = new Set(this.all('PRAGMA table_info(findings)').map((column) => column.name));
     for (const [name, type] of Object.entries({ category: 'TEXT', stock_replacement: 'TEXT', introduced_by_pr: 'INTEGER', deferred_to: 'TEXT' })) {

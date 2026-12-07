@@ -777,7 +777,7 @@ export class Scheduler {
       finally { this.startStatus.delete(row.id); }
     };
     try {
-      if (!needsFastCi) await markStarted();
+      if (!needsFastCi && !row.allow_draft) await markStarted();
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const previous = this.store.latest(row.pr);
       const needsRerequestReview = () => this.#unsatisfiedRerequest(row, previous?.rerequest_watermark);
@@ -850,7 +850,7 @@ export class Scheduler {
       const response = await this.runner('POST', run_id);
       if (response.status !== 202) throw new Error('runner_start_failed');
       if (this.store.review(row.id).status !== 'running') await this.runner('DELETE', run_id);
-      else if (needsFastCi) {
+      else if (needsFastCi || row.allow_draft) {
         // Keep the GitHub check queued through the last live CI read. A progress
         // PATCH after dispatch must never fail or retry an already admitted run.
         try { await markStarted(); }

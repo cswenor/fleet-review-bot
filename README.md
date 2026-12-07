@@ -54,6 +54,8 @@ database can reuse its numeric IDs. Existing results remain intact. Post
 `/rereview` on the intended PR to request a fresh verdict; its new check
 supports native reruns. An unattributed request cannot reapprove an older
 result or bypass CI for a different PR.
+The upgrade retires queued legacy native reruns locally without changing
+checks whose ownership cannot be proven.
 
 Before upgrading an instance from numeric check IDs, let in-flight check
 creation finish and persist its GitHub response. An old queued check without

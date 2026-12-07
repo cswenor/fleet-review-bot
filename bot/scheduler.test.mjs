@@ -154,6 +154,8 @@ test('an original head restored during preparation cannot use a now-moot rerun t
   f.store.receiveDelivery('moot-during-prepare', 'check_run', minimalPayload(f.webhook('rerequested', check)), f.scheduler.now());
   await f.scheduler.processDelivery('moot-during-prepare');
   const manual = f.store.active(pr.number);
+  let progressUpdates = 0;
+  f.scheduler.publisher.started = async () => { progressUpdates++; };
   const prepare = f.scheduler.mirror.prepare;
   f.scheduler.mirror.prepare = async (...args) => {
     pr.head.sha = sha('e');
@@ -167,6 +169,7 @@ test('an original head restored during preparation cannot use a now-moot rerun t
   await f.scheduler.executionPump();
   assert.equal(f.store.review(manual.id).status, 'queued');
   assert.deepEqual(f.posts(), []);
+  assert.equal(progressUpdates, 0, 'a revoked bypass must not set the queued check in progress');
 });
 
 for (const tied of [false, true]) {
@@ -370,6 +373,26 @@ test('a queued legacy rerun with a SHA-only binding cannot escape the CI gate af
   f.setNow(1300000);
   await f.scheduler.executionPump();
   assert.deepEqual(f.posts(), [], 'green CI must not grant an unverified legacy row access to a draft');
+});
+
+test('upgrading retires a misbound queued rerun before it can dispatch on a green sibling', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const [a, b] = f.prs;
+  b.head.sha = a.head.sha;
+  const request = f.store.recordRerequest('before-upgrade', a.head.sha, f.scheduler.now());
+  f.store.bindRerequest(request.id, b.number);
+  const legacy = f.store.enqueue({ pr: b.number, head_sha: a.head.sha, base_ref: 'main', due: 0,
+    reason: 'rerequested', allowDraft: true }, f.scheduler.now());
+  f.store.run('ALTER TABLE rerequests DROP COLUMN origin_verified');
+  const upgraded = new Store(join(f.root, 'state.sqlite'));
+  t.after(() => upgraded.close());
+  const scheduler = new Scheduler({ store: upgraded, github: f.github, publisher: f.scheduler.publisher,
+    mirror: f.scheduler.mirror, now: f.scheduler.now, mergeLaneEnabled: false,
+    fastCiChecks: ['Fast / lint'], fetchImpl: async () => { throw new Error('must not dispatch legacy rerun'); } });
+  f.state.checks = [fastRun(10, 'Fast / lint')];
+  await scheduler.executionPump();
+  assert.equal(upgraded.review(legacy.id).status, 'cancelled');
+  assert.deepEqual(f.state.reads, []);
 });
 
 test('a fresh gated command can approve after an earlier manual request parked awaiting a human', async t => {
