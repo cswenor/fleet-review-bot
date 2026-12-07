@@ -208,24 +208,12 @@ export class Mirror {
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       const policy = await this.policyReceipt(mainSha);
-      let deltaBase;
-      if (allowDelta && previous?.head_sha !== row.head_sha) {
-        const prior = this.#matchingPrior(row, previous, pr);
-        if (prior && sameReviewPolicy(policy, prior.policy)
-          && /^[0-9a-f]{40}$/u.test(previous.head_sha) && /^[0-9a-f]{40}$/u.test(previous.base_sha)) {
-          // On the same base a rewritten head is still comparable by tree.
-          // Across base updates, narrow only if both histories extend the old ones.
-          try {
-            if (previous.base_sha === baseSha
-              || ((await this.git('merge-base', previous.head_sha, row.head_sha)).trim() === previous.head_sha
-                && (await this.git('merge-base', previous.base_sha, baseSha)).trim() === previous.base_sha)) {
-              deltaBase = previous.head_sha;
-            }
-          } catch (error) {
-            if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
-          }
-        }
-      }
+      // Comparing heads can miss changes in what the PR overwrites on main.
+      // Carry handles identical PR patches; otherwise a moved base needs full review.
+      const baselineReview = allowDelta && previous?.head_sha !== row.head_sha && previous?.base_sha === baseSha
+        ? this.#matchingPrior(row, previous, pr) : null;
+      const deltaBase = baselineReview?.review_route.scope && sameReviewPolicy(policy, baselineReview.policy)
+        ? previous.head_sha : undefined;
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
       const prior = { prior_head_sha: previous?.head_sha ?? null, findings };
       const outDir = join(this.workRoot, row.run_id);
@@ -233,10 +221,15 @@ export class Mirror {
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },
         priorFindings: prior, replies, outDir, reviewPolicy: policy.review_policy_text, deltaBase });
       const thinking = exported.delta ? this.reviewThinking : this.reviewRound1Thinking;
+      const review_route = { model: this.reviewModel, thinking, scope: exported.delta ? 'delta' : 'full' };
+      if (exported.delta) review_route.full_review = baselineReview.review_route.full_review ?? {
+        head_sha: baselineReview.source_review_head ?? previous.head_sha,
+        thinking: baselineReview.review_route.thinking,
+      };
       await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
-        policy, review_route: { model: this.reviewModel, thinking, scope: exported.delta ? 'delta' : 'full' },
+        policy, review_route,
         pr_context_sha256: prContextDigest(pr) };
       // Prepare fetches again; do not reuse authority from a different snapshot.
       if (sameHeadProof && baseSha === sameHeadProof.base_sha && mainSha === sameHeadProof.carry.main_sha
@@ -274,13 +267,17 @@ export class Mirror {
     const prefix = `${work}/repo/`;
     session.toolReads = session.toolReads.map((read) => typeof read.path === 'string' && read.path.startsWith(prefix)
       ? { ...read, path: read.path.slice(prefix.length) } : read);
-    const result = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
+    const { scopedFindings, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindingIds: metadata.priorFindingIds,
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
+      allowModelFallback: false,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });
+    const findings = result.pass ? applyDeferrals(scopedFindings ?? session.json.findings, prior.findings, prior.replies) : [];
+    // The judge sees only findings admitted by the delta scope. The raw report
+    // remains in the transcript.
+    const reportText = scopedFindings ? JSON.stringify({ findings }) : session.finalText;
     return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript,
-      prTitle: prData.title, reportText: session.finalText, priorFindings: prior.findings, replies: prior.replies,
-      findings: result.pass ? applyDeferrals(session.json.findings, prior.findings, prior.replies) : [],
+      prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings,
       suggestions: result.pass ? session.json.suggestions : [], exit,
       diff: await readFile(join(work, 'repo', 'review', 'diff.patch'), 'utf8') };
   }

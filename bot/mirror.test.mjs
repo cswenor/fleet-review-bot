@@ -183,7 +183,16 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const followup = commit('Follow-up to reviewed head');
   const prepareUpdate = (id, prior, { context = pr, allowDelta = true } = {}) => mirror.prepare(
     { ...sameHead, head_sha: followup, run_id: id }, context, [], prior, null, null, allowDelta);
-  assert.equal((await prepareUpdate('delta', original)).review_route.scope, 'delta');
+  const delta = await prepareUpdate('delta', original);
+  assert.equal(delta.review_route.scope, 'delta');
+  assert.deepEqual(delta.review_route.full_review, { head_sha: current, thinking: 'high' });
+  const deltaPrior = { ...original, head_sha: followup, result_json: JSON.stringify({
+    ...JSON.parse(original.result_json), ...delta,
+    result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'medium' } },
+  }) };
+  mirror.reviewRound1Thinking = 'low';
+  assert.equal(await mirror.carry({ ...sameHead, head_sha: followup }, deltaPrior, pr), null);
+  mirror.reviewRound1Thinking = 'high';
   assert.equal((await job('delta')).thinking, 'medium');
   assert.equal(await readFile(join(root, 'work', 'delta', 'repo', 'review', 'delta.patch'), 'utf8'),
     `${git('diff', '--find-renames', `${current}..${followup}`)}\n`);
@@ -205,6 +214,20 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     pr, [], original, null, null, true);
   assert.equal(rewrittenReview.review_route.scope, 'delta');
   assert.equal((await job('rewrite')).thinking, 'medium');
+  git('switch', '-q', 'rebased');
+
+  git('switch', '-q', 'main');
+  await writeFile(join(source, 'feature.txt'), 'main fix\n');
+  const movedBase = commit('Fix on main');
+  git('switch', '-qc', 'overwrites-main-fix', movedBase);
+  await writeFile(join(source, 'feature.txt'), 'rebased\n');
+  await writeFile(join(source, 'additional.txt'), 'new change\n');
+  const advanced = commit('Overwrite main fix without changing old PR-head file');
+  const advancedReview = await mirror.prepare({ ...sameHead, head_sha: advanced, run_id: 'advanced' },
+    pr, [], original, null, null, true);
+  assert.equal(advancedReview.base_sha, movedBase);
+  assert.equal(advancedReview.review_route.scope, 'full');
+  assert.match(await readFile(join(root, 'work', 'advanced', 'repo', 'review', 'diff.patch'), 'utf8'), /-main fix/u);
   git('switch', '-q', 'rebased');
 
   git('update-ref', '-d', 'refs/pull/7/head');

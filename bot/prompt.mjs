@@ -47,6 +47,11 @@ Report contract; a report that breaks it cannot pass review:
   line number is rejected.
 - A \`simplicity\` finding needs a non-empty \`stock_replacement\` that says how it covers the scenario.
   Set \`introduced_by_pr\` to true for machinery this PR adds. Put unrelated existing-code
-  complexity notes in \`suggestions\`, not new P3 findings.
+  complexity notes in \`suggestions\`, not new P3 findings.${delta ? `
+- Anchor each new delta finding to a changed repo-relative path in \`file\`; explain
+  effects on other files in \`scenario\`. For an unambiguous P0 outside the delta,
+  use severity \`blocking\` and add \`"p0_scope_exception":"security|data-loss|outage"\`
+  with exactly one of those values. Explain the immediate P0 impact in \`scenario\`.
+  New findings outside delta paths without this exception are ignored.` : ''}
 `;
 }

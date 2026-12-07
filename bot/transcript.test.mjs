@@ -49,6 +49,34 @@ test('normal and fallback receipts derive served model from successful assistant
     if (fallback) assert.equal(session.modelChanges[1].role, 'fallback');
   }
 });
+test('pinned work rejects fallback and effort drift even if the last effort is restored', () => {
+  const fallback = parseSession(fixture({ fallback: true }));
+  assert.ok(classify(fallback, { allowModelFallback: false }).reasons.includes('model_not_allowed'));
+  const drift = parseSession(rewriteFixture((entries) => {
+    const reportIndex = entries.findIndex((entry) => entry.message?.role === 'assistant');
+    entries.splice(reportIndex, 0, { type: 'thinking_level_change', thinkingLevel: 'low' });
+    entries.splice(reportIndex + 2, 0, { type: 'thinking_level_change', thinkingLevel: 'medium' });
+  }));
+  assert.ok(classify(drift, { allowModelFallback: false }).reasons.includes('effort_mismatch'));
+});
+test('a delta admits changed findings, known prior IDs and only the explicit blocking P0 exception', () => {
+  const finding = { id: null, severity: 'P2', category: 'correctness', file: 'untouched.mjs', line: 1,
+    title: 'Finding', scenario: 'Failure', resolution_reason: '', status: 'new' };
+  const result = { ...report, findings: [
+    finding,
+    { ...finding, title: 'Changed', file: 'src/example.mjs' },
+    { ...finding, title: 'Open prior', status: 'still_open', id: 'F1' },
+    { ...finding, title: 'Bogus prior', status: 'still_open', id: 'F2' },
+    { ...finding, title: 'P1', severity: 'blocking' },
+    { ...finding, title: 'P0', severity: 'blocking', category: 'data_integrity', p0_scope_exception: 'data-loss' },
+  ] };
+  const session = parseSession(fixture({ result }).replace('review/diff.patch', 'review/delta.patch'));
+  const { inspectionTargets, exportedEntries } = inspectionFixture(['src/example.mjs']);
+  const classified = classify(session, { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch'],
+    priorFindingIds: ['F1'] });
+  assert.equal(classified.pass, true);
+  assert.deepEqual(classified.scopedFindings.map(({ title }) => title), ['Changed', 'Open prior', 'P0']);
+});
 test('configured primary model and effort must match every successful turn and model change', () => {
   for (const reviewModel of ['openai-codex/gpt-6.2-sol', 'anthropic/claude-opus-5-5']) {
     for (const reviewThinking of ['low', 'medium', 'high']) {

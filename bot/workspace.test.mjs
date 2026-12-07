@@ -283,4 +283,13 @@ test('delta inspection credits changed source, including deletions absent from b
   const fallback = await exportWorkspace({ ...options, deltaBase: 'f'.repeat(40), outDir: join(source, 'fallback') });
   assert.match(await readFile(join(fallback.reviewDir, 'prompt.md'), 'utf8'), /Read review\/diff\.patch first/u);
   await assert.rejects(readFile(join(fallback.reviewDir, 'delta.patch')), { code: 'ENOENT' });
+
+  await writeFile(join(source, 'large.bin'), Buffer.alloc(1024 * 1024 + 1));
+  git('add', 'large.bin'); git('commit', '-qm', 'Add oversized file'); const largeBase = git('rev-parse', 'HEAD');
+  git('rm', 'large.bin'); git('commit', '-qm', 'Delete oversized file');
+  const inspectable = await exportWorkspace({ ...options, headSha: git('rev-parse', 'HEAD'),
+    deltaBase: largeBase, outDir: join(source, 'oversized-only-delta') });
+  assert.equal(inspectable.delta, false);
+  assert.ok(inspectable.inspectionTargets['unchanged.mjs'].includes('review/head/unchanged.mjs'));
+  await assert.rejects(readFile(join(inspectable.reviewDir, 'delta.patch')), { code: 'ENOENT' });
 });

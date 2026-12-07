@@ -100,6 +100,9 @@ export async function exportWorkspace(options) {
   try { return await exportWorkspaceData(options, () => { ownsCheckout = true; }); }
   catch (error) {
     if (ownsCheckout) await rm(resolve(options.outDir, 'repo'), { recursive: true, force: true });
+    if (ownsCheckout && options.deltaBase && error.code === 'workspace_too_large') {
+      return exportWorkspace({ ...options, deltaBase: undefined });
+    }
     if (error instanceof WorkspaceExportError) throw error;
     throw new WorkspaceExportError('git workspace export', error);
   }
@@ -172,41 +175,43 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   const changedPaths = async (revisions) => (await git('diff', '--name-only', '--no-renames', '-z', revisions))
     .toString().split('\0').filter(Boolean);
   let deltaPaths;
+  let deltaPatch;
   if (/^[0-9a-f]{40}$/u.test(deltaBase ?? '') && deltaBase !== headSha) {
     const revisions = `${deltaBase}..${headSha}`;
     // An unavailable prior object or optional delta that exceeds the budget
     // must not prevent a full review of the current head.
-    let patch;
     try {
-      patch = await git('diff', '--no-color', '--no-ext-diff', '--no-textconv', '--find-renames', revisions);
+      const patch = await git('diff', '--no-color', '--no-ext-diff', '--no-textconv', '--find-renames', revisions);
       if (patch.length && patch.length <= budget.limit - budget.used) {
         const changed = await changedPaths(revisions);
-        if (changed.length) deltaPaths = changed;
+        if (changed.length) {
+          deltaPaths = changed;
+          deltaPatch = patch;
+        }
       }
     } catch (error) {
       if (!(error instanceof WorkspaceExportError)) throw error;
     }
-    if (deltaPaths) await put('delta.patch', patch);
   }
-  const delta = deltaPaths !== undefined;
   await put('commits.txt', await git('log', '--reverse', '--format=%H %s', range));
   await put('changed-files.txt', await git('diff', '--name-status', '--find-renames', range));
   await put('tree.txt', await git('ls-tree', '-r', '--name-only', headSha));
   // Without rename pairing, both the old and new names are exported on the available side.
   const paths = await changedPaths(range);
-  const inspectionTargets = Object.fromEntries((deltaPaths ?? paths).map((path) => [path, checkoutFiles.has(path) ? [path] : []]));
+  const currentPaths = deltaPaths ? new Set([...paths, ...deltaPaths]) : paths;
+  const allTargets = Object.fromEntries([...currentPaths].map((path) => [path, checkoutFiles.has(path) ? [path] : []]));
   const uninspectablePaths = new Set();
-  const currentPaths = delta ? new Set([...paths, ...deltaPaths]) : paths;
   const sides = [['head', headSha], ['base', baseSha]];
-  if (delta) sides.push(['prior', deltaBase]);
+  if (deltaPaths) sides.push(['prior', deltaBase]);
   for (const [side, sha] of sides) {
+    const exportPaths = side === 'head' ? new Set([...currentPaths, ...strippedPaths, ...symlinkPaths])
+      : side === 'prior' ? deltaPaths.filter((path) => !allTargets[path].length) : currentPaths;
+    if (side === 'prior' && !exportPaths.length) continue;
     const tree = (await git('ls-tree', '-r', '-z', sha)).toString().split('\0').filter(Boolean);
     const blobs = new Map(tree.map((entry) => {
       const tab = entry.indexOf('\t');
       return [entry.slice(tab + 1), entry.slice(0, tab).split(' ')];
     }));
-    const exportPaths = side === 'head' ? new Set([...currentPaths, ...strippedPaths, ...symlinkPaths])
-      : side === 'prior' ? deltaPaths.filter((path) => !inspectionTargets[path].length) : currentPaths;
     for (const path of exportPaths) {
       const entry = blobs.get(path);
       if (!entry) continue;
@@ -217,7 +222,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       }
       if (entry[0] === '120000') {
         await put(`symlinks/${side}/${path}`, await git('cat-file', 'blob', entry[2]));
-        if (Object.hasOwn(inspectionTargets, path)) inspectionTargets[path].push(`review/symlinks/${side}/${path}`);
+        if (Object.hasOwn(allTargets, path)) allTargets[path].push(`review/symlinks/${side}/${path}`);
         continue;
       }
       const size = Number((await git('cat-file', '-s', entry[2])).toString());
@@ -227,14 +232,20 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
         continue;
       }
       await put(`${side}/${path}`, await git('cat-file', 'blob', entry[2]));
-      if (Object.hasOwn(inspectionTargets, path)) inspectionTargets[path].push(`review/${side}/${path}`);
+      if (Object.hasOwn(allTargets, path)) allTargets[path].push(`review/${side}/${path}`);
     }
   }
   // Oversized or unsupported changed sources cannot borrow credit from a
   // checkout copy, another side, or a generated skip receipt.
   for (const path of uninspectablePaths) {
-    if (Object.hasOwn(inspectionTargets, path)) inspectionTargets[path] = [];
+    if (Object.hasOwn(allTargets, path)) allTargets[path] = [];
   }
+  const delta = deltaPaths?.some((path) => allTargets[path].length > 0) === true
+    && deltaPatch.length <= budget.limit - budget.used;
+  if (delta) await put('delta.patch', deltaPatch);
+  const inspectionTargets = deltaPaths
+    ? Object.fromEntries((delta ? deltaPaths : paths).map((path) => [path, allTargets[path]]))
+    : allTargets;
   const commits = (await git('log', '--reverse', '--format=%H%x00%s', range)).toString().trimEnd()
     .split('\n').filter(Boolean).map((line) => { const [sha, subject] = line.split('\0'); return { sha, subject }; });
   const prior = { prior_head_sha: priorFindings?.prior_head_sha ?? null,
