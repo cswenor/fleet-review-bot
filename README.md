@@ -46,10 +46,16 @@ Finding replies are read as evidence, not treated as review requests. Push a fix
 post an explicit `/rereview` PR comment, or re-run the `codex-review` check.
 Only the check rerun bypasses the fast CI gate for a model run. An explicit
 comment can still settle verified same-head deferrals without the reviewer.
-If an old `codex-review` check no longer has a trustworthy PR binding (for
-example after a database restore), post `/rereview` on the intended PR to
-request a fresh review rather than relying on that check. The new review can
-publish its own verdict; an orphaned request does not reapprove an older result.
+Results already bound to known GitHub checks remain intact. If a legacy check
+cannot be tied to a PR with a trusted receipt (for example after a database
+restore), post `/rereview` on the intended PR to request a fresh verdict. An
+unattributed request cannot reapprove an older result or bypass CI for a
+different PR.
+
+Before upgrading an instance from numeric check IDs, let in-flight check
+creation finish and persist its GitHub response. An old queued check without
+a confirmed local check ID is not adopted by the new publisher. Use the new
+check rather than cancelling an old check whose PR ownership is unclear.
 
 Give the fast PR jobs repository-unique check names: the bot selects by exact name
 and head SHA, not by workflow or App. Do not list checks that depend on the

@@ -633,9 +633,10 @@ export class Scheduler {
       && this.mode !== 'off' && this.admission?.state?.mode !== 'off';
   }
 
-  #unsatisfiedRerequest(row) {
-    return this.store.get(`SELECT id FROM rerequests WHERE head_sha=? AND (pr IS NULL OR pr=?)
-      AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.head_sha, row.pr);
+  #unsatisfiedRerequest(row, proofWatermark = 0) {
+    return this.store.get(`SELECT id FROM rerequests WHERE head_sha=?
+      AND (pr=? OR (pr IS NULL AND (parked=0 OR id>?)))
+      AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.head_sha, row.pr, proofWatermark);
   }
 
   #matchingFindingLedger(completed, findings) {
@@ -774,11 +775,12 @@ export class Scheduler {
       if (!needsFastCi) await markStarted();
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const previous = this.store.latest(row.pr);
+      const needsRerequestReview = () => this.#unsatisfiedRerequest(row, previous?.rerequest_watermark);
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
       const mergeMain = CARRY_REASONS.includes(row.reason) && previous?.head_sha !== row.head_sha;
       const proof = previous && (sameHead || mergeMain)
         && (this.revision === null || previous.bot_revision === this.revision)
-        && !this.#unsatisfiedRerequest(row) ? await this.mirror.carry(row, previous, pr) : null;
+        && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr) : null;
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const findings = this.store.findings(row.pr, true);
       // Show every comment since the review that last judged the open findings started.
@@ -786,14 +788,14 @@ export class Scheduler {
       const commentsSince = judged.length ? Math.min(...judged) : previous?.finished_at ?? null;
       const sameHeadProof = sameHead && Array.isArray(proof?.findings) && this.#matchingFindingLedger(proof.findings, findings)
         ? proof : null;
-      const carried = sameHeadProof && !this.#unsatisfiedRerequest(row)
+      const carried = sameHeadProof && !needsRerequestReview()
         ? await this.#settleDeferrals(row, sameHeadProof, findings, commentsSince) : mergeMain ? proof : null;
       if (carried) {
         if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
         await this.attachCi(row, carried);
         pr = await this.#executionPr(row);
         if (!pr || preparation.revoked || this.pendingCommentRereview(row)) return;
-        if (!this.#unsatisfiedRerequest(row)
+        if (!needsRerequestReview()
           && (!sameHeadProof || prContextDigest(pr) === sameHeadProof.pr_context_sha256)) {
           row = this.store.update(row.id, { base_sha: carried.base_sha });
           if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
@@ -819,7 +821,7 @@ export class Scheduler {
       };
       if (!currentPreparation()) return;
       const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince,
-        sameHeadProof && !this.#unsatisfiedRerequest(row)
+        sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null);
       workspacePrepared = true;
       if (!currentPreparation()) return;
@@ -1004,7 +1006,7 @@ export class Scheduler {
       return this.serialize(() => this.fail(row, 'pr_context_changed', true));
     }
     if (review.result.pass && row.reason === 'comment_rereview' && review.sameHeadRereview
-      && !this.#unsatisfiedRerequest(row)) {
+      && !this.#unsatisfiedRerequest(row, this.store.latest(row.pr)?.rerequest_watermark)) {
       review.findings = review.findings.filter((finding) => {
         if (finding.status !== 'new' || !minorFinding(finding)) return true;
         review.suggestions.push({ file: finding.file, line: finding.line,
@@ -1051,7 +1053,7 @@ export class Scheduler {
   async attachCi(row, review) {
     review.ci = await withGitHubPriority(this.reviewGitHubPriority(row), () => this.latestCi(row.head_sha, { display: true }));
   }
-  hasPendingEnqueue(row) {
+  hasPendingEnqueue(row, { discovering = false } = {}) {
     for (const operation of this.pendingEnqueues) {
       if (operation.deliveryId) {
         const target = this.store.get('SELECT pr FROM rerequests WHERE delivery_id=?', operation.deliveryId)?.pr;
@@ -1062,7 +1064,15 @@ export class Scheduler {
     const watermark = row.rerequest_watermark
       ?? this.store.review(row.review_id ?? row.id)?.rerequest_watermark ?? 0;
     return Boolean(this.store.get(`SELECT id FROM rerequests WHERE head_sha=? AND id>?
-      AND (pr IS NULL OR pr=?) AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.head_sha, watermark, row.pr));
+      AND (pr IS NULL OR pr=?) AND satisfied_by_review_id IS NULL AND moot_at IS NULL
+      AND (?=0 OR pr IS NOT NULL OR parked=0)`, row.head_sha, watermark, row.pr, Number(discovering)));
+  }
+  #parkUnattributedRerequest(request) {
+    // Keep an authority fence for older results, but allow discovery and fresh
+    // proof. An explicit command is addressed to a PR and can recover it.
+    this.store.run('UPDATE rerequests SET parked=1 WHERE id=? AND pr IS NULL', request.id);
+    this.log({ event: 'rerequest_origin_unverified', rerequest: request.id, head_sha: request.head_sha });
+    return false;
   }
   async queueRerequest(request, reason = 'rerequest_recovered') {
     if (this.frozenCarrier(request.pr, request.head_sha)) return false;
@@ -1074,18 +1084,26 @@ export class Scheduler {
       const delivery = this.store.get('SELECT payload_json FROM deliveries WHERE id=?', request.delivery_id);
       // No source evidence: an older version may have pruned the delivery.
       // Never reassign such a request to the last surviving PR with this SHA.
-      if (!delivery?.payload_json) return false;
+      if (!delivery?.payload_json) return this.#parkUnattributedRerequest(request);
       const check = JSON.parse(delivery.payload_json).check_run;
       if (Number.isSafeInteger(check?.id) && check.id > 0) {
-        number = this.store.get('SELECT pr FROM reviews WHERE check_run_id=? AND head_sha=? ORDER BY id DESC LIMIT 1',
-          check.id, request.head_sha)?.pr ?? null;
+        // Old numeric adoption could have stored another PR's check ID. A
+        // nonce created by this publisher establishes provenance for the row.
+        number = this.store.get(`SELECT pr FROM reviews WHERE check_run_id=? AND head_sha=?
+          AND check_external_id IS NOT NULL ORDER BY id DESC LIMIT 1`, check.id, request.head_sha)?.pr ?? null;
         if (number === null) {
           // Legacy compact deliveries dropped external_id. Read their originating
           // check rather than ever assigning it to another PR sharing the SHA.
-          const source = check.external_id === undefined
-            ? await this.github.request('GET', `/repos/${this.github.repo}/check-runs/${check.id}`) : check;
+          let source = check;
+          if (check.external_id === undefined) {
+            try { source = await this.github.request('GET', `/repos/${this.github.repo}/check-runs/${check.id}`); }
+            catch (error) {
+              if (error.github?.status !== 404) throw error;
+              return this.#parkUnattributedRerequest(request);
+            }
+          }
           if (source?.id !== check.id || source.app?.id !== Number(this.github.appId)
-              || source.name !== 'codex-review' || source.head_sha !== request.head_sha) return false;
+              || source.name !== 'codex-review' || source.head_sha !== request.head_sha) return this.#parkUnattributedRerequest(request);
           const draft = /^draft:([1-9]\d*):([a-f0-9]{40})$/u.exec(source.external_id ?? '');
           const draftPr = Number(draft?.[1]);
           if (draft && Number.isSafeInteger(draftPr) && draft[2] === request.head_sha) number = draftPr;
@@ -1094,7 +1112,7 @@ export class Scheduler {
             number = this.store.get(`SELECT pr FROM reviews WHERE check_external_id=? AND head_sha=?
               AND (check_run_id IS NULL OR check_run_id=?)`, source.external_id, request.head_sha, check.id)?.pr ?? null;
           }
-          if (number === null) return false;
+          if (number === null) return this.#parkUnattributedRerequest(request);
         }
       }
     }
@@ -1404,8 +1422,9 @@ export class Scheduler {
     this.log({ event: 'reconcile_pr_skipped', pr: pr.number, step: 'preparation' });
   }
   presentationPending(pr) {
-    const row = this.store.latest(pr.number, pr.head.sha) ?? { id: null, pr: pr.number, head_sha: pr.head.sha };
-    return this.hasPendingEnqueue(row) || this.pendingCancels.has(row.id);
+    const stored = this.store.latest(pr.number, pr.head.sha);
+    const row = stored ?? { id: null, pr: pr.number, head_sha: pr.head.sha };
+    return this.hasPendingEnqueue(row, { discovering: !stored }) || this.pendingCancels.has(row.id);
   }
   presentationIdentity(pr) {
     const row = this.store.latest(pr.number, pr.head.sha);
@@ -1739,7 +1758,7 @@ export class Scheduler {
     this.store.run(`DELETE FROM deliveries WHERE received_at<?
       AND NOT (state='received' AND event='issue_comment')
       AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id
-        AND pr IS NULL AND satisfied_by_review_id IS NULL AND moot_at IS NULL)`, this.now() - 7 * 86400000);
+        AND pr IS NULL AND parked=0 AND satisfied_by_review_id IS NULL AND moot_at IS NULL)`, this.now() - 7 * 86400000);
   }
   async refill() {
     if (this.refilling) return this.refilling;

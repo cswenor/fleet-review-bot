@@ -46,6 +46,9 @@ const fastRun = (id, name, conclusion = 'success', head_sha = sha('c'), status =
 
 async function fastCiFixture(t, fastCiChecks = ['Fast / lint', 'Fast / test']) {
   const f = await fixture(t, { fastCiChecks, mergeLaneEnabled: false });
+  f.scheduler.publisher.queued = async row => f.store.update(row.id, {
+    check_run_id: row.id + 10, check_external_id: `review:${row.pr}:fixture-${row.id}`,
+  });
   const prs = [
     { number: 1, state: 'open', draft: false, head: { sha: sha('c'), repo: { full_name: f.github.repo } }, base: { ref: 'main' } },
     { number: 2, state: 'open', draft: false, head: { sha: sha('b'), repo: { full_name: f.github.repo } }, base: { ref: 'main' } },
@@ -285,6 +288,26 @@ test('an unowned GitHub check cannot bind by a reused local publication ID after
   await f.scheduler.processDelivery('unowned-check');
   await f.scheduler.executionPump();
   assert.equal(f.store.active(2).id, candidate.id);
+  assert.deepEqual(f.posts(), []);
+});
+
+test('a legacy misbound check cannot bypass CI, block discovery, or reapprove an older result', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const [a, b] = f.prs;
+  b.head.sha = a.head.sha;
+  const legacy = f.store.enqueue({ pr: b.number, head_sha: b.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 1);
+  f.store.update(legacy.id, { status: 'completed', check_run_id: 700 });
+  const check = { id: 700, app: { id: f.github.appId }, name: 'codex-review',
+    head_sha: a.head.sha, external_id: String(legacy.publication_id) };
+  f.store.receiveDelivery('misbound-legacy', 'check_run', minimalPayload(f.webhook('rerequested', check)), f.scheduler.now());
+  await f.scheduler.processDelivery('misbound-legacy');
+  assert.equal(f.store.active(b.number), undefined);
+  assert.equal(f.scheduler.hasPendingEnqueue(f.store.review(legacy.id)), true);
+  assert.equal(f.scheduler.presentationPending(a), false);
+  await f.scheduler.reconcileReview(a);
+  f.state.checks = [fastRun(10, 'Fast / lint', 'failure')];
+  await f.scheduler.executionPump();
+  assert.equal(f.store.active(a.number).reason, 'reconcile');
   assert.deepEqual(f.posts(), []);
 });
 
