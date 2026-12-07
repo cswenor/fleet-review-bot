@@ -44,12 +44,20 @@ export function loadThresholds({ git, mainSha }) {
         .every((key) => Number.isFinite(value[key]) && value[key] >= 0 && value[key] <= 1) });
 }
 
+function sameReviewPolicy(current, previous) {
+  return ['review_policy_sha256', 'review_config_sha256', 'review_overlay_sha256']
+    .every((key) => current[key] === previous?.[key]);
+}
+
 export class Mirror {
   constructor({ github, stateRoot = '/state', workRoot = '/work', sessionsRoot = '/sessions', secrets = [],
     reviewModel = 'openai-codex/gpt-6.2-sol', reviewThinking = 'medium',
+    reviewRound1Thinking = reviewThinking === 'medium' ? 'high' : reviewThinking,
     executeImpl = executeProcess, timeouts = { fetch: 120000, git: 30000 } }) {
-    if (!validJob({ model: reviewModel, thinking: reviewThinking, maxTime: 600 })) throw new Error('Invalid review model or thinking');
-    Object.assign(this, { github, stateRoot, workRoot, sessionsRoot, secrets, reviewModel, reviewThinking,
+    if (![reviewThinking, reviewRound1Thinking].every((thinking) => validJob({
+      model: reviewModel, thinking, maxTime: 600,
+    }))) throw new Error('Invalid review model or thinking');
+    Object.assign(this, { github, stateRoot, workRoot, sessionsRoot, secrets, reviewModel, reviewThinking, reviewRound1Thinking,
       execute: executeImpl, timeouts });
     this.gitDir = join(stateRoot, 'mirror.git');
     this.chain = Promise.resolve();
@@ -139,15 +147,20 @@ export class Mirror {
       '--full-index', '--binary', baseSha, headSha], { encoding: 'buffer', signal });
     return fingerprintDiff(result.stdout);
   }
+  #matchingPrior(row, previous, pr) {
+    if (row.base_ref !== 'main' || previous?.base_ref !== 'main' || !previous.result_json
+      || previous.bot_revision !== row.bot_revision || !pr) return null;
+    const prior = JSON.parse(previous.result_json);
+    if (!prior.result?.pass || prior.pr_context_sha256 !== prContextDigest(pr)
+      || !matchesReviewRoute(prior, this.reviewModel, this.reviewThinking, this.reviewRound1Thinking)) return null;
+    return prior;
+  }
+
   carry(row, previous, pr) {
     const work = this.chain.then(async () => {
-      if (row.base_ref !== 'main' || previous?.base_ref !== 'main' || !previous.result_json) return null;
-      const prior = JSON.parse(previous.result_json);
-      if (!prior.result?.pass || !['approve', 'block'].includes(prior.verdict?.decision)
+      const prior = this.#matchingPrior(row, previous, pr);
+      if (!prior || !['approve', 'block'].includes(prior.verdict?.decision)
         || prior.verdict.reason || !prior.reportText) return null;
-      if (!matchesReviewRoute(prior, this.reviewModel, this.reviewThinking)) return null;
-      if (row.head_sha === previous.head_sha
-        && (!pr || prior.pr_context_sha256 !== prContextDigest(pr))) return null;
       try { await lstat(this.gitDir); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
       await this.fetchHead(row.pr, row.head_sha);
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
@@ -164,9 +177,7 @@ export class Mirror {
       }
       if (!proven) return null;
       const policy = await this.policyReceipt(mainSha);
-      if (policy.review_policy_sha256 !== prior.policy?.review_policy_sha256) return null;
-      if (policy.review_config_sha256 !== prior.policy?.review_config_sha256
-        || policy.review_overlay_sha256 !== prior.policy?.review_overlay_sha256) return null;
+      if (!sameReviewPolicy(policy, prior.policy)) return null;
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       const commits = (await this.git('log', '--reverse', '--format=%H%x00%s', `${baseSha}..${row.head_sha}`)).trimEnd()
         .split('\n').filter(Boolean).map((line) => { const [sha, subject] = line.split('\0'); return { sha, subject }; });
@@ -183,7 +194,7 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
-  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null) {
+  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -197,16 +208,35 @@ export class Mirror {
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       const policy = await this.policyReceipt(mainSha);
+      let deltaBase;
+      if (allowDelta && previous?.head_sha !== row.head_sha) {
+        const prior = this.#matchingPrior(row, previous, pr);
+        if (prior && sameReviewPolicy(policy, prior.policy)
+          && /^[0-9a-f]{40}$/u.test(previous.head_sha) && /^[0-9a-f]{40}$/u.test(previous.base_sha)) {
+          // On the same base a rewritten head is still comparable by tree.
+          // Across base updates, narrow only if both histories extend the old ones.
+          try {
+            if (previous.base_sha === baseSha
+              || ((await this.git('merge-base', previous.head_sha, row.head_sha)).trim() === previous.head_sha
+                && (await this.git('merge-base', previous.base_sha, baseSha)).trim() === previous.base_sha)) {
+              deltaBase = previous.head_sha;
+            }
+          } catch (error) {
+            if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
+          }
+        }
+      }
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
       const prior = { prior_head_sha: previous?.head_sha ?? null, findings };
       const outDir = join(this.workRoot, row.run_id);
       const exported = await exportWorkspace({ gitDir: this.gitDir, mainRef: mainSha, baseSha,
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },
-        priorFindings: prior, replies, outDir, reviewPolicy: policy.review_policy_text });
-      await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking: this.reviewThinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });
+        priorFindings: prior, replies, outDir, reviewPolicy: policy.review_policy_text, deltaBase });
+      const thinking = exported.delta ? this.reviewThinking : this.reviewRound1Thinking;
+      await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
-        policy, review_route: { model: this.reviewModel, thinking: this.reviewThinking },
+        policy, review_route: { model: this.reviewModel, thinking, scope: exported.delta ? 'delta' : 'full' },
         pr_context_sha256: prContextDigest(pr) };
       // Prepare fetches again; do not reuse authority from a different snapshot.
       if (sameHeadProof && baseSha === sameHeadProof.base_sha && mainSha === sameHeadProof.carry.main_sha
@@ -246,7 +276,7 @@ export class Mirror {
       ? { ...read, path: read.path.slice(prefix.length) } : read);
     const result = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindingIds: metadata.priorFindingIds,
-      reviewModel: this.reviewModel, reviewThinking: this.reviewThinking,
+      reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });
     return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript,
       prTitle: prData.title, reportText: session.finalText, priorFindings: prior.findings, replies: prior.replies,

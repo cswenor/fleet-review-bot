@@ -4,9 +4,12 @@ const PRIMARY_MODEL = 'openai-codex/gpt-6.2-sol';
 const FALLBACK_MODEL = 'anthropic/claude-opus-5-5';
 const authorizedFallback = (change) => change.model === FALLBACK_MODEL
   && change.role === 'fallback' && change.resolvedModelIsFallback === true;
-export function matchesReviewRoute(review, model, thinking) {
+export function matchesReviewRoute(review, model, thinking, round1Thinking = thinking) {
+  const route = review?.review_route;
+  if (route?.scope === 'full') thinking = round1Thinking;
+  else if (route?.scope !== undefined && route.scope !== 'delta') return false;
   return typeof model === 'string' && typeof thinking === 'string'
-    && review?.review_route?.model === model && review.review_route.thinking === thinking
+    && route?.model === model && route.thinking === thinking
     && review.result?.evidence?.servedModel === model && review.result.evidence.thinkingLevel === thinking;
 }
 export function parseSession(jsonlText) {
@@ -109,6 +112,7 @@ function hasFileLineReference(text, files) {
   if (typeof text !== 'string') return false;
   for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
     const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
+    if (/^review\/(?:symlinks\/)?prior\//u.test(path)) continue;
     const alias = path.replace(/^review\/(?:head|base)\//u, '');
     if (!path.includes('://') && (files.has(path) || files.has(alias))
       && isReadSelector(`:${match[2]}`)) return true;
@@ -173,7 +177,8 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     .map((read) => read.path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''));
   const inspected = (target) => entries.has(target) && reads.some((path) => path === target
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
-  if (!inspected('review/diff.patch') || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
+  const patch = entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch';
+  if (!inspected(patch) || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
   const allowedFallback = (change) => reviewModel === PRIMARY_MODEL && authorizedFallback(change);
   const allowedTurn = (turn) => turn.servedModel === reviewModel
     || (reviewModel === PRIMARY_MODEL && turn.servedModel === FALLBACK_MODEL && turn.fallbackAuthorized);

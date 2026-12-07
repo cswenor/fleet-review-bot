@@ -106,7 +106,7 @@ export async function exportWorkspace(options) {
 }
 
 async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, priorFindings, replies, outDir,
-  reviewPolicy, maxExportBytes = 512 * 1024 * 1024, maxEntries = 200000 }, onCreated) {
+  reviewPolicy, deltaBase, maxExportBytes = 512 * 1024 * 1024, maxEntries = 200000 }, onCreated) {
   const budget = { limit: maxExportBytes, used: 0, take(bytes) {
     this.used += bytes;
     if (this.used > this.limit) throw new SubprocessOutputLimitError(this.limit);
@@ -169,20 +169,44 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   };
   const range = `${baseSha}..${headSha}`;
   await put('diff.patch', await git('diff', '--no-color', '--find-renames', range));
+  const changedPaths = async (revisions) => (await git('diff', '--name-only', '--no-renames', '-z', revisions))
+    .toString().split('\0').filter(Boolean);
+  let deltaPaths;
+  if (/^[0-9a-f]{40}$/u.test(deltaBase ?? '') && deltaBase !== headSha) {
+    const revisions = `${deltaBase}..${headSha}`;
+    // An unavailable prior object or optional delta that exceeds the budget
+    // must not prevent a full review of the current head.
+    let patch;
+    try {
+      patch = await git('diff', '--no-color', '--no-ext-diff', '--no-textconv', '--find-renames', revisions);
+      if (patch.length && patch.length <= budget.limit - budget.used) {
+        const changed = await changedPaths(revisions);
+        if (changed.length) deltaPaths = changed;
+      }
+    } catch (error) {
+      if (!(error instanceof WorkspaceExportError)) throw error;
+    }
+    if (deltaPaths) await put('delta.patch', patch);
+  }
+  const delta = deltaPaths !== undefined;
   await put('commits.txt', await git('log', '--reverse', '--format=%H %s', range));
   await put('changed-files.txt', await git('diff', '--name-status', '--find-renames', range));
   await put('tree.txt', await git('ls-tree', '-r', '--name-only', headSha));
   // Without rename pairing, both the old and new names are exported on the available side.
-  const paths = (await git('diff', '--name-only', '--no-renames', '-z', range)).toString().split('\0').filter(Boolean);
-  const inspectionTargets = Object.fromEntries(paths.map((path) => [path, checkoutFiles.has(path) ? [path] : []]));
+  const paths = await changedPaths(range);
+  const inspectionTargets = Object.fromEntries((deltaPaths ?? paths).map((path) => [path, checkoutFiles.has(path) ? [path] : []]));
   const uninspectablePaths = new Set();
-  for (const [side, sha] of [['head', headSha], ['base', baseSha]]) {
+  const currentPaths = delta ? new Set([...paths, ...deltaPaths]) : paths;
+  const sides = [['head', headSha], ['base', baseSha]];
+  if (delta) sides.push(['prior', deltaBase]);
+  for (const [side, sha] of sides) {
     const tree = (await git('ls-tree', '-r', '-z', sha)).toString().split('\0').filter(Boolean);
     const blobs = new Map(tree.map((entry) => {
       const tab = entry.indexOf('\t');
       return [entry.slice(tab + 1), entry.slice(0, tab).split(' ')];
     }));
-    const exportPaths = side === 'head' ? new Set([...paths, ...strippedPaths, ...symlinkPaths]) : paths;
+    const exportPaths = side === 'head' ? new Set([...currentPaths, ...strippedPaths, ...symlinkPaths])
+      : side === 'prior' ? deltaPaths.filter((path) => !inspectionTargets[path].length) : currentPaths;
     for (const path of exportPaths) {
       const entry = blobs.get(path);
       if (!entry) continue;
@@ -221,7 +245,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   // Standalone exports must use the same main revision, never a local/image policy.
   if (reviewPolicy === undefined) reviewPolicy = (await git('show', `${mainSha}:.github/review-policy.md`)).toString();
   await put('prompt.md', buildPrompt({ repo: pr.repo, pr, baseSha, headSha, commits,
-    priorFindings: prior, replies: prior.replies, mainSha, reviewPolicy }));
+    priorFindings: prior, replies: prior.replies, mainSha, reviewPolicy, delta }));
   const exportedEntries = new Set();
   await walkCheckout(repoDir, async (path, entry) => {
     exportedEntries.add(path);
@@ -229,5 +253,5 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   });
   exportedEntries.add('review/inspection.json');
   await put('inspection.json', JSON.stringify({ inspectionTargets, exportedEntries: [...exportedEntries].sort() }, null, 2));
-  return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries };
+  return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries, delta };
 }

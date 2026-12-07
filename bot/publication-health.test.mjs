@@ -7,6 +7,7 @@ import { Store } from "./store.mjs";
 import { Scheduler } from "./scheduler.mjs";
 import { Publisher } from "./publish.mjs";
 import { createWebhookServer } from "./server.mjs";
+import { prContextDigest } from "./evidence.mjs";
 
 async function fixture(t, initialHead = "c".repeat(40)) {
   const root = await mkdtemp(join(tmpdir(), "publication-health-"));
@@ -230,6 +231,7 @@ test("a carried-result start timeout records the first publication failure witho
     head_sha: oldHead,
     reportText: "A blocking consumer contract remains open",
     publication_state: "completed",
+    pr_context_sha256: prContextDigest(await scheduler.github.request("GET", "/pulls/1")),
   };
   f.store.update(f.row.id, {
     status: "completed",

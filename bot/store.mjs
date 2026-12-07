@@ -241,6 +241,8 @@ export class Store {
     if (row.base_ref !== 'main') return;
     const gated = Number(Boolean(row.fast_ci_admission));
     const review = JSON.parse(row.result_json);
+    // Delta evidence cannot fulfill an explicit request for a full review.
+    if (review.review_route?.scope === 'delta') return;
     // A human decision gate keeps the fence but terminates automatic recovery.
     if (row.conclusion === 'neutral' && review.waitingForHuman === true) {
       if (gated) return;

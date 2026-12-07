@@ -6,7 +6,8 @@ export function prContextDigest(pr) {
 }
 
 export function requiresCurrentPrContext(review) {
-  return review.sameHeadRereview || review.carry?.kind === 'deferral_settlement';
+  return review.sameHeadRereview || review.carry?.kind === 'deferral_settlement'
+    || Boolean(review.carried_forward_from) || review.review_route?.scope === 'delta';
 }
 
 export function sanitize(text, { secrets = [], limit = 65000 } = {}) {

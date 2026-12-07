@@ -1877,6 +1877,7 @@ test('approve publication completes its check before native approval; advisory d
 test('proven main-merge carry publishes a new identity without runner or judge calls', async (t) => {
   const f = await fixture(t); f.scheduler.mode = 'approve';
   const original = verdictReport(f); original.verdict = { decision: 'approve', model: 'jev-1.13.0' };
+  original.pr_context_sha256 = prContextDigest(await f.github.request('GET'));
   const prior = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'opened' }, 1);
   f.store.update(prior.id, { status: 'completed', base_sha: sha('d'), result_json: JSON.stringify(original), check_run_id: 10 });
   const native = [];
@@ -1897,6 +1898,35 @@ test('proven main-merge carry publishes a new identity without runner or judge c
   assert.deepEqual(native, ['disable', row.id]);
   assert.equal(f.calls.filter(([method]) => method === 'POST').length, 0);
 });
+
+for (const scenario of ['normal', 'explicit', 'pending', 'arrives-during-export']) {
+  test(`scheduler dispatches delta only with no check-run rerequest: ${scenario}`, async (t) => {
+    const f = await fixture(t);
+    const prior = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'opened' }, 1);
+    f.store.update(prior.id, { status: 'completed', result_json: JSON.stringify(verdictReport(f)) });
+    const request = () => {
+      const { id } = f.store.recordRerequest('fixture-check', sha('c'), 2);
+      f.store.bindRerequest(id, 1, { verified: true });
+    };
+    if (scenario === 'pending') request();
+    const scopes = [];
+    f.scheduler.mirror.prepare = async (_row, _pr, _findings, _previous, _since, _proof, allowDelta) => {
+      scopes.push(allowDelta ? 'delta' : 'full');
+      if (scenario === 'arrives-during-export' && scopes.length === 1) request();
+      return { base_sha: sha('d'), review_route: { scope: scopes.at(-1) } };
+    };
+    const reason = scenario === 'explicit' ? 'rerequested' : 'synchronize';
+    const row = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason });
+    await f.scheduler.start(row);
+    if (scenario === 'arrives-during-export') {
+      assert.equal(f.store.review(row.id).status, 'queued');
+      assert.equal(f.calls.filter(([method]) => method === 'POST').length, 0);
+      await f.scheduler.start(f.store.review(row.id));
+    }
+    assert.deepEqual(scopes, scenario === 'normal' ? ['delta'] : scenario === 'arrives-during-export' ? ['delta', 'full'] : ['full']);
+    assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
+  });
+}
 
 const reviewFinding = (severity, title = severity) => ({
   id: null, status: 'new', severity, file: 'a.mjs', line: 7, title, scenario: `Scenario for ${title}`,
