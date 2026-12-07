@@ -193,6 +193,12 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   mirror.reviewRound1Thinking = 'low';
   assert.equal(await mirror.carry({ ...sameHead, head_sha: followup }, deltaPrior, pr), null);
   mirror.reviewRound1Thinking = 'high';
+  const unresolved = { ...deltaPrior, result_json: JSON.stringify({
+    ...JSON.parse(deltaPrior.result_json), verdict: { decision: 'ambiguous' },
+  }) };
+  const unresolvedRewrite = await mirror.prepare({ ...sameHead, run_id: 'inconclusive-prior' },
+    pr, [], unresolved, null, null, true);
+  assert.equal(unresolvedRewrite.review_route.scope, 'full');
   assert.equal((await job('delta')).thinking, 'medium');
   assert.equal(await readFile(join(root, 'work', 'delta', 'repo', 'review', 'delta.patch'), 'utf8'),
     `${git('diff', '--find-renames', `${current}..${followup}`)}\n`);

@@ -2252,6 +2252,30 @@ function completedApprovalRow(f) {
   return { row: f.store.update(row.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(report) }), report };
 }
 
+test('a PR edit between a carried check and native approval queues fresh exact-head review', async (t) => {
+  const f = await fixture(t);
+  const { pr, reviews } = nativeApprovalFixture(f);
+  const { row, report } = completedApprovalRow(f);
+  report.carried_forward_from = sha('a');
+  report.pr_context_sha256 = prContextDigest(pr);
+  f.store.update(row.id, { result_json: JSON.stringify(report) });
+  pr.body = 'New requirements after check completion';
+  await f.scheduler.approveCompleted(row, report);
+  assert.equal(reviews.length, 0);
+  assert.equal(f.store.active(row.pr)?.head_sha, pr.head.sha);
+  assert.equal(f.store.active(row.pr)?.reason, 'pr_context_changed');
+});
+
+test('legacy medium full review does not grant native approval when full effort is high', async (t) => {
+  const f = await fixture(t);
+  const { reviews } = nativeApprovalFixture(f);
+  const { row, report } = completedApprovalRow(f);
+  f.scheduler.mirror.reviewRound1Thinking = 'high';
+  await f.scheduler.approveCompleted(row, report);
+  assert.equal(reviews.length, 0);
+  assert.equal(f.store.active(row.pr)?.head_sha, row.head_sha);
+});
+
 async function preparationFixture(t) {
   const f = await fixture(t), native = nativeApprovalFixture(f);
   const { row, report } = completedApprovalRow(f);

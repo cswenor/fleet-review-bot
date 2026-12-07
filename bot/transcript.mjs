@@ -6,11 +6,11 @@ const authorizedFallback = (change) => change.model === FALLBACK_MODEL
   && change.role === 'fallback' && change.resolvedModelIsFallback === true;
 export function matchesReviewRoute(review, model, thinking, round1Thinking = thinking) {
   const route = review?.review_route;
-  if (route?.scope === 'full') thinking = round1Thinking;
+  if (route?.scope === 'full' || route?.scope === undefined) thinking = round1Thinking;
   else if (route?.scope === 'delta') {
     if (route.full_review?.thinking !== round1Thinking
       || !/^[0-9a-f]{40}$/u.test(route.full_review?.head_sha ?? '')) return false;
-  } else if (route?.scope !== undefined) return false;
+  } else return false;
   return typeof model === 'string' && typeof thinking === 'string'
     && route?.model === model && route.thinking === thinking
     && review.result?.evidence?.servedModel === model && review.result.evidence.thinkingLevel === thinking;
@@ -182,6 +182,9 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
   const patch = entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch';
   if (!inspected(patch) || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
+  if (patch === 'review/delta.patch' && Array.isArray(session.json?.findings)
+    && session.json.findings.some((finding) => finding?.status === 'new'
+      ? finding.id !== null : !priorFindingIds.includes(finding?.id))) reasons.push('json_invalid');
   const allowedFallback = (change) => allowModelFallback && reviewModel === PRIMARY_MODEL && authorizedFallback(change);
   const allowedTurn = (turn) => turn.servedModel === reviewModel
     || (allowModelFallback && reviewModel === PRIMARY_MODEL && turn.servedModel === FALLBACK_MODEL && turn.fallbackAuthorized);
@@ -200,9 +203,9 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const pass = reasons.length === 0;
   const scopedFindings = pass && patch === 'review/delta.patch'
     ? session.json.findings.filter((finding) => finding.status === 'new'
-      ? finding.id === null && (Object.hasOwn(inspectionTargets, finding.file)
-        || (finding.severity === 'blocking' && ['security', 'data-loss', 'outage'].includes(finding.p0_scope_exception)))
-      : priorFindingIds.includes(finding.id))
+      ? Object.hasOwn(inspectionTargets, finding.file)
+        || (finding.severity === 'blocking' && ['security', 'data-loss', 'outage'].includes(finding.p0_scope_exception))
+      : true)
     : undefined;
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings };
 }

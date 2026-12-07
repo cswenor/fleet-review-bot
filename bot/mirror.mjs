@@ -151,7 +151,8 @@ export class Mirror {
     if (row.base_ref !== 'main' || previous?.base_ref !== 'main' || !previous.result_json
       || previous.bot_revision !== row.bot_revision || !pr) return null;
     const prior = JSON.parse(previous.result_json);
-    if (!prior.result?.pass || prior.pr_context_sha256 !== prContextDigest(pr)
+    if (!prior.result?.pass || !['approve', 'block'].includes(prior.verdict?.decision) || prior.verdict.reason
+      || prior.pr_context_sha256 !== prContextDigest(pr)
       || !matchesReviewRoute(prior, this.reviewModel, this.reviewThinking, this.reviewRound1Thinking)) return null;
     return prior;
   }
@@ -159,8 +160,7 @@ export class Mirror {
   carry(row, previous, pr) {
     const work = this.chain.then(async () => {
       const prior = this.#matchingPrior(row, previous, pr);
-      if (!prior || !['approve', 'block'].includes(prior.verdict?.decision)
-        || prior.verdict.reason || !prior.reportText) return null;
+      if (!prior?.reportText) return null;
       try { await lstat(this.gitDir); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
       await this.fetchHead(row.pr, row.head_sha);
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();

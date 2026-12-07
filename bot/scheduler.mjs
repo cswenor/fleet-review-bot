@@ -1232,7 +1232,18 @@ export class Scheduler {
     this.approvalCheckpoint(row);
     const alreadyApproved = ['approved', 'merged_direct'].includes(this.store.approvalForReview(row.id)?.outcome);
     const receipt = await this.approval.run(row, review, async () => this.approvalCheckpoint(row));
-    if (!receipt) return;
+    if (!receipt) {
+      if (requiresCurrentPrContext(review)) {
+        const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`);
+        if (pr.state === 'open' && pr.base?.ref === 'main' && pr.head.sha === row.head_sha
+          && (!pr.draft || row.allow_draft) && prContextDigest(pr) !== review.pr_context_sha256) {
+          this.approvalCheckpoint(row);
+          await this.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref, due: this.now(),
+            reason: 'pr_context_changed', allowDraft: Boolean(row.allow_draft) });
+        }
+      }
+      return;
+    }
     review.approval = { ...receipt, branch_update: this.mergeLaneEnabled
       ? this.store.failedUpdate(row.pr, row.head_sha)?.outcome ?? null : null };
     this.store.update(row.id, { result_json: JSON.stringify(review) });

@@ -66,7 +66,7 @@ test('a delta admits changed findings, known prior IDs and only the explicit blo
     finding,
     { ...finding, title: 'Changed', file: 'src/example.mjs' },
     { ...finding, title: 'Open prior', status: 'still_open', id: 'F1' },
-    { ...finding, title: 'Bogus prior', status: 'still_open', id: 'F2' },
+    { ...finding, title: 'P1 on changed path', severity: 'blocking', file: 'src/example.mjs' },
     { ...finding, title: 'P1', severity: 'blocking' },
     { ...finding, title: 'P0', severity: 'blocking', category: 'data_integrity', p0_scope_exception: 'data-loss' },
   ] };
@@ -75,7 +75,11 @@ test('a delta admits changed findings, known prior IDs and only the explicit blo
   const classified = classify(session, { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch'],
     priorFindingIds: ['F1'] });
   assert.equal(classified.pass, true);
-  assert.deepEqual(classified.scopedFindings.map(({ title }) => title), ['Changed', 'Open prior', 'P0']);
+  assert.deepEqual(classified.scopedFindings.map(({ title }) => title), ['Changed', 'Open prior', 'P1 on changed path', 'P0']);
+  const invalidSession = { ...session, json: { ...result, findings: result.findings.map((item) =>
+    item.title === 'P1 on changed path' ? { ...item, id: 'F2' } : item) } };
+  assert.ok(classify(invalidSession, { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch'],
+    priorFindingIds: ['F1'] }).reasons.includes('json_invalid'));
 });
 test('configured primary model and effort must match every successful turn and model change', () => {
   for (const reviewModel of ['openai-codex/gpt-6.2-sol', 'anthropic/claude-opus-5-5']) {
