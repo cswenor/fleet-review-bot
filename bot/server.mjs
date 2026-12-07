@@ -241,6 +241,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     runnerUrl, mode, admission, concurrency, retentionDays, workRoot, sessionsRoot, log, shepherd, revision,
     batchAuthor, batchMirror, ...batchConfig, ...laneConfig,
     reconcileIntervalMs: Number(env.RECONCILE_INTERVAL_MS ?? 60000),
+    fastCiChecks: (env.REVIEW_FAST_CI_CHECKS ?? '').split(',').map((name) => name.trim()).filter(Boolean),
     readMergeDrain: () => readSelectionDrainRequest(join(stateRoot, 'merge-selection-drain.request')) });
   await scheduler.recover({ waitForPublications: false });
   const server = createWebhookServer({ store, scheduler, secret, mode, admission, runnerUrl, gatewayUrl, log, revision,

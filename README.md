@@ -36,10 +36,51 @@ Fleet's planned `fleet review-bot` commands will drive this contract; those comm
 | Runner policy | Mount per-instance `reviewer-models.yml` and `reviewer-overlay.yml` read-only at `/opt/pr-review-bot/config`; stock policy disables fallback, advisors and saved-reset spending. When upgrading to v0.1.2, also update the mounted `reviewer-models.yml`: its explicit Sol 6.2 metadata lets isolated runners resolve the model without provider credentials |
 | Builder CLI | `scripts/builder/builder.mjs gh ...` uses `REVIEW_BOT_BUILDER_REAL_GH` for the installed real gh executable; mark builder checkouts with `git config review-bot.builder true` to require Builder App credentials and refuse `gh auth`. Unmarked checkouts retain ordinary gh identity |
 | Limits | `REVIEW_CONCURRENCY=2`, `RETENTION_DAYS=180`, `RECONCILE_INTERVAL_MS=60000`; deployment owner selects capacity and budgets |
+| Fast CI | `REVIEW_FAST_CI_CHECKS` is an optional comma-separated list of exact check-run names. The latest run of each name must succeed on the current head before the bot starts the reviewer. Leave empty to disable |
 | Native mode | Explicitly set `MERGE_LANE_ENABLED=false`, `MERGE_BATCH_ENABLED=false`; configure GitHub rulesets, not a second custom merger |
 | Legacy opt-in | Builder client/key environment, `MERGE_BATCH_MAX_SIZE` (1–5), `MERGE_BATCH_COLLECT_SECONDS` (0–900); not needed by supported native mode |
 
 The current protocol targets the `main` base branch. Each instance is single-repository; webhook repository identity and installation grants must match it. Approval mode degrades to advisory if gateway/judge readiness is unavailable; inspect `/health` rather than assuming requested mode became effective. `/health` includes image revision and merge-lane state. Verify the deployed image digest separately.
+
+Finding replies are read as evidence, not treated as review requests. Push a fix,
+post an explicit `/rereview` PR comment, or re-run a `codex-review` check whose
+receipt identifies the PR. Only the check rerun bypasses the fast CI gate for a
+model run. An explicit comment can still settle verified same-head deferrals
+without the reviewer.
+
+Pre-upgrade checks with numeric external IDs cannot be rerun after upgrading,
+even with fast CI off. The old format does not identify a PR, and a restored
+database can reuse its numeric IDs. Existing results remain intact. Post
+`/rereview` on the intended PR to request a fresh verdict; its new check
+supports native reruns. An unattributed request cannot reapprove an older
+result or bypass CI for a different PR.
+The upgrade retires queued legacy native reruns locally without changing
+checks whose ownership cannot be proven.
+
+Before upgrading an instance from numeric check IDs, let in-flight check
+creation finish and persist its GitHub response. An old queued check without
+a confirmed local check ID is not adopted by the new publisher. Use the new
+check rather than cancelling an old check whose PR ownership is unclear.
+
+Do not run an old image on a database opened by this version. For rollback,
+stop intake and let pending Check and findings COMMENT writes reconcile and
+persist their GitHub receipts with the new image. Then stop it and restore the
+paired pre-upgrade SQLite snapshot offline before starting the old image.
+Restoring SQLite does not undo remote writes: reconcile any GitHub checks or
+findings comments created after the snapshot before resuming the old image.
+
+Give the fast PR jobs repository-unique check names: the bot selects by exact name
+and head SHA, not by workflow or App. Do not list checks that depend on the
+review itself. The newest run by check-run ID must pass, and if runs complete
+out of order all runs tied for most recent completion must also pass. Before dispatch,
+the bot reads live checks and reconfirms the PR head. Those reads and runner
+dispatch are separate operations, not an atomic snapshot or transaction.
+GitHub's [commit check-run list](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference)
+includes only the most recent 1,000 check suites. If a configured name has
+aged out, the bot keeps the review queued; rerun that fast check or use a
+verified `codex-review` check rerun for an intentional bypass.
+Run selection is limited to the visible suites; a truncated older suite can
+also hide an overlapping attempt that completed later.
 
 ## Merge hold gate
 

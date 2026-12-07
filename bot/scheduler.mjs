@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { resolvePullRequests, routeEvent } from './webhook.mjs';
 import { RUN_ID } from './runner.mjs';
 import { builderUser, effectiveHumanReviews } from './approval.mjs';
-import { botMayUpdateBranch, COMMENT_REREVIEWS_PER_HEAD, HUMAN_APPROVERS, renovatePr, statusBody } from './shepherd.mjs';
+import { botMayUpdateBranch, HUMAN_APPROVERS, renovatePr, statusBody } from './shepherd.mjs';
 import { mergeGate } from './merge-gate.mjs';
 import { prContextDigest, requiresCurrentPrContext, sanitize } from './evidence.mjs';
 import { BatchLane } from './batch-lane.mjs';
@@ -19,6 +19,7 @@ import { matchesReviewRoute } from './transcript.mjs';
 import { applyDeferrals } from './verdict.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
+const FAST_CI_RECHECK_MS = 60000;
 // A comment this long before a review started was visible when the review read the PR (clock-skew margin).
 const COMMENT_COVERAGE_MARGIN_MS = 30000;
 // Reasons eligible for merge-main carry, which does not read comments.
@@ -60,7 +61,8 @@ export class Scheduler {
   constructor({ store, github, publisher, mirror, verdict, approval, admission, fetchImpl = fetch, runnerUrl = 'http://runner:8081', mode = 'advisory',
     concurrency = 2, retentionDays = 180, workRoot = '/work', sessionsRoot = '/sessions', now = Date.now, log = () => {},
     shepherd = null, approvalGate = null, revision = null, batchAuthor = null, batchMirror = null, batchMaxSize = 5,
-    batchCollectSeconds = 180, batchEnabled = false, mergeLaneEnabled = true, batchReadProof, batchConfirmTree, readMergeDrain = async () => null, reconcileIntervalMs = 60000 }) {
+    batchCollectSeconds = 180, batchEnabled = false, mergeLaneEnabled = true, batchReadProof, batchConfirmTree, readMergeDrain = async () => null,
+    reconcileIntervalMs = 60000, fastCiChecks = [] }) {
     if (typeof mergeLaneEnabled !== 'boolean') throw new Error('Invalid mergeLaneEnabled');
     if (!Number.isInteger(reconcileIntervalMs) || reconcileIntervalMs < 60000 || reconcileIntervalMs > 300000) throw new Error('Invalid reconcile interval (60000–300000 ms)');
     Object.assign(this, { store, github, publisher, mirror, verdict, approval, admission, fetch: fetchImpl, runnerUrl, mode, concurrency,
@@ -85,6 +87,8 @@ export class Scheduler {
     this.releasedRuns = new Set();
     this.ciDisplay = new Map();
     this.sweepSeen = new Map();
+    this.fastCiChecks = new Set(fastCiChecks);
+    this.fastCiRetry = new Map();
     this.presentationPreparations = 0;
     this.disarmSweep = null;
     this.reconcileSoonAt = null;
@@ -215,7 +219,7 @@ export class Scheduler {
       || (event === 'workflow_run' && payload.workflow_run?.name === 'CI')) this.dirtySweep({ pr, headSha });
   }
   deliveryOperations(event, payload, options) {
-    return routeEvent(event, payload, options).map(operation => operation.type === 'mergeChanged'
+    return routeEvent(event, payload, { ...options, fastCiChecks: this.fastCiChecks }).map(operation => operation.type === 'mergeChanged'
       ? { ...operation, pr: payload.pull_request?.number ?? payload.number } : operation);
   }
   noteCancellation(operation) {
@@ -277,6 +281,8 @@ export class Scheduler {
       for (const operation of this.deliveryOperations(delivery.event, payload, {
         appId: this.github?.appId, now: this.now(),
       })) {
+        if (operation.reason === 'rerequested') operation.deliveryId = id;
+        if (operation.type === 'fastCiChanged') this.#invalidateFastCi(operation.head_sha);
         if (['enqueue', 'reuseVerdict', 'commentRereview'].includes(operation.type)) pending.push(operation);
         const cancelled = this.noteCancellation(operation);
         if (cancelled !== null) marked.push(cancelled);
@@ -326,8 +332,20 @@ export class Scheduler {
       }
     }
   }
+  #invalidateFastCi(head) {
+    // A check change invalidates live evidence; its webhook does not establish a pass.
+    this.fastCiRetry.delete(head);
+    for (const preparation of this.preparing.values()) {
+      if (preparation.head_sha === head) preparation.fastCiInvalidated = true;
+    }
+  }
+
   async apply(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
+    if (operation.type === 'fastCiChanged') {
+      this.#invalidateFastCi(operation.head_sha);
+      return;
+    }
     if (operation.type !== 'ignore') this.dirtySweep({ pr: operation.pr, headSha: operation.head_sha });
     if (operation.pr !== undefined || operation.head_sha) {
       invalidateInformational(this.github, { pr: operation.pr, headSha: operation.head_sha });
@@ -433,37 +451,31 @@ export class Scheduler {
       return done('ineligible');
     }
     const commenter = operation.commenter ?? {};
-    const builderAnswer = operation.trigger === 'builder_answer';
-    // A builder answer counts only from the builder App on its own PR; the review bot and other bots never qualify.
-    const authorized = builderAnswer ? builderUser(commenter) && builderUser(pr.user)
-      : (commenter.id !== undefined && commenter.id === pr.user?.id)
-        || HUMAN_APPROVERS.some((user) => user.id === commenter.id && user.login === commenter.login)
-        || builderUser(commenter);
+    const authorized = (commenter.id !== undefined && commenter.id === pr.user?.id)
+      || HUMAN_APPROVERS.some((user) => user.id === commenter.id && user.login === commenter.login)
+      || builderUser(commenter);
     if (!authorized) return done('unauthorized');
-    if (operation.trigger === 'finding_reply' && !this.store.findingByComment(pr.number, operation.in_reply_to_id)) {
-      return done('not_a_finding');
-    }
-    if (builderAnswer) {
-      const open = new Set(this.store.findings(pr.number, true).map((finding) => finding.id));
-      if (!operation.findings?.some((id) => open.has(id))) return done('not_a_finding');
-    }
+    this.fastCiRetry.delete(pr.head.sha);
     const head = pr.head.sha;
     let active = this.store.active(pr.number);
-    if (active?.head_sha === head && !this.commentSeen(operation, active)) active = this.#holdCommentStart(active);
+    if (active?.head_sha === head && !this.commentSeen(operation, active)) active = this.#requeuePreparation(active);
+    if (active?.head_sha === head && active.status === 'queued' && this.store.get(`SELECT id FROM rerequests
+      WHERE head_sha=? AND (pr IS NULL OR pr=?) AND id>? AND parked=1
+        AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, head, pr.number, active.rerequest_watermark)) {
+      // The command requests fresh evidence beyond a parked native attempt.
+      // Do not advance the old row's watermark or confer that authority on its check.
+      await this.cancel(pr.number, 'superseded');
+      active = null;
+    }
     if (active?.head_sha === head && active.status === 'queued') {
-      // A review that has not started yet reads the reply; a later reply pushes the debounce.
-      // The reply needs to be read, so merge-main carry is no longer sufficient.
+      // An explicit command requires reading discussion unless a full manual check rerun already will.
       this.store.update(active.id, { due_at: operation.due,
-        ...(CARRY_REASONS.includes(active.reason) ? { reason: 'comment_rereview' } : {}) });
+        ...(!this.#canRerunDraft(active) ? { reason: 'comment_rereview', allow_draft: 0 } : {}) });
       if (this.shepherd) this.statusDue.add(pr.number);
       return done('absorbed');
     }
     if (active?.head_sha === head && ['running', 'publishing'].includes(active.status) && this.commentSeen(operation, active)) return done('covered');
     if (!active && this.commentSeen(operation, this.store.latest(pr.number, head))) return done('covered');
-    if (this.store.commentRereviews(pr.number, head) >= COMMENT_REREVIEWS_PER_HEAD) {
-      if (this.shepherd) this.statusDue.add(pr.number);
-      return done('limited');
-    }
     await this.enqueue({ pr: pr.number, head_sha: head, base_ref: 'main', due: operation.due, reason: 'comment_rereview' });
     if (this.shepherd) this.statusDue.add(pr.number);
     return done('queued');
@@ -483,7 +495,7 @@ export class Scheduler {
   pendingCommentRereview(row) {
     const review = this.store.review(row.review_id ?? row.id);
     return this.store.all(`SELECT event,payload_json FROM deliveries WHERE state='received'
-      AND event IN ('issue_comment','pull_request_review_comment') AND payload_json IS NOT NULL`)
+      AND event='issue_comment' AND payload_json IS NOT NULL`)
       .some((delivery) => routeEvent(delivery.event, JSON.parse(delivery.payload_json))
         .some((operation) => operation.type === 'commentRereview' && operation.pr === row.pr
           && !this.commentSeen(operation, review)));
@@ -555,6 +567,13 @@ export class Scheduler {
     await this.resumeCancellationTerminals();
     if (this.mode === 'off') { await this.reconcileArmed(); return; }
     const rows = this.store.all("SELECT * FROM reviews WHERE status IN ('running','publishing')");
+    // Fast CI still owns admission. No runner dispatch or in-progress check
+    // PATCH was attempted for these leases; retain their original attempt.
+    for (const row of rows) {
+      if (row.status !== 'running' || row.fast_ci_admission !== 'preparing' || this.frozenCarrier(row.pr)) continue;
+      if (row.run_id) await this.#discardUnstartedWorkspace(row);
+      this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, fast_ci_admission: null });
+    }
     // Priority discovery is retryable execution work, not a prerequisite for
     // durable recovery or installing HTTP intake and the ordinary execution timer.
     let starts = [];
@@ -566,6 +585,13 @@ export class Scheduler {
     const resumes = [];
     for (const row of rows) {
       if (this.frozenCarrier(row.pr)) continue;
+      if (row.status === 'running' && row.fast_ci_admission === 'preparing') continue;
+      if (row.allow_draft && !this.#canRerunDraft(row)) {
+        this.store.update(row.id, { status: 'cancelled', reason: 'native_rerequest_origin_unverified',
+          conclusion: 'cancelled', finished_at: this.now() });
+        if (row.run_id) { try { await this.runner('DELETE', row.run_id); } catch { /* Runner may also have restarted. */ } }
+        continue;
+      }
       if (row.result_json || row.execution_exit_json) {
         resumes.push(this.poll(row).catch((error) => {
           if (error.message !== 'publication_cancelled') this.recordPollFailure(row, error, 'publication_resume_failed');
@@ -599,6 +625,10 @@ export class Scheduler {
   async resumeRestartTerminals() {
     for (const row of this.store.all("SELECT * FROM reviews WHERE status='failed' AND reason='restart_terminal_pending' ORDER BY id")) {
       if (this.frozenCarrier(row.pr)) continue;
+      if (row.allow_draft && !this.#canRerunDraft(row)) {
+        this.store.update(row.id, { reason: 'native_rerequest_origin_unverified' });
+        continue;
+      }
       try {
         await this.publisher.terminal(row, 'neutral', 'restart');
         const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
@@ -629,8 +659,10 @@ export class Scheduler {
       && this.mode !== 'off' && this.admission?.state?.mode !== 'off';
   }
 
-  #unsatisfiedRerequest(head) {
-    return this.store.get('SELECT id FROM rerequests WHERE head_sha=? AND satisfied_by_review_id IS NULL AND moot_at IS NULL', head);
+  #unsatisfiedRerequest(row, proofWatermark = 0) {
+    return this.store.get(`SELECT id FROM rerequests WHERE head_sha=?
+      AND (pr=? OR (pr IS NULL AND (parked=0 OR id>?)))
+      AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.head_sha, row.pr, proofWatermark);
   }
 
   #matchingFindingLedger(completed, findings) {
@@ -665,16 +697,60 @@ export class Scheduler {
     delete carried.findingsAssigned;
     return carried;
   }
-  #holdCommentStart(row) {
+  async #discardUnstartedWorkspace(row) {
+    try { await rm(join(this.workRoot, row.run_id), { recursive: true, force: true }); }
+    catch (error) { this.log({ event: 'unstarted_workspace_cleanup_failed', review: row.id, cause: safeErrorCause(error) }); }
+  }
+  #requeuePreparation(row) {
     const lease = this.preparing.get(row.id);
     const current = this.store.review(row.id);
     if (!lease || lease.revoked || current?.status !== 'running' || current.run_id !== lease.run_id
       || current.pr !== row.pr || current.head_sha !== row.head_sha || current.result_json || current.execution_exit_json) return current;
     // Revoke only this still-local preparation. Never await its promise here:
     // it can itself be waiting for serialized publication behind this delivery.
-    const queued = this.store.update(row.id, { status: 'queued', run_id: null, started_at: null });
+    const queued = this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, fast_ci_admission: null });
     lease.revoked = true;
     return queued;
+  }
+  #canRerunDraft(row) {
+    // A migrated request may have been bound by SHA alone.
+    return Boolean(row.allow_draft && this.store.get(`SELECT id FROM rerequests WHERE pr=? AND head_sha=?
+      AND id<=? AND origin_verified=1 AND satisfied_by_review_id IS NULL AND moot_at IS NULL AND parked=0`,
+    row.pr, row.head_sha, row.rerequest_watermark));
+  }
+  #requiresFastCi(row) {
+    return this.fastCiChecks.size > 0 && !this.#canRerunDraft(row);
+  }
+  async #fastCiPassed(row) {
+    const retry = { at: this.now() + FAST_CI_RECHECK_MS };
+    this.fastCiRetry.set(row.head_sha, retry);
+    let runs;
+    try {
+      runs = await this.github.paginate(`/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?filter=all`, 'check_runs');
+    } catch (error) {
+      if (error.retryAt) throw error;
+      this.log({ event: 'fast_ci_unavailable', pr: row.pr, cause: safeErrorCause(error) });
+      return false;
+    }
+    const latest = new Map(), latestCompleted = new Map();
+    for (const run of runs) {
+      if (run.head_sha !== row.head_sha || !this.fastCiChecks.has(run.name)
+          || !Number.isSafeInteger(run.id) || run.id < 1) continue;
+      if (run.id > (latest.get(run.name)?.id ?? 0)) latest.set(run.name, run);
+      const completedAt = Date.parse(run.completed_at);
+      if (run.status !== 'completed' || !Number.isFinite(completedAt)) continue;
+      const prior = latestCompleted.get(run.name);
+      if (!prior || completedAt > prior.completedAt) {
+        latestCompleted.set(run.name, { completedAt, passed: run.conclusion === 'success' });
+      } else if (completedAt === prior.completedAt && run.conclusion !== 'success') prior.passed = false;
+    }
+    // A newer pending attempt, or an older overlapping attempt that finished
+    // more recently with a failure, must not be hidden by a green result.
+    const passed = latest.size === this.fastCiChecks.size && [...latest.values()]
+      .every((run) => run.status === 'completed' && run.conclusion === 'success'
+        && latestCompleted.get(run.name)?.passed !== false);
+    if (passed && this.fastCiRetry.get(row.head_sha) === retry) this.fastCiRetry.delete(row.head_sha);
+    return passed;
   }
   start(row) {
     return withGitHubPriority(this.reviewGitHubPriority(row), () => withoutRequestMetrics(() => this.#startNow(row)));
@@ -685,7 +761,7 @@ export class Scheduler {
     if (!this.queuedDue(row)) return;
     row = this.store.review(row.id);
     if (row.base_ref !== 'main' || pr.base?.ref !== 'main'
-      || pr.state !== 'open' || pr.head.sha !== row.head_sha || (pr.draft && !row.allow_draft)
+      || pr.state !== 'open' || pr.head.sha !== row.head_sha || (pr.draft && !this.#canRerunDraft(row))
       || pr.head.repo?.full_name !== this.github.repo) {
       return this.serialize(() => {
         if (this.store.active(row.pr)?.id === row.id) {
@@ -709,26 +785,33 @@ export class Scheduler {
     if (!this.queuedDue(row)) return;
     row = this.store.review(row.id);
     const run_id = `${row.id}-${row.head_sha.slice(0, 12)}-${randomBytes(4).toString('hex')}`;
-    row = this.store.update(row.id, { status: 'running', run_id, started_at: this.now(), bot_revision: this.revision });
-    const preparation = { run_id, revoked: false };
+    const needsFastCi = this.#requiresFastCi(row);
+    row = this.store.update(row.id, { status: 'running', run_id, started_at: this.now(),
+      bot_revision: this.revision, fast_ci_admission: needsFastCi ? 'preparing' : null });
+    const preparation = { run_id, head_sha: row.head_sha, revoked: false, fastCiInvalidated: false };
     this.preparing.set(row.id, preparation);
     let runnerRequested = false;
-    let statusSettled = false;
-    try {
+    let workspacePrepared = false;
+    let statusFailed = false;
+    const markStarted = async () => {
       const status = this.publisher.started(row, async () => {
         if (preparation.revoked || !await this.executionFence(row) || preparation.revoked) throw new Error('publication_cancelled');
       });
       this.startStatus.set(row.id, status);
       try { await status; }
+      catch (error) { statusFailed = true; throw error; }
       finally { this.startStatus.delete(row.id); }
-      statusSettled = true;
+    };
+    try {
+      if (!needsFastCi && !row.allow_draft) await markStarted();
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const previous = this.store.latest(row.pr);
+      const needsRerequestReview = () => this.#unsatisfiedRerequest(row, previous?.rerequest_watermark);
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
       const mergeMain = CARRY_REASONS.includes(row.reason) && previous?.head_sha !== row.head_sha;
       const proof = previous && (sameHead || mergeMain)
         && (this.revision === null || previous.bot_revision === this.revision)
-        && !this.#unsatisfiedRerequest(row.head_sha) ? await this.mirror.carry(row, previous, pr) : null;
+        && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr) : null;
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const findings = this.store.findings(row.pr, true);
       // Show every comment since the review that last judged the open findings started.
@@ -736,14 +819,14 @@ export class Scheduler {
       const commentsSince = judged.length ? Math.min(...judged) : previous?.finished_at ?? null;
       const sameHeadProof = sameHead && Array.isArray(proof?.findings) && this.#matchingFindingLedger(proof.findings, findings)
         ? proof : null;
-      const carried = sameHeadProof && !this.#unsatisfiedRerequest(row.head_sha)
+      const carried = sameHeadProof && !needsRerequestReview()
         ? await this.#settleDeferrals(row, sameHeadProof, findings, commentsSince) : mergeMain ? proof : null;
       if (carried) {
         if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
         await this.attachCi(row, carried);
         pr = await this.#executionPr(row);
         if (!pr || preparation.revoked || this.pendingCommentRereview(row)) return;
-        if (!this.#unsatisfiedRerequest(row.head_sha)
+        if (!needsRerequestReview()
           && (!sameHeadProof || prContextDigest(pr) === sameHeadProof.pr_context_sha256)) {
           row = this.store.update(row.id, { base_sha: carried.base_sha });
           if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
@@ -758,21 +841,54 @@ export class Scheduler {
         pr = await this.#executionPr(row);
         if (!pr || preparation.revoked) return;
       }
+      if (needsFastCi && !await this.#fastCiPassed(row)) {
+        this.#requeuePreparation(row);
+        return;
+      }
+      const currentPreparation = () => {
+        const current = this.store.review(row.id);
+        return current.status === 'running' && current.run_id === run_id && !preparation.revoked
+          && !this.pendingCancels.has(row.id) && !this.pendingCommentRereview(row);
+      };
+      if (!currentPreparation()) return;
       const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince,
-        sameHeadProof && !this.#unsatisfiedRerequest(row.head_sha)
+        sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null);
-      if (preparation.revoked || this.store.review(row.id).status !== 'running' || this.store.review(row.id).run_id !== run_id) return;
+      workspacePrepared = true;
+      if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
-      if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
+      if (!await this.executionFence(row) || !currentPreparation()) return;
+      preparation.fastCiInvalidated = false;
+      if (needsFastCi && !await this.#fastCiPassed(row)) {
+        this.#requeuePreparation(row);
+        return;
+      }
+      // Check pagination is not atomic with the PR lookup. Refresh PR identity
+      // after it, with no publication write between the final reads and dispatch.
+      if (needsFastCi && !await this.executionFence(row)) return;
+      if (!currentPreparation()) return;
+      if (needsFastCi ? preparation.fastCiInvalidated : this.#requiresFastCi(row)) {
+        this.#requeuePreparation(row);
+        return;
+      }
+      if (needsFastCi) this.store.update(row.id, { fast_ci_admission: 'passed' });
       if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
       runnerRequested = true;
       const response = await this.runner('POST', run_id);
       if (response.status !== 202) throw new Error('runner_start_failed');
       if (this.store.review(row.id).status !== 'running') await this.runner('DELETE', run_id);
+      else if (needsFastCi || row.allow_draft) {
+        // Keep the GitHub check queued through the last live CI read. A progress
+        // PATCH after dispatch must never fail or retry an already admitted run.
+        try { await markStarted(); }
+        catch (error) {
+          if (error.message !== 'publication_cancelled') this.recordPollFailure(row, error, 'review_start_status_failed');
+        }
+      }
     } catch (error) {
       if (preparation.revoked) return;
       if (!runnerRequested && error.message === 'publication_cancelled' && this.pendingCommentRereview(row)) return;
-      if (!statusSettled) throw error;
+      if (statusFailed) throw error;
       const publishing = this.store.review(row.id)?.status === 'publishing';
       if (error.retryAt && !publishing) { this.deferStart(row, error); return; }
       if (error.message !== 'publication_cancelled' && publishing) this.recordPollFailure(row, error, 'publication_start_failed');
@@ -784,8 +900,9 @@ export class Scheduler {
         : error.message === 'verdict_unavailable' ? 'verdict_unavailable' : 'workspace_export_failed';
       if (!publishing || ['github_timeout', 'mirror_timeout'].includes(reason)) await this.serialize(() => this.fail(row, reason));
     } finally {
-      if (!runnerRequested && this.pendingCommentRereview(row)) this.#holdCommentStart(row);
+      if (!runnerRequested && this.pendingCommentRereview(row)) this.#requeuePreparation(row);
       if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
+      if (workspacePrepared && !runnerRequested) await this.#discardUnstartedWorkspace(row);
     }
   }
   deferStart(row, error) {
@@ -793,10 +910,10 @@ export class Scheduler {
     const current = this.store.review(row.id);
     if (current && ['queued', 'running'].includes(current.status) && !this.pendingCancels.has(row.id)
       && !current.result_json && !current.execution_exit_json) {
-      // All GitHub work precedes the local runner POST. A rate window must not
-      // consume an attempt or strand a model that was never started.
+      // The runner has not been called. A rate window must not consume an
+      // attempt or strand a model that was never started.
       this.store.update(row.id, { status: 'queued', due_at: Math.max(current.due_at, error.retryAt),
-        run_id: null, started_at: null });
+        run_id: null, started_at: null, fast_ci_admission: null });
     }
     this.recordPollFailure(row, error, 'review_start_deferred');
   }
@@ -840,7 +957,7 @@ export class Scheduler {
     const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`);
     if (!eligible()) return false;
     if (row.base_ref === 'main' && this.store.review(row.id)?.base_ref === 'main' && pr.base?.ref === 'main'
-      && pr.state === 'open' && pr.head.sha === row.head_sha && (!pr.draft || row.allow_draft)
+      && pr.state === 'open' && pr.head.sha === row.head_sha && (!pr.draft || this.#canRerunDraft(row))
       && pr.head.repo?.full_name === this.github.repo) return pr;
     const reason = pr.state !== 'open' ? 'closed' : 'superseded';
     this.pendingCancels.set(row.id, reason);
@@ -925,7 +1042,7 @@ export class Scheduler {
       return this.serialize(() => this.fail(row, 'pr_context_changed', true));
     }
     if (review.result.pass && row.reason === 'comment_rereview' && review.sameHeadRereview
-      && !this.#unsatisfiedRerequest(row.head_sha)) {
+      && !this.#unsatisfiedRerequest(row, this.store.latest(row.pr)?.rerequest_watermark)) {
       review.findings = review.findings.filter((finding) => {
         if (finding.status !== 'new' || !minorFinding(finding)) return true;
         review.suggestions.push({ file: finding.file, line: finding.line,
@@ -972,23 +1089,75 @@ export class Scheduler {
   async attachCi(row, review) {
     review.ci = await withGitHubPriority(this.reviewGitHubPriority(row), () => this.latestCi(row.head_sha, { display: true }));
   }
-  hasPendingEnqueue(row) {
+  hasPendingEnqueue(row, { discovering = false } = {}) {
     for (const operation of this.pendingEnqueues) {
-      if (operation.head_sha === row.head_sha || operation.pr === row.pr) return true;
+      if (operation.deliveryId) {
+        const target = this.store.get('SELECT pr FROM rerequests WHERE delivery_id=?', operation.deliveryId)?.pr;
+        if (operation.head_sha === row.head_sha && (target == null || target === row.pr)) return true;
+      } else if (operation.head_sha === row.head_sha || operation.pr === row.pr) return true;
     }
     if (this.pendingCommentRereview(row)) return true;
     const watermark = row.rerequest_watermark
       ?? this.store.review(row.review_id ?? row.id)?.rerequest_watermark ?? 0;
-    return Boolean(this.store.get(`SELECT id FROM rerequests WHERE head_sha=? AND id>?
-      AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.head_sha, watermark));
+    const gated = Boolean(row.fast_ci_admission);
+    return Boolean(this.store.get(`SELECT id FROM rerequests WHERE head_sha=?
+      AND (id>? OR (?=1 AND parked=0))
+      AND (pr IS NULL OR pr=?) AND satisfied_by_review_id IS NULL AND moot_at IS NULL
+      AND (?=0 OR pr IS NOT NULL OR parked=0)`, row.head_sha, watermark, Number(gated), row.pr, Number(discovering)));
+  }
+  #parkUnattributedRerequest(request) {
+    // Keep an authority fence for older results, but allow discovery and fresh
+    // proof. An explicit command is addressed to a PR and can recover it.
+    this.store.run('UPDATE rerequests SET pr=NULL,parked=1 WHERE id=? AND origin_verified=0', request.id);
+    this.log({ event: 'rerequest_origin_unverified', rerequest: request.id, head_sha: request.head_sha });
+    return false;
   }
   async queueRerequest(request, reason = 'rerequest_recovered') {
     if (this.frozenCarrier(request.pr, request.head_sha)) return false;
     if (request.satisfied_by_review_id !== null || request.moot_at !== null || request.parked) return false;
     this.store.run('UPDATE rerequests SET attempts=attempts+1,next_attempt_at=? WHERE id=?',
       this.now() + Math.min(600000, 60000 * 2 ** Math.min(request.attempts, 4)), request.id);
-    let number = request.pr;
+    let verified = Boolean(request.origin_verified);
+    let number = verified || this.fastCiChecks.size === 0 ? request.pr : null;
     if (number === null) {
+      const delivery = this.store.get('SELECT payload_json FROM deliveries WHERE id=?', request.delivery_id);
+      // No source evidence: an older version may have pruned the delivery.
+      // Never reassign such a request to the last surviving PR with this SHA.
+      if (!delivery?.payload_json) return this.#parkUnattributedRerequest(request);
+      const check = JSON.parse(delivery.payload_json).check_run;
+      if (Number.isSafeInteger(check?.id) && check.id > 0) {
+        // Old numeric adoption could have stored another PR's check ID. A
+        // nonce created by this publisher establishes provenance for the row.
+        number = this.store.get(`SELECT pr FROM reviews WHERE check_run_id=? AND head_sha=?
+          AND check_external_id IS NOT NULL ORDER BY id DESC LIMIT 1`, check.id, request.head_sha)?.pr ?? null;
+        if (number === null) {
+          // Legacy compact deliveries dropped external_id. Read their originating
+          // check rather than ever assigning it to another PR sharing the SHA.
+          let source = check;
+          if (check.external_id === undefined) {
+            try { source = await this.github.request('GET', `/repos/${this.github.repo}/check-runs/${check.id}`); }
+            catch (error) {
+              if (error.github?.status !== 404) throw error;
+              return this.#parkUnattributedRerequest(request);
+            }
+          }
+          if (source?.id !== check.id || source.app?.id !== Number(this.github.appId)
+              || source.name !== 'codex-review' || source.head_sha !== request.head_sha) return this.#parkUnattributedRerequest(request);
+          const draft = /^draft:([1-9]\d*):([a-f0-9]{40})$/u.exec(source.external_id ?? '');
+          const draftPr = Number(draft?.[1]);
+          if (draft && Number.isSafeInteger(draftPr) && draft[2] === request.head_sha) number = draftPr;
+          else if (typeof source.external_id === 'string') {
+            // Only a persisted nonce matches here, never a reusable publication ID.
+            number = this.store.get(`SELECT pr FROM reviews WHERE check_external_id=? AND head_sha=?
+              AND (check_run_id IS NULL OR check_run_id=?)`, source.external_id, request.head_sha, check.id)?.pr ?? null;
+          }
+          if (number === null) return this.#parkUnattributedRerequest(request);
+        }
+        verified = true;
+      }
+    }
+    if (number === null) {
+      if (this.fastCiChecks.size > 0) return this.#parkUnattributedRerequest(request);
       const linked = await this.github.paginate(`/repos/${this.github.repo}/commits/${request.head_sha}/pulls`);
       const matching = linked.filter((pr) => pr.state === 'open' && pr.head.sha === request.head_sha
         && pr.head.repo?.full_name === this.github.repo && pr.base?.ref === 'main');
@@ -1006,10 +1175,13 @@ export class Scheduler {
       this.store.run('UPDATE rerequests SET moot_at=? WHERE id=?', this.now(), request.id);
       return false;
     }
-    request = this.store.bindRerequest(request.id, number);
+    request = this.store.bindRerequest(request.id, number, { verified });
     if (request.satisfied_by_review_id !== null || request.parked) return false;
     const active = this.store.active(number);
-    if (active?.head_sha === request.head_sha && active.rerequest_watermark >= request.id) return false;
+    // An automatic row queued after delivery intake can have the watermark
+    // without having granted the explicit fast CI bypass.
+    if (active?.head_sha === request.head_sha && active.allow_draft && !active.fast_ci_admission
+      && !this.#requiresFastCi(active) && active.rerequest_watermark >= request.id) return false;
     await this.enqueue({ pr: number, head_sha: request.head_sha, base_ref: pr.base.ref, due: this.now(), reason, allowDraft: true });
     this.store.processedDelivery(request.delivery_id, this.now());
     if (this.reconcileCounts) this.reconcileCounts.recovered++;
@@ -1033,9 +1205,9 @@ export class Scheduler {
     if (this.frozenCarrier(row.pr)) throw new Error('publication_cancelled');
     const persisted = this.store.review(row.id);
     if (!persisted?.result_json || !this.reviewRouteMatches(JSON.parse(persisted.result_json))) throw new Error('publication_cancelled');
-    if (row.base_ref !== 'main' || this.store.review(row.id)?.base_ref !== 'main'
-      || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(row)
-      || this.store.review(row.id)?.status !== 'completed' || this.store.active(row.pr)
+    if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
+      || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(persisted)
+      || persisted.status !== 'completed' || this.store.active(row.pr)
       || this.store.latest(row.pr)?.id !== row.id) throw new Error('publication_cancelled');
   }
   async approveCompleted(row, review) {
@@ -1292,8 +1464,9 @@ export class Scheduler {
     this.log({ event: 'reconcile_pr_skipped', pr: pr.number, step: 'preparation' });
   }
   presentationPending(pr) {
-    const row = this.store.latest(pr.number, pr.head.sha) ?? { id: null, pr: pr.number, head_sha: pr.head.sha };
-    return this.hasPendingEnqueue(row) || this.pendingCancels.has(row.id);
+    const stored = this.store.latest(pr.number, pr.head.sha);
+    const row = stored ?? { id: null, pr: pr.number, head_sha: pr.head.sha };
+    return this.hasPendingEnqueue(row, { discovering: !stored }) || this.pendingCancels.has(row.id);
   }
   presentationIdentity(pr) {
     const row = this.store.latest(pr.number, pr.head.sha);
@@ -1582,7 +1755,6 @@ export class Scheduler {
       ci: presentation ? presentation.ci : await this.latestCi(head, { display: true }), autoMerge: Boolean(pr.auto_merge), gate: mergeGate(pr), secrets: this.shepherd.secrets,
       batch: [...nativeStatus, ...this.batchLane.statusLines(pr.number, batch)],
       mergeSelected: this.store.activeMergeBatch()?.members.some((member) => member.pr === pr.number) ?? false,
-      commentRereviewsLeft: Math.max(0, COMMENT_REREVIEWS_PER_HEAD - this.store.commentRereviews(pr.number, head)),
     }), this.batchLane.statusJournal(pr.number, batch), guard).catch((error) => {
       if (error.message === 'publication_cancelled') throw error;
       if (error.code === 'github_budget_deferred') {
@@ -1623,9 +1795,12 @@ export class Scheduler {
         if (info.isDirectory() && !info.isSymbolicLink() && info.mtimeMs < cutoff) await rm(path, { recursive: true });
       }
     }
-    // Unprocessed comment deliveries are durable approval fences (pendingCommentRereview); keep them.
+    // Keep approval-fencing comments and unresolved check identities needed for
+    // correlation. Once a rerun is bound, the durable PR number suffices.
     this.store.run(`DELETE FROM deliveries WHERE received_at<?
-      AND NOT (state='received' AND event IN ('issue_comment','pull_request_review_comment'))`, this.now() - 7 * 86400000);
+      AND NOT (state='received' AND event='issue_comment')
+      AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id
+        AND pr IS NULL AND parked=0 AND satisfied_by_review_id IS NULL AND moot_at IS NULL)`, this.now() - 7 * 86400000);
   }
   async refill() {
     if (this.refilling) return this.refilling;
@@ -1638,8 +1813,16 @@ export class Scheduler {
           return !this.frozenCarrier(row?.pr) && !['running', 'publishing', 'completed'].includes(row?.status);
         }).length;
       if (occupied() >= this.concurrency) return [];
-      let queued = this.store.all("SELECT * FROM reviews WHERE status='queued' AND due_at<=? ORDER BY created_at,id", this.now())
-        .filter((row) => !this.frozenCarrier(row.pr) && !this.starting.has(row.id) && !this.pendingCancels.has(row.id));
+      const now = this.now();
+      const candidates = this.store.all("SELECT * FROM reviews WHERE status='queued' AND due_at<=? ORDER BY created_at,id", now);
+      const queuedHeads = new Set(candidates.map(row => row.head_sha));
+      for (const [head, retry] of this.fastCiRetry) {
+        if (retry.at <= now && !queuedHeads.has(head)) this.fastCiRetry.delete(head);
+      }
+      const retryAt = new Map(candidates.map(row => [row.id,
+        this.fastCiRetry.has(row.head_sha) && this.#requiresFastCi(row) ? this.fastCiRetry.get(row.head_sha).at : 0]));
+      let queued = candidates.filter((row) => !this.frozenCarrier(row.pr) && !this.starting.has(row.id)
+        && !this.pendingCancels.has(row.id) && retryAt.get(row.id) <= now);
       if (!queued.length) return [];
       let open = [];
       // This process-local latch gates only broad review-priority discovery. A
@@ -1663,7 +1846,9 @@ export class Scheduler {
         if (!queued.length) return [];
       }
       const priorities = new Map(open.map((pr) => [pr.number, mergePriority(pr) ?? Infinity]));
-      queued.sort((a, b) => (priorities.get(a.pr) ?? Infinity) - (priorities.get(b.pr) ?? Infinity));
+      const opportunity = row => retryAt.get(row.id) || row.created_at;
+      queued.sort((a, b) => (priorities.get(a.pr) ?? Infinity) - (priorities.get(b.pr) ?? Infinity)
+        || opportunity(a) - opportunity(b));
       const starts = [];
       for (const row of queued) {
         if (this.mode === 'off' || this.admission?.state?.mode === 'off') break;

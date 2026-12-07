@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
@@ -37,9 +37,10 @@ export class Publisher {
     return result;
   }
   async findCheck(row, guard = async () => {}) {
+    if (!row.check_external_id) return undefined;
     const checks = await this.guarded(guard, () => this.github.paginate(`/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?check_name=codex-review&app_id=${this.github.appId ?? REVIEW_APP_ID}`, 'check_runs', guard));
     return checks.find((check) => check.app?.id === Number(this.github.appId ?? REVIEW_APP_ID)
-      && check.head_sha === row.head_sha && check.external_id === String(row.publication_id ?? row.id));
+      && check.head_sha === row.head_sha && check.external_id === row.check_external_id);
   }
   async queued(row, guard = async () => {}) {
     let work = this.queuedPending.get(row.id);
@@ -63,12 +64,20 @@ export class Publisher {
       return live;
     };
     await guard();
-    if (current().check_run_id) return current();
+    row = current();
+    if (row.check_run_id) return row;
+    if (!row.check_external_id) {
+      // Publication row IDs can repeat after SQLite restore. Persist a scoped
+      // nonce before the POST so retries only adopt this row's check.
+      const check_external_id = `review:${row.pr}:${randomUUID()}`;
+      this.store.update(row.id, { check_external_id });
+      row = { ...row, check_external_id };
+    }
     let check = await this.findCheck(row, guard);
     if (!check) {
       try {
         check = await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/check-runs`, {
-          name: 'codex-review', head_sha: row.head_sha, status: 'queued', external_id: String(row.publication_id ?? row.id),
+          name: 'codex-review', head_sha: row.head_sha, status: 'queued', external_id: row.check_external_id,
           output: { title: `codex-review queued · ${row.head_sha.slice(0, 12)}`, summary: 'Review queued.' } }, guard));
       } catch (error) {
         if (githubRequestNotDispatched(error, 'POST', `/repos/${this.github.repo}/check-runs`)) throw error;
@@ -107,11 +116,11 @@ export class Publisher {
       output: { title: `codex-review ${conclusion} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } });
   }
   async draft(pr, head_sha, guard = async () => {}) {
-    const identity = { id: `draft:${pr}:${head_sha}`, head_sha };
+    const identity = { check_external_id: `draft:${pr}:${head_sha}`, head_sha };
     if (await this.findCheck(identity, guard)) return;
     try {
       await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/check-runs`, {
-        name: 'codex-review', head_sha, external_id: identity.id, status: 'completed', conclusion: this.draftConclusion,
+        name: 'codex-review', head_sha, external_id: identity.check_external_id, status: 'completed', conclusion: this.draftConclusion,
         completed_at: new Date(this.now()).toISOString(), output: {
           title: `codex-review skipped · draft · ${head_sha.slice(0, 12)}`, summary: 'Re-run this check to review the draft.' } }, guard));
     } catch (error) {
@@ -129,7 +138,7 @@ export class Publisher {
         body: clean(`<!-- codex-review finding ${finding.id} -->\n${finding.severity}: ${finding.title}\n\n${finding.scenario}`) }));
     const output = buildCheckOutput(review, { secrets: this.secrets });
     if (!review.postedReviewId) {
-      const marker = `<!-- codex-review review ${review.publication_id ?? row.publication_id ?? row.id} -->`;
+      const marker = `<!-- codex-review review ${row.check_external_id ?? review.publication_id ?? row.publication_id ?? row.id} -->`;
       let receipt = await this.findReview(review, marker, guard);
       if (!receipt) {
         try {

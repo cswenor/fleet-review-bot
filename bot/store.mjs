@@ -119,7 +119,6 @@ export class Store {
       CREATE TABLE IF NOT EXISTS update_attempts(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,main_sha TEXT NOT NULL,
         outcome TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(pr,head_sha,main_sha));
       CREATE TABLE IF NOT EXISTS upgrade_rereviews(id INTEGER PRIMARY KEY,pr INTEGER,head_sha TEXT,created_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS comment_rereview_counts(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,used INTEGER NOT NULL,PRIMARY KEY(pr,head_sha));
       CREATE TABLE IF NOT EXISTS native_ci_failures(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,
         run_id INTEGER NOT NULL,run_attempt INTEGER NOT NULL,job_id INTEGER NOT NULL,
         reason TEXT NOT NULL,recorded_at INTEGER NOT NULL,PRIMARY KEY(pr,head_sha));
@@ -158,6 +157,15 @@ export class Store {
     if (!this.all('PRAGMA table_info(rerequests)').some((column) => column.name === 'parked')) {
       this.db.exec('ALTER TABLE rerequests ADD COLUMN parked INTEGER NOT NULL DEFAULT 0');
     }
+    if (!this.all('PRAGMA table_info(rerequests)').some((column) => column.name === 'origin_verified')) {
+      this.db.exec(`BEGIN IMMEDIATE;
+        ALTER TABLE rerequests ADD COLUMN origin_verified INTEGER NOT NULL DEFAULT 0;
+        UPDATE reviews SET status='cancelled',reason='legacy_rerequest_origin_unverified',
+          conclusion='cancelled',finished_at=unixepoch()*1000
+          WHERE status='queued' AND allow_draft=1;
+        UPDATE rerequests SET pr=NULL WHERE satisfied_by_review_id IS NULL AND moot_at IS NULL;
+        COMMIT;`);
+    }
     const findingColumns = new Set(this.all('PRAGMA table_info(findings)').map((column) => column.name));
     for (const [name, type] of Object.entries({ category: 'TEXT', stock_replacement: 'TEXT', introduced_by_pr: 'INTEGER', deferred_to: 'TEXT' })) {
       if (!findingColumns.has(name)) this.db.exec(`ALTER TABLE findings ADD COLUMN ${name} ${type}`);
@@ -175,6 +183,9 @@ export class Store {
     if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'bot_revision')) {
       this.db.exec('ALTER TABLE reviews ADD COLUMN bot_revision TEXT');
     }
+    const reviewColumns = new Set(this.all('PRAGMA table_info(reviews)').map(({ name }) => name));
+    if (!reviewColumns.has('fast_ci_admission')) this.db.exec('ALTER TABLE reviews ADD COLUMN fast_ci_admission TEXT');
+    if (!reviewColumns.has('check_external_id')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_external_id TEXT');
     this.run('UPDATE reviews SET publication_id=id WHERE publication_id IS NULL');
     if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'ambiguous_rereviews')) {
       this.db.exec('ALTER TABLE reviews ADD COLUMN ambiguous_rereviews INTEGER NOT NULL DEFAULT 0');
@@ -228,19 +239,23 @@ export class Store {
   satisfyRerequests(row) {
     if (row.status !== 'completed' || !row.result_json) return;
     if (row.base_ref !== 'main') return;
+    const gated = Number(Boolean(row.fast_ci_admission));
     const review = JSON.parse(row.result_json);
     // A human decision gate keeps the fence but terminates automatic recovery.
     if (row.conclusion === 'neutral' && review.waitingForHuman === true) {
+      if (gated) return;
       this.run(`UPDATE rerequests SET parked=1 WHERE pr=? AND head_sha=? AND id<=?
         AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.pr, row.head_sha, row.rerequest_watermark);
       return;
     }
     if (!['success', 'failure'].includes(row.conclusion) || review.result?.pass !== true) return;
     this.run(`UPDATE rerequests SET satisfied_by_review_id=? WHERE pr=? AND head_sha=? AND id<=?
-      AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.id, row.pr, row.head_sha, row.rerequest_watermark);
+      AND (?=0 OR parked=1) AND satisfied_by_review_id IS NULL AND moot_at IS NULL`,
+    row.id, row.pr, row.head_sha, row.rerequest_watermark, gated);
   }
-  bindRerequest(id, pr) {
-    this.run('UPDATE rerequests SET pr=? WHERE id=? AND pr IS NULL', pr, id);
+  bindRerequest(id, pr, { verified = false } = {}) {
+    this.run(`UPDATE rerequests SET pr=?,origin_verified=? WHERE id=?
+      AND (pr IS NULL OR (origin_verified=0 AND ?=1))`, pr, Number(verified), id, Number(verified));
     const request = this.get('SELECT * FROM rerequests WHERE id=?', id);
     for (const row of this.all("SELECT * FROM reviews WHERE pr=? AND head_sha=? AND status='completed' ORDER BY id",
       request.pr, request.head_sha)) this.satisfyRerequests(row);
@@ -552,12 +567,6 @@ export class Store {
   upgradeRereviewsSince(since) {
     return this.get('SELECT count(*) AS n FROM upgrade_rereviews WHERE created_at>?', since).n;
   }
-  commentRereviews(pr, head) {
-    return this.get('SELECT used FROM comment_rereview_counts WHERE pr=? AND head_sha=?', pr, head)?.used ?? 0;
-  }
-  findingByComment(pr, commentId) {
-    return this.get('SELECT finding_id FROM findings WHERE pr=? AND comment_id=?', pr, commentId);
-  }
   enqueue({ pr, head_sha, base_ref, due, reason, allowDraft = false, attempt = 1, ambiguousRereviews = 0 }, now) {
     if (base_ref !== 'main') throw new Error('Unsupported review target');
     return this.transaction(() => {
@@ -569,16 +578,11 @@ export class Store {
       if (reason === 'upgrade_rereview') {
         this.run('INSERT INTO upgrade_rereviews(id,pr,head_sha,created_at) VALUES(?,?,?,?)', id, pr, head_sha, now);
       }
-      // Counted in the enqueue transaction and never decremented, so cancelled or failed reviews still count.
-      if (reason === 'comment_rereview') {
-        this.run(`INSERT INTO comment_rereview_counts(pr,head_sha,used) VALUES(?,?,1)
-          ON CONFLICT(pr,head_sha) DO UPDATE SET used=used+1`, pr, head_sha);
-      }
       return this.review(id);
     });
   }
   update(id, values) {
-    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision']);
+    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','fast_ci_admission','check_external_id']);
     const keys = Object.keys(values);
     if (!keys.length || keys.some((key) => !allowed.has(key))) throw new Error('Invalid review update');
     return this.transaction(() => {

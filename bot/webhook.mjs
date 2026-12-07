@@ -6,12 +6,6 @@ export function isRereviewCommand(body) {
   return typeof body === 'string' && body.split(/\r?\n/u).some((line) => line.trim() === '/rereview');
 }
 
-// Finding IDs (F1, F2, …) cited in a comment, unique in first-seen order, at most 20.
-export function findingRefs(body) {
-  if (typeof body !== 'string') return [];
-  return [...new Set(body.match(/\bF[1-9]\d{0,3}\b/gu) ?? [])].slice(0, 20);
-}
-
 export function minimalPayload(payload) {
   const result = { action: payload.action, number: payload.number,
     repository: { full_name: payload.repository?.full_name } };
@@ -30,13 +24,16 @@ export function minimalPayload(payload) {
   if (payload.check_run) result.check_run = { id: payload.check_run.id, name: payload.check_run.name, head_sha: payload.check_run.head_sha,
     status: payload.check_run.status, conclusion: payload.check_run.conclusion,
     app: { id: payload.check_run.app?.id }, check_suite: { head_branch: payload.check_run.check_suite?.head_branch } };
+  if (payload.action === 'rerequested' && typeof payload.check_run?.external_id === 'string') {
+    result.check_run.external_id = payload.check_run.external_id;
+  }
   if (payload.workflow_run) result.workflow_run = Object.fromEntries(
     ['name', 'head_sha', 'head_branch', 'conclusion', 'id', 'html_url'].map((key) => [key, payload.workflow_run[key]]));
-  // Comment text is never persisted: only the /rereview command or, for builder-App PR comments, the cited finding IDs.
-  if (payload.comment) result.comment = { id: payload.comment.id, in_reply_to_id: payload.comment.in_reply_to_id ?? null,
+  // Persist only explicit PR commands, never discussion text or finding replies.
+  if (payload.issue && isRereviewCommand(payload.comment?.body)) result.comment = { id: payload.comment.id,
     created_at: payload.comment.created_at,
     user: { id: payload.comment.user?.id, login: payload.comment.user?.login, type: payload.comment.user?.type },
-    body: isRereviewCommand(payload.comment.body) ? '/rereview' : payload.issue && builderUser(payload.comment.user) ? findingRefs(payload.comment.body).join(' ') : '' };
+    body: '/rereview' };
   if (payload.issue) result.issue = { number: payload.issue.number, pull_request: Boolean(payload.issue.pull_request) };
   return result;
 }
@@ -46,7 +43,7 @@ export function verifySignature(rawBody, header, secret) {
   const supplied = Buffer.from(header.slice(7), 'hex');
   return timingSafeEqual(createHmac('sha256', secret).update(rawBody).digest(), supplied);
 }
-export function routeEvent(name, payload, { appId = REVIEW_APP_ID, now = Date.now(), completed = false } = {}) {
+export function routeEvent(name, payload, { appId = REVIEW_APP_ID, now = Date.now(), completed = false, fastCiChecks } = {}) {
   if (payload.repository?.full_name !== REPOSITORY) return [];
   if (name === 'pull_request') {
     const pr = payload.pull_request;
@@ -74,30 +71,22 @@ export function routeEvent(name, payload, { appId = REVIEW_APP_ID, now = Date.no
     return [{ type: 'enqueue', head_sha: payload.check_run.head_sha,
       branch: payload.check_run.check_suite?.head_branch, due: now, reason: 'rerequested', allowDraft: true }];
   }
+  if (name === 'check_run' && ['created', 'completed'].includes(payload.action)
+    && fastCiChecks?.has(payload.check_run?.name) && /^[a-f0-9]{40}$/u.test(payload.check_run.head_sha ?? '')) {
+    return [{ type: 'fastCiChanged', head_sha: payload.check_run.head_sha }];
+  }
   if (name === 'workflow_run' && payload.action === 'completed') {
     const run = payload.workflow_run;
     if (run?.name !== 'CI') return [];
     return [{ type: 'ciCompleted', head_sha: run.head_sha, head_branch: run.head_branch,
       conclusion: run.conclusion, run_id: run.id, html_url: run.html_url }];
   }
-  if (name === 'pull_request_review_comment' && payload.action === 'created') {
-    const pr = payload.pull_request;
-    const comment = payload.comment;
-    if (!pr || !comment?.in_reply_to_id || (comment.user?.type === 'Bot' && !builderUser(comment.user))
-      || pr.head?.repo?.full_name !== REPOSITORY) return [];
-    return [{ type: 'commentRereview', pr: pr.number, trigger: 'finding_reply', comment_id: comment.id,
-      in_reply_to_id: comment.in_reply_to_id, created_at: Date.parse(comment.created_at),
-      commenter: { id: comment.user?.id, login: comment.user?.login }, due: now + 60000 }];
-  }
   if (name === 'issue_comment' && payload.action === 'created') {
     const comment = payload.comment;
-    if (!payload.issue?.pull_request || !comment || (comment.user?.type === 'Bot' && !builderUser(comment.user))) return [];
-    const request = { type: 'commentRereview', pr: payload.issue.number, comment_id: comment.id,
-      created_at: Date.parse(comment.created_at), commenter: { id: comment.user?.id, login: comment.user?.login } };
-    if (isRereviewCommand(comment.body)) return [{ ...request, trigger: 'command', due: now }];
-    // TASK-1387: the builder App answers findings in PR comments that cite their IDs.
-    const findings = builderUser(comment.user) ? findingRefs(comment.body) : [];
-    return findings.length ? [{ ...request, trigger: 'builder_answer', findings, due: now + 60000 }] : [];
+    if (!payload.issue?.pull_request || !isRereviewCommand(comment?.body)
+      || (comment.user?.type === 'Bot' && !builderUser(comment.user))) return [];
+    return [{ type: 'commentRereview', pr: payload.issue.number, comment_id: comment.id, trigger: 'command', due: now,
+      created_at: Date.parse(comment.created_at), commenter: { id: comment.user?.id, login: comment.user?.login } }];
   }
   return [];
 }
