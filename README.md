@@ -54,7 +54,7 @@ publish its own verdict; an orphaned request does not reapprove an older result.
 Give the fast PR jobs repository-unique check names: the bot selects by exact name
 and head SHA, not by workflow or App. Do not list checks that depend on the
 review itself. The newest run by check-run ID must pass, and if runs complete
-out of order the most recently completed run must also pass. Before dispatch,
+out of order all runs tied for most recent completion must also pass. Before dispatch,
 the bot reads live checks and reconfirms the PR head. Those reads and runner
 dispatch are separate operations, not an atomic snapshot or transaction.
 

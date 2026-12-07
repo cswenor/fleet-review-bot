@@ -129,21 +129,23 @@ test('periodic reconciliation releases a held review after a missed webhook; unr
   assert.equal(f.posts().filter(([, url]) => url.includes(`/runs/${held.id}-`)).length, 1);
 });
 
-test('out-of-order completion cannot hide the most recent failure behind a newer green attempt', async t => {
-  const f = await fastCiFixture(t, ['Fast / lint']);
-  const row = await f.push();
-  f.state.checks = [
-    { ...fastRun(11, 'Fast / lint'), completed_at: '2026-07-01T00:01:00Z' },
-    { ...fastRun(10, 'Fast / lint', 'failure'), completed_at: '2026-07-01T00:02:00Z' },
-  ];
-  await f.scheduler.executionPump();
-  assert.equal(f.store.review(row.id).status, 'queued');
-  assert.deepEqual(f.posts(), []);
-  f.state.checks.push({ ...fastRun(12, 'Fast / lint'), completed_at: '2026-07-01T00:03:00Z' });
-  f.setNow(1061000);
-  await f.scheduler.executionPump();
-  assert.equal(f.posts().length, 1);
-});
+for (const tied of [false, true]) {
+  test(`completion order cannot hide the most recent failure behind a newer green attempt (timestamps tied: ${tied})`, async t => {
+    const f = await fastCiFixture(t, ['Fast / lint']);
+    const row = await f.push();
+    f.state.checks = [
+      { ...fastRun(11, 'Fast / lint'), completed_at: tied ? '2026-07-01T00:02:00Z' : '2026-07-01T00:01:00Z' },
+      { ...fastRun(10, 'Fast / lint', 'failure'), completed_at: '2026-07-01T00:02:00Z' },
+    ];
+    await f.scheduler.executionPump();
+    assert.equal(f.store.review(row.id).status, 'queued');
+    assert.deepEqual(f.posts(), []);
+    f.state.checks.push({ ...fastRun(12, 'Fast / lint'), completed_at: '2026-07-01T00:03:00Z' });
+    f.setNow(1061000);
+    await f.scheduler.executionPump();
+    assert.equal(f.posts().length, 1);
+  });
+}
 
 for (const during of ['workspace export', 'final PR read']) {
   test(`a newly pending fast check during ${during} holds and discards the unused workspace`, async t => {
@@ -284,6 +286,43 @@ test('an unowned GitHub check cannot bind by a reused local publication ID after
   await f.scheduler.executionPump();
   assert.equal(f.store.active(2).id, candidate.id);
   assert.deepEqual(f.posts(), []);
+});
+
+test('a publisher on a restored database does not adopt the old same-head check for a reused row ID', async t => {
+  const f = await fixture(t);
+  const restored = new Store(':memory:');
+  t.after(() => restored.close());
+  const checks = [];
+  f.github.paginate = async () => checks;
+  f.github.request = async (_method, _path, body) => {
+    const check = { id: 700 + checks.length, head_sha: body.head_sha, external_id: body.external_id,
+      app: { id: f.github.appId } };
+    checks.push(check);
+    return check;
+  };
+  const row = (store, pr) => store.enqueue({ pr, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'synchronize' }, 1);
+  const first = await new Publisher({ store: f.store, github: f.github }).queued(row(f.store, 1));
+  const second = await new Publisher({ store: restored, github: f.github }).queued(row(restored, 2));
+  assert.equal(first.publication_id, second.publication_id);
+  assert.deepEqual([first.check_run_id, second.check_run_id], [700, 701]);
+  assert.notEqual(checks[0].external_id, checks[1].external_id);
+});
+
+test('a completed automatic review cannot consume a native fast-CI bypass during delayed binding', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const old = await f.push();
+  await f.scheduler.cancel(1, 'closed');
+  const check = { id: old.check_run_id, app: { id: f.github.appId }, name: 'codex-review', head_sha: old.head_sha };
+  f.store.receiveDelivery('manual-delayed', 'check_run', minimalPayload(f.webhook('rerequested', check)), f.scheduler.now());
+  const automatic = await f.push();
+  f.state.checks = [fastRun(10, 'Fast / lint')];
+  await f.scheduler.executionPump();
+  f.store.update(automatic.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify({ result: { pass: true } }) });
+  f.state.checks.push(fastRun(11, 'Fast / lint', 'failure'));
+  await f.scheduler.processDelivery('manual-delayed');
+  await f.scheduler.executionPump();
+  assert.equal(f.store.active(1)?.reason, 'rerequested');
+  assert.equal(f.posts().length, 2);
 });
 
 test('a bound rerun fences only its own PR on a shared head', async t => {
@@ -3510,9 +3549,10 @@ test('failed queued creation releases its lease and restart adopts only the exac
   await assert.rejects(publisher.queued(row), /creation unavailable/u);
   assert.equal(publisher.queuedPending.size, 0);
   assert.equal(f.store.review(row.id).check_run_id, null);
-  checks = [{ id: 90, head_sha: sha('b'), external_id: String(row.id), app: { id: f.github.appId } },
-    { id: 91, head_sha: row.head_sha, external_id: String(row.id + 1), app: { id: f.github.appId } },
-    { id: 92, head_sha: row.head_sha, external_id: String(row.id), app: { id: f.github.appId } }];
+  const external = f.store.review(row.id).check_external_id;
+  checks = [{ id: 90, head_sha: sha('b'), external_id: external, app: { id: f.github.appId } },
+    { id: 91, head_sha: row.head_sha, external_id: String(row.id), app: { id: f.github.appId } },
+    { id: 92, head_sha: row.head_sha, external_id: external, app: { id: f.github.appId } }];
   publisher = new Publisher({ store: f.store, github: f.github });
   assert.equal((await publisher.queued(row)).check_run_id, 92);
   assert.equal(posts, 1);
@@ -3655,12 +3695,13 @@ for (const missingIdentity of [false, true]) {
     const f = await fixture(t);
     const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
     const evidence = { publication_id: row.id, postedReviewId: 72, result: { pass: true }, findings: [] };
-    f.store.update(row.id, { status: 'running', run_id: '1-cccccccccccc-12345678',
+    const external = 'review:1:cancelled-canonical-receipt';
+    f.store.update(row.id, { status: 'running', run_id: '1-cccccccccccc-12345678', check_external_id: external,
       check_run_id: missingIdentity ? null : 91, result_json: JSON.stringify(evidence) });
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
     const checks = [
-      { id: 90, head_sha: sha('b'), external_id: String(row.id), app: { id: f.github.appId }, status: 'queued' },
-      { id: 91, head_sha: row.head_sha, external_id: String(row.id), app: { id: f.github.appId }, status: 'in_progress' },
+      { id: 90, head_sha: sha('b'), external_id: external, app: { id: f.github.appId }, status: 'queued' },
+      { id: 91, head_sha: row.head_sha, external_id: external, app: { id: f.github.appId }, status: 'in_progress' },
       { id: 92, head_sha: row.head_sha, external_id: String(row.id + 1), app: { id: f.github.appId }, status: 'queued' },
     ];
     const patches = [];

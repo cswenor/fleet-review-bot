@@ -62,8 +62,9 @@ test('diff parser does not credit headers as source lines', () => {
 test('check creation adopts remote identity before POST and after ambiguous create failure', async () => {
   for (const alreadyExists of [false, true]) {
     const f = fixture(); let posts = 0; let exists = alreadyExists;
-    const row = { id: 7, head_sha: head };
-    f.publisher.github.paginate = async () => exists ? [{ id: 90, app: { id: 1001 }, head_sha: head, external_id: '7' }] : [];
+    const row = { id: 7, head_sha: head, check_external_id: 'review:1:fixture-receipt' };
+    f.publisher.github.paginate = async () => exists
+      ? [{ id: 90, app: { id: 1001 }, head_sha: head, external_id: row.check_external_id }] : [];
     f.publisher.github.request = async () => { posts++; exists = true; throw new Error('HTTP 502 after creation'); };
     assert.equal((await f.publisher.queued(row)).check_run_id, 90);
     assert.equal(posts, alreadyExists ? 0 : 1);

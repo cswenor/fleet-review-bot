@@ -554,9 +554,9 @@ export class Scheduler {
     // Fast CI still owns admission. No runner dispatch or in-progress check
     // PATCH was attempted for these leases; retain their original attempt.
     for (const row of rows) {
-      if (row.status !== 'running' || !row.awaiting_dispatch || this.frozenCarrier(row.pr)) continue;
+      if (row.status !== 'running' || row.fast_ci_admission !== 'preparing' || this.frozenCarrier(row.pr)) continue;
       if (row.run_id) await this.#discardUnstartedWorkspace(row);
-      this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, awaiting_dispatch: 0 });
+      this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, fast_ci_admission: null });
     }
     // Priority discovery is retryable execution work, not a prerequisite for
     // durable recovery or installing HTTP intake and the ordinary execution timer.
@@ -569,7 +569,7 @@ export class Scheduler {
     const resumes = [];
     for (const row of rows) {
       if (this.frozenCarrier(row.pr)) continue;
-      if (row.status === 'running' && row.awaiting_dispatch) continue;
+      if (row.status === 'running' && row.fast_ci_admission === 'preparing') continue;
       if (row.result_json || row.execution_exit_json) {
         resumes.push(this.poll(row).catch((error) => {
           if (error.message !== 'publication_cancelled') this.recordPollFailure(row, error, 'publication_resume_failed');
@@ -681,7 +681,7 @@ export class Scheduler {
       || current.pr !== row.pr || current.head_sha !== row.head_sha || current.result_json || current.execution_exit_json) return current;
     // Revoke only this still-local preparation. Never await its promise here:
     // it can itself be waiting for serialized publication behind this delivery.
-    const queued = this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, awaiting_dispatch: 0 });
+    const queued = this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, fast_ci_admission: null });
     lease.revoked = true;
     return queued;
   }
@@ -708,15 +708,15 @@ export class Scheduler {
       const completedAt = Date.parse(run.completed_at);
       if (run.status !== 'completed' || !Number.isFinite(completedAt)) continue;
       const prior = latestCompleted.get(run.name);
-      if (!prior || completedAt > prior.completedAt || (completedAt === prior.completedAt && run.id > prior.run.id)) {
-        latestCompleted.set(run.name, { run, completedAt });
-      }
+      if (!prior || completedAt > prior.completedAt) {
+        latestCompleted.set(run.name, { completedAt, passed: run.conclusion === 'success' });
+      } else if (completedAt === prior.completedAt && run.conclusion !== 'success') prior.passed = false;
     }
     // A newer pending attempt, or an older overlapping attempt that finished
     // more recently with a failure, must not be hidden by a green result.
     const passed = latest.size === this.fastCiChecks.size && [...latest.values()]
       .every((run) => run.status === 'completed' && run.conclusion === 'success'
-        && (!latestCompleted.has(run.name) || latestCompleted.get(run.name).run.conclusion === 'success'));
+        && latestCompleted.get(run.name)?.passed !== false);
     if (passed && this.fastCiRetry.get(row.head_sha) === retry) this.fastCiRetry.delete(row.head_sha);
     return passed;
   }
@@ -755,7 +755,7 @@ export class Scheduler {
     const run_id = `${row.id}-${row.head_sha.slice(0, 12)}-${randomBytes(4).toString('hex')}`;
     const needsFastCi = this.#requiresFastCi(row);
     row = this.store.update(row.id, { status: 'running', run_id, started_at: this.now(),
-      bot_revision: this.revision, awaiting_dispatch: Number(needsFastCi) });
+      bot_revision: this.revision, fast_ci_admission: needsFastCi ? 'preparing' : null });
     const preparation = { run_id, revoked: false };
     this.preparing.set(row.id, preparation);
     let runnerRequested = false;
@@ -833,7 +833,7 @@ export class Scheduler {
       // after it, with no publication write between the final reads and dispatch.
       if (needsFastCi && !await this.executionFence(row)) return;
       if (!currentPreparation()) return;
-      if (needsFastCi) this.store.update(row.id, { awaiting_dispatch: 0 });
+      if (needsFastCi) this.store.update(row.id, { fast_ci_admission: 'passed' });
       if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
       runnerRequested = true;
       const response = await this.runner('POST', run_id);
@@ -875,7 +875,7 @@ export class Scheduler {
       // The runner has not been called. A rate window must not consume an
       // attempt or strand a model that was never started.
       this.store.update(row.id, { status: 'queued', due_at: Math.max(current.due_at, error.retryAt),
-        run_id: null, started_at: null, awaiting_dispatch: 0 });
+        run_id: null, started_at: null, fast_ci_admission: null });
     }
     this.recordPollFailure(row, error, 'review_start_deferred');
   }
@@ -1089,8 +1089,11 @@ export class Scheduler {
           const draft = /^draft:([1-9]\d*):([a-f0-9]{40})$/u.exec(source.external_id ?? '');
           const draftPr = Number(draft?.[1]);
           if (draft && Number.isSafeInteger(draftPr) && draft[2] === request.head_sha) number = draftPr;
-          // A numeric external_id is a local publication ID that can repeat
-          // after restoring SQLite. It is not proof of check ownership.
+          else if (typeof source.external_id === 'string') {
+            // Only a persisted nonce matches here, never a reusable publication ID.
+            number = this.store.get(`SELECT pr FROM reviews WHERE check_external_id=? AND head_sha=?
+              AND (check_run_id IS NULL OR check_run_id=?)`, source.external_id, request.head_sha, check.id)?.pr ?? null;
+          }
           if (number === null) return false;
         }
       }

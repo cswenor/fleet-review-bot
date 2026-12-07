@@ -140,7 +140,8 @@ test('legacy review CHECK migration preserves all columns, rows, indexes and tri
   assert.deepEqual(store.all('PRAGMA table_info(reviews)').filter(({ name }) => legacyNames.has(name)), columns);
   for (const [index, row] of store.all('SELECT * FROM reviews ORDER BY id').entries()) {
     assert.equal(row.execution_exit_json, null);
-    assert.equal(row.awaiting_dispatch, 0, 'legacy running rows may already have dispatched');
+    assert.equal(row.fast_ci_admission, null, 'legacy running rows may already have dispatched');
+    assert.equal(row.check_external_id, null);
     assert.deepEqual(Object.fromEntries(Object.entries(row).filter(([name]) => legacyNames.has(name))), { ...rows[index] });
   }
   assert.equal(store.get("SELECT sql FROM sqlite_master WHERE name='review_receipt_lookup'").sql, indexSql);

@@ -174,9 +174,9 @@ export class Store {
     if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'bot_revision')) {
       this.db.exec('ALTER TABLE reviews ADD COLUMN bot_revision TEXT');
     }
-    if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'awaiting_dispatch')) {
-      this.db.exec('ALTER TABLE reviews ADD COLUMN awaiting_dispatch INTEGER NOT NULL DEFAULT 0');
-    }
+    const reviewColumns = new Set(this.all('PRAGMA table_info(reviews)').map(({ name }) => name));
+    if (!reviewColumns.has('fast_ci_admission')) this.db.exec('ALTER TABLE reviews ADD COLUMN fast_ci_admission TEXT');
+    if (!reviewColumns.has('check_external_id')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_external_id TEXT');
     this.run('UPDATE reviews SET publication_id=id WHERE publication_id IS NULL');
     if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'ambiguous_rereviews')) {
       this.db.exec('ALTER TABLE reviews ADD COLUMN ambiguous_rereviews INTEGER NOT NULL DEFAULT 0');
@@ -230,6 +230,9 @@ export class Store {
   satisfyRerequests(row) {
     if (row.status !== 'completed' || !row.result_json) return;
     if (row.base_ref !== 'main') return;
+    // A CI-gated result does not settle a manual request for an explicit bypass,
+    // even if the request arrived early enough to be in the row's watermark.
+    if (row.fast_ci_admission) return;
     const review = JSON.parse(row.result_json);
     // A human decision gate keeps the fence but terminates automatic recovery.
     if (row.conclusion === 'neutral' && review.waitingForHuman === true) {
@@ -569,7 +572,7 @@ export class Store {
     });
   }
   update(id, values) {
-    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','awaiting_dispatch']);
+    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','fast_ci_admission','check_external_id']);
     const keys = Object.keys(values);
     if (!keys.length || keys.some((key) => !allowed.has(key))) throw new Error('Invalid review update');
     return this.transaction(() => {
