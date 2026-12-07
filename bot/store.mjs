@@ -157,6 +157,10 @@ export class Store {
     if (!this.all('PRAGMA table_info(rerequests)').some((column) => column.name === 'parked')) {
       this.db.exec('ALTER TABLE rerequests ADD COLUMN parked INTEGER NOT NULL DEFAULT 0');
     }
+    if (!this.all('PRAGMA table_info(rerequests)').some((column) => column.name === 'origin_verified')) {
+      this.db.exec(`ALTER TABLE rerequests ADD COLUMN origin_verified INTEGER NOT NULL DEFAULT 0;
+        UPDATE rerequests SET pr=NULL WHERE satisfied_by_review_id IS NULL AND moot_at IS NULL;`);
+    }
     const findingColumns = new Set(this.all('PRAGMA table_info(findings)').map((column) => column.name));
     for (const [name, type] of Object.entries({ category: 'TEXT', stock_replacement: 'TEXT', introduced_by_pr: 'INTEGER', deferred_to: 'TEXT' })) {
       if (!findingColumns.has(name)) this.db.exec(`ALTER TABLE findings ADD COLUMN ${name} ${type}`);
@@ -244,8 +248,9 @@ export class Store {
     this.run(`UPDATE rerequests SET satisfied_by_review_id=? WHERE pr=? AND head_sha=? AND id<=?
       AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.id, row.pr, row.head_sha, row.rerequest_watermark);
   }
-  bindRerequest(id, pr) {
-    this.run('UPDATE rerequests SET pr=? WHERE id=? AND pr IS NULL', pr, id);
+  bindRerequest(id, pr, { verified = false } = {}) {
+    this.run(`UPDATE rerequests SET pr=?,origin_verified=? WHERE id=?
+      AND (pr IS NULL OR (origin_verified=0 AND ?=1))`, pr, Number(verified), id, Number(verified));
     const request = this.get('SELECT * FROM rerequests WHERE id=?', id);
     for (const row of this.all("SELECT * FROM reviews WHERE pr=? AND head_sha=? AND status='completed' ORDER BY id",
       request.pr, request.head_sha)) this.satisfyRerequests(row);

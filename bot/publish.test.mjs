@@ -73,6 +73,18 @@ test('check creation adopts remote identity before POST and after ambiguous crea
   }
 });
 
+test('a new check receipt cannot adopt a prior same-head COMMENT review by reused publication ID', async () => {
+  const f = fixture();
+  const stale = { id: 90, user: { id: 1002, login: 'example-review[bot]' },
+    commit_id: head, body: '<!-- codex-review review 7 -->' };
+  f.publisher.github.paginate = async path => path.endsWith('/reviews') ? [stale] : [];
+  await f.publisher.completed({ id: 7, publication_id: 7, check_run_id: 10,
+    check_external_id: 'review:1:fresh-receipt' }, f.review, diff);
+  assert.notEqual(f.review.postedReviewId, stale.id);
+  assert.match(f.bodies.find(call => call.method === 'POST').body.body,
+    /^<!-- codex-review review review:1:fresh-receipt -->\n/u);
+});
+
 test('ambiguous COMMENT creation adopts exact App/head/review marker without re-posting', async () => {
   const f = fixture(); let posts = 0; let exists = false;
   const receipt = { id: 90, user: { id: 1002, login: 'example-review[bot]' },

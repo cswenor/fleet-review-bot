@@ -311,6 +311,25 @@ test('a legacy misbound check cannot bypass CI, block discovery, or reapprove an
   assert.deepEqual(f.posts(), []);
 });
 
+test('a queued legacy rerun with a SHA-only binding cannot escape the CI gate after upgrade', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const [a, b] = f.prs;
+  b.head.sha = a.head.sha;
+  const source = { id: 700, app: { id: f.github.appId }, name: 'codex-review',
+    head_sha: a.head.sha, external_id: '30' };
+  f.store.receiveDelivery('legacy-bound', 'check_run', minimalPayload(f.webhook('rerequested', source)), f.scheduler.now());
+  f.store.bindRerequest(f.store.get("SELECT id FROM rerequests WHERE delivery_id='legacy-bound'").id, b.number);
+  const queued = f.store.enqueue({ pr: b.number, head_sha: b.head.sha, base_ref: 'main', due: 0,
+    reason: 'rerequested', allowDraft: true }, f.scheduler.now());
+  f.state.checks = [fastRun(10, 'Fast / lint', 'failure')];
+  await f.scheduler.executionPump();
+  await f.scheduler.processDelivery('legacy-bound');
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(queued.id).status, 'queued');
+  assert.equal(f.store.active(a.number), undefined);
+  assert.deepEqual(f.posts(), []);
+});
+
 test('a publisher on a restored database does not adopt the old same-head check for a reused row ID', async t => {
   const f = await fixture(t);
   const restored = new Store(':memory:');
@@ -337,11 +356,20 @@ test('a completed automatic review cannot consume a native fast-CI bypass during
   await f.scheduler.cancel(1, 'closed');
   const check = { id: old.check_run_id, app: { id: f.github.appId }, name: 'codex-review', head_sha: old.head_sha };
   f.store.receiveDelivery('manual-delayed', 'check_run', minimalPayload(f.webhook('rerequested', check)), f.scheduler.now());
+  const request = f.github.request;
+  f.github.request = async () => { throw new Error('PR lookup temporarily unavailable'); };
+  await assert.rejects(f.scheduler.processDelivery('manual-delayed'), /PR lookup temporarily unavailable/u);
+  f.github.request = request;
   const automatic = await f.push();
   f.state.checks = [fastRun(10, 'Fast / lint')];
   await f.scheduler.executionPump();
-  f.store.update(automatic.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify({ result: { pass: true } }) });
-  f.state.checks.push(fastRun(11, 'Fast / lint', 'failure'));
+  const report = verdictReport(f);
+  report.verdict = { decision: 'approve', model: 'jev-1.13.0' };
+  f.store.publicationIntent(f.store.review(automatic.id), report);
+  const completed = f.store.update(automatic.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(report) });
+  const native = nativeApprovalFixture(f);
+  await assert.rejects(f.scheduler.approveCompleted(completed, report), /publication_cancelled/u);
+  assert.deepEqual(native.reviews, []);
   await f.scheduler.processDelivery('manual-delayed');
   await f.scheduler.executionPump();
   assert.equal(f.store.active(1)?.reason, 'rerequested');

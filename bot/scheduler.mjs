@@ -687,8 +687,12 @@ export class Scheduler {
     return queued;
   }
   #requiresFastCi(row) {
-    // The durable check-rerequest flag also survives local restart/runner retries.
-    return this.fastCiChecks.size > 0 && !row.allow_draft;
+    if (this.fastCiChecks.size === 0) return false;
+    // A migrated request may have been bound by SHA alone. Only an attributed
+    // native request (including its runner retries) grants the bypass.
+    return !row.allow_draft || !this.store.get(`SELECT id FROM rerequests WHERE pr=? AND head_sha=?
+      AND id<=? AND origin_verified=1 AND satisfied_by_review_id IS NULL AND moot_at IS NULL AND parked=0`,
+    row.pr, row.head_sha, row.rerequest_watermark);
   }
   async #fastCiPassed(row) {
     const retry = { at: this.now() + FAST_CI_RECHECK_MS };
@@ -1063,14 +1067,16 @@ export class Scheduler {
     if (this.pendingCommentRereview(row)) return true;
     const watermark = row.rerequest_watermark
       ?? this.store.review(row.review_id ?? row.id)?.rerequest_watermark ?? 0;
-    return Boolean(this.store.get(`SELECT id FROM rerequests WHERE head_sha=? AND id>?
+    const gated = Boolean(row.fast_ci_admission);
+    return Boolean(this.store.get(`SELECT id FROM rerequests WHERE head_sha=?
+      AND (id>? OR (?=1 AND (pr IS NOT NULL OR parked=0)))
       AND (pr IS NULL OR pr=?) AND satisfied_by_review_id IS NULL AND moot_at IS NULL
-      AND (?=0 OR pr IS NOT NULL OR parked=0)`, row.head_sha, watermark, row.pr, Number(discovering)));
+      AND (?=0 OR pr IS NOT NULL OR parked=0)`, row.head_sha, watermark, Number(gated), row.pr, Number(discovering)));
   }
   #parkUnattributedRerequest(request) {
     // Keep an authority fence for older results, but allow discovery and fresh
     // proof. An explicit command is addressed to a PR and can recover it.
-    this.store.run('UPDATE rerequests SET parked=1 WHERE id=? AND pr IS NULL', request.id);
+    this.store.run('UPDATE rerequests SET pr=NULL,parked=1 WHERE id=? AND origin_verified=0', request.id);
     this.log({ event: 'rerequest_origin_unverified', rerequest: request.id, head_sha: request.head_sha });
     return false;
   }
@@ -1079,7 +1085,8 @@ export class Scheduler {
     if (request.satisfied_by_review_id !== null || request.moot_at !== null || request.parked) return false;
     this.store.run('UPDATE rerequests SET attempts=attempts+1,next_attempt_at=? WHERE id=?',
       this.now() + Math.min(600000, 60000 * 2 ** Math.min(request.attempts, 4)), request.id);
-    let number = request.pr;
+    let verified = Boolean(request.origin_verified);
+    let number = verified || this.fastCiChecks.size === 0 ? request.pr : null;
     if (number === null) {
       const delivery = this.store.get('SELECT payload_json FROM deliveries WHERE id=?', request.delivery_id);
       // No source evidence: an older version may have pruned the delivery.
@@ -1114,9 +1121,11 @@ export class Scheduler {
           }
           if (number === null) return this.#parkUnattributedRerequest(request);
         }
+        verified = true;
       }
     }
     if (number === null) {
+      if (this.fastCiChecks.size > 0) return this.#parkUnattributedRerequest(request);
       const linked = await this.github.paginate(`/repos/${this.github.repo}/commits/${request.head_sha}/pulls`);
       const matching = linked.filter((pr) => pr.state === 'open' && pr.head.sha === request.head_sha
         && pr.head.repo?.full_name === this.github.repo && pr.base?.ref === 'main');
@@ -1134,12 +1143,13 @@ export class Scheduler {
       this.store.run('UPDATE rerequests SET moot_at=? WHERE id=?', this.now(), request.id);
       return false;
     }
-    request = this.store.bindRerequest(request.id, number);
+    request = this.store.bindRerequest(request.id, number, { verified });
     if (request.satisfied_by_review_id !== null || request.parked) return false;
     const active = this.store.active(number);
     // An automatic row queued after delivery intake can have the watermark
     // without having granted the explicit fast CI bypass.
-    if (active?.head_sha === request.head_sha && active.allow_draft && active.rerequest_watermark >= request.id) return false;
+    if (active?.head_sha === request.head_sha && active.allow_draft && !active.fast_ci_admission
+      && !this.#requiresFastCi(active) && active.rerequest_watermark >= request.id) return false;
     await this.enqueue({ pr: number, head_sha: request.head_sha, base_ref: pr.base.ref, due: this.now(), reason, allowDraft: true });
     this.store.processedDelivery(request.delivery_id, this.now());
     if (this.reconcileCounts) this.reconcileCounts.recovered++;

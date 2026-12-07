@@ -138,7 +138,7 @@ export class Publisher {
         body: clean(`<!-- codex-review finding ${finding.id} -->\n${finding.severity}: ${finding.title}\n\n${finding.scenario}`) }));
     const output = buildCheckOutput(review, { secrets: this.secrets });
     if (!review.postedReviewId) {
-      const marker = `<!-- codex-review review ${review.publication_id ?? row.publication_id ?? row.id} -->`;
+      const marker = `<!-- codex-review review ${row.check_external_id ?? review.publication_id ?? row.publication_id ?? row.id} -->`;
       let receipt = await this.findReview(review, marker, guard);
       if (!receipt) {
         try {
