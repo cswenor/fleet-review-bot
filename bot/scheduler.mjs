@@ -700,13 +700,23 @@ export class Scheduler {
       this.log({ event: 'fast_ci_unavailable', pr: row.pr, cause: safeErrorCause(error) });
       return false;
     }
-    const latest = new Map();
+    const latest = new Map(), latestCompleted = new Map();
     for (const run of runs) {
-      if (run.head_sha === row.head_sha && this.fastCiChecks.has(run.name)
-        && Number.isSafeInteger(run.id) && run.id > (latest.get(run.name)?.id ?? 0)) latest.set(run.name, run);
+      if (run.head_sha !== row.head_sha || !this.fastCiChecks.has(run.name)
+          || !Number.isSafeInteger(run.id) || run.id < 1) continue;
+      if (run.id > (latest.get(run.name)?.id ?? 0)) latest.set(run.name, run);
+      const completedAt = Date.parse(run.completed_at);
+      if (run.status !== 'completed' || !Number.isFinite(completedAt)) continue;
+      const prior = latestCompleted.get(run.name);
+      if (!prior || completedAt > prior.completedAt || (completedAt === prior.completedAt && run.id > prior.run.id)) {
+        latestCompleted.set(run.name, { run, completedAt });
+      }
     }
+    // A newer pending attempt, or an older overlapping attempt that finished
+    // more recently with a failure, must not be hidden by a green result.
     const passed = latest.size === this.fastCiChecks.size && [...latest.values()]
-      .every((run) => run.status === 'completed' && run.conclusion === 'success');
+      .every((run) => run.status === 'completed' && run.conclusion === 'success'
+        && (!latestCompleted.has(run.name) || latestCompleted.get(run.name).run.conclusion === 'success'));
     if (passed && this.fastCiRetry.get(row.head_sha) === retry) this.fastCiRetry.delete(row.head_sha);
     return passed;
   }
@@ -1079,10 +1089,8 @@ export class Scheduler {
           const draft = /^draft:([1-9]\d*):([a-f0-9]{40})$/u.exec(source.external_id ?? '');
           const draftPr = Number(draft?.[1]);
           if (draft && Number.isSafeInteger(draftPr) && draft[2] === request.head_sha) number = draftPr;
-          else if (/^[1-9]\d*$/u.test(source.external_id ?? '') && Number.isSafeInteger(Number(source.external_id))) {
-            number = this.store.get('SELECT pr FROM reviews WHERE publication_id=? AND head_sha=? ORDER BY id DESC LIMIT 1',
-              Number(source.external_id), request.head_sha)?.pr ?? null;
-          }
+          // A numeric external_id is a local publication ID that can repeat
+          // after restoring SQLite. It is not proof of check ownership.
           if (number === null) return false;
         }
       }

@@ -129,6 +129,22 @@ test('periodic reconciliation releases a held review after a missed webhook; unr
   assert.equal(f.posts().filter(([, url]) => url.includes(`/runs/${held.id}-`)).length, 1);
 });
 
+test('out-of-order completion cannot hide the most recent failure behind a newer green attempt', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const row = await f.push();
+  f.state.checks = [
+    { ...fastRun(11, 'Fast / lint'), completed_at: '2026-07-01T00:01:00Z' },
+    { ...fastRun(10, 'Fast / lint', 'failure'), completed_at: '2026-07-01T00:02:00Z' },
+  ];
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(row.id).status, 'queued');
+  assert.deepEqual(f.posts(), []);
+  f.state.checks.push({ ...fastRun(12, 'Fast / lint'), completed_at: '2026-07-01T00:03:00Z' });
+  f.setNow(1061000);
+  await f.scheduler.executionPump();
+  assert.equal(f.posts().length, 1);
+});
+
 for (const during of ['workspace export', 'final PR read']) {
   test(`a newly pending fast check during ${during} holds and discards the unused workspace`, async t => {
     const f = await fastCiFixture(t, ['Fast / lint']);
@@ -241,8 +257,34 @@ for (const deliveryPruned of [false, true]) {
     await f.scheduler.executionPump();
     assert.equal(f.store.active(2), undefined);
     assert.deepEqual(f.posts(), []);
+    if (deliveryPruned) {
+      const fresh = await f.push(2);
+      assert.equal(f.scheduler.hasPendingEnqueue(fresh), false);
+      const liveCheck = { ...check, id: fresh.check_run_id, external_id: String(fresh.publication_id) };
+      f.store.receiveDelivery('bound-fresh-rerun', 'check_run', minimalPayload(f.webhook('rerequested', liveCheck)), f.scheduler.now());
+      await f.scheduler.processDelivery('bound-fresh-rerun');
+      await f.scheduler.executionPump();
+      assert.equal(f.store.active(2).reason, 'rerequested');
+      assert.equal(f.scheduler.hasPendingEnqueue(f.store.active(2)), false);
+      assert.equal(f.posts().length, 1);
+    }
   });
 }
+
+test('an unowned GitHub check cannot bind by a reused local publication ID after restore', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  f.prs[1].head.sha = f.prs[0].head.sha;
+  f.prs[0].state = 'closed';
+  const candidate = f.store.enqueue({ pr: 2, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'synchronize' }, f.scheduler.now());
+  const stale = { id: 700, app: { id: f.github.appId }, name: 'codex-review',
+    head_sha: candidate.head_sha, external_id: String(candidate.publication_id) };
+  f.state.checks = [fastRun(10, 'Fast / lint', 'failure')];
+  f.store.receiveDelivery('unowned-check', 'check_run', minimalPayload(f.webhook('rerequested', stale)), f.scheduler.now());
+  await f.scheduler.processDelivery('unowned-check');
+  await f.scheduler.executionPump();
+  assert.equal(f.store.active(2).id, candidate.id);
+  assert.deepEqual(f.posts(), []);
+});
 
 test('a bound rerun fences only its own PR on a shared head', async t => {
   const f = await fastCiFixture(t, ['Fast / lint']);

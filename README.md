@@ -46,12 +46,17 @@ Finding replies are read as evidence, not treated as review requests. Push a fix
 post an explicit `/rereview` PR comment, or re-run the `codex-review` check.
 Only the check rerun bypasses the fast CI gate for a model run. An explicit
 comment can still settle verified same-head deferrals without the reviewer.
+If an old `codex-review` check no longer has a trustworthy PR binding (for
+example after a database restore), post `/rereview` on the intended PR to
+request a fresh review rather than relying on that check. The new review can
+publish its own verdict; an orphaned request does not reapprove an older result.
 
 Give the fast PR jobs repository-unique check names: the bot selects by exact name
 and head SHA, not by workflow or App. Do not list checks that depend on the
-review itself. Before dispatch, the bot reads live checks and reconfirms the PR
-head. The GitHub reads and runner dispatch are separate operations, not an
-atomic snapshot or transaction.
+review itself. The newest run by check-run ID must pass, and if runs complete
+out of order the most recently completed run must also pass. Before dispatch,
+the bot reads live checks and reconfirms the PR head. Those reads and runner
+dispatch are separate operations, not an atomic snapshot or transaction.
 
 ## Merge hold gate
 
