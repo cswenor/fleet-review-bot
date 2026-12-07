@@ -330,6 +330,43 @@ test('a queued legacy rerun with a SHA-only binding cannot escape the CI gate af
   assert.deepEqual(f.posts(), []);
 });
 
+test('a fresh gated command can approve after an earlier manual request parked awaiting a human', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const [pr] = f.prs;
+  const { id } = f.store.recordRerequest('parked-manual', pr.head.sha, f.scheduler.now());
+  f.store.bindRerequest(id, pr.number, { verified: true });
+  f.store.run('UPDATE rerequests SET parked=1 WHERE id=?', id);
+  const command = await f.scheduler.handle({ type: 'enqueue', pr: pr.number, head_sha: pr.head.sha,
+    base_ref: 'main', due: 0, reason: 'comment_rereview' });
+  f.state.checks = [fastRun(10, 'Fast / lint')];
+  await f.scheduler.executionPump();
+  const report = verdictReport(f);
+  report.verdict = { decision: 'approve', model: 'jev-1.13.0' };
+  f.store.publicationIntent(f.store.review(command.id), report);
+  const completed = f.store.update(command.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(report) });
+  const native = nativeApprovalFixture(f);
+  await f.scheduler.approveCompleted(completed, report);
+  assert.equal(native.reviews.length, 1);
+  assert.equal(native.reviews[0].commit_id, pr.head.sha);
+});
+
+test('a pending rerun redelivery on a superseded head does not fence the current head approval', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const native = nativeApprovalFixture(f);
+  const { row, report } = completedApprovalRow(f);
+  const check = { id: 700, app: { id: f.github.appId }, name: 'codex-review', head_sha: sha('b') };
+  f.store.receiveDelivery('old-head-redelivery', 'check_run', minimalPayload(f.webhook('rerequested', check)), f.scheduler.now());
+  f.store.bindRerequest(f.store.get("SELECT id FROM rerequests WHERE delivery_id='old-head-redelivery'").id,
+    row.pr, { verified: true });
+  const release = Promise.withResolvers();
+  const prior = f.scheduler.serialize(() => release.promise);
+  const processing = f.scheduler.processDelivery('old-head-redelivery');
+  try { await f.scheduler.approveCompleted(row, report); }
+  finally { release.resolve(); await Promise.all([prior, processing]); }
+  assert.equal(native.reviews.length, 1);
+  assert.equal(native.reviews[0].commit_id, row.head_sha);
+});
+
 test('a publisher on a restored database does not adopt the old same-head check for a reused row ID', async t => {
   const f = await fixture(t);
   const restored = new Store(':memory:');

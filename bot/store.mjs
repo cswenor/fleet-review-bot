@@ -234,19 +234,19 @@ export class Store {
   satisfyRerequests(row) {
     if (row.status !== 'completed' || !row.result_json) return;
     if (row.base_ref !== 'main') return;
-    // A CI-gated result does not settle a manual request for an explicit bypass,
-    // even if the request arrived early enough to be in the row's watermark.
-    if (row.fast_ci_admission) return;
+    const gated = Number(Boolean(row.fast_ci_admission));
     const review = JSON.parse(row.result_json);
     // A human decision gate keeps the fence but terminates automatic recovery.
     if (row.conclusion === 'neutral' && review.waitingForHuman === true) {
+      if (gated) return;
       this.run(`UPDATE rerequests SET parked=1 WHERE pr=? AND head_sha=? AND id<=?
         AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.pr, row.head_sha, row.rerequest_watermark);
       return;
     }
     if (!['success', 'failure'].includes(row.conclusion) || review.result?.pass !== true) return;
     this.run(`UPDATE rerequests SET satisfied_by_review_id=? WHERE pr=? AND head_sha=? AND id<=?
-      AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.id, row.pr, row.head_sha, row.rerequest_watermark);
+      AND (?=0 OR parked=1) AND satisfied_by_review_id IS NULL AND moot_at IS NULL`,
+    row.id, row.pr, row.head_sha, row.rerequest_watermark, gated);
   }
   bindRerequest(id, pr, { verified = false } = {}) {
     this.run(`UPDATE rerequests SET pr=?,origin_verified=? WHERE id=?

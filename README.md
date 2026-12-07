@@ -63,6 +63,10 @@ review itself. The newest run by check-run ID must pass, and if runs complete
 out of order all runs tied for most recent completion must also pass. Before dispatch,
 the bot reads live checks and reconfirms the PR head. Those reads and runner
 dispatch are separate operations, not an atomic snapshot or transaction.
+GitHub's [commit check-run list](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference)
+includes only the most recent 1,000 check suites. If a configured name has
+aged out, the bot keeps the review queued; rerun that fast check or use a
+verified `codex-review` check rerun for an intentional bypass.
 
 ## Merge hold gate
 

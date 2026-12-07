@@ -1061,7 +1061,7 @@ export class Scheduler {
     for (const operation of this.pendingEnqueues) {
       if (operation.deliveryId) {
         const target = this.store.get('SELECT pr FROM rerequests WHERE delivery_id=?', operation.deliveryId)?.pr;
-        if (target != null ? target === row.pr : operation.head_sha === row.head_sha) return true;
+        if (operation.head_sha === row.head_sha && (target == null || target === row.pr)) return true;
       } else if (operation.head_sha === row.head_sha || operation.pr === row.pr) return true;
     }
     if (this.pendingCommentRereview(row)) return true;
@@ -1069,7 +1069,7 @@ export class Scheduler {
       ?? this.store.review(row.review_id ?? row.id)?.rerequest_watermark ?? 0;
     const gated = Boolean(row.fast_ci_admission);
     return Boolean(this.store.get(`SELECT id FROM rerequests WHERE head_sha=?
-      AND (id>? OR (?=1 AND (pr IS NOT NULL OR parked=0)))
+      AND (id>? OR (?=1 AND parked=0))
       AND (pr IS NULL OR pr=?) AND satisfied_by_review_id IS NULL AND moot_at IS NULL
       AND (?=0 OR pr IS NOT NULL OR parked=0)`, row.head_sha, watermark, Number(gated), row.pr, Number(discovering)));
   }
