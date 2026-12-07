@@ -148,7 +148,7 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
     assert.equal(body.questions.policy_reclassified_F3, undefined);
     return { model: thresholds.model, answers: { ...answers,
       prior_resolved: { noul: 0.99 },
-      policy_reclassified_F1: { noul: body.state.trusted_policy_changes.F1 === relevant ? 0.99 : 0.01 },
+      policy_reclassified_F1: { noul: body.state.trusted_policy_changes.F1 === relevant ? 1 : 0.01 },
       policy_reclassified_F2: { noul: body.state.trusted_policy_changes.F2 === relevant ? 0.99 : 0.01 } } };
   };
   const partial = await service.evaluate(review);
@@ -162,7 +162,9 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
   review.carry = { main_sha: revision };
   assert.equal((await service.carry(review)).decision, 'approve');
   service.mirror.thresholds = async () => ({ ...thresholds, priorResolvedMin: 1 });
-  assert.equal((await service.carry(review)).decision, 'ambiguous');
+  const carried = await service.carry(review);
+  assert.equal(carried.decision, 'ambiguous');
+  assert.deepEqual(carried.validatedPolicyReclassifiedIds, ['F1']);
   assert.equal(calls, 2, 'clean rebase carry re-scores without another hosted request');
   service.mirror.policyChanges = async () => { throw new Error('policy_unavailable'); };
   assert.equal((await service.evaluate(review)).reason, 'verdict_unavailable');

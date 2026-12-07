@@ -1989,6 +1989,28 @@ test('recovery cannot publish a legacy deferral settlement as a fresh review', a
   assert.equal(f.store.active(1)?.reason, 'review_policy_changed');
 });
 
+test('recovery cannot publish a legacy report that did not check a restored blocker', async (t) => {
+  const f = await fixture(t);
+  const { target } = sameHeadPrior(f);
+  const downgraded = publicationRow(f);
+  const priorFindings = f.store.findings(1, true);
+  const advisory = { ...priorFindings[0], severity: 'P2', status: 'still_open' };
+  f.store.saveFindings(downgraded, [advisory]);
+  f.store.update(downgraded.id, { status: 'completed', conclusion: 'failure',
+    result_json: JSON.stringify({ ...verdictReport(f), priorFindings, findings: [advisory], verdict: { decision: 'block' } }) });
+  const pending = publicationRow(f);
+  f.store.publicationIntent(pending, { ...verdictReport(f), priorFindings: [advisory],
+    priorFindingIds: [target], findings: [advisory], findingsAssigned: true });
+  f.store.update(pending.id, { bot_revision: sha('a') });
+  f.scheduler.revision = sha('b');
+  f.scheduler.verdict.evaluate = () => assert.fail('an old report must not reach the new judge');
+  f.scheduler.publisher.completed = () => assert.fail('an old report must not publish success');
+  await f.scheduler.recover();
+  assert.equal(f.store.review(pending.id).conclusion, 'neutral');
+  assert.equal(f.store.active(1)?.reason, 'review_policy_changed');
+  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
+});
+
 test('a remote failure leaves checked closures pending until original publication recovers', async (t) => {
   const f = await fixture(t);
   const { target } = sameHeadPrior(f);

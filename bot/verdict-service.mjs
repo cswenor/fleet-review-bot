@@ -47,7 +47,7 @@ export class VerdictService {
       const rescored = score(review, verdict, thresholds);
       // Do not change finding history by carrying a verdict under stricter thresholds.
       if (priorValid?.some((id) => !rescored.validatedPolicyReclassifiedIds?.includes(id))) {
-        return { ...verdict, thresholds, decision: 'ambiguous' };
+        return { ...verdict, thresholds, ...rescored, decision: 'ambiguous' };
       }
       return { ...verdict, thresholds, ...rescored };
     } catch {

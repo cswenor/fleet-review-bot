@@ -94,7 +94,7 @@ the repository's actual threat model rather than assuming it is private.
 - **P2 (advisory):** a concrete uncommon edge case or maintainability defect
   below the blocking bar. **P3 (advisory):** style, naming or optional improvement.
 
-Only unresolved P0/P1 findings hold review approval. Require a supported
+Only unresolved P0/P1 findings hold a new bot approval. Require a supported
 trigger, observable consequence, violated requirement or boundary, and exact
 file/line evidence. Re-review must account for each prior blocker; resolving one
 requires fixing-code evidence. Reclassification requires a change to the

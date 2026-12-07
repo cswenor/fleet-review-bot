@@ -1270,6 +1270,17 @@ export class Scheduler {
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();
     if (review.carry?.kind === 'deferral_settlement') return this.fail(row, 'review_policy_changed', true);
+    if (review.result.pass && this.revision !== null && row.bot_revision !== this.revision) {
+      // Old pending results may omit or relabel restored blockers without a policy proposal.
+      const priorBlockers = new Set((review.priorFindings ?? [])
+        .filter((finding) => finding.severity === 'blocking').map(({ id }) => id));
+      const proposals = new Set(review.result.policyReclassifiedIds);
+      const covered = new Set(review.findings.filter(({ id, severity }) => priorBlockers.has(id)
+        && (severity === 'blocking' || proposals.has(id))).map(({ id }) => id));
+      if (this.store.findings(row.pr, true).some(({ id }) => !covered.has(id))) {
+        return this.fail(row, 'review_policy_changed', true);
+      }
+    }
     if (review.result.pass) {
       if (review.carried_forward_from && !review.carry.verdict_rescored) {
         review.verdict = await this.verdict.carry(review);

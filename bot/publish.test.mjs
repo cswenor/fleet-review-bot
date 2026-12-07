@@ -297,6 +297,20 @@ test('check and review keep rejected downgrades and unverified fixes visibly ope
     [['F1', 'P2', 'still_open'], ['F2', 'blocking', 'still_open'], ['F3', 'blocking', 'still_open']]);
 });
 
+test('same-head advisory suggestions appear in the check and in a new PR COMMENT', async () => {
+  const f = fixture();
+  f.review.sameHeadRereview = true;
+  f.review.findings = [];
+  f.review.suggestions = [{ file: finding.file, line: finding.line, text: 'P3: consider renaming this helper' }];
+  assert.equal(await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff), 'success');
+  const comment = f.bodies.find((call) => call.path.endsWith('/reviews')).body;
+  assert.equal(comment.event, 'COMMENT');
+  assert.deepEqual(comment.comments, []);
+  assert.match(comment.body, /P3: consider renaming/u);
+  const check = f.bodies.find(({ path }) => path.endsWith('/check-runs/10')).body;
+  assert.match(check.output.text, /P3: consider renaming/u);
+});
+
 for (const operation of ['queued', 'draft', 'review']) test(`known-unsent ${operation} budget refusal is propagated without a recovery read and retries normally`, async () => {
   const f = fixture();
   const error = Object.assign(new Error('local budget'), { code: 'github_budget_deferred', retryAt: 2000 });
