@@ -49,8 +49,9 @@ comment can still settle verified same-head deferrals without the reviewer.
 
 Give the fast PR jobs repository-unique check names: the bot selects by exact name
 and head SHA, not by workflow or App. Do not list checks that depend on the
-review itself. The bot reads GitHub again just before launching the reviewer;
-GitHub and the runner do not share an atomic start transaction.
+review itself. Before dispatch, the bot reads live checks and reconfirms the PR
+head. The GitHub reads and runner dispatch are separate operations, not an
+atomic snapshot or transaction.
 
 ## Merge hold gate
 

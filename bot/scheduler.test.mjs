@@ -156,6 +156,22 @@ for (const during of ['workspace export', 'final PR read']) {
   });
 }
 
+test('a head update during the last fast-CI read does not dispatch the superseded review', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const row = await f.push();
+  f.state.checks = [fastRun(10, 'Fast / lint')];
+  const paginate = f.github.paginate;
+  f.github.paginate = async (...args) => {
+    const runs = await paginate(...args);
+    if (f.state.reads.length === 2) f.prs[0].head.sha = sha('e');
+    return runs;
+  };
+  await f.scheduler.executionPump();
+  await f.scheduler.serialize(() => {});
+  assert.equal(f.store.review(row.id).status, 'cancelled');
+  assert.deepEqual(f.posts(), []);
+});
+
 test('a failed progress PATCH cannot lose an already admitted fast-CI review', async t => {
   const f = await fastCiFixture(t, ['Fast / lint']);
   const row = await f.push();
@@ -208,6 +224,37 @@ for (const state of ['open', 'closed']) {
     });
   }
 }
+
+for (const deliveryPruned of [false, true]) {
+  test(`receipt aging never redirects an unresolved draft rerun to a sibling (already pruned: ${deliveryPruned})`, async t => {
+    const f = await fastCiFixture(t, ['Fast / lint']);
+    const [draft, sibling] = f.prs;
+    sibling.head.sha = draft.head.sha;
+    draft.state = 'closed';
+    const check = { id: 700, app: { id: f.github.appId }, name: 'codex-review',
+      head_sha: draft.head.sha, external_id: `draft:1:${draft.head.sha}` };
+    f.store.receiveDelivery('old-draft-rerun', 'check_run', minimalPayload(f.webhook('rerequested', check)), f.scheduler.now());
+    if (deliveryPruned) f.store.run("DELETE FROM deliveries WHERE id='old-draft-rerun'");
+    f.setNow(f.scheduler.now() + 8 * 86400000);
+    await f.scheduler.prune();
+    await f.scheduler.reconcileRerequests();
+    await f.scheduler.executionPump();
+    assert.equal(f.store.active(2), undefined);
+    assert.deepEqual(f.posts(), []);
+  });
+}
+
+test('a bound rerun fences only its own PR on a shared head', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  f.prs[1].head.sha = f.prs[0].head.sha;
+  const [first, second] = [await f.push(1), await f.push(2)];
+  const check = { id: first.check_run_id, app: { id: f.github.appId }, name: 'codex-review', head_sha: first.head_sha };
+  f.store.receiveDelivery('known-rerun', 'check_run', minimalPayload(f.webhook('rerequested', check)), f.scheduler.now());
+  assert.equal(f.scheduler.hasPendingEnqueue(second), true, 'unknown origin retains a conservative fence');
+  await f.scheduler.processDelivery('known-rerun');
+  assert.equal(f.scheduler.hasPendingEnqueue(first), true);
+  assert.equal(f.scheduler.hasPendingEnqueue(second), false);
+});
 
 test('a process restart before fast CI responds does not consume the last attempt', async t => {
   const f = await fastCiFixture(t, ['Fast / lint']);
