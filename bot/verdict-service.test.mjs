@@ -89,29 +89,31 @@ test('absent, empty, unreadable and invalid main thresholds fail closed before c
 test('untrusted report, title and prior data never forward either bearer upstream', async () => {
   const f = fixture();
   f.review.reportText = 'fixture-token fixture-judge-token'; f.review.prTitle = 'fixture-token fixture-judge-token';
-  f.review.priorFindings = [{ title: 'fixture-token fixture-judge-token' }];
+  f.review.priorFindings = [{ id: 'F1', severity: 'blocking', title: 'fixture-token fixture-judge-token' }];
   await f.service.evaluate(f.review);
   const state = JSON.stringify(f.calls[0].body.state);
   assert.equal(state.includes('fixture-token'), false);
   assert.equal(state.includes('fixture-judge-token'), false);
 });
 
-test('settled deferred priors approve without a prior score in evaluation and carry', async () => {
+test('unanswered new and prior advisory findings approve in evaluation and carry', async () => {
   const f = fixture();
   f.review.priorFindings = [{ id: 'F4', severity: 'P2', status: 'still_open' }];
-  f.review.findings = [{ id: 'F4', severity: 'P2', status: 'deferred', deferred_to: 'TASK-1953' }];
-  f.review.reportText = 'F4 remains open in code.';
+  f.review.findings = [{ id: 'F4', severity: 'P2', status: 'still_open' }, { id: null, severity: 'P3', status: 'new' }];
+  f.review.reportText = 'F4 remains open in code, and a new P3 is advisory.';
   f.review.verdict = await f.service.evaluate(f.review);
   assert.equal(f.review.verdict.decision, 'approve');
+  assert.deepEqual(f.calls[0].body.state.prior_findings, []);
+  assert.equal(f.calls[0].body.questions.prior_resolved, undefined);
   f.review.carry = { main_sha: revision };
   assert.equal((await f.service.carry(f.review)).decision, 'approve');
 });
 
-test('mixed deferrals and code fixes still require the fixing-code prior score', async () => {
+test('advisories do not waive or add to the prior blocker code-fix requirement', async () => {
   const f = fixture();
-  f.review.priorFindings = [{ id: 'F4', severity: 'P2' }, { id: 'F5', severity: 'P2' }];
-  f.review.findings = [{ id: 'F4', severity: 'P2', status: 'deferred', deferred_to: 'TASK-1953' },
-    { id: 'F5', severity: 'P2', status: 'resolved', resolution_reason: 'Fixed in a.mjs:4' }];
+  f.review.priorFindings = [{ id: 'F4', severity: 'P3' }, { id: 'F5', severity: 'blocking' }];
+  f.review.findings = [{ id: 'F4', severity: 'P3', status: 'still_open' },
+    { id: 'F5', severity: 'blocking', status: 'resolved', resolution_reason: 'Fixed in a.mjs:4' }];
   f.service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map((finding) => finding.id), ['F5']);
     assert.ok(body.questions.prior_resolved);
@@ -123,4 +125,48 @@ test('mixed deferrals and code fixes still require the fixing-code prior score',
   assert.equal((await f.service.carry(f.review)).decision, 'ambiguous');
   f.review.verdict.answers.prior_resolved.noul = 0.99;
   assert.equal((await f.service.carry(f.review)).decision, 'approve');
+});
+
+test('the judge receives per-ID trusted policy diffs separately from prior code fixes', async () => {
+  const { service, review } = fixture();
+  review.priorFindings = ['F1', 'F2', 'F3'].map((id) => ({ id, severity: 'blocking' }));
+  review.findings = [{ id: 'F1', severity: 'P2', status: 'still_open', resolution_reason: '.github/review-policy.md:32' },
+    { id: 'F2', severity: 'P3', status: 'still_open', resolution_reason: '.github/review-policy.md:19' },
+    { id: 'F3', severity: 'blocking', status: 'resolved', resolution_reason: 'Fixed in a.mjs:4' }];
+  review.result.policyReclassifiedIds = ['F1', 'F2'];
+  const relevant = '-Any wrapper blocks\n+Only supported-path defects block';
+  const unrelated = '-Style notes\n+Style guidance';
+  let changes = { F1: relevant, F2: unrelated }, calls = 0;
+  service.mirror.policyChanges = async () => changes;
+  service.judgeImpl = async ({ body }) => {
+    calls++;
+    assert.deepEqual(body.state.prior_findings.map(({ id }) => id), ['F3']);
+    assert.deepEqual(body.state.policy_reclassified_priors.map(({ id }) => id), ['F1', 'F2']);
+    assert.deepEqual(body.state.trusted_policy_changes, changes);
+    assert.match(body.questions.policy_reclassified_F1.instructions, /only F1/u);
+    assert.match(body.questions.policy_reclassified_F2.instructions, /only F2/u);
+    assert.equal(body.questions.policy_reclassified_F3, undefined);
+    return { model: thresholds.model, answers: { ...answers,
+      prior_resolved: { noul: 0.99 },
+      policy_reclassified_F1: { noul: body.state.trusted_policy_changes.F1 === relevant ? 1 : 0.01 },
+      policy_reclassified_F2: { noul: body.state.trusted_policy_changes.F2 === relevant ? 0.99 : 0.01 } } };
+  };
+  const partial = await service.evaluate(review);
+  assert.equal(partial.decision, 'block');
+  assert.deepEqual(partial.validatedPolicyReclassifiedIds, ['F1']);
+
+  changes = { F1: relevant, F2: relevant };
+  review.verdict = await service.evaluate(review);
+  assert.equal(review.verdict.decision, 'approve');
+  assert.deepEqual(review.verdict.validatedPolicyReclassifiedIds, ['F1', 'F2']);
+  review.carry = { main_sha: revision };
+  assert.equal((await service.carry(review)).decision, 'approve');
+  service.mirror.thresholds = async () => ({ ...thresholds, priorResolvedMin: 1 });
+  const carried = await service.carry(review);
+  assert.equal(carried.decision, 'ambiguous');
+  assert.deepEqual(carried.validatedPolicyReclassifiedIds, ['F1']);
+  assert.equal(calls, 2, 'clean rebase carry re-scores without another hosted request');
+  service.mirror.policyChanges = async () => { throw new Error('policy_unavailable'); };
+  assert.equal((await service.evaluate(review)).reason, 'verdict_unavailable');
+  assert.equal(calls, 2, 'missing trusted policy evidence never reaches the judge');
 });

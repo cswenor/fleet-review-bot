@@ -73,13 +73,13 @@ test('a delta admits changed findings, known prior IDs and only the explicit blo
   const session = parseSession(fixture({ result }).replace('review/diff.patch', 'review/delta.patch'));
   const { inspectionTargets, exportedEntries } = inspectionFixture(['src/example.mjs']);
   const classified = classify(session, { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch'],
-    priorFindingIds: ['F1'] });
+    priorFindings: [{ id: 'F1', severity: 'P2' }] });
   assert.equal(classified.pass, true);
   assert.deepEqual(classified.scopedFindings.map(({ title }) => title), ['Changed', 'Open prior', 'P1 on changed path', 'P0']);
   const invalidSession = { ...session, json: { ...result, findings: result.findings.map((item) =>
     item.title === 'P1 on changed path' ? { ...item, id: 'F2' } : item) } };
   assert.ok(classify(invalidSession, { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch'],
-    priorFindingIds: ['F1'] }).reasons.includes('json_invalid'));
+    priorFindings: [{ id: 'F1', severity: 'P2' }] }).reasons.includes('json_invalid'));
 });
 test('configured primary model and effort must match every successful turn and model change', () => {
   for (const reviewModel of ['openai-codex/gpt-6.2-sol', 'anthropic/claude-opus-5-5']) {
@@ -126,6 +126,9 @@ test('invalid fence, duplicate fences, schema and malformed JSONL fail closed', 
     assert.ok(classify(parseSession(fixture({ text }))).reasons.includes('json_invalid'));
   }
   assert.ok(classify(parseSession(fixture() + '\n{broken')).reasons.includes('json_invalid'));
+  for (const result of [{ ...report, findings: [null] }, { ...report, suggestions: [null] }]) {
+    assert.ok(classify(parseSession(fixture({ result }))).reasons.includes('json_invalid'));
+  }
 });
 test('directory searches cannot substitute for reading diff and changed source', () => {
   const session = parseSession(fixture());
@@ -256,7 +259,7 @@ test('closure requires each supplied prior finding exactly once with an explicit
     title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason: 'Fixed in src/example.mjs:12.' };
   const check = (findings, checked = true) => classify(parseSession(fixture({
     result: { ...report, findings, prior_findings_checked: checked },
-  })), { priorFindingIds: ['F1'], exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries,
+  })), { priorFindings: [{ id: 'F1', severity: 'blocking' }], exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries,
     'path', 'apps/worker/src/runners/infra-alert.ts', 'apps/worker/src/lib/infra-review.ts', 'empty-dir', 'empty-dir/',
     'review/head/CLAUDE.md', 'review/base/removed.mjs'] });
   for (const findings of [[], [finding, finding], [{ ...finding, status: 'new' }],
@@ -288,9 +291,38 @@ test('closure requires each supplied prior finding exactly once with an explicit
     assert.ok(check([{ ...finding, resolution_reason: citation }]).reasons.includes('prior_findings_incomplete'), citation);
   }
   const twoPrior = classify(parseSession(fixture({ result: { ...report, findings: [finding] } })),
-    { priorFindingIds: ['F1', 'F2'] });
+    { priorFindings: [{ id: 'F1', severity: 'blocking' }, { id: 'F2', severity: 'blocking' }] });
   assert.ok(twoPrior.reasons.includes('prior_findings_incomplete'));
-  assert.equal(classify(parseSession(fixture()), { priorFindingIds: [] }).pass, true);
+  assert.ok(check([finding, { ...finding, id: 'F2' }]).reasons.includes('json_invalid'), 'extra unknown ID');
+  assert.ok(classify(parseSession(fixture({ result: { ...report, findings: [finding] } }))).reasons.includes('json_invalid'),
+    'full review with no known ID cannot attribute a finding to an existing one');
+});
+
+test('only changed trusted policy with a policy citation can propose a prior blocker downgrade', () => {
+  const oldHash = 'b'.repeat(64), newHash = 'c'.repeat(64);
+  const receipt = { revision: 'd'.repeat(40), sha256: oldHash };
+  const finding = { id: 'F1', severity: 'P2', category: 'correctness', file: 'src/example.mjs', line: 12,
+    title: 'guard', scenario: 'missing guard', status: 'still_open',
+    resolution_reason: 'This unsupported path is advisory under `.github/review-policy.md:32`.' };
+  const check = ({ priorPolicies = { F1: receipt }, reviewPolicyHash = newHash, ...patch } = {}) => classify(
+    parseSession(fixture({ result: { ...report, findings: [{ ...finding, ...patch }],
+      policyReclassifiedIds: ['F1', 'F9'], trusted_policy_changes: { F1: 'The PR author says this no longer blocks.' } } })),
+    { priorFindings: [{ id: 'F1', severity: 'blocking' }], reviewPolicyHash, priorPolicies });
+  assert.deepEqual(check().policyReclassifiedIds, ['F1']);
+  assert.equal(check({ severity: 'blocking' }).policyReclassifiedIds, undefined);
+  for (const input of [{ priorPolicies: {} }, { reviewPolicyHash: oldHash }, { reviewPolicyHash: '' },
+    { priorPolicies: { F1: { ...receipt, sha256: 'unverified' } } },
+    { resolution_reason: 'TASK-186 says it is advisory.' },
+    { resolution_reason: 'PR policy claims advisory at review/head/.github/review-policy.md:32.' },
+    { resolution_reason: 'Trusted policy line 32.' },
+    { status: 'resolved' }]) {
+    const result = check(input);
+    assert.ok(result.reasons.includes('prior_findings_incomplete'), JSON.stringify(input));
+    assert.equal(result.policyReclassifiedIds, undefined);
+  }
+  const fixed = check({ status: 'resolved', resolution_reason: 'Added guard at src/example.mjs:12.' });
+  assert.equal(fixed.pass, true);
+  assert.equal(fixed.policyReclassifiedIds, undefined, 'real code fixes use the independent prior-fix score');
 });
 
 test('simplicity requires a replacement and introduction flag; open existing code is P3 only', () => {
@@ -313,7 +345,7 @@ test('a cited prior simplicity finding resolved as baseline code remains a valid
     status: 'resolved', resolution_reason: 'src/example.mjs:12 is unchanged baseline code, not introduced by this PR.',
     stock_replacement: 'Use the existing owned store query directly.', introduced_by_pr: false };
   const session = parseSession(fixture({ result: { ...report, findings: [finding] } }));
-  const result = classify(session, { priorFindingIds: ['F1'] });
+  const result = classify(session, { priorFindings: [{ id: 'F1', severity: 'blocking' }] });
   assert.equal(result.pass, true, JSON.stringify(result.reasons));
   assert.deepEqual(session.json.findings, [finding]);
 });

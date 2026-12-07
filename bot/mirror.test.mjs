@@ -288,6 +288,40 @@ test('review criteria load only main and fail closed when absent, empty or unrea
   }
 });
 
+test('policy diffs use pinned main blobs, not policy text or revision claims from the review', async () => {
+  const former = 'c'.repeat(40), path = '.github/review-policy.md';
+  const old = 'Old criterion\n', current = 'New criterion\n', diff = '-Old criterion\n+New criterion';
+  const digest = (text) => createHash('sha256').update(text).digest('hex');
+  const mirror = new Mirror({});
+  let priorReadable = true;
+  let diffCalls = 0;
+  mirror.git = async (...args) => {
+    if (args[0] === 'diff') {
+      diffCalls++;
+      assert.deepEqual(args.slice(-4), [former, mainSha, '--', path]);
+      return diff;
+    }
+    if (args[1] === `${mainSha}:${path}`) return current;
+    if (args[1] === `${former}:${path}` && priorReadable) return old;
+    throw new Error('unreadable');
+  };
+  const receipt = { revision: former, sha256: digest(old) };
+  const review = { head_sha: headSha, result: { policyReclassifiedIds: ['F1', 'F2'] },
+    policy: { revision: mainSha, review_policy_sha256: digest(current), review_policy_text: 'untrusted text' },
+    priorPolicies: { F1: receipt, F2: receipt } };
+  assert.deepEqual(await mirror.policyChanges(review), { F1: diff, F2: diff });
+  assert.equal(diffCalls, 1, 'same pinned policy pair yields identical evidence for both IDs');
+  for (const invalid of [undefined, { ...receipt, revision: 'refs/pull/7/head' }, { ...receipt, sha256: digest(current) },
+    { ...receipt, sha256: digest('tampered') }]) {
+    await assert.rejects(mirror.policyChanges({ ...review, priorPolicies: { F1: invalid, F2: receipt } }), /policy_unavailable/u);
+  }
+  await assert.rejects(mirror.policyChanges({ ...review, policy: { ...review.policy, review_policy_sha256: digest('tampered') } }),
+    /policy_unavailable/u);
+  priorReadable = false;
+  await assert.rejects(mirror.policyChanges(review), /policy_unavailable/u);
+  assert.equal(diffCalls, 1, 'invalid policy pins cannot produce evidence');
+});
+
 test('policy receipt and check evidence bind the exact trusted criteria bytes', async () => {
   const text = 'Main simplicity criteria\n';
   const mirror = new Mirror({ github: {} });
@@ -373,6 +407,13 @@ test('real clean rebase carry binds the trusted policy, reviewer route, revision
     if (change === 'missing-overlay') await assert.rejects(carried, /policy_unavailable/u);
     else if (change === 'unrelated') {
       assert.equal((await carried)?.carried_forward_from, priorHead);
+      const priorReview = JSON.parse(prior.result_json);
+      priorReview.result.policyReclassifiedIds = ['F1', 'F2'];
+      priorReview.verdict.validatedPolicyReclassifiedIds = ['F1', 'F3'];
+      const reclassified = () => ({ ...prior, result_json: JSON.stringify(priorReview) });
+      assert.equal(await mirror.carry(row, reclassified(), pr), null, 'carry cannot reuse an unvalidated downgrade');
+      priorReview.verdict.validatedPolicyReclassifiedIds = ['F1', 'F2'];
+      assert.equal((await mirror.carry(row, reclassified(), pr))?.carried_forward_from, priorHead);
       assert.equal(await mirror.carry(row, prior, { ...pr, body: 'Changed contract' }), null);
       assert.equal(await mirror.carry(row, prior, { ...pr, title: 'Changed title' }), null);
       assert.equal(await mirror.carry({ ...row, bot_revision: 'other-revision' }, prior, pr), null);

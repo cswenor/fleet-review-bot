@@ -18,7 +18,7 @@ function fixture() {
   const publisher = new Publisher({ github, store, secrets: ['fixture-gateway-token'], now: () => 0 });
   const review = { repo: github.repo, pr: 1, head_sha: head, base_sha: 'b'.repeat(40), policy: { source: 'main@' + head },
     priorFindingIds: [], findings: [finding], suggestions: [], result: { pass: true, reasons: [], evidence: { servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium' } } };
-  review.verdict = { decision: 'block', model: 'jev-1.13.0', request_ids: ['fixture-verdict'] };
+  review.verdict = { decision: 'approve', model: 'jev-1.13.0', request_ids: ['fixture-verdict'] };
   return { publisher, bodies, updates, review };
 }
 test('sanitizer breaks all mentions, redacts gateway bearer and credential forms and bounds output', () => {
@@ -27,12 +27,14 @@ test('sanitizer breaks all mentions, redacts gateway bearer and credential forms
   assert.equal(output.includes('fixture-gateway-token'), false); assert.match(output, /\[redacted\]/u);
   assert.equal(sanitize('x'.repeat(200), { limit: 40 }).length, 40);
 });
-test('new hunk findings are sanitized exact-head RIGHT-side COMMENT reviews and comment ids are saved', async () => {
+test('new advisory hunk findings are sanitized exact-head RIGHT-side COMMENT reviews on a passing check', async () => {
   const f = fixture();
-  assert.equal(await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff), 'failure');
+  assert.equal(await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff), 'success');
   const post = f.bodies.find((call) => call.path.endsWith('/reviews'));
   assert.equal(post.body.commit_id, head); assert.equal(post.body.event, 'COMMENT');
   assert.equal(post.body.comments[0].side, 'RIGHT'); assert.equal(post.body.comments[0].line, 2);
+  assert.match(post.body.comments[0].body, /P2:/u);
+  assert.match(post.body.body, /P2\/P3 are advisory/u);
   assert.equal(JSON.stringify(post.body).includes('@bors'), false);
   assert.equal(JSON.stringify(post.body).includes('fixture-gateway-token'), false);
   assert.ok(f.updates.some((args) => args.includes(30)));
@@ -106,6 +108,8 @@ test('ambiguous COMMENT creation adopts exact App/head/review marker without re-
 
 test('rejected inline anchors fall back once to the same exact-head body and complete the original blocking check', async () => {
   const f = fixture(); const saved = [];
+  f.review.findings = [{ ...finding, severity: 'blocking' }];
+  f.review.verdict.decision = 'block';
   f.publisher.store.update = (id, values) => { saved.push(values); return { id, ...values }; };
   f.publisher.github.request = async (method, path, body) => {
     f.bodies.push({ method, path, body });
@@ -120,7 +124,7 @@ test('rejected inline anchors fall back once to the same exact-head body and com
   assert.equal(posts[1].body.body, posts[0].body.body);
   assert.match(posts[1].body.body, /^<!-- codex-review review publication-7 -->\n/u);
   assert.match(posts[1].body.body, /src\/file\.mjs:2/u);
-  assert.match(posts[1].body.body, /P2/u);
+  assert.match(posts[1].body.body, /F1 blocking new/u);
   assert.match(posts[1].body.body, /\[redacted\]/u);
   assert.equal(posts[1].body.commit_id, head);
   assert.equal(posts[1].body.event, 'COMMENT');
@@ -165,6 +169,8 @@ test('an already unanchored 422 does not retry', async () => {
 
 test('fallback adopts an ambiguous body-only POST instead of posting another review', async () => {
   const f = fixture(); let posts = 0; let exists = false;
+  f.review.findings = [{ ...finding, severity: 'blocking' }];
+  f.review.verdict.decision = 'block';
   const receipt = { id: 90, user: { id: 1002, login: 'example-review[bot]' },
     commit_id: head, body: '<!-- codex-review review 7 -->' };
   f.publisher.github.paginate = async path => path.endsWith('/reviews') && exists ? [receipt] : [];
@@ -273,16 +279,36 @@ test('encoded paths retain the existing credential redaction boundary', () => {
   assert.match(manifest[0].path, /\[redacted\]/u);
 });
 
-test('settled deferral is visible in the existing review comment with its tracking reference', async () => {
+test('check and review keep rejected downgrades and unverified fixes visibly open', async () => {
   const f = fixture();
-  f.review.priorFindingIds = ['F1'];
-  f.review.findings = [{ ...finding, status: 'deferred', deferred_to: 'TASK-1953',
-    resolution_reason: 'Deferred to TASK-1953 because the edge needs a separate change' }];
-  f.review.verdict.decision = 'approve';
-  assert.equal(await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff), 'success');
+  f.review.priorFindingIds = ['F1', 'F2', 'F3'];
+  f.review.result.policyReclassifiedIds = ['F1', 'F2'];
+  f.review.unverifiedResolvedIds = ['F3'];
+  f.review.findings = [{ ...finding, status: 'still_open' },
+    { ...finding, id: 'F2', severity: 'P3', status: 'still_open' },
+    { ...finding, id: 'F3', severity: 'blocking', status: 'resolved', resolution_reason: 'src/file.mjs:2 fixed' }];
+  f.review.verdict = { decision: 'block', validatedPolicyReclassifiedIds: ['F1'] };
+  assert.equal(await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff), 'failure');
   const comment = f.bodies.find((call) => call.path.endsWith('/reviews')).body.body;
-  assert.match(comment, /deferred/u);
-  assert.match(comment, /Resolution:.*TASK-1953/u);
+  assert.match(comment, /F2 blocking still_open/u);
+  assert.match(comment, /F3 blocking still_open/u);
+  const check = f.bodies.find(({ path }) => path.endsWith('/check-runs/10')).body;
+  assert.deepEqual(findingEnvelope(check.output).map(({ id, severity, status }) => [id, severity, status]),
+    [['F1', 'P2', 'still_open'], ['F2', 'blocking', 'still_open'], ['F3', 'blocking', 'still_open']]);
+});
+
+test('same-head advisory suggestions appear in the check and in a new PR COMMENT', async () => {
+  const f = fixture();
+  f.review.sameHeadRereview = true;
+  f.review.findings = [];
+  f.review.suggestions = [{ file: finding.file, line: finding.line, text: 'P3: consider renaming this helper' }];
+  assert.equal(await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff), 'success');
+  const comment = f.bodies.find((call) => call.path.endsWith('/reviews')).body;
+  assert.equal(comment.event, 'COMMENT');
+  assert.deepEqual(comment.comments, []);
+  assert.match(comment.body, /P3: consider renaming/u);
+  const check = f.bodies.find(({ path }) => path.endsWith('/check-runs/10')).body;
+  assert.match(check.output.text, /P3: consider renaming/u);
 });
 
 for (const operation of ['queued', 'draft', 'review']) test(`known-unsent ${operation} budget refusal is propagated without a recovery read and retries normally`, async () => {

@@ -425,12 +425,14 @@ test('unready updates neither reserve nor write, even with a stored refusal', as
 
 
 
-test('block status counts only actionable open findings, excluding fixed and deferred', () => {
-  const body = statusBody({ headSha: sha('a'), review: { verdict: { decision: 'block' },
-    findings: [{ id: 'F1', status: 'new' }, { id: 'F2', status: 'resolved' },
-      { id: 'F3', status: 'deferred' }, { id: 'F4', status: 'still_open' }] } });
+test('block status shows current blockers, including a rejected downgrade, but not advisories', () => {
+  const body = statusBody({ headSha: sha('a'), review: {
+    result: { policyReclassifiedIds: ['F4'] }, verdict: { decision: 'block' },
+    findings: [{ id: 'F1', severity: 'blocking', status: 'new' },
+      { id: 'F2', severity: 'blocking', status: 'resolved' },
+      { id: 'F3', severity: 'P2', status: 'still_open' }, { id: 'F4', severity: 'P3', status: 'still_open' }] } });
   assert.match(body, /2 codex-review finding\(s\) to fix or answer:\*\* F1, F4/u);
-  assert.doesNotMatch(body, /F2|F3/u);
+  assert.doesNotMatch(body, /F2|F3|deferr/u);
 });
 
 for (const operation of ['create-label', 'add-label', 'remove-label', 'status']) {

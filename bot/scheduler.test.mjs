@@ -16,8 +16,6 @@ import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { GitHubApp } from './github-app.mjs';
 import { createWebhookServer } from './server.mjs';
 import { GitHubBudget, GitHubBudgetDeferred } from './github-budget.mjs';
-import { VerdictService } from './verdict-service.mjs';
-import { applyDeferrals } from './verdict.mjs';
 const sha = (letter) => letter.repeat(40);
 const builder = { id: 1003, login: 'builder[bot]' };
 async function fixture(t, options = {}) {
@@ -1678,7 +1676,7 @@ test('conversation evidence survives a completed non-pass review after the findi
   const judged = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' }, 1);
   f.store.update(judged.id, { status: 'completed', conclusion: 'success', started_at: 100, finished_at: 200,
     result_json: JSON.stringify({ result: { pass: true } }) });
-  f.store.saveFindings(judged, [{ id: null, severity: 'P2', status: 'new', file: 'a.mjs', line: 3,
+  f.store.saveFindings(judged, [{ id: null, severity: 'blocking', status: 'new', file: 'a.mjs', line: 3,
     title: 'Open defect', scenario: 'Evidence is needed' }]);
   const neutral = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'comment_rereview' }, 300);
   f.store.update(neutral.id, { status: 'running', started_at: 300 });
@@ -1931,161 +1929,186 @@ for (const scenario of ['normal', 'explicit', 'pending', 'arrives-during-export'
 const reviewFinding = (severity, title = severity) => ({
   id: null, status: 'new', severity, file: 'a.mjs', line: 7, title, scenario: `Scenario for ${title}`,
 });
-function sameHeadPrior(f, { priorResolution = false, previousHead = sha('c'), blocking = false } = {}) {
+function sameHeadPrior(f, { previousHead = sha('c'), blocking = true } = {}) {
   const queued = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: previousHead, due: 0, reason: 'opened' }, 1);
   const previous = f.store.update(queued.id, { status: 'running', check_run_id: queued.id + 10 });
   const report = verdictReport(f);
-  const old = priorResolution ? f.store.saveFindings(previous, [reviewFinding('blocking', 'Fixed earlier'),
-    reviewFinding('P2', 'Needs follow-up')]) : [];
-  const [tracked] = f.store.saveFindings(previous, [reviewFinding('P3', 'Tracked earlier')]);
-  Object.assign(report, { head_sha: previousHead, priorFindings: old,
-    findings: [priorResolution ? { ...old[1], status: 'still_open' } : reviewFinding(blocking ? 'blocking' : 'P2', 'Needs follow-up'),
-      ...old.slice(0, 1).map((finding) => ({ ...finding, status: 'resolved', resolution_reason: 'Added the missing guard' })),
-      ...(priorResolution ? [reviewFinding('P3', 'Needs another follow-up')] : []),
-      { ...tracked, status: 'deferred', deferred_to: 'TASK-11' }],
-    pr_context_sha256: prContextDigest({}),
-    verdict: { decision: 'block', model: 'jev-1.13.0', answers: {
-      blocking_defect: { noul: 0.1 }, most_severe: { probabilities: { blocking: 0.1, non_blocking: 0.8, none: 0.1 } },
-      prior_resolved: { noul: 0.2 },
-    } },
-  });
+  Object.assign(report, { head_sha: previousHead, findings: [reviewFinding(blocking ? 'blocking' : 'P2', 'Open defect')],
+    pr_context_sha256: prContextDigest({}), verdict: { decision: 'block' } });
   f.store.publicationIntent(previous, report);
   const target = report.findings[0].id;
-  const other = report.findings.find((finding) => finding.title === 'Needs another follow-up')?.id;
   f.store.run('UPDATE findings SET comment_id=501 WHERE pr=1 AND finding_id=?', target);
   f.store.update(previous.id, { status: 'completed', started_at: 800000, finished_at: 850000,
     conclusion: 'failure', base_sha: sha('d'), bot_revision: sha('a') });
   f.scheduler.revision = sha('a');
   f.scheduler.mirror.carry = async () => ({ ...structuredClone(report), carried_forward_from: previousHead,
     carry: { main_sha: sha('e'), policy: report.policy } });
-  // Exercise the real comment reader, including thread ancestry and issue-comment timestamps.
-  const commentMirror = new Mirror({ github: f.github });
-  f.scheduler.mirror.closure = (input) => commentMirror.closure(input);
   f.scheduler.publisher.completed = async (_row, review) => review.verdict.decision === 'approve' ? 'success' : 'failure';
-  return { target, other, report };
+  return { target, report };
 }
 
-for (const variant of ['no-prior', 'surviving-prior', 'passing-old-score', 'judge-rotation', 'moot-native']) {
-  test(`same-head deferral settlement: ${variant}`, async (t) => {
-    const priorResolution = ['surviving-prior', 'passing-old-score'].includes(variant);
-    const judgeRotation = variant === 'judge-rotation';
-    const f = await fixture(t, { fastCiChecks: ['Fast CI'] });
-    const { target, other, report } = sameHeadPrior(f, { priorResolution });
-    if (variant === 'passing-old-score') report.verdict.answers.prior_resolved.noul = 1;
-    const author = { id: 42, login: 'author', type: 'User' };
-    f.github.paginate = async (path) => path.endsWith('/pulls/1/comments') ? [
-      { in_reply_to_id: 501, user: author, body: 'Track this separately in TASK-183' },
-    ] : other && path.endsWith('/issues/1/comments') ? [
-      { user: author, body: `${other}: TASK-184`, created_at: new Date(900000).toISOString() },
-    ] : [];
-    const calibratedModel = judgeRotation ? 'jev-1.14.0' : 'jev-1.13.0';
-    f.scheduler.mirror.thresholds = async () => ({ priorResolvedMin: 0.8, model: calibratedModel, calibratedModel });
-    const judged = [];
-    f.scheduler.verdict = new VerdictService({ mirror: f.scheduler.mirror, judgeToken: 'fixture-judge',
-      judgeImpl: async ({ body }) => {
-        judged.push(body.state);
-        return { model: body.model, requestId: 'settled', answers: { ...report.verdict.answers, prior_resolved: { noul: 1 } } };
-      } });
-    const pr = await f.github.request('GET');
-    f.github.request = async () => ({ ...pr, number: 1, user: author });
-    if (variant === 'moot-native') {
-      const request = f.store.recordRerequest('moot-native', sha('c'), f.scheduler.now());
-      f.store.bindRerequest(request.id, 1, { verified: true });
-      f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0,
-        reason: 'rerequested', allowDraft: true }, f.scheduler.now());
-      f.store.run('UPDATE rerequests SET moot_at=? WHERE id=?', f.scheduler.now(), request.id);
-    }
-    const body = { action: 'created', repository: { full_name: f.github.repo },
-      issue: { number: 1, pull_request: true }, comment: { id: 902, user: author,
-        created_at: new Date(f.scheduler.now()).toISOString(), body: '/rereview' } };
-    f.store.receiveDelivery('deferral-command', 'issue_comment', minimalPayload(body), f.scheduler.now());
-    await f.scheduler.processDelivery('deferral-command');
-    const row = f.store.active(1);
-    await f.scheduler.start(row);
-    const completed = f.store.review(row.id);
-    assert.equal(completed.conclusion, 'success');
-    assert.equal(f.calls.some(([method]) => method === 'POST'), false);
-    const findings = f.store.findings(1);
-    const tracked = findings.find((finding) => finding.id === target);
-    assert.deepEqual([tracked.status, tracked.deferred_to, tracked.comment_id], ['deferred', 'TASK-183', 501]);
-    assert.equal(findings.find((finding) => finding.title === 'Tracked earlier').deferred_to, 'TASK-11');
-    assert.deepEqual(judged.map((state) => state.prior_findings.map((finding) => finding.id)),
-      priorResolution ? [[report.priorFindings[0].id]] : judgeRotation ? [[]] : []);
-    if (priorResolution) {
-      assert.equal(findings.find((finding) => finding.id === other).deferred_to, 'TASK-184');
-      assert.equal(findings.find((finding) => finding.title === 'Fixed earlier').status, 'resolved');
-      assert.equal(judged[0].finding_resolutions.find((finding) => finding.id === target).status, 'deferred');
-    }
+test('advisory replies do not fence review; an explicit same-head command still runs a reviewer', async (t) => {
+  const f = await fixture(t);
+  const { target } = sameHeadPrior(f, { blocking: false });
+  const author = { id: 42, login: 'author', type: 'User' };
+  const pr = { ...await f.github.request('GET'), number: 1, user: author };
+  f.github.request = async () => pr;
+  const comment = { id: 902, user: author, created_at: new Date(f.scheduler.now()).toISOString(), body: 'Track this in TASK-183' };
+  const reply = { action: 'created', repository: { full_name: f.github.repo }, pull_request: pr,
+    comment: { ...comment, in_reply_to_id: 501 } };
+  f.store.receiveDelivery('advisory-reply', 'pull_request_review_comment', minimalPayload(reply), f.scheduler.now());
+  const old = f.store.latest(1);
+  assert.equal(f.scheduler.hasPendingEnqueue(old), false);
+  await f.scheduler.processDelivery('advisory-reply');
+  assert.equal(f.store.active(1), undefined);
+  const command = { action: 'created', repository: { full_name: f.github.repo },
+    issue: { number: 1, pull_request: true }, comment: { ...comment, body: '/rereview' } };
+  f.store.receiveDelivery('rereview-command', 'issue_comment', minimalPayload(command), f.scheduler.now());
+  await f.scheduler.processDelivery('rereview-command');
+  f.scheduler.mirror.prepare = async (_row, _pr, findings, _previous, _since, proof) => {
+    assert.deepEqual(findings, []);
+    assert.ok(proof, 'same-head proof still allows a contractive rerun');
+    return { base_sha: sha('d') };
+  };
+  const row = f.store.active(1);
+  await f.scheduler.start(row);
+  assert.equal(f.store.review(row.id).status, 'running');
+  assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
+  assert.equal(f.store.findings(1).find(({ id }) => id === target)?.status, 'new');
+});
 
-    f.github.request = async () => ({ number: 1, user: author, state: 'open', head: { sha: sha('c'), repo: { full_name: f.github.repo } },
-      base: { ref: 'main' } });
-    const trigger = { pr: 1, trigger: 'command', due: 1100000, commenter: author };
-    await f.scheduler.commentRereview({ ...trigger, created_at: completed.started_at - 30001 });
-    assert.equal(f.store.active(1), undefined);
-    await f.scheduler.commentRereview({ ...trigger, created_at: completed.started_at - 30000 });
-    assert.equal(f.store.active(1).reason, 'comment_rereview');
+test('recovery cannot publish a legacy deferral settlement as a fresh review', async (t) => {
+  const f = await fixture(t);
+  const row = publicationRow(f);
+  const report = { ...verdictReport(f), carried_forward_from: row.head_sha, pr_context_sha256: prContextDigest({}),
+    carry: { kind: 'deferral_settlement', verdict_rescored: true }, verdict: { decision: 'approve' } };
+  f.store.publicationIntent(row, report);
+  f.scheduler.publisher.completed = () => assert.fail('legacy settlement must never publish a success');
+  await f.scheduler.recover();
+  assert.equal(f.store.review(row.id).conclusion, 'neutral');
+  assert.equal(f.store.active(1)?.reason, 'review_policy_changed');
+});
+
+test('recovery cannot publish a legacy report that did not check a restored blocker', async (t) => {
+  const f = await fixture(t);
+  const { target } = sameHeadPrior(f);
+  const downgraded = publicationRow(f);
+  const priorFindings = f.store.findings(1, true);
+  const advisory = { ...priorFindings[0], severity: 'P2', status: 'still_open' };
+  f.store.saveFindings(downgraded, [advisory]);
+  f.store.update(downgraded.id, { status: 'completed', conclusion: 'failure',
+    result_json: JSON.stringify({ ...verdictReport(f), priorFindings, findings: [advisory], verdict: { decision: 'block' } }) });
+  const pending = publicationRow(f);
+  f.store.publicationIntent(pending, { ...verdictReport(f), priorFindings: [advisory],
+    priorFindingIds: [target], findings: [advisory], findingsAssigned: true });
+  f.store.update(pending.id, { bot_revision: sha('a') });
+  f.scheduler.revision = sha('b');
+  f.scheduler.verdict.evaluate = () => assert.fail('an old report must not reach the new judge');
+  f.scheduler.publisher.completed = () => assert.fail('an old report must not publish success');
+  await f.scheduler.recover();
+  assert.equal(f.store.review(pending.id).conclusion, 'neutral');
+  assert.equal(f.store.active(1)?.reason, 'review_policy_changed');
+  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
+});
+
+test('a remote failure leaves checked closures pending until original publication recovers', async (t) => {
+  const f = await fixture(t);
+  const { target } = sameHeadPrior(f);
+  const row = publicationRow(f);
+  const report = { ...verdictReport(f), priorFindings: f.store.findings(1, true) };
+  report.priorFindingIds = [target];
+  report.findings = [{ ...report.priorFindings[0], status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }];
+  f.store.publicationIntent(row, report);
+  f.scheduler.verdict.evaluate = async () => ({ decision: 'approve' });
+  f.scheduler.publisher.completed = async () => { throw new Error('check write failed'); };
+  await assert.rejects(f.scheduler.publishNow(row, report), /check write failed/u);
+  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
+  assert.equal(JSON.parse(f.store.review(row.id).verdict_json).decision, 'approve');
+  f.scheduler.verdict.evaluate = () => assert.fail('publication recovery must use its recorded verdict');
+  f.scheduler.publisher.completed = async () => 'success';
+  await f.scheduler.recover();
+  assert.equal(f.store.review(row.id).conclusion, 'success');
+  assert.deepEqual(f.store.findings(1, true), []);
+});
+
+test('a late PR description edit cannot settle a judged same-head fix', async (t) => {
+  const f = await fixture(t);
+  const { target } = sameHeadPrior(f);
+  const row = publicationRow(f);
+  const priorFindings = f.store.findings(1, true);
+  const report = { ...verdictReport(f), priorFindings, priorFindingIds: [target], sameHeadRereview: true,
+    pr_context_sha256: prContextDigest({}), findings: [{ ...priorFindings[0], status: 'resolved' }] };
+  f.store.publicationIntent(row, report);
+  const original = await f.github.request('GET');
+  f.scheduler.verdict.evaluate = async () => ({ decision: 'approve' });
+  f.scheduler.publisher.completed = async () => {
+    f.github.request = async () => ({ ...original, body: 'Changed requirements' });
+    return 'success';
+  };
+  await f.scheduler.publishNow(row, report);
+  assert.equal(f.store.review(row.id).conclusion, 'neutral');
+  assert.equal(f.store.active(1)?.reason, 'pr_context_changed');
+  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
+});
+
+for (const blocking of [false, true]) {
+  test(`review-only upgrade re-reviews legacy advisory-only change requests, not ordinary blocks (${blocking})`, async (t) => {
+    const f = await fixture(t, { mergeLaneEnabled: false });
+    const { target } = sameHeadPrior(f, { blocking });
+    const neutral = publicationRow(f);
+    f.store.update(neutral.id, { bot_revision: sha('a'), status: 'completed', conclusion: 'neutral', result_json: '{}' });
+    f.scheduler.revision = sha('b');
+    const pr = { ...await f.github.request('GET'), number: 1 };
+    await f.scheduler.reconcileReview(pr);
+    assert.equal(f.store.active(1)?.reason, blocking ? undefined : 'upgrade_rereview');
+    assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), blocking ? [target] : []);
   });
 }
 
-test('a late description edit vetoes a settlement check and never commits its tracking reference', async (t) => {
-  const f = await fixture(t);
-  const { target } = sameHeadPrior(f);
-  const request = f.github.request;
-  const checks = [];
-  let edited = false;
-  f.github.request = async (method, path, body, guard) => {
-    if (method === 'GET') return { ...await request(method, path), body: edited ? 'New requirements' : undefined };
-    if (method === 'PATCH' && body.status === 'completed') {
-      if (body.conclusion === 'success') edited = true;
-      await guard?.('before_send');
-      checks.push(body.conclusion);
-    }
-    return {};
-  };
-  const publisher = new Publisher({ github: f.github, store: f.store });
-  f.scheduler.publisher.completed = publisher.completed.bind(publisher);
-  f.scheduler.verdict.carry = async () => ({ decision: 'approve' });
-  f.github.paginate = async (path) => path.endsWith('/pulls/1/comments') ? [
-    { in_reply_to_id: 501, user: { login: 'author', type: 'User' }, body: 'Track this separately in TASK-183' },
-  ] : [];
-  const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'comment_rereview' });
-  await f.scheduler.start(row);
-  assert.equal(edited, true);
-  assert.deepEqual(checks, []);
-  assert.equal(f.store.review(row.id).conclusion, 'neutral');
-  const finding = f.store.findings(1).find((candidate) => candidate.id === target);
-  assert.deepEqual([finding.status, finding.deferred_to, finding.comment_id], ['new', null, 501]);
-  assert.equal(f.store.active(1)?.reason, 'pr_context_changed');
+test('review-only upgrade re-reviews legacy approve evidence that hid a blocker', async (t) => {
+  const f = await fixture(t, { mergeLaneEnabled: false, mode: 'approve' });
+  const { target, report } = sameHeadPrior(f);
+  const legacy = publicationRow(f);
+  const priorFindings = f.store.findings(1, true);
+  const advisory = { ...priorFindings[0], severity: 'P2', status: 'still_open' };
+  f.store.saveFindings(legacy, [advisory]);
+  const receipt = { ...report, priorFindings, findings: [advisory], verdict: { decision: 'approve' }, publication_id: legacy.id };
+  f.store.update(legacy.id, { bot_revision: sha('a'), status: 'completed', conclusion: 'success', result_json: JSON.stringify(receipt) });
+  f.scheduler.revision = sha('b');
+  let approvals = 0;
+  f.scheduler.approval = { run: async () => { approvals++; } };
+  const pr = { ...await f.github.request('GET'), number: 1 };
+  await f.scheduler.reconcileReview(pr);
+  assert.equal(f.store.active(1)?.reason, 'upgrade_rereview');
+  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
+  assert.equal(approvals, 0);
 });
 
-test('a cancelled review cannot downgrade a completed blocking finding into a deferral', async (t) => {
+test('a cancelled review cannot downgrade a completed blocking finding', async (t) => {
   const f = await fixture(t);
-  const { target } = sameHeadPrior(f, { blocking: true });
+  const { target } = sameHeadPrior(f);
   const cancelled = publicationRow(f);
   const report = verdictReport(f);
   const blocker = f.store.findings(1).find((finding) => finding.id === target);
   report.findings = [{ ...blocker, severity: 'P2', status: 'still_open' }];
+  report.result.policyReclassifiedIds = [target];
   f.store.publicationIntent(cancelled, report);
   await f.scheduler.cancel(1, 'superseded');
-  f.github.paginate = async (path) => path.endsWith('/pulls/1/comments') ? [
-    { in_reply_to_id: 501, user: { login: 'author', type: 'User' }, body: 'TASK-183' },
-  ] : [];
-  f.scheduler.verdict.carry = async () => ({ decision: 'approve' });
   const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'comment_rereview' });
   await f.scheduler.start(row);
   assert.equal(f.store.review(row.id).status, 'running');
   assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
-  assert.equal(f.store.findings(1).find((finding) => finding.id === target).deferred_to, null);
+  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
 });
 
-for (const scenario of ['missing-task', 'minors-only', 'blocking', 'cancelled-resolution', 'cancelled-rewrite', 'policy-drift', 'revision-drift', 'new-head',
-  'rerequest-pending', 'rerequest-during-closure', 'rerequest-during-run', 'rerequested',
-  'description-during-closure', 'description-during-run',
+for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'cancelled-rewrite', 'policy-drift', 'revision-drift', 'new-head',
+  'rerequest-pending', 'rerequest-during-proof', 'rerequest-during-run', 'rerequested',
+  'description-during-proof', 'description-during-run',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
     const f = await fixture(t);
     const { target } = sameHeadPrior(f, { previousHead: scenario === 'new-head' ? sha('b') : sha('c'),
-      blocking: scenario === 'blocking', priorResolution: scenario === 'cancelled-rewrite' });
+      blocking: scenario !== 'minors-only' });
     const request = () => f.store.receiveDelivery('check-rerequest', 'check_run', rerequestPayload(f), 1000000);
     if (scenario === 'rerequest-pending') request();
     if (scenario === 'revision-drift') f.scheduler.revision = sha('f');
@@ -2095,24 +2118,18 @@ for (const scenario of ['missing-task', 'minors-only', 'blocking', 'cancelled-re
       const cancelled = f.store.update(otherHead.id, { status: 'running' });
       const blocker = f.store.findings(1).find((finding) => finding.id === target);
       const finding = scenario === 'cancelled-resolution' ? { ...blocker, status: 'resolved' }
-        : { ...blocker, file: 'b.mjs', scenario: 'Different defect' };
+        : { ...blocker, status: 'still_open', file: 'b.mjs', scenario: 'Different defect' };
       f.store.publicationIntent(cancelled, { ...verdictReport(f), head_sha: sha('b'), findings: [finding] });
       await f.scheduler.cancel(1, 'superseded');
     }
     let body;
     const requestPr = f.github.request;
     f.github.request = async (...args) => ({ ...await requestPr(...args), body });
-    f.github.paginate = async (path) => {
-      if (path.endsWith('/issues/1/comments') && scenario === 'missing-task') {
-        return [{ user: { login: 'author', type: 'User' }, body: `${target}: follow-up\nTASK-183`,
-          created_at: new Date(900000).toISOString() }];
-      }
-      if (!path.endsWith('/pulls/1/comments')) return [];
-      if (scenario === 'rerequest-during-closure') request();
-      if (scenario === 'description-during-closure') body = 'Updated requirements';
-      return [{ in_reply_to_id: 501, user: { login: 'author', type: 'User' },
-        body: ['missing-task', 'minors-only', 'rerequest-during-run', 'description-during-run'].includes(scenario)
-          ? 'Please reconsider' : 'TASK-183' }];
+    const carry = f.scheduler.mirror.carry;
+    f.scheduler.mirror.carry = async () => {
+      if (scenario === 'rerequest-during-proof') request();
+      if (scenario === 'description-during-proof') body = 'Updated requirements';
+      return carry();
     };
     const reason = ['rerequested', 'opened', 'synchronize', 'reconcile', 'upgrade_rereview'].includes(scenario)
       ? scenario : 'comment_rereview';
@@ -2131,13 +2148,13 @@ for (const scenario of ['missing-task', 'minors-only', 'blocking', 'cancelled-re
     const minorsOnly = scenario === 'minors-only';
     const rediscovered = ['cancelled-resolution', 'cancelled-rewrite'].includes(scenario);
     const resolutions = previous.map((finding) => ({ ...finding,
-      status: finding.id === target && (minorsOnly || rediscovered) ? 'resolved' : 'still_open' }));
+      status: finding.id === target && rediscovered ? 'resolved' : 'still_open' }));
     fresh.priorFindings = previous;
     fresh.priorFindingIds = previous.map((finding) => finding.id);
-    fresh.findings = [...applyDeferrals(resolutions, previous, []), reviewFinding('P2', 'New minor'), reviewFinding('P3', 'New nit')];
+    fresh.findings = [...resolutions, reviewFinding('P2', 'New minor'), reviewFinding('P3', 'New nit')];
     if (!minorsOnly && !rediscovered) fresh.findings.push(reviewFinding('blocking', 'New correctness defect'));
     f.scheduler.verdict.evaluate = async (review) => ({
-      decision: review.findings.some((finding) => ['new', 'still_open'].includes(finding.status)) ? 'block' : 'approve',
+      decision: review.findings.some(({ severity, status }) => severity === 'blocking' && status !== 'resolved') ? 'block' : 'approve',
     });
     f.scheduler.mirror.result = async () => ({ ...fresh, sameHeadRereview: Boolean(preparedProof),
       pr_context_sha256: prContextDigest({ body: preparedBody }) });
@@ -2157,12 +2174,12 @@ for (const scenario of ['missing-task', 'minors-only', 'blocking', 'cancelled-re
       assert.equal(f.store.active(1)?.reason, 'pr_context_changed');
       return;
     }
-    if (scenario === 'description-during-closure') assert.equal(preparedBody, 'Updated requirements');
+    if (scenario === 'description-during-proof') assert.equal(preparedBody, 'Updated requirements');
     const published = JSON.parse(completed.result_json);
-    const demote = ['missing-task', 'minors-only', 'blocking'].includes(scenario);
-    assert.equal(completed.conclusion, minorsOnly ? 'success' : 'failure');
+    const demote = ['minors-only', 'blocking', 'cancelled-resolution'].includes(scenario);
+    assert.equal(completed.conclusion, minorsOnly || rediscovered ? 'success' : 'failure');
     assert.equal(published.findings.find((finding) => finding.id === target)?.status,
-      scenario === 'cancelled-resolution' ? undefined : minorsOnly || rediscovered ? 'resolved' : 'still_open');
+      minorsOnly ? undefined : rediscovered ? 'resolved' : 'still_open');
     assert.equal(f.store.findings(1).find((finding) => finding.id === target).severity, liveFinding?.severity ?? 'P2');
     assert.equal(f.store.findings(1).find((finding) => finding.title === 'New correctness defect')?.severity,
       minorsOnly || rediscovered ? undefined : 'blocking');
@@ -3297,7 +3314,7 @@ for (const newerFailure of [true, false]) {
       const completed = f.store.enqueue({ pr: 1, head_sha: sha('a'), base_ref: 'main',
         due: 0, reason: 'rerequested' }, f.scheduler.now());
       f.store.update(completed.id, { status: 'completed', result_json: JSON.stringify({
-        result: { pass: true }, verdict: { decision: 'block' }, findings: [{ id: 'F2', status: 'new' }],
+        result: { pass: true }, verdict: { decision: 'block' }, findings: [{ id: 'F2', severity: 'blocking', status: 'new' }],
       }) });
     }
     await f.scheduler.publishStatus(await f.scheduler.shepherd.inspect(1), null);

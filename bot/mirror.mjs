@@ -7,7 +7,6 @@ import { exportWorkspace } from './workspace.mjs';
 import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
-import { applyDeferrals } from './verdict.mjs';
 import { validJob } from './runner.mjs';
 
 async function loadTrustedSource({ git, mainSha, path, reason }) {
@@ -161,6 +160,8 @@ export class Mirror {
     const work = this.chain.then(async () => {
       const prior = this.#matchingPrior(row, previous, pr);
       if (!prior?.reportText) return null;
+      const validated = prior.verdict.validatedPolicyReclassifiedIds;
+      if (prior.result.policyReclassifiedIds?.some((id) => !validated?.includes(id))) return null;
       try { await lstat(this.gitDir); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
       await this.fetchHead(row.pr, row.head_sha);
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
@@ -230,6 +231,8 @@ export class Mirror {
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
         policy, review_route,
+        priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
+          .map(({ id, blocker_policy }) => [id, blocker_policy])),
         pr_context_sha256: prContextDigest(pr) };
       // Prepare fetches again; do not reuse authority from a different snapshot.
       if (sameHeadProof && baseSha === sameHeadProof.base_sha && mainSha === sameHeadProof.carry.main_sha
@@ -244,6 +247,30 @@ export class Mirror {
   }
   thresholds(mainSha) {
     return loadThresholds({ git: (...args) => this.git(...args), mainSha });
+  }
+  async policyChanges(review) {
+    const load = async ({ revision, sha256 }) => {
+      if (!/^[0-9a-f]{40}$/u.test(revision ?? '')) throw new Error('policy_unavailable');
+      const policy = await loadReviewPolicy({ git: (...args) => this.git(...args), mainSha: revision });
+      if (policy.sha256 !== sha256) throw new Error('policy_unavailable');
+    };
+    const { revision, review_policy_sha256: sha256 } = review.policy;
+    await load({ revision, sha256 });
+    const diffs = new Map(), changes = {};
+    for (const id of review.result.policyReclassifiedIds) {
+      const receipt = review.priorPolicies?.[id];
+      if (!receipt || receipt.sha256 === sha256) throw new Error('policy_unavailable');
+      const key = `${receipt.revision}:${receipt.sha256}`;
+      if (!diffs.has(key)) {
+        await load(receipt);
+        const diff = await this.git('diff', '--no-color', '--no-ext-diff', '--no-textconv', receipt.revision, revision,
+          '--', '.github/review-policy.md');
+        if (!diff.trim()) throw new Error('policy_unavailable');
+        diffs.set(key, diff);
+      }
+      changes[id] = diffs.get(key);
+    }
+    return changes;
   }
   async result(row, exit) {
     const work = join(this.workRoot, row.run_id);
@@ -268,11 +295,12 @@ export class Mirror {
     session.toolReads = session.toolReads.map((read) => typeof read.path === 'string' && read.path.startsWith(prefix)
       ? { ...read, path: read.path.slice(prefix.length) } : read);
     const { scopedFindings, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
-      signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindingIds: metadata.priorFindingIds,
+      signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
+      reviewPolicyHash: metadata.policy.review_policy_sha256, priorPolicies: metadata.priorPolicies,
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
       allowModelFallback: false,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });
-    const findings = result.pass ? applyDeferrals(scopedFindings ?? session.json.findings, prior.findings, prior.replies) : [];
+    const findings = result.pass ? scopedFindings ?? session.json.findings : [];
     // The judge sees only findings admitted by the delta scope. The raw report
     // remains in the transcript.
     const reportText = scopedFindings ? JSON.stringify({ findings }) : session.finalText;

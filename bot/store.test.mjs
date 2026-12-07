@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from './store.mjs';
 import { DatabaseSync } from 'node:sqlite';
-import { applyDeferrals } from './verdict.mjs';
 
 test('native CI failure quarantine migrates additively and latches the first receipt across reopen', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'native-ci-failure-')), path = join(root, 'state.sqlite');
@@ -96,7 +95,7 @@ test('delivery dedupe, active uniqueness and finding IDs survive closure without
   assert.equal(store.receiveDelivery('fixture-id', 'pull_request', {}, 3).state, 'processed');
   const row = store.enqueue({ base_ref: 'main', pr: 1, head_sha: 'a'.repeat(40), due: 0, reason: 'opened' }, 1);
   assert.throws(() => store.enqueue({ base_ref: 'main', pr: 1, head_sha: 'b'.repeat(40), due: 0, reason: 'opened' }, 1));
-  const finding = { id: null, severity: 'P2', status: 'new', file: 'src/file.mjs', line: 1, title: 'bug', scenario: 'broken contract' };
+  const finding = { id: null, severity: 'blocking', status: 'new', file: 'src/file.mjs', line: 1, title: 'bug', scenario: 'broken contract' };
   assert.equal(store.saveFindings(row, [finding])[0].id, 'F1');
   assert.throws(() => store.saveFindings(row, [finding, { ...finding, id: 'F99', status: 'resolved' }]));
   assert.equal(store.findings(1).length, 1);
@@ -458,29 +457,85 @@ test('review target migration leaves old receipts unbound and only main can enqu
   assert.equal(fresh.base_ref, 'main');
 });
 
-test('deferrals survive restart and expired replies, but escalation and fixes clear tracking', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'review-deferral-')), path = join(root, 'state.sqlite');
+test('blocker policy history survives older downgrades and settles only judge-validated changes across restart', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'review-blocker-history-')), path = join(root, 'state.sqlite');
   let store = new Store(path);
   t.after(async () => { store.close(); await rm(root, { recursive: true }); });
-  const row = store.enqueue({ base_ref: 'main', pr: 1, head_sha: 'a'.repeat(40), due: 0, reason: 'opened' }, 1);
-  const [initial] = store.saveFindings(row, [{ severity: 'P2', status: 'new',
-    file: 'a.mjs', line: 1, title: 'edge', scenario: 'edge' }]);
-  const open = { ...initial, status: 'still_open' };
-  store.saveFindings(row, applyDeferrals([open], [initial], [{ finding_id: initial.id, body: 'TASK-1953 because separate work' }]));
+  const oldHash = 'a'.repeat(64), newHash = 'b'.repeat(64), revision = 'c'.repeat(40);
+  let time = 0;
+  const begin = (hash, findings, result = { pass: true }) => {
+    const queued = store.enqueue({ base_ref: 'main', pr: 1, head_sha: 'd'.repeat(40), due: 0, reason: 'rerequested' }, ++time);
+    const row = store.update(queued.id, { status: 'running' });
+    const review = { policy: { revision, review_policy_sha256: hash }, result, findings, priorFindings: store.findings(1, true) };
+    return { row, review };
+  };
+  const complete = ({ row, review }, verdict, conclusion) => {
+    store.publicationIntent(row, review);
+    review.verdict = verdict;
+    store.recordVerdict(row, review);
+    store.completePublication(row, review, conclusion, time);
+    return review.findings;
+  };
+  const [blocker] = complete(begin(oldHash, [{ id: null, severity: 'blocking', status: 'new',
+    file: 'src/file.mjs', line: 1, title: 'Bug', scenario: 'Broken' }]), { decision: 'block' }, 'failure');
+  const open = { ...blocker, status: 'still_open' };
+  complete(begin(newHash, [open]), { decision: 'block' }, 'failure');
+  const advisory = { ...open, severity: 'P2' };
+  const legacy = begin(newHash, [advisory]);
+  // The old publisher wrote an unvalidated downgrade directly to the ledger.
+  store.saveFindings(legacy.row, [advisory]);
+  store.update(legacy.row.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(legacy.review) });
+  assert.deepEqual(store.findings(1, true)[0].blocker_policy, { revision, sha256: oldHash });
+
+  const proposed = { pass: true, policyReclassifiedIds: [blocker.id] };
+  const unrelated = { ...blocker, id: null, status: 'new', title: 'Unrelated regression' };
+  const { row, review } = begin(newHash, [advisory, unrelated], proposed);
+  store.publicationIntent(row, review);
+  assert.deepEqual(store.findings(1, true).map(({ title }) => title), ['Bug', 'Unrelated regression']);
+  const validated = { decision: 'block', validatedPolicyReclassifiedIds: [blocker.id] };
+  review.verdict = { ...validated, reason: 'verdict_unavailable' };
+  store.recordVerdict(row, review);
+  assert.equal(store.findings(1, true)[0].blocker_policy.sha256, oldHash);
+  review.verdict = validated;
+  store.recordVerdict(row, review);
+  store.db.exec(`CREATE TRIGGER reject_verdict BEFORE UPDATE OF status ON reviews WHEN NEW.status='completed' BEGIN
+    SELECT RAISE(ABORT,'verdict write failed');
+  END;`);
+  assert.throws(() => store.completePublication(row, review, 'failure', time), /verdict write failed/u);
+  assert.equal(store.findings(1, true)[0].blocker_policy.sha256, oldHash);
+  store.db.exec('DROP TRIGGER reject_verdict');
+  assert.equal(store.review(row.id).status, 'publishing');
   store.close(); store = new Store(path);
-  const priors = store.findings(1, true);
-  assert.equal(priors[0].deferred_to, 'TASK-1953');
-  const [reapplied] = applyDeferrals([open], priors, []);
-  assert.equal(reapplied.status, 'deferred');
-  assert.equal(reapplied.deferred_to, 'TASK-1953');
-  const [escalated] = applyDeferrals([{ ...open, severity: 'blocking' }], priors, []);
-  assert.equal(escalated.status, 'still_open');
-  store.saveFindings(row, [escalated]);
-  assert.equal(store.findings(1)[0].deferred_to, null);
-  store.saveFindings(row, [reapplied]);
-  store.saveFindings(row, [{ ...reapplied, status: 'resolved' }]);
-  assert.equal(store.findings(1)[0].deferred_to, null);
-  assert.deepEqual(store.findings(1, true), []);
+  const replay = {};
+  store.publicationIntent(row, replay);
+  assert.deepEqual(replay.verdict, validated);
+  assert.deepEqual(store.findings(1, true).map(({ title }) => title), ['Bug', 'Unrelated regression']);
+  store.completePublication(row, replay, 'failure', time);
+  assert.deepEqual(store.findings(1, true).map(({ title }) => title), ['Unrelated regression']);
+  assert.equal(store.findings(1).find(({ id }) => id === blocker.id)?.severity, 'P2');
+});
+
+test('unverified code fixes cannot erase open blocker history', (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const queue = () => store.enqueue({ base_ref: 'main', pr: 1, head_sha: 'a'.repeat(40), due: 0, reason: 'rerequested' }, 1);
+  const original = queue();
+  const [blocker] = store.saveFindings(original, [{ severity: 'blocking', status: 'new',
+    file: 'a.mjs', line: 1, title: 'Broken', scenario: 'Fails' }]);
+  store.update(original.id, { status: 'completed' });
+  for (const [decision, score, settled] of [['ambiguous', 0.9, false], ['block', 0.4, false], ['block', 0.9, true]]) {
+    const row = store.update(queue().id, { status: 'running' });
+    const review = { result: { pass: true }, priorFindings: store.findings(1, true),
+      findings: [{ ...blocker, status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }],
+      verdict: { decision, answers: { prior_resolved: { noul: score } }, thresholds: { priorResolvedMin: 0.8 } } };
+    store.publicationIntent(row, review);
+    assert.deepEqual(store.findings(1, true).map(({ id }) => id), [blocker.id]);
+    store.recordVerdict(row, review);
+    assert.deepEqual(store.findings(1, true).map(({ id }) => id), [blocker.id]);
+    store.completePublication(row, review, decision === 'block' ? 'failure' : 'neutral', 2);
+    assert.deepEqual(store.findings(1, true).map(({ id }) => id), settled ? [] : [blocker.id]);
+    assert.deepEqual(JSON.parse(store.review(row.id).result_json).unverifiedResolvedIds, settled ? undefined : [blocker.id]);
+  }
 });
 
 // Frozen pre-batch DDL: deliberately independent of the Store constructor.

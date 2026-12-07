@@ -6,7 +6,8 @@
 - Reuse settled reviews on clean rebases and pure main merges only when the normalized PR patch, trusted policy and reviewer route, and PR title/body still match.
 - Opt in to `REVIEW_FAST_CI_CHECKS` to wait for every named check to pass on the exact PR head before starting Codex. Explicit `codex-review` check reruns bypass the wait.
 - Finding replies and builder prose no longer start a review. Push a new commit, post `/rereview`, or rerun the `codex-review` check. Explicit comment requests are not capped per head.
-- On unchanged-head comment rereviews, settle tracked P2/P3 deferrals without rerunning the reviewer when all findings are settled. If a fresh reviewer is needed on the same verified inputs, new P2/P3s become suggestions; prior findings and new blocking findings retain their authority. Check-run rerequests still get full reviews.
+- Report P2/P3 findings as advisory without blocking review approval or requiring deferrals. Continue verifying every prior blocker and require trusted policy-change evidence before accepting a downgrade.
+- Document when a single-writer polling bot should reconcile an uncertain GitHub write and when unnecessary machinery warrants a Simplicity finding.
 
 ## 0.1.3
 

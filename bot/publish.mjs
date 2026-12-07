@@ -129,7 +129,9 @@ export class Publisher {
     }
   }
   async postReview(review, diff, row, guard = async () => {}) {
-    if (!review.result.pass || review.carried_forward_from || (!review.findings.length && !review.priorFindingIds.length)) return;
+    if (!review.result.pass || review.carried_forward_from) return;
+    if (!review.findings.length && !review.priorFindingIds.length
+      && !(review.sameHeadRereview && review.suggestions?.length)) return;
     const clean = (text) => sanitize(text, { secrets: this.secrets });
     const eligible = rightSideLines(diff);
     const comments = review.findings.filter((finding) => finding.status === 'new' && eligible.get(finding.file)?.has(finding.line)

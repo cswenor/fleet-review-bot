@@ -16,6 +16,7 @@ Fleet's planned `fleet review-bot` commands will drive this contract; those comm
 
 1. Pin an independently reviewed source commit and a tested image **digest**. Never auto-follow a branch or mutable image tag. Create a separate selected-repository Review App and separate Builder App identity for each instance; never reuse another project's keys or SQLite database.
 2. Add trusted-main files to the consuming repository: `.github/review-policy.md`, `.omp/config.yml` with its `modelRoles.review` binding, `.omp/unadvised-review.yml`, and `bot/verdict-thresholds.json`. Policy and thresholds are read from the consuming repository's trusted `main`, not from a PR or the image. Missing or malformed policy refuses approval.
+   Use the [review policy guidance](#review-policy-guidance) to define the consuming repository's severity and threat model.
 3. Calibrate the judge model and thresholds on the consuming project's own data. The shipped threshold file is an **uncalibrated starting example**, not approval to adopt another project's calibration. Retain local calibration evidence privately. The judge's returned model must match `calibratedModel` exactly.
 4. Supply the instance environment below through a private secret manager or mode-0600 environment file. Never commit real values. Configure runner model routes and overlays through an instance-specific read-only configuration mount. Saved-reset spending is disabled in the stock overlay; do not enable automatic spending.
 5. Deploy the pinned image as separate control-plane, broker, gateway and no-egress read-only runner processes. The image ENTRYPOINT supplies `tini`, not a deployment topology. Use `node /opt/pr-review-bot/bot/server.mjs` for the control plane and `node /opt/pr-review-bot/bot/runner.mjs` for the runner. Isolate `/state`, `/work` and `/sessions` per instance. Keys and judge credentials belong only in the trusted control plane/gateway, never the reviewed checkout or model runner. Hosting, secrets and network adapters are deployment-owner choices; no host or secret-store project is embedded.
@@ -42,11 +43,10 @@ Fleet's planned `fleet review-bot` commands will drive this contract; those comm
 
 The current protocol targets the `main` base branch. Each instance is single-repository; webhook repository identity and installation grants must match it. Approval mode degrades to advisory if gateway/judge readiness is unavailable; inspect `/health` rather than assuming requested mode became effective. `/health` includes image revision and merge-lane state. Verify the deployed image digest separately.
 
-Finding replies are read as evidence, not treated as review requests. Push a fix,
-post an explicit `/rereview` PR comment, or re-run a `codex-review` check whose
-receipt identifies the PR. Only the check rerun bypasses the fast CI gate for a
-model run. An explicit comment can still settle verified same-head deferrals
-without the reviewer.
+Finding replies are read as evidence, not treated as review requests. For a
+blocker, push a fix or post an explicit `/rereview` PR comment. You can also
+re-run a `codex-review` check whose receipt identifies the PR. Only the check
+rerun bypasses the fast CI gate for a model run.
 
 Pre-upgrade checks with numeric external IDs cannot be rerun after upgrading,
 even with fast CI off. The old format does not identify a PR, and a restored
@@ -81,6 +81,51 @@ aged out, the bot keeps the review queued; rerun that fast check or use a
 verified `codex-review` check rerun for an intentional bypass.
 Run selection is limited to the visible suites; a truncated older suite can
 also hide an overlapping attempt that completed later.
+
+## Review policy guidance
+
+Use the following contract in trusted `.github/review-policy.md`. Document
+the repository's actual threat model rather than assuming it is private.
+
+- **P0 (`blocking`):** critical security or privacy exposure, data loss or
+  corruption, outage, or exploitable availability failure.
+- **P1 (`blocking`):** a broken acceptance criterion or common supported
+  path, or a real security or privacy exposure within the actual threat model.
+- **P2 (advisory):** a concrete uncommon edge case or maintainability defect
+  below the blocking bar. **P3 (advisory):** style, naming or optional improvement.
+
+Only unresolved P0/P1 findings hold a new bot approval. Require a supported
+trigger, observable consequence, violated requirement or boundary, and exact
+file/line evidence. Re-review must account for each prior blocker; resolving one
+requires fixing-code evidence. Reclassification requires a change to the
+applicable trusted policy, a policy line citation and separate judge validation
+against the trusted policy diff. A PR's own policy edits don't count. P2/P3 are
+visible in reviews and checks; they never require a fix, deferral or reply.
+Independent review, CI, hold and exact-head App approval requirements still apply.
+
+**Simplicity.** Call out unnecessary state, custom protocols, and one-use
+wrappers. Name the smallest direct alternative in `stock_replacement`, such as
+one transaction, a uniqueness constraint, or the existing owner and normal
+reconciliation. Block only when the change meets P0/P1 criteria. Put unrelated
+existing complexity in suggestions; real domain complexity is not a defect.
+
+**Private repositories and single-writer automation.** Where there are no
+untrusted public-fork PRs, review against the actual job, token and runner
+boundaries; don't require a second isolation layer without a concrete crossing.
+This does not grant token or OIDC authority to an unauthorized job. One
+automation writer owns each operation, and GitHub is authoritative for live PR
+state. If a timeout, lost response or crash leaves a write uncertain, don't
+infer success or advance approval. On the next sweep, reconcile the authoritative
+PR, head and App identity; adopt only a confirmed matching result, and retry
+only when safe to repeat or known not to have landed.
+
+Omit speculative cases with no concrete defect. A transient failure that
+reconciles on the next sweep, or a timing window requiring several unlikely
+external mutations or legacy faults, is at most P2 unless a supported path or
+reachable security boundary meets the higher bar. Prefer normal reconciliation
+over multi-phase state machines, reservation journals, synchronous dismissal
+writes in reconcile or external services for theoretical windows. Keep supported
+paths, exact identities, authorization, trusted inputs and required merge checks strict.
 
 ## Merge hold gate
 

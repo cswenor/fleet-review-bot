@@ -16,7 +16,7 @@ import { invalidateInformational } from './informational-cache.mjs';
 import { prepareInOrder } from './read-preparation.mjs';
 import { withGitHubPriority } from './github-budget.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
-import { applyDeferrals } from './verdict.mjs';
+import { findingsForPublication } from './verdict.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
 const FAST_CI_RECHECK_MS = 60000;
@@ -24,7 +24,6 @@ const FAST_CI_RECHECK_MS = 60000;
 const COMMENT_COVERAGE_MARGIN_MS = 30000;
 // Reasons eligible for branch-update carry, which does not read comments.
 const CARRY_REASONS = ['synchronize', 'reconcile'];
-const openFinding = (finding) => ['new', 'still_open'].includes(finding.status);
 const minorFinding = (finding) => ['P2', 'P3'].includes(finding.severity);
 
 class PriorityDiscoveryUnavailable extends Error {
@@ -480,13 +479,13 @@ export class Scheduler {
     if (this.shepherd) this.statusDue.add(pr.number);
     return done('queued');
   }
-  // Merge-main carry does not read comments; a deferral settlement does.
+  // Merge-main carry does not read comments.
   commentSeen(operation, row) {
     if (!Number.isFinite(operation.created_at) || row?.started_at == null
       || operation.created_at >= row.started_at - COMMENT_COVERAGE_MARGIN_MS) return false;
     if (row.result_json) {
       const review = JSON.parse(row.result_json);
-      return !review.carried_forward_from || review.carry?.kind === 'deferral_settlement';
+      return !review.carried_forward_from;
     }
     return !CARRY_REASONS.includes(row.reason);
   }
@@ -665,38 +664,19 @@ export class Scheduler {
       AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.head_sha, row.pr, proofWatermark);
   }
 
-  #matchingFindingLedger(completed, findings) {
+  #matchingFindingLedger(report, findings) {
+    if (!Array.isArray(report?.findings)) return false;
+    const blockers = findingsForPublication(report).filter(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
     // Publication intent writes SQLite before completion. A cancelled review's
-    // edits cannot authorize either settlement or narrowing a new review.
-    const unresolved = completed.filter((finding) => finding.status !== 'resolved');
-    const byId = new Map(unresolved.map((finding) => [finding.id, finding]));
-    return unresolved.length === findings.length && findings.every((finding) => {
+    // blocker edits cannot authorize narrowing a new review.
+    const byId = new Map(blockers.map((finding) => [finding.id, finding]));
+    return blockers.length === findings.length && findings.every((finding) => {
       const source = byId.get(finding.id);
       return source && ['severity', 'status', 'file', 'line', 'title', 'scenario', 'category', 'stock_replacement',
-        'introduced_by_pr', 'deferred_to'].every((field) => (source[field] ?? null) === finding[field]);
+        'introduced_by_pr'].every((field) => (source[field] ?? null) === finding[field]);
     });
   }
 
-  async #settleDeferrals(row, carried, findings, commentsSince) {
-    if (!findings.some(openFinding) || findings.some((finding) => finding.severity === 'blocking')) return null;
-    const replies = await this.mirror.closure({ number: row.pr, findings, commentsSince });
-    // Use the completed review's finding evidence; SQLite supplies comment
-    // anchors but not a competing set of findings to merge into the receipt.
-    const candidates = carried.findings.map((finding) => openFinding(finding) && minorFinding(finding)
-      ? { ...finding, status: 'still_open' } : finding);
-    const settled = applyDeferrals(candidates, carried.findings, replies);
-    if (settled.some(openFinding)) return null;
-
-    carried.carry.kind = 'deferral_settlement';
-    const newlyDeferred = new Set(settled.filter((finding, i) => finding.status === 'deferred'
-      && candidates[i].status !== 'deferred').map((finding) => finding.id));
-    carried.carry.narrowedPriorScore = carried.priorFindings.some((finding) => minorFinding(finding) && newlyDeferred.has(finding.id));
-    carried.policy = carried.carry.policy;
-    carried.replies = [...carried.replies, ...replies];
-    carried.findings = settled;
-    delete carried.findingsAssigned;
-    return carried;
-  }
   async #discardUnstartedWorkspace(row) {
     try { await rm(join(this.workRoot, row.run_id), { recursive: true, force: true }); }
     catch (error) { this.log({ event: 'unstarted_workspace_cleanup_failed', review: row.id, cause: safeErrorCause(error) }); }
@@ -810,7 +790,9 @@ export class Scheduler {
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
       const branchUpdate = CARRY_REASONS.includes(row.reason) && previous?.head_sha !== row.head_sha;
       const explicitCheckRerequest = ['rerequested', 'rerequest_recovered'].includes(row.reason);
-      const proof = previous && (sameHead || branchUpdate)
+      const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
+      const reusable = previousReport?.carry?.kind !== 'deferral_settlement';
+      const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
         && !explicitCheckRerequest && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr) : null;
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
@@ -818,11 +800,11 @@ export class Scheduler {
       // Show every comment since the review that last judged the open findings started.
       const judged = findings.map((finding) => this.store.review(finding.last_review_id)?.started_at).filter(Number.isFinite);
       const commentsSince = judged.length ? Math.min(...judged) : previous?.finished_at ?? null;
-      const ledgerMatches = (report) => Array.isArray(report?.findings) && this.#matchingFindingLedger(report.findings, findings);
+      const ledgerMatches = (report) => this.#matchingFindingLedger(report, findings);
       const sameHeadProof = sameHead && ledgerMatches(proof) ? proof : null;
-      const carried = sameHeadProof && !needsRerequestReview()
-        ? await this.#settleDeferrals(row, sameHeadProof, findings, commentsSince)
-        : branchUpdate && ledgerMatches(proof) ? proof : null;
+      const carried = branchUpdate && ledgerMatches(proof)
+        // A legacy advisory-only change request needs a fresh verdict.
+        && (proof.verdict?.decision !== 'block' || findings.length > 0) ? proof : null;
       if (carried) {
         if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
         await this.attachCi(row, carried);
@@ -839,7 +821,7 @@ export class Scheduler {
         }
       }
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
-      if (sameHead && !carried) {
+      if (sameHead) {
         pr = await this.#executionPr(row);
         if (!pr || preparation.revoked) return;
       }
@@ -856,8 +838,8 @@ export class Scheduler {
       const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince,
         sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
-        previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
-          && Boolean(previous?.result_json && ledgerMatches(JSON.parse(previous.result_json))));
+        reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
+          && ledgerMatches(previousReport));
       workspacePrepared = true;
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
@@ -1218,6 +1200,10 @@ export class Scheduler {
   async approveCompleted(row, review) {
     if (this.mode !== 'approve' || review.verdict?.decision !== 'approve') return;
     if (this.frozenCarrier(row.pr)) return;
+    // Older evidence could claim approval while silently downgrading an open
+    // blocker. Don't create fresh approval authority from it during migration.
+    if (!this.mergeLaneEnabled && this.revision !== null && row.bot_revision !== this.revision
+      && this.store.findings(row.pr, true).length) return;
     if (!this.reviewRouteMatches(review)) {
       if (this.store.review(row.id)?.status === 'completed' && this.store.latest(row.pr)?.id === row.id
         && !this.store.active(row.pr)) {
@@ -1283,6 +1269,18 @@ export class Scheduler {
     await guard();
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();
+    if (review.carry?.kind === 'deferral_settlement') return this.fail(row, 'review_policy_changed', true);
+    if (review.result.pass && this.revision !== null && row.bot_revision !== this.revision) {
+      // Old pending results may omit or relabel restored blockers without a policy proposal.
+      const priorBlockers = new Set((review.priorFindings ?? [])
+        .filter((finding) => finding.severity === 'blocking').map(({ id }) => id));
+      const proposals = new Set(review.result.policyReclassifiedIds);
+      const covered = new Set(review.findings.filter(({ id, severity }) => priorBlockers.has(id)
+        && (severity === 'blocking' || proposals.has(id))).map(({ id }) => id));
+      if (this.store.findings(row.pr, true).some(({ id }) => !covered.has(id))) {
+        return this.fail(row, 'review_policy_changed', true);
+      }
+    }
     if (review.result.pass) {
       if (review.carried_forward_from && !review.carry.verdict_rescored) {
         review.verdict = await this.verdict.carry(review);
@@ -1292,7 +1290,7 @@ export class Scheduler {
       review.waitingForHuman = review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews >= 1;
     }
     await guard();
-    this.store.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
+    this.store.recordVerdict(row, review);
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
     await guard();
     if (this.pendingCancels.has(row.id)) {
@@ -1303,13 +1301,7 @@ export class Scheduler {
     delete review.diff;
     delete review.publication_failure;
     if (['running', 'publishing'].includes(this.store.review(row.id).status)) {
-      this.store.transaction(() => {
-        if (review.carry?.kind === 'deferral_settlement' && !review.findingsAssigned) {
-          review.findings = this.store.saveFindings(row, review.findings);
-          review.findingsAssigned = true;
-        }
-        this.store.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: this.now() });
-      });
+      this.store.completePublication(row, review, conclusion, this.now());
       this.dirtySweep({ pr: row.pr, headSha: row.head_sha });
       this.releasedRuns.delete(row.run_id);
       await this.approveCompleted(this.store.review(row.id), review);
@@ -1572,7 +1564,9 @@ export class Scheduler {
       if (!stored) {
         step = 'enqueue';
         await this.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: pr.base.ref, due: this.now(), reason: 'reconcile' });
-      } else if (stored && review) {
+      } else if (review) {
+        step = 'upgrade_rereview';
+        if (!this.mergeLaneEnabled && await this.upgradeRereview(pr, true)) return;
         step = 'approval';
         await this.approveCompleted(stored, review);
       }
@@ -1710,7 +1704,7 @@ export class Scheduler {
       this.log({ event: 'shepherd_failed', pr: s.inspection.pr.number, step: 'after', operation, cause });
     }
   }
-  async upgradeRereview(pr) {
+  async upgradeRereview(pr, policyOnly = false) {
     if (this.pendingRestart(pr.number, pr.head.sha)) return;
     if (this.revision === null || this.store.active(pr.number)) return;
     const latest = this.store.latest(pr.number, pr.head.sha);
@@ -1718,8 +1712,10 @@ export class Scheduler {
       || ['approved', 'merged_direct'].includes(this.store.approvalForReview(latest.id)?.outcome)
       || this.store.upgradeRereviewsSince(this.now() - 3600000) >= UPGRADE_REREVIEWS_PER_HOUR) return;
     if (this.store.exhaustedFailure(pr.number, pr.head.sha)?.id > latest.id) return;
+    if (policyOnly && !this.store.needsReviewPolicyUpgrade(pr.number, pr.head.sha)) return;
     await this.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main', due: this.now(), reason: 'upgrade_rereview' });
     this.log({ event: 'upgrade_rereview_queued', pr: pr.number });
+    return true;
   }
   publishStatus(inspection, update, batch = this.batchLane?.statusBatch(inspection.pr.number), presentation) {
     if (!this.mergeLaneEnabled) return;
