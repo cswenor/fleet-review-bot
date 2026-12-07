@@ -336,6 +336,9 @@ export class Scheduler {
     if (operation.type === 'fastCiCompleted') {
       // Wake the normal execution pump. The delivery is not evidence that CI passed.
       this.fastCiRetry.delete(operation.head_sha);
+      for (const preparation of this.preparing.values()) {
+        if (preparation.head_sha === operation.head_sha) preparation.fastCiInvalidated = true;
+      }
       return;
     }
     if (operation.type !== 'ignore') this.dirtySweep({ pr: operation.pr, headSha: operation.head_sha });
@@ -780,7 +783,7 @@ export class Scheduler {
     const needsFastCi = this.#requiresFastCi(row);
     row = this.store.update(row.id, { status: 'running', run_id, started_at: this.now(),
       bot_revision: this.revision, fast_ci_admission: needsFastCi ? 'preparing' : null });
-    const preparation = { run_id, revoked: false };
+    const preparation = { run_id, head_sha: row.head_sha, revoked: false, fastCiInvalidated: false };
     this.preparing.set(row.id, preparation);
     let runnerRequested = false;
     let workspacePrepared = false;
@@ -850,6 +853,7 @@ export class Scheduler {
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
       if (!await this.executionFence(row) || !currentPreparation()) return;
+      preparation.fastCiInvalidated = false;
       if (needsFastCi && !await this.#fastCiPassed(row)) {
         this.#requeuePreparation(row);
         return;
@@ -858,7 +862,7 @@ export class Scheduler {
       // after it, with no publication write between the final reads and dispatch.
       if (needsFastCi && !await this.executionFence(row)) return;
       if (!currentPreparation()) return;
-      if (!needsFastCi && this.#requiresFastCi(row)) {
+      if (needsFastCi ? preparation.fastCiInvalidated : this.#requiresFastCi(row)) {
         this.#requeuePreparation(row);
         return;
       }

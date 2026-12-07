@@ -219,6 +219,26 @@ for (const during of ['workspace export', 'final PR read']) {
   });
 }
 
+test('a configured failure delivery during the final PR read invalidates the passing CI proof', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const row = await f.push();
+  f.state.checks = [fastRun(10, 'Fast / lint')];
+  const request = f.github.request;
+  f.github.request = async (...args) => {
+    if (f.state.reads.length === 2) {
+      const failed = fastRun(11, 'Fast / lint', 'failure');
+      f.state.checks.push(failed);
+      f.store.receiveDelivery('completed-during-final-pr', 'check_run',
+        minimalPayload(f.webhook('completed', failed)), f.scheduler.now());
+      await f.scheduler.processDelivery('completed-during-final-pr');
+    }
+    return request(...args);
+  };
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(row.id).status, 'queued');
+  assert.deepEqual(f.posts(), []);
+});
+
 test('a head update during the last fast-CI read does not dispatch the superseded review', async t => {
   const f = await fastCiFixture(t, ['Fast / lint']);
   const row = await f.push();
