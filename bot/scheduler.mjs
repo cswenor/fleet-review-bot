@@ -451,6 +451,14 @@ export class Scheduler {
     const head = pr.head.sha;
     let active = this.store.active(pr.number);
     if (active?.head_sha === head && !this.commentSeen(operation, active)) active = this.#requeuePreparation(active);
+    if (active?.head_sha === head && active.status === 'queued' && this.store.get(`SELECT id FROM rerequests
+      WHERE head_sha=? AND (pr IS NULL OR pr=?) AND id>? AND parked=1
+        AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, head, pr.number, active.rerequest_watermark)) {
+      // The command requests fresh evidence beyond a parked native attempt.
+      // Do not advance the old row's watermark or confer that authority on its check.
+      await this.cancel(pr.number, 'superseded');
+      active = null;
+    }
     if (active?.head_sha === head && active.status === 'queued') {
       // An explicit command requires reading discussion unless a full manual check rerun already will.
       this.store.update(active.id, { due_at: operation.due,

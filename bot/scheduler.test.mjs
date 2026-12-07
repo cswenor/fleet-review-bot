@@ -398,6 +398,30 @@ test('upgrading retires a misbound queued rerun before it can dispatch on a gree
   assert.deepEqual(f.state.reads, []);
 });
 
+test('one authorized command replaces a queued review older than a parked numeric rerun', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const [pr] = f.prs;
+  const old = await f.push();
+  f.state.checks = [fastRun(10, 'Fast / lint', 'failure')];
+  await f.scheduler.executionPump();
+  const check = { id: 700, app: { id: f.github.appId }, name: 'codex-review', head_sha: old.head_sha, external_id: '30' };
+  f.store.receiveDelivery('queued-then-legacy', 'check_run', minimalPayload(f.webhook('rerequested', check)), f.scheduler.now());
+  await f.scheduler.processDelivery('queued-then-legacy');
+  await f.scheduler.handle({ type: 'commentRereview', pr: pr.number, commenter: builder, due: 0 });
+  const replacement = f.store.active(pr.number);
+  assert.notEqual(replacement.id, old.id);
+  f.state.checks.push(fastRun(11, 'Fast / lint'));
+  await f.scheduler.executionPump();
+  assert.equal(f.posts().length, 1);
+  const report = verdictReport(f);
+  report.verdict = { decision: 'approve', model: 'jev-1.13.0' };
+  f.store.publicationIntent(f.store.review(replacement.id), report);
+  const completed = f.store.update(replacement.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(report) });
+  const native = nativeApprovalFixture(f);
+  await f.scheduler.approveCompleted(completed, report);
+  assert.equal(native.reviews.length, 1);
+});
+
 test('upgrade recovery does not restart an unverified legacy native rerun already in flight', async t => {
   const f = await fastCiFixture(t, []);
   const [pr] = f.prs;
