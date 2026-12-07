@@ -885,7 +885,7 @@ export class Scheduler {
     } finally {
       if (!runnerRequested && this.pendingCommentRereview(row)) this.#requeuePreparation(row);
       if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
-      if (needsFastCi && workspacePrepared && !runnerRequested) await this.#discardUnstartedWorkspace(row);
+      if (workspacePrepared && !runnerRequested) await this.#discardUnstartedWorkspace(row);
     }
   }
   deferStart(row, error) {

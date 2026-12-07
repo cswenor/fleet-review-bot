@@ -61,12 +61,13 @@ Before upgrading an instance from numeric check IDs, let in-flight check
 creation finish and persist its GitHub response. An old queued check without
 a confirmed local check ID is not adopted by the new publisher. Use the new
 check rather than cancelling an old check whose PR ownership is unclear.
-For rollback, stop new intake and let in-flight check creation persist its
-GitHub check ID before running the old image. If a new-format check write is
-unresolved, do not start an old image on that database: it cannot adopt a
-nonce-format check without the stored ID. Reconcile the write with the new
-image first, or restore the paired pre-upgrade database snapshot offline.
-Restoring SQLite does not undo checks already written to GitHub.
+
+Do not run an old image on a database opened by this version. For rollback,
+stop intake and let pending Check and findings COMMENT writes reconcile and
+persist their GitHub receipts with the new image. Then stop it and restore the
+paired pre-upgrade SQLite snapshot offline before starting the old image.
+Restoring SQLite does not undo remote writes: reconcile any GitHub checks or
+findings comments created after the snapshot before resuming the old image.
 
 Give the fast PR jobs repository-unique check names: the bot selects by exact name
 and head SHA, not by workflow or App. Do not list checks that depend on the

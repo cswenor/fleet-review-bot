@@ -161,6 +161,7 @@ test('an original head restored during preparation cannot use a now-moot rerun t
     pr.head.sha = sha('e');
     f.setNow(1300000);
     await f.scheduler.reconcileRerequests();
+    await mkdir(join(f.root, 'work', args[0].run_id));
     pr.head.sha = old.head_sha;
     return prepare(...args);
   };
@@ -170,6 +171,7 @@ test('an original head restored during preparation cannot use a now-moot rerun t
   assert.equal(f.store.review(manual.id).status, 'queued');
   assert.deepEqual(f.posts(), []);
   assert.equal(progressUpdates, 0, 'a revoked bypass must not set the queued check in progress');
+  assert.deepEqual(await readdir(join(f.root, 'work')), []);
 });
 
 for (const tied of [false, true]) {
