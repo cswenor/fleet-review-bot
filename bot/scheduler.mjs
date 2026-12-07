@@ -580,6 +580,12 @@ export class Scheduler {
         await this.fail(row, 'review_evidence_failed');
         continue;
       }
+      if (row.allow_draft && !this.#canRerunDraft(row)) {
+        this.store.update(row.id, { status: 'cancelled', reason: 'native_rerequest_origin_unverified',
+          conclusion: 'cancelled', finished_at: this.now() });
+        if (row.run_id) { try { await this.runner('DELETE', row.run_id); } catch { /* Runner may also have restarted. */ } }
+        continue;
+      }
       this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion: 'neutral', finished_at: this.now() });
       if (row.run_id) { try { await this.runner('DELETE', row.run_id); } catch { /* Runner may also have restarted. */ } }
     }
@@ -603,6 +609,10 @@ export class Scheduler {
   async resumeRestartTerminals() {
     for (const row of this.store.all("SELECT * FROM reviews WHERE status='failed' AND reason='restart_terminal_pending' ORDER BY id")) {
       if (this.frozenCarrier(row.pr)) continue;
+      if (row.allow_draft && !this.#canRerunDraft(row)) {
+        this.store.update(row.id, { reason: 'native_rerequest_origin_unverified' });
+        continue;
+      }
       try {
         await this.publisher.terminal(row, 'neutral', 'restart');
         const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);

@@ -61,6 +61,12 @@ Before upgrading an instance from numeric check IDs, let in-flight check
 creation finish and persist its GitHub response. An old queued check without
 a confirmed local check ID is not adopted by the new publisher. Use the new
 check rather than cancelling an old check whose PR ownership is unclear.
+For rollback, stop new intake and let in-flight check creation persist its
+GitHub check ID before running the old image. If a new-format check write is
+unresolved, do not start an old image on that database: it cannot adopt a
+nonce-format check without the stored ID. Reconcile the write with the new
+image first, or restore the paired pre-upgrade database snapshot offline.
+Restoring SQLite does not undo checks already written to GitHub.
 
 Give the fast PR jobs repository-unique check names: the bot selects by exact name
 and head SHA, not by workflow or App. Do not list checks that depend on the
@@ -72,6 +78,8 @@ GitHub's [commit check-run list](https://docs.github.com/en/rest/checks/runs#lis
 includes only the most recent 1,000 check suites. If a configured name has
 aged out, the bot keeps the review queued; rerun that fast check or use a
 verified `codex-review` check rerun for an intentional bypass.
+Run selection is limited to the visible suites; a truncated older suite can
+also hide an overlapping attempt that completed later.
 
 ## Merge hold gate
 

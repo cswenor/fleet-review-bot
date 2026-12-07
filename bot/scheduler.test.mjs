@@ -395,6 +395,21 @@ test('upgrading retires a misbound queued rerun before it can dispatch on a gree
   assert.deepEqual(f.state.reads, []);
 });
 
+test('upgrade recovery does not restart an unverified legacy native rerun already in flight', async t => {
+  const f = await fastCiFixture(t, []);
+  const [pr] = f.prs;
+  const running = await f.push();
+  f.store.update(running.id, { status: 'running', reason: 'rerequested', allow_draft: 1, run_id: 'legacy-run' });
+  const terminal = await f.push(2);
+  f.store.update(terminal.id, { status: 'failed', reason: 'restart_terminal_pending', allow_draft: 1 });
+  await f.scheduler.recover();
+  await f.scheduler.executionPump();
+  assert.equal(f.store.active(pr.number), undefined);
+  assert.equal(f.store.active(2), undefined);
+  assert.equal(f.calls.filter(([method]) => method === 'DELETE').length, 1);
+  assert.deepEqual(f.posts(), []);
+});
+
 test('a fresh gated command can approve after an earlier manual request parked awaiting a human', async t => {
   const f = await fastCiFixture(t, ['Fast / lint']);
   const [pr] = f.prs;
