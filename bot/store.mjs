@@ -162,7 +162,7 @@ export class Store {
         ALTER TABLE rerequests ADD COLUMN origin_verified INTEGER NOT NULL DEFAULT 0;
         UPDATE reviews SET status='cancelled',reason='legacy_rerequest_origin_unverified',
           conclusion='cancelled',finished_at=unixepoch()*1000
-          WHERE status='queued' AND allow_draft=1 AND (reason='rerequested' OR EXISTS (
+          WHERE status='queued' AND allow_draft=1 AND (reason IN ('rerequested','rerequest_recovered') OR EXISTS (
             SELECT 1 FROM rerequests WHERE pr=reviews.pr AND head_sha=reviews.head_sha
               AND satisfied_by_review_id IS NULL AND moot_at IS NULL));
         UPDATE rerequests SET pr=NULL WHERE satisfied_by_review_id IS NULL AND moot_at IS NULL;
