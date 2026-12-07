@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadReviewPolicy, loadThresholds, Mirror } from './mirror.mjs';
 import { createHash } from 'node:crypto';
-import { buildCheckOutput } from './evidence.mjs';
+import { buildCheckOutput, prContextDigest } from './evidence.mjs';
 const mainSha = 'a'.repeat(40);
 const headSha = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
@@ -15,11 +15,15 @@ test('mirror defaults to Sol/medium and validates instance review configuration'
   const defaults = new Mirror({ github: {} });
   assert.equal(defaults.reviewModel, 'openai-codex/gpt-6.2-sol');
   assert.equal(defaults.reviewThinking, 'medium');
+  assert.equal(defaults.reviewRound1Thinking, 'high');
+  assert.equal(new Mirror({ github: {}, reviewRound1Thinking: 'low' }).reviewRound1Thinking, 'low');
   const opus = new Mirror({ github: {}, reviewModel: 'anthropic/claude-opus-5-5', reviewThinking: 'high' });
   assert.equal(opus.reviewModel, 'anthropic/claude-opus-5-5');
   assert.equal(opus.reviewThinking, 'high');
   for (const config of [{ reviewModel: 'other/model' }, { reviewModel: '' }, { reviewThinking: '' },
-    { reviewThinking: 'arbitrary' }]) assert.throws(() => new Mirror({ github: {}, ...config }), /Invalid review model or thinking/u);
+    { reviewThinking: 'arbitrary' }, { reviewRound1Thinking: '' }]) {
+    assert.throws(() => new Mirror({ github: {}, ...config }), /Invalid review model or thinking/u);
+  }
 });
 test('closure includes builder-bot and human replies, but excludes other bots', async () => {
   const builder = { id: 1003, login: 'builder[bot]', type: 'Bot' };
@@ -148,11 +152,13 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const snapshot = await prepare(current, 'rebased');
   assert.equal(snapshot.base_sha, base);
   assert.equal(await readFile(join(root, 'work', 'rebased', 'repo', 'feature.txt'), 'utf8'), 'rebased\n');
+  const job = async (id) => JSON.parse(await readFile(join(root, 'work', id, 'job.json'), 'utf8'));
+  assert.equal((await job('rebased')).thinking, 'high');
   const original = {
     base_ref: 'main', head_sha: current, base_sha: base, result_json: JSON.stringify({
-      policy: await mirror.policyReceipt(base), review_route: { model: mirror.reviewModel, thinking: mirror.reviewThinking },
+      policy: snapshot.policy, review_route: snapshot.review_route,
       pr_context_sha256: snapshot.pr_context_sha256,
-      result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: mirror.reviewThinking } },
+      result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'high' } },
       verdict: { decision: 'block' }, reportText: 'Minor finding.',
     }),
   };
@@ -172,6 +178,63 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal((await mirror.git('rev-parse', 'refs/pull/7/head')).trim(), stale);
   await assert.rejects(prepare('f'.repeat(40), 'unavailable'), { code: 'head_ref_stale' });
   await assert.rejects(readFile(join(root, 'work', 'unavailable', 'job.json')), { code: 'ENOENT' });
+
+  await writeFile(join(source, 'feature.txt'), 'second review\n');
+  const followup = commit('Follow-up to reviewed head');
+  const prepareUpdate = (id, prior, { context = pr, allowDelta = true } = {}) => mirror.prepare(
+    { ...sameHead, head_sha: followup, run_id: id }, context, [], prior, null, null, allowDelta);
+  const delta = await prepareUpdate('delta', original);
+  assert.equal(delta.review_route.scope, 'delta');
+  assert.deepEqual(delta.review_route.full_review, { head_sha: current, thinking: 'high' });
+  const deltaPrior = { ...original, head_sha: followup, result_json: JSON.stringify({
+    ...JSON.parse(original.result_json), ...delta,
+    result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'medium' } },
+  }) };
+  mirror.reviewRound1Thinking = 'low';
+  assert.equal(await mirror.carry({ ...sameHead, head_sha: followup }, deltaPrior, pr), null);
+  mirror.reviewRound1Thinking = 'high';
+  const unresolved = { ...deltaPrior, result_json: JSON.stringify({
+    ...JSON.parse(deltaPrior.result_json), verdict: { decision: 'ambiguous' },
+  }) };
+  const unresolvedRewrite = await mirror.prepare({ ...sameHead, run_id: 'inconclusive-prior' },
+    pr, [], unresolved, null, null, true);
+  assert.equal(unresolvedRewrite.review_route.scope, 'full');
+  assert.equal((await job('delta')).thinking, 'medium');
+  assert.equal(await readFile(join(root, 'work', 'delta', 'repo', 'review', 'delta.patch'), 'utf8'),
+    `${git('diff', '--find-renames', `${current}..${followup}`)}\n`);
+  for (const [id, prior, options] of [
+    ['explicit-full', original, { allowDelta: false }],
+    ['missing-prior', { ...original, head_sha: 'f'.repeat(40) }],
+    ['revision-changed', { ...original, bot_revision: 'old-revision' }],
+    ['edited-pr', original, { context: edited }],
+  ]) {
+    await prepareUpdate(id, prior, options);
+    assert.equal((await job(id)).thinking, 'high', id);
+    await assert.rejects(readFile(join(root, 'work', id, 'repo', 'review', 'delta.patch')), { code: 'ENOENT' });
+  }
+
+  git('switch', '-qc', 'rewrite', base);
+  await writeFile(join(source, 'feature.txt'), 'amended review\n');
+  const rewritten = commit('Amended on the same base');
+  const rewrittenReview = await mirror.prepare({ ...sameHead, head_sha: rewritten, run_id: 'rewrite' },
+    pr, [], original, null, null, true);
+  assert.equal(rewrittenReview.review_route.scope, 'delta');
+  assert.equal((await job('rewrite')).thinking, 'medium');
+  git('switch', '-q', 'rebased');
+
+  git('switch', '-q', 'main');
+  await writeFile(join(source, 'feature.txt'), 'main fix\n');
+  const movedBase = commit('Fix on main');
+  git('switch', '-qc', 'overwrites-main-fix', movedBase);
+  await writeFile(join(source, 'feature.txt'), 'rebased\n');
+  await writeFile(join(source, 'additional.txt'), 'new change\n');
+  const advanced = commit('Overwrite main fix without changing old PR-head file');
+  const advancedReview = await mirror.prepare({ ...sameHead, head_sha: advanced, run_id: 'advanced' },
+    pr, [], original, null, null, true);
+  assert.equal(advancedReview.base_sha, movedBase);
+  assert.equal(advancedReview.review_route.scope, 'full');
+  assert.match(await readFile(join(root, 'work', 'advanced', 'repo', 'review', 'diff.patch'), 'utf8'), /-main fix/u);
+  git('switch', '-q', 'rebased');
 
   git('update-ref', '-d', 'refs/pull/7/head');
   await writeFile(join(source, 'feature.txt'), 'ref not yet published\n');
@@ -201,12 +264,14 @@ test('unavailable prior Git object declines carry so the current head can receiv
   } });
   mirror.fetchHead = async () => {};
   mirror.git = async () => mainSha;
+  const pr = { title: 'Fixture' };
   const prior = { base_ref: 'main', head_sha: 'c'.repeat(40), base_sha: 'd'.repeat(40), result_json: JSON.stringify({
+    pr_context_sha256: prContextDigest(pr),
     result: { pass: true, evidence: { servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium' } },
     review_route: { model: 'openai-codex/gpt-6.2-sol', thinking: 'medium' },
     verdict: { decision: 'approve' }, reportText: 'No findings.',
   }) };
-  assert.equal(await mirror.carry({ pr: 1, head_sha: headSha, base_ref: 'main' }, prior), null);
+  assert.equal(await mirror.carry({ pr: 1, head_sha: headSha, base_ref: 'main' }, prior, pr), null);
 });
 
 test('review criteria load only main and fail closed when absent, empty or unreadable', async () => {
@@ -247,27 +312,28 @@ test('carry requires reviewer evidence matching the current instance model and e
   const mirror = new Mirror({ github: {}, reviewModel: 'anthropic/claude-opus-5-5', reviewThinking: 'high' });
   mirror.gitDir = '.';
   mirror.fetchHead = async () => assert.fail('Incompatible review must not enter carry verification');
+  const pr = { title: 'Fixture' };
   for (const evidence of [undefined,
     { servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'high' },
     { servedModel: 'anthropic/claude-opus-5-5', thinkingLevel: 'medium' }]) {
-    const prior = { base_ref: 'main', result_json: JSON.stringify({ result: { pass: true, evidence },
+    const prior = { base_ref: 'main', result_json: JSON.stringify({ result: { pass: true, evidence }, pr_context_sha256: prContextDigest(pr),
       review_route: { model: 'anthropic/claude-opus-5-5', thinking: 'high' },
       verdict: { decision: 'approve' }, reportText: 'No findings.' }) };
-    assert.equal(await mirror.carry({ pr: 1, head_sha: headSha, base_ref: 'main' }, prior), null);
+    assert.equal(await mirror.carry({ pr: 1, head_sha: headSha, base_ref: 'main' }, prior, pr), null);
   }
   for (const review_route of [undefined, { model: 'openai-codex/gpt-6.2-sol', thinking: 'high' },
     { model: 'anthropic/claude-opus-5-5', thinking: 'medium' }]) {
-    const fallbackPrior = { base_ref: 'main', result_json: JSON.stringify({ review_route,
+    const fallbackPrior = { base_ref: 'main', result_json: JSON.stringify({ review_route, pr_context_sha256: prContextDigest(pr),
       result: { pass: true, evidence: { servedModel: 'anthropic/claude-opus-5-5', thinkingLevel: 'high',
         modelChanges: [{ model: 'openai-codex/gpt-6.2-sol' }, { model: 'anthropic/claude-opus-5-5', role: 'fallback' }] } },
       verdict: { decision: 'approve' }, reportText: 'No findings.',
     }) };
-    assert.equal(await mirror.carry({ pr: 1, head_sha: headSha, base_ref: 'main' }, fallbackPrior), null);
+    assert.equal(await mirror.carry({ pr: 1, head_sha: headSha, base_ref: 'main' }, fallbackPrior, pr), null);
   }
 });
 
-test('real main-merge carry binds trusted reviewer config and overlay bytes', async (t) => {
-  for (const change of ['unrelated', 'config', 'overlay', 'missing-overlay']) {
+test('real clean rebase carry binds the trusted policy, reviewer route, revision and PR context', async (t) => {
+  for (const change of ['unrelated', 'policy', 'config', 'overlay', 'missing-overlay']) {
     const root = await mkdtemp(join(tmpdir(), 'carry-policy-'));
     t.after(() => rm(root, { recursive: true, force: true }));
     const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8',
@@ -291,17 +357,28 @@ test('real main-merge carry binds trusted reviewer config and overlay bytes', as
     if (change === 'config') await writeFile(join(root, '.omp/config.yml'), 'modelRoles:\n  review: openai-codex/gpt-6.2-sol:medium\ninstructions: Stricter\n');
     else if (change === 'overlay') await writeFile(join(root, '.omp/unadvised-review.yml'), 'modelFallback: false\ninstructions: Stricter\n');
     else if (change === 'missing-overlay') await rm(join(root, '.omp/unadvised-review.yml'));
+    else if (change === 'policy') await writeFile(join(root, '.github/review-policy.md'), 'Updated main review criteria\n');
     else await writeFile(join(root, 'README.md'), 'Unrelated main change\n');
     git('add', '-A'); git('commit', '-qm', 'Update trusted main');
-    git('switch', '-q', 'feature'); git('merge', '--no-edit', 'main');
+    git('switch', '-q', 'feature'); git('rebase', 'main');
     const current = git('rev-parse', 'HEAD'); git('update-ref', 'refs/pull/1/head', current);
-    const prior = { base_ref: 'main', head_sha: priorHead, base_sha: priorBase, result_json: JSON.stringify({
-      policy, review_route: { model: mirror.reviewModel, thinking: mirror.reviewThinking },
-      result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: mirror.reviewThinking } },
+    const pr = { title: 'Feature', body: 'Contract' };
+    const prior = { base_ref: 'main', head_sha: priorHead, base_sha: priorBase, bot_revision: 'revision', result_json: JSON.stringify({
+      policy, pr_context_sha256: prContextDigest(pr),
+      review_route: { model: mirror.reviewModel, thinking: mirror.reviewRound1Thinking, scope: 'full' },
+      result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: mirror.reviewRound1Thinking } },
       verdict: { decision: 'approve' }, reportText: 'No findings.' }) };
-    const carried = mirror.carry({ pr: 1, head_sha: current, base_ref: 'main' }, prior);
+    const row = { pr: 1, head_sha: current, base_ref: 'main', bot_revision: prior.bot_revision };
+    const carried = mirror.carry(row, prior, pr);
     if (change === 'missing-overlay') await assert.rejects(carried, /policy_unavailable/u);
-    else if (change === 'unrelated') assert.equal((await carried)?.carried_forward_from, priorHead);
+    else if (change === 'unrelated') {
+      assert.equal((await carried)?.carried_forward_from, priorHead);
+      assert.equal(await mirror.carry(row, prior, { ...pr, body: 'Changed contract' }), null);
+      assert.equal(await mirror.carry(row, prior, { ...pr, title: 'Changed title' }), null);
+      assert.equal(await mirror.carry({ ...row, bot_revision: 'other-revision' }, prior, pr), null);
+      mirror.reviewRound1Thinking = 'low';
+      assert.equal(await mirror.carry(row, prior, pr), null);
+    }
     else assert.equal(await carried, null, change);
   }
 });

@@ -34,6 +34,23 @@ test('pure main merge with identical PR patch carries forward', async (t) => {
   const headSha = f.git('rev-parse', 'HEAD').trim();
   assert.equal(await canCarryForward({ ...f, mainSha, headSha }), true);
 });
+for (const drift of [false, true]) {
+  test(`clean rebase ${drift ? 'with an extra patch byte runs fresh' : 'onto advanced main carries forward'}`, async (t) => {
+    const f = await repo(t);
+    f.git('checkout', 'main');
+    await writeFile(join(f.dir, 'main.txt'), 'main-only\n');
+    f.git('add', '.'); f.git('commit', '-m', 'main advances');
+    const mainSha = f.git('rev-parse', 'HEAD').trim();
+    f.git('checkout', 'change'); f.git('rebase', 'main');
+    if (drift) {
+      await writeFile(join(f.dir, 'source.txt'), 'first\n   second\nthird\n');
+      f.git('add', '.'); f.git('commit', '--amend', '--no-edit');
+    }
+    const headSha = f.git('rev-parse', 'HEAD').trim();
+    assert.throws(() => f.git('merge-base', '--is-ancestor', f.priorHead, headSha));
+    assert.equal(await canCarryForward({ ...f, mainSha, headSha }), !drift);
+  });
+}
 test('indentation-only conflict resolution forces a fresh review', async (t) => {
   const f = await repo(t);
   f.git('checkout', 'main'); await writeFile(join(f.dir, 'source.txt'), 'first\nsecond   \nthird\n');
@@ -61,6 +78,8 @@ test('fingerprint normalizes only hunk offsets and preserves whitespace, metadat
   const diff = Buffer.from('@@ -1,3 +1,4 @@ function\n unchanged\n+  changed\n');
   assert.equal(fingerprintDiff(diff), fingerprintDiff(Buffer.from(diff.toString().replace('-1,3 +1,4', '-21,3 +24,4'))));
   assert.notEqual(fingerprintDiff(diff), fingerprintDiff(Buffer.from(diff.toString().replace('+  changed', '+    changed'))));
+  assert.notEqual(fingerprintDiff(Buffer.from('+line\r@@ -1 +2 @@\n')),
+    fingerprintDiff(Buffer.from('+line\r@@ -3 +4 @@\n')));
   assert.notEqual(fingerprintDiff(diff), fingerprintDiff(Buffer.concat([diff, Buffer.from('\\ No newline at end of file\n')])));
   assert.notEqual(fingerprintDiff(Buffer.concat([diff, Buffer.from([255])])), fingerprintDiff(Buffer.concat([diff, Buffer.from([254])])));
 });

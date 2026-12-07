@@ -67,7 +67,8 @@ const restartApproval = (f) => {
   f.approval = new Approval({ store: f.store, github: f.github, mode: 'approve', admit: async () => true, now: () => 124 });
 };
 
-for (const scope of [{ sameHeadRereview: true }, { carry: { kind: 'deferral_settlement' } }]) {
+for (const scope of [{ sameHeadRereview: true }, { carry: { kind: 'deferral_settlement' } },
+  { carried_forward_from: 'a'.repeat(40) }, { review_route: { scope: 'delta' } }]) {
   test(`description edits during approval send veto ${Object.keys(scope)[0]}`, async (t) => {
     const f = await fixture(t);
     Object.assign(f.report, scope, { pr_context_sha256: prContextDigest(f.pr) });

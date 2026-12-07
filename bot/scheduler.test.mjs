@@ -1877,6 +1877,7 @@ test('approve publication completes its check before native approval; advisory d
 test('proven main-merge carry publishes a new identity without runner or judge calls', async (t) => {
   const f = await fixture(t); f.scheduler.mode = 'approve';
   const original = verdictReport(f); original.verdict = { decision: 'approve', model: 'jev-1.13.0' };
+  original.pr_context_sha256 = prContextDigest(await f.github.request('GET'));
   const prior = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'opened' }, 1);
   f.store.update(prior.id, { status: 'completed', base_sha: sha('d'), result_json: JSON.stringify(original), check_run_id: 10 });
   const native = [];
@@ -1897,6 +1898,35 @@ test('proven main-merge carry publishes a new identity without runner or judge c
   assert.deepEqual(native, ['disable', row.id]);
   assert.equal(f.calls.filter(([method]) => method === 'POST').length, 0);
 });
+
+for (const scenario of ['normal', 'explicit', 'pending', 'arrives-during-export']) {
+  test(`scheduler dispatches delta only with no check-run rerequest: ${scenario}`, async (t) => {
+    const f = await fixture(t);
+    const prior = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'opened' }, 1);
+    f.store.update(prior.id, { status: 'completed', result_json: JSON.stringify(verdictReport(f)) });
+    const request = () => {
+      const { id } = f.store.recordRerequest('fixture-check', sha('c'), 2);
+      f.store.bindRerequest(id, 1, { verified: true });
+    };
+    if (scenario === 'pending') request();
+    const scopes = [];
+    f.scheduler.mirror.prepare = async (_row, _pr, _findings, _previous, _since, _proof, allowDelta) => {
+      scopes.push(allowDelta ? 'delta' : 'full');
+      if (scenario === 'arrives-during-export' && scopes.length === 1) request();
+      return { base_sha: sha('d'), review_route: { scope: scopes.at(-1) } };
+    };
+    const reason = scenario === 'explicit' ? 'rerequested' : 'synchronize';
+    const row = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason });
+    await f.scheduler.start(row);
+    if (scenario === 'arrives-during-export') {
+      assert.equal(f.store.review(row.id).status, 'queued');
+      assert.equal(f.calls.filter(([method]) => method === 'POST').length, 0);
+      await f.scheduler.start(f.store.review(row.id));
+    }
+    assert.deepEqual(scopes, scenario === 'normal' ? ['delta'] : scenario === 'arrives-during-export' ? ['delta', 'full'] : ['full']);
+    assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
+  });
+}
 
 const reviewFinding = (severity, title = severity) => ({
   id: null, status: 'new', severity, file: 'a.mjs', line: 7, title, scenario: `Scenario for ${title}`,
@@ -2222,6 +2252,34 @@ function completedApprovalRow(f) {
   return { row: f.store.update(row.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(report) }), report };
 }
 
+for (const reserved of [false, true]) test(`a changed PR queues fresh review after approval veto (reserved=${reserved})`, async (t) => {
+  const f = await fixture(t);
+  const { pr, reviews } = nativeApprovalFixture(f);
+  const { row, report } = completedApprovalRow(f);
+  report.carried_forward_from = sha('a');
+  report.pr_context_sha256 = prContextDigest(pr);
+  f.store.update(row.id, { result_json: JSON.stringify(report) });
+  if (reserved) {
+    f.store.reserveApproval({ ...row, publication_id: row.id }, pr.node_id, f.scheduler.now());
+    f.store.updateApproval(row.id, { outcome: 'failed:pr_context_changed' }, f.scheduler.now());
+  }
+  pr.body = 'New requirements after check completion';
+  await f.scheduler.approveCompleted(row, report);
+  assert.equal(reviews.length, 0);
+  assert.equal(f.store.active(row.pr)?.head_sha, pr.head.sha);
+  assert.equal(f.store.active(row.pr)?.reason, 'pr_context_changed');
+});
+
+test('legacy medium full review does not grant native approval when full effort is high', async (t) => {
+  const f = await fixture(t);
+  const { reviews } = nativeApprovalFixture(f);
+  const { row, report } = completedApprovalRow(f);
+  f.scheduler.mirror.reviewRound1Thinking = 'high';
+  await f.scheduler.approveCompleted(row, report);
+  assert.equal(reviews.length, 0);
+  assert.equal(f.store.active(row.pr)?.head_sha, row.head_sha);
+});
+
 async function preparationFixture(t) {
   const f = await fixture(t), native = nativeApprovalFixture(f);
   const { row, report } = completedApprovalRow(f);
@@ -2253,6 +2311,19 @@ test('recognized fast-green deferred CI prepares a source but never grants final
   f.run.conclusion = 'success';
   assert.equal((await f.scheduler.prepareReadiness(f.inspection)).native, 'native');
   assert.equal((await f.scheduler.mergeReadiness(f.inspection)).state, 'ready');
+});
+
+test('a PR edit invalidates live merge authorization even with an existing native approval', async (t) => {
+  const f = await preparationFixture(t);
+  f.run.conclusion = 'success';
+  f.report.carried_forward_from = sha('a');
+  f.report.pr_context_sha256 = prContextDigest(f.pr);
+  f.store.update(f.row.id, { result_json: JSON.stringify(f.report) });
+  assert.equal((await f.scheduler.mergeReadiness(f.inspection)).state, 'ready');
+  f.pr.body = 'New requirements after bot approval';
+  assert.deepEqual(await f.scheduler.mergeReadiness(f.inspection), { state: 'blocked', reason: 'pr_context_changed' });
+  await f.scheduler.approveCompleted(f.row, f.report);
+  assert.equal(f.store.active(f.pr.number)?.reason, 'pr_context_changed');
 });
 
 for (const scenario of ['unknown', 'cancelled', 'fast-red', 'untrusted', 'queued']) {

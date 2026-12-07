@@ -6,7 +6,8 @@ export function prContextDigest(pr) {
 }
 
 export function requiresCurrentPrContext(review) {
-  return review.sameHeadRereview || review.carry?.kind === 'deferral_settlement';
+  return review.sameHeadRereview || review.carry?.kind === 'deferral_settlement'
+    || Boolean(review.carried_forward_from) || review.review_route?.scope === 'delta';
 }
 
 export function sanitize(text, { secrets = [], limit = 65000 } = {}) {
@@ -33,6 +34,7 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
     ['policy.review_role', policy.review_role],
     ['policy.source', policy.source],
     ['reviewer.provider/model/effort', `${evidence.servedModel ?? 'unavailable'} ${evidence.thinkingLevel ?? 'unavailable'}`],
+    ['reviewer.scope', review.review_route?.scope], ['reviewer.full_review', review.review_route?.full_review],
     ['reviewer.session_id', evidence.id], ['reviewer.fallback', fallback.length ? fallback : 'none'],
     ['reviewer.account_pin', evidence.credentialPin ?? 'gateway-resolved'],
     ['overlay', 'unadvised-review.yml + reviewer-overlay.yml'], ['advisor', 'disabled'], ['tools', 'read,grep,glob'],

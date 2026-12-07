@@ -1,11 +1,17 @@
 export function buildPrompt({ repo, pr, baseSha, headSha, commits, priorFindings, replies, mainSha,
-  reviewPolicy }) {
+  reviewPolicy, delta = false }) {
   if (typeof reviewPolicy !== 'string' || !reviewPolicy.trim()) throw new Error('policy_unavailable');
   const untrusted = JSON.stringify({ repo, pr, commits, priorFindings, replies }, null, 2)
     .replace(/@/gu, '@\u200B');
+  const scope = delta ? `Read review/delta.patch first. Verify prior P0/P1 findings and inspect new regressions
+introduced by this delta. Code untouched by the delta is closed to new findings unless
+you discover an unambiguous P0 security, data-loss, or outage defect. Use review/diff.patch,
+review/head/, review/base/ and the checkout only as needed for context. For a delta-only
+deletion, review/prior/ (or review/symlinks/prior/) holds historical source, not evidence of a fix.`
+    : 'Read review/diff.patch first, then review/head/, review/base/ and the checkout for context.';
   return `# Read-only code review
 Review exactly head ${headSha}, against base ${baseSha}. Policy revision: ${mainSha}.
-Read review/diff.patch first, then review/head/, review/base/ and the checkout for context.
+${scope}
 Real blob bytes are in review/head/ and review/base/. Inert symlink target text is in
 review/symlinks/head/ and review/symlinks/base/. Size/skip notices in review/skipped/
 are not source inspection. Read review/inspection.json for the exact inspection targets;
@@ -41,6 +47,11 @@ Report contract; a report that breaks it cannot pass review:
   line number is rejected.
 - A \`simplicity\` finding needs a non-empty \`stock_replacement\` that says how it covers the scenario.
   Set \`introduced_by_pr\` to true for machinery this PR adds. Put unrelated existing-code
-  complexity notes in \`suggestions\`, not new P3 findings.
+  complexity notes in \`suggestions\`, not new P3 findings.${delta ? `
+- Anchor each new delta finding to a changed repo-relative path in \`file\`; explain
+  effects on other files in \`scenario\`. For an unambiguous P0 outside the delta,
+  use severity \`blocking\` and add \`"p0_scope_exception":"security|data-loss|outage"\`
+  with exactly one of those values. Explain the immediate P0 impact in \`scenario\`.
+  New findings outside delta paths without this exception are ignored.` : ''}
 `;
 }

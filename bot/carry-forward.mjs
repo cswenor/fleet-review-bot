@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto';
 // The stricter, approved comparison retains every diff byte except hunk start offsets.
 // latin1 is a byte-preserving round trip, including non-UTF-8 source contents.
 export function fingerprintDiff(bytes) {
-  const normalized = bytes.toString('latin1').replace(/^@@ -\d+(,\d+)? \+\d+(,\d+)? @@/gmu,
-    (_, oldCount = '', newCount = '') => `@@ -0${oldCount} +0${newCount} @@`);
+  const normalized = bytes.toString('latin1').replace(/(^|\n)@@ -\d+(,\d+)? \+\d+(,\d+)? @@/gu,
+    (_, lineStart, oldCount = '', newCount = '') => `${lineStart}@@ -0${oldCount} +0${newCount} @@`);
   return createHash('sha256').update(Buffer.from(normalized, 'latin1')).digest('hex');
 }
 
@@ -20,6 +20,14 @@ export async function canCarryForward({ git, patchFingerprint, mainSha, priorHea
     return newBase === priorBase
       || await patchFingerprint(priorBase, priorHead) === await patchFingerprint(newBase, headSha);
   }
+  const newBase = (await git('merge-base', mainSha, headSha)).trim();
+  const commonHead = (await git('merge-base', priorHead, headSha)).trim();
+  if (commonHead !== priorHead) {
+    // A rewritten branch must actually advance onto main, not merely replace
+    // its history on the old base. Both prior objects must still be available.
+    if (newBase === priorBase || (await git('merge-base', priorBase, newBase)).trim() !== priorBase) return false;
+    return await patchFingerprint(priorBase, priorHead) === await patchFingerprint(newBase, headSha);
+  }
   const commits = (await git('rev-list', '--first-parent', `${priorHead}..${headSha}`)).trim()
     .split('\n').filter(Boolean).reverse();
   if (!commits.length) return false;
@@ -33,6 +41,5 @@ export async function canCarryForward({ git, patchFingerprint, mainSha, priorHea
     expectedParent = commit;
   }
   if (expectedParent !== headSha) return false;
-  const newBase = (await git('merge-base', mainSha, headSha)).trim();
   return await patchFingerprint(priorBase, priorHead) === await patchFingerprint(newBase, headSha);
 }

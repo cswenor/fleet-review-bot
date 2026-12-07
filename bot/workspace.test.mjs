@@ -255,3 +255,49 @@ test('aggregate bytes, streaming archive bytes and entry caps fail closed withou
   assert.equal((await readFile(join(normal.repoDir, 'source.bin'))).length, 8192);
   assert.equal(await readFile(join(normal.repoDir, '.omp/config.yml'), 'utf8'), 'main config');
 });
+
+test('delta inspection credits changed source, including deletions absent from both full-diff trees', async (t) => {
+  const source = await mkdtemp(join(tmpdir(), 'review-delta-'));
+  t.after(() => rm(source, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: source, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '-qb', 'main'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid');
+  await mkdir(join(source, '.omp'));
+  await writeFile(join(source, '.omp/config.yml'), 'main config');
+  await writeFile(join(source, '.omp/unadvised-review.yml'), 'main overlay');
+  git('add', '.'); git('commit', '-qm', 'main'); const baseSha = git('rev-parse', 'HEAD');
+  await writeFile(join(source, 'unchanged.mjs'), 'export const original = 1;\n');
+  await writeFile(join(source, 'deleted.mjs'), 'export const removed = true;\n');
+  git('add', '.'); git('commit', '-qm', 'first review'); const deltaBase = git('rev-parse', 'HEAD');
+  git('rm', 'deleted.mjs'); git('commit', '-qm', 'second review'); const headSha = git('rev-parse', 'HEAD');
+  const options = { gitDir: join(source, '.git'), mainRef: baseSha, baseSha, headSha,
+    pr: { repo: 'owner/repo', number: 5 }, reviewPolicy: 'Trusted criteria' };
+  const result = await exportWorkspace({ ...options, deltaBase, outDir: join(source, 'delta') });
+  assert.match(await readFile(join(result.reviewDir, 'diff.patch'), 'utf8'), /original = 1/u);
+  assert.match(await readFile(join(result.reviewDir, 'delta.patch'), 'utf8'), /-export const removed = true/u);
+  assert.equal(await readFile(join(result.reviewDir, 'prior/deleted.mjs'), 'utf8'), 'export const removed = true;\n');
+  const inspection = JSON.parse(await readFile(join(result.reviewDir, 'inspection.json'), 'utf8'));
+  const classify = (...reads) => classifyRun({ session: successfulReview(headSha, reads), stdout: '', exitCode: 0, headSha, ...inspection });
+  assert.equal(classify('review/delta.patch', 'review/prior/deleted.mjs').pass, true);
+  assert.ok(classify('review/diff.patch', 'review/prior/deleted.mjs').reasons.includes('no_source_inspection'));
+  assert.ok(classify('review/delta.patch', 'review/head/unchanged.mjs').reasons.includes('no_source_inspection'));
+  const fallback = await exportWorkspace({ ...options, deltaBase: 'f'.repeat(40), outDir: join(source, 'fallback') });
+  assert.match(await readFile(join(fallback.reviewDir, 'prompt.md'), 'utf8'), /Read review\/diff\.patch first/u);
+  await assert.rejects(readFile(join(fallback.reviewDir, 'delta.patch')), { code: 'ENOENT' });
+
+  await writeFile(join(source, 'large.bin'), Buffer.alloc(1024 * 1024 + 1));
+  git('add', 'large.bin'); git('commit', '-qm', 'Add oversized file'); const largeBase = git('rev-parse', 'HEAD');
+  git('rm', 'large.bin'); git('commit', '-qm', 'Delete oversized file');
+  const inspectable = await exportWorkspace({ ...options, headSha: git('rev-parse', 'HEAD'),
+    deltaBase: largeBase, outDir: join(source, 'oversized-only-delta') });
+  assert.equal(inspectable.delta, false);
+  assert.ok(inspectable.inspectionTargets['unchanged.mjs'].includes('review/head/unchanged.mjs'));
+  await assert.rejects(readFile(join(inspectable.reviewDir, 'delta.patch')), { code: 'ENOENT' });
+
+  await writeFile(join(source, 'budget.bin'), Buffer.alloc(128 * 1024));
+  git('add', 'budget.bin'); git('commit', '-qm', 'Add budget-heavy prior blob'); const budgetBase = git('rev-parse', 'HEAD');
+  git('rm', 'budget.bin'); git('commit', '-qm', 'Remove prior blob');
+  const narrowBudget = await exportWorkspace({ ...options, headSha: git('rev-parse', 'HEAD'), deltaBase: budgetBase,
+    maxExportBytes: 64 * 1024, outDir: join(source, 'over-budget-delta') });
+  assert.equal(narrowBudget.delta, false);
+  assert.ok(narrowBudget.inspectionTargets['unchanged.mjs'].includes('review/head/unchanged.mjs'));
+});

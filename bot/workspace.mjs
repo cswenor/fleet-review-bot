@@ -98,15 +98,18 @@ async function walkCheckout(root, visit, prefix = '') {
 export async function exportWorkspace(options) {
   let ownsCheckout = false;
   try { return await exportWorkspaceData(options, () => { ownsCheckout = true; }); }
-  catch (error) {
+  catch (cause) {
     if (ownsCheckout) await rm(resolve(options.outDir, 'repo'), { recursive: true, force: true });
-    if (error instanceof WorkspaceExportError) throw error;
-    throw new WorkspaceExportError('git workspace export', error);
+    const error = cause instanceof WorkspaceExportError ? cause : new WorkspaceExportError('git workspace export', cause);
+    if (ownsCheckout && options.deltaBase && error.code === 'workspace_too_large') {
+      return exportWorkspace({ ...options, deltaBase: undefined });
+    }
+    throw error;
   }
 }
 
 async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, priorFindings, replies, outDir,
-  reviewPolicy, maxExportBytes = 512 * 1024 * 1024, maxEntries = 200000 }, onCreated) {
+  reviewPolicy, deltaBase, maxExportBytes = 512 * 1024 * 1024, maxEntries = 200000 }, onCreated) {
   const budget = { limit: maxExportBytes, used: 0, take(bytes) {
     this.used += bytes;
     if (this.used > this.limit) throw new SubprocessOutputLimitError(this.limit);
@@ -169,20 +172,46 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   };
   const range = `${baseSha}..${headSha}`;
   await put('diff.patch', await git('diff', '--no-color', '--find-renames', range));
+  const changedPaths = async (revisions) => (await git('diff', '--name-only', '--no-renames', '-z', revisions))
+    .toString().split('\0').filter(Boolean);
+  let deltaPaths;
+  let deltaPatch;
+  if (/^[0-9a-f]{40}$/u.test(deltaBase ?? '') && deltaBase !== headSha) {
+    const revisions = `${deltaBase}..${headSha}`;
+    // An unavailable prior object or optional delta that exceeds the budget
+    // must not prevent a full review of the current head.
+    try {
+      const patch = await git('diff', '--no-color', '--no-ext-diff', '--no-textconv', '--find-renames', revisions);
+      if (patch.length && patch.length <= budget.limit - budget.used) {
+        const changed = await changedPaths(revisions);
+        if (changed.length) {
+          deltaPaths = changed;
+          deltaPatch = patch;
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof WorkspaceExportError)) throw error;
+    }
+  }
   await put('commits.txt', await git('log', '--reverse', '--format=%H %s', range));
   await put('changed-files.txt', await git('diff', '--name-status', '--find-renames', range));
   await put('tree.txt', await git('ls-tree', '-r', '--name-only', headSha));
   // Without rename pairing, both the old and new names are exported on the available side.
-  const paths = (await git('diff', '--name-only', '--no-renames', '-z', range)).toString().split('\0').filter(Boolean);
-  const inspectionTargets = Object.fromEntries(paths.map((path) => [path, checkoutFiles.has(path) ? [path] : []]));
+  const paths = await changedPaths(range);
+  const currentPaths = deltaPaths ? new Set([...paths, ...deltaPaths]) : paths;
+  const allTargets = Object.fromEntries([...currentPaths].map((path) => [path, checkoutFiles.has(path) ? [path] : []]));
   const uninspectablePaths = new Set();
-  for (const [side, sha] of [['head', headSha], ['base', baseSha]]) {
+  const sides = [['head', headSha], ['base', baseSha]];
+  if (deltaPaths) sides.push(['prior', deltaBase]);
+  for (const [side, sha] of sides) {
+    const exportPaths = side === 'head' ? new Set([...currentPaths, ...strippedPaths, ...symlinkPaths])
+      : side === 'prior' ? deltaPaths.filter((path) => !allTargets[path].length) : currentPaths;
+    if (side === 'prior' && !exportPaths.length) continue;
     const tree = (await git('ls-tree', '-r', '-z', sha)).toString().split('\0').filter(Boolean);
     const blobs = new Map(tree.map((entry) => {
       const tab = entry.indexOf('\t');
       return [entry.slice(tab + 1), entry.slice(0, tab).split(' ')];
     }));
-    const exportPaths = side === 'head' ? new Set([...paths, ...strippedPaths, ...symlinkPaths]) : paths;
     for (const path of exportPaths) {
       const entry = blobs.get(path);
       if (!entry) continue;
@@ -193,7 +222,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       }
       if (entry[0] === '120000') {
         await put(`symlinks/${side}/${path}`, await git('cat-file', 'blob', entry[2]));
-        if (Object.hasOwn(inspectionTargets, path)) inspectionTargets[path].push(`review/symlinks/${side}/${path}`);
+        if (Object.hasOwn(allTargets, path)) allTargets[path].push(`review/symlinks/${side}/${path}`);
         continue;
       }
       const size = Number((await git('cat-file', '-s', entry[2])).toString());
@@ -203,14 +232,20 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
         continue;
       }
       await put(`${side}/${path}`, await git('cat-file', 'blob', entry[2]));
-      if (Object.hasOwn(inspectionTargets, path)) inspectionTargets[path].push(`review/${side}/${path}`);
+      if (Object.hasOwn(allTargets, path)) allTargets[path].push(`review/${side}/${path}`);
     }
   }
   // Oversized or unsupported changed sources cannot borrow credit from a
   // checkout copy, another side, or a generated skip receipt.
   for (const path of uninspectablePaths) {
-    if (Object.hasOwn(inspectionTargets, path)) inspectionTargets[path] = [];
+    if (Object.hasOwn(allTargets, path)) allTargets[path] = [];
   }
+  const delta = deltaPaths?.some((path) => allTargets[path].length > 0) === true
+    && deltaPatch.length <= budget.limit - budget.used;
+  if (delta) await put('delta.patch', deltaPatch);
+  const inspectionTargets = deltaPaths
+    ? Object.fromEntries((delta ? deltaPaths : paths).map((path) => [path, allTargets[path]]))
+    : allTargets;
   const commits = (await git('log', '--reverse', '--format=%H%x00%s', range)).toString().trimEnd()
     .split('\n').filter(Boolean).map((line) => { const [sha, subject] = line.split('\0'); return { sha, subject }; });
   const prior = { prior_head_sha: priorFindings?.prior_head_sha ?? null,
@@ -221,7 +256,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   // Standalone exports must use the same main revision, never a local/image policy.
   if (reviewPolicy === undefined) reviewPolicy = (await git('show', `${mainSha}:.github/review-policy.md`)).toString();
   await put('prompt.md', buildPrompt({ repo: pr.repo, pr, baseSha, headSha, commits,
-    priorFindings: prior, replies: prior.replies, mainSha, reviewPolicy }));
+    priorFindings: prior, replies: prior.replies, mainSha, reviewPolicy, delta }));
   const exportedEntries = new Set();
   await walkCheckout(repoDir, async (path, entry) => {
     exportedEntries.add(path);
@@ -229,5 +264,5 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   });
   exportedEntries.add('review/inspection.json');
   await put('inspection.json', JSON.stringify({ inspectionTargets, exportedEntries: [...exportedEntries].sort() }, null, 2));
-  return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries };
+  return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries, delta };
 }

@@ -4,9 +4,15 @@ const PRIMARY_MODEL = 'openai-codex/gpt-6.2-sol';
 const FALLBACK_MODEL = 'anthropic/claude-opus-5-5';
 const authorizedFallback = (change) => change.model === FALLBACK_MODEL
   && change.role === 'fallback' && change.resolvedModelIsFallback === true;
-export function matchesReviewRoute(review, model, thinking) {
+export function matchesReviewRoute(review, model, thinking, round1Thinking = thinking) {
+  const route = review?.review_route;
+  if (route?.scope === 'full' || route?.scope === undefined) thinking = round1Thinking;
+  else if (route?.scope === 'delta') {
+    if (route.full_review?.thinking !== round1Thinking
+      || !/^[0-9a-f]{40}$/u.test(route.full_review?.head_sha ?? '')) return false;
+  } else return false;
   return typeof model === 'string' && typeof thinking === 'string'
-    && review?.review_route?.model === model && review.review_route.thinking === thinking
+    && route?.model === model && route.thinking === thinking
     && review.result?.evidence?.servedModel === model && review.result.evidence.thinkingLevel === thinking;
 }
 export function parseSession(jsonlText) {
@@ -54,7 +60,7 @@ export function parseSession(jsonlText) {
     session.finalText = (message.content ?? []).filter((part) => part.type === 'text').map((part) => part.text).join('\n');
     const receipt = { provider: message.provider ?? null, model: message.model ?? null,
       servedModel: message.provider && message.model ? `${message.provider}/${message.model}` : null,
-      usage: message.usage ?? null, stopReason: message.stopReason, fallbackAuthorized };
+      usage: message.usage ?? null, stopReason: message.stopReason, fallbackAuthorized, thinking: session.thinkingLevel };
     session.assistantTurns.push(receipt);
     session.reportReceipt = receipt;
     session.servedModel = message.stopReason !== 'error' && message.usage?.totalTokens > 0
@@ -109,6 +115,7 @@ function hasFileLineReference(text, files) {
   if (typeof text !== 'string') return false;
   for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
     const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
+    if (/^review\/(?:symlinks\/)?prior\//u.test(path)) continue;
     const alias = path.replace(/^review\/(?:head|base)\//u, '');
     if (!path.includes('://') && (files.has(path) || files.has(alias))
       && isReadSelector(`:${match[2]}`)) return true;
@@ -135,7 +142,7 @@ function completePriorFindings(report, ids, entries) {
 
 export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = false, exitCode, signal,
   headSha, inspectionTargets = {}, exportedEntries = [], priorFindingIds = [],
-  reviewModel = PRIMARY_MODEL, reviewThinking = 'medium' }) {
+  reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true }) {
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
   if (signal) reasons.push('killed');
@@ -173,10 +180,14 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     .map((read) => read.path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''));
   const inspected = (target) => entries.has(target) && reads.some((path) => path === target
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
-  if (!inspected('review/diff.patch') || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
-  const allowedFallback = (change) => reviewModel === PRIMARY_MODEL && authorizedFallback(change);
+  const patch = entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch';
+  if (!inspected(patch) || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
+  if (patch === 'review/delta.patch' && Array.isArray(session.json?.findings)
+    && session.json.findings.some((finding) => finding?.status === 'new'
+      ? finding.id !== null : !priorFindingIds.includes(finding?.id))) reasons.push('json_invalid');
+  const allowedFallback = (change) => allowModelFallback && reviewModel === PRIMARY_MODEL && authorizedFallback(change);
   const allowedTurn = (turn) => turn.servedModel === reviewModel
-    || (reviewModel === PRIMARY_MODEL && turn.servedModel === FALLBACK_MODEL && turn.fallbackAuthorized);
+    || (allowModelFallback && reviewModel === PRIMARY_MODEL && turn.servedModel === FALLBACK_MODEL && turn.fallbackAuthorized);
   if (!validJob({ model: reviewModel, thinking: reviewThinking, maxTime: 600 })
       || ![PRIMARY_MODEL, FALLBACK_MODEL].includes(session.servedModel)
       || !session.reportReceipt || !(session.reportReceipt.usage?.totalTokens > 0)
@@ -185,6 +196,16 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
       || session.modelChanges.some((change) => change.model !== reviewModel && !allowedFallback(change))) {
     reasons.push('model_not_allowed');
   }
-  if (session.thinkingLevel !== reviewThinking) reasons.push('effort_mismatch');
-  return { pass: reasons.length === 0, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired } };
+  if (session.thinkingLevel !== reviewThinking || (!allowModelFallback
+    && session.assistantTurns.some((turn) => turn.stopReason !== 'error' && turn.thinking !== reviewThinking))) {
+    reasons.push('effort_mismatch');
+  }
+  const pass = reasons.length === 0;
+  const scopedFindings = pass && patch === 'review/delta.patch'
+    ? session.json.findings.filter((finding) => finding.status === 'new'
+      ? Object.hasOwn(inspectionTargets, finding.file)
+        || (finding.severity === 'blocking' && ['security', 'data-loss', 'outage'].includes(finding.p0_scope_exception))
+      : true)
+    : undefined;
+  return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings };
 }
