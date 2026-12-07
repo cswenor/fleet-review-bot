@@ -81,7 +81,7 @@ function validReport(report) {
   return report && /^[0-9a-f]{40}$/u.test(report.reviewed_sha)
     && typeof report.inputs_sufficient === 'boolean' && typeof report.prior_findings_checked === 'boolean'
     && Array.isArray(report.findings) && report.findings.every((finding) =>
-      (finding.id === null || /^F[1-9][0-9]*$/u.test(finding.id))
+      (finding?.status === 'new' ? finding.id === null : typeof finding?.id === 'string' && /^F[1-9][0-9]*$/u.test(finding.id))
       && ['blocking', 'P2', 'P3'].includes(finding.severity)
       && ['correctness', 'security', 'data_integrity', 'contract', 'test', 'simplicity'].includes(finding.category)
       && (finding.category !== 'simplicity' || (typeof finding.stock_replacement === 'string'
@@ -91,7 +91,7 @@ function validReport(report) {
       && typeof finding.file === 'string' && Number.isInteger(finding.line) && finding.line >= 1
       && ['title', 'scenario', 'resolution_reason'].every((key) => typeof finding[key] === 'string'))
     && Array.isArray(report.suggestions) && report.suggestions.every((suggestion) =>
-      typeof suggestion.file === 'string' && Number.isInteger(suggestion.line) && suggestion.line >= 0
+      typeof suggestion?.file === 'string' && Number.isInteger(suggestion.line) && suggestion.line >= 0
       && typeof suggestion.text === 'string');
 }
 
@@ -111,19 +111,21 @@ function isReadSelector(suffix) {
     || (isRange(parts[0]) && parts[1] === 'raw'));
 }
 
-function hasFileLineReference(text, files) {
+function hasFileLineReference(text, files, allowSourceAliases = true) {
   if (typeof text !== 'string') return false;
   for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
     const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
     if (/^review\/(?:symlinks\/)?prior\//u.test(path)) continue;
-    const alias = path.replace(/^review\/(?:head|base)\//u, '');
+    const alias = allowSourceAliases ? path.replace(/^review\/(?:head|base)\//u, '') : path;
     if (!path.includes('://') && (files.has(path) || files.has(alias))
       && isReadSelector(`:${match[2]}`)) return true;
   }
   return false;
 }
 
-function completePriorFindings(report, ids, entries) {
+const policyCitation = new Set(['.github/review-policy.md']);
+
+function completePriorFindings(report, priors, entries, reviewPolicyHash, priorPolicies, policyReclassifiedIds) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
   for (const entry of entries) {
@@ -133,15 +135,26 @@ function completePriorFindings(report, ids, entries) {
     }
   }
   const files = new Set([...entries].filter((entry) => !entry.endsWith('/') && !directories.has(entry)));
-  return ids.every((id) => {
-    const matches = report.findings.filter((finding) => finding?.id === id);
-    if (matches.length !== 1 || !['still_open', 'resolved'].includes(matches[0].status)) return false;
-    return matches[0].status !== 'resolved' || hasFileLineReference(matches[0].resolution_reason, files);
+  const byId = new Map();
+  for (const finding of report.findings) if (finding?.id != null) {
+    if (byId.has(finding.id)) return false;
+    byId.set(finding.id, finding);
+  }
+  return priors.every(({ id, severity }) => {
+    const finding = byId.get(id);
+    if (finding?.status === 'resolved') return hasFileLineReference(finding.resolution_reason, files);
+    if (finding?.status !== 'still_open') return false;
+    if (severity !== 'blocking' || finding.severity === 'blocking') return true;
+    const priorHash = priorPolicies[id]?.sha256;
+    if (!/^[0-9a-f]{64}$/u.test(priorHash ?? '') || !/^[0-9a-f]{64}$/u.test(reviewPolicyHash ?? '')
+      || priorHash === reviewPolicyHash || !hasFileLineReference(finding.resolution_reason, policyCitation, false)) return false;
+    policyReclassifiedIds.push(id);
+    return true;
   });
 }
 
 export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = false, exitCode, signal,
-  headSha, inspectionTargets = {}, exportedEntries = [], priorFindingIds = [],
+  headSha, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash, priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true }) {
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
@@ -167,12 +180,15 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   else if (session.exitKind !== 'normal') reasons.push('abnormal_exit');
   if (session.stopReason !== 'stop') reasons.push('stop_reason_not_stop');
   if (session.jsonState === 'missing') reasons.push('json_missing');
-  else if (session.malformed || !validReport(session.json)) reasons.push('json_invalid');
+  else if (session.malformed || !validReport(session.json) || session.json.findings.some((finding) =>
+    finding.status !== 'new' && !priorFindings.some(({ id }) => id === finding.id))) reasons.push('json_invalid');
   if (session.json && session.json.reviewed_sha !== headSha) reasons.push('sha_mismatch');
   if (session.json?.inputs_sufficient === false) reasons.push('inputs_insufficient');
   const entries = exportedEntries instanceof Set ? exportedEntries : new Set(exportedEntries);
+  const policyReclassifiedIds = [];
   if (session.json?.prior_findings_checked === false
-      || (priorFindingIds.length > 0 && !completePriorFindings(session.json, priorFindingIds, entries))) {
+      || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries,
+        reviewPolicyHash, priorPolicies, policyReclassifiedIds))) {
     reasons.push('prior_findings_incomplete');
   }
   const changedTargets = Object.values(inspectionTargets).flat().filter((target) => entries.has(target));
@@ -182,9 +198,6 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
   const patch = entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch';
   if (!inspected(patch) || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
-  if (patch === 'review/delta.patch' && Array.isArray(session.json?.findings)
-    && session.json.findings.some((finding) => finding?.status === 'new'
-      ? finding.id !== null : !priorFindingIds.includes(finding?.id))) reasons.push('json_invalid');
   const allowedFallback = (change) => allowModelFallback && reviewModel === PRIMARY_MODEL && authorizedFallback(change);
   const allowedTurn = (turn) => turn.servedModel === reviewModel
     || (allowModelFallback && reviewModel === PRIMARY_MODEL && turn.servedModel === FALLBACK_MODEL && turn.fallbackAuthorized);
@@ -207,5 +220,6 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
         || (finding.severity === 'blocking' && ['security', 'data-loss', 'outage'].includes(finding.p0_scope_exception))
       : true)
     : undefined;
-  return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings };
+  return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings,
+    ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }) };
 }

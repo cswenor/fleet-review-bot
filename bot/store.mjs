@@ -25,6 +25,14 @@ const SEALED_BATCH_FIELDS = ['base_sha', 'head_sha', 'tree_sha', 'carrier_branch
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 const sha = (value) => value === null || (typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value));
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+const verifiesCodeFixes = (verdict) => {
+  if (!verdict || verdict.reason) return false;
+  if (verdict.decision === 'approve') return true;
+  const score = verdict.answers?.prior_resolved?.noul;
+  const minimum = verdict.thresholds?.priorResolvedMin;
+  return verdict.decision === 'block' && Number.isFinite(score) && score <= 1
+    && Number.isFinite(minimum) && minimum >= 0 && score >= minimum;
+};
 
 function jsonCopy(value) {
   const visit = (item) => {
@@ -167,7 +175,7 @@ export class Store {
         COMMIT;`);
     }
     const findingColumns = new Set(this.all('PRAGMA table_info(findings)').map((column) => column.name));
-    for (const [name, type] of Object.entries({ category: 'TEXT', stock_replacement: 'TEXT', introduced_by_pr: 'INTEGER', deferred_to: 'TEXT' })) {
+    for (const [name, type] of Object.entries({ category: 'TEXT', stock_replacement: 'TEXT', introduced_by_pr: 'INTEGER' })) {
       if (!findingColumns.has(name)) this.db.exec(`ALTER TABLE findings ADD COLUMN ${name} ${type}`);
     }
     if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'rerequest_watermark')) {
@@ -307,16 +315,66 @@ export class Store {
         return;
       }
       const intent = JSON.parse(JSON.stringify(review));
-      // Settlement only changes existing IDs. Commit those deferrals with the
-      // completed row, never while a publication can still be abandoned.
-      if (intent.result.pass && !intent.findingsAssigned && intent.carry?.kind !== 'deferral_settlement') {
-        intent.findings = this.saveFindings(current, intent.findings);
+      if (intent.result.pass && !intent.findingsAssigned && !intent.carried_forward_from) {
+        const proposed = new Set(intent.result.policyReclassifiedIds);
+        const blockers = new Set(this.findings(current.pr, true).map(({ id }) => id));
+        const requiresVerdict = (finding) => proposed.has(finding.id) || (blockers.has(finding.id)
+          && (finding.status === 'resolved' || finding.severity !== 'blocking'));
+        const assigned = this.saveFindings(current, intent.findings.filter((finding) => !requiresVerdict(finding)));
+        let index = 0;
+        // Keep proposed closures in the report, not in authoritative blocker history.
+        intent.findings = intent.findings.map((finding) => requiresVerdict(finding) ? finding : assigned[index++]);
         intent.findingsAssigned = true;
       }
       intent.publication_id = current.publication_id ?? current.id;
       intent.publication_state ??= 'pending';
       this.update(current.id, { status: 'publishing', result_json: JSON.stringify(intent) });
       Object.assign(review, intent);
+    });
+  }
+  #publishingReview(row) {
+    const current = this.review(row.id);
+    if (current?.status !== 'publishing' || current.run_id !== row.run_id
+      || current.pr !== row.pr || current.head_sha !== row.head_sha) throw new Error('publication_cancelled');
+    return current;
+  }
+  #priorSettlements(review, pr) {
+    const accepted = [], unverified = [];
+    if (!review.result.pass || review.carried_forward_from) return { accepted, unverified };
+    const { verdict, result } = review;
+    const proposed = new Set(result.policyReclassifiedIds);
+    const candidates = review.findings.filter(({ id, status }) => status === 'resolved' || proposed.has(id));
+    if (!candidates.length) return { accepted, unverified };
+    const blockers = new Set(this.findings(pr, true).map(({ id }) => id));
+    const validated = new Set(verdict?.reason ? undefined : verdict?.validatedPolicyReclassifiedIds);
+    const codeFixesVerified = verifiesCodeFixes(verdict);
+    for (const finding of candidates) {
+      const { id, severity, status } = finding;
+      if (!blockers.has(id)) continue;
+      if (proposed.has(id)) {
+        if (validated.has(id) && status === 'still_open' && ['P2', 'P3'].includes(severity)) accepted.push(finding);
+      } else if (codeFixesVerified) accepted.push(finding);
+      else unverified.push(id);
+    }
+    return { accepted, unverified };
+  }
+  recordVerdict(row, review) {
+    this.#publishingReview(row);
+    if (!review.carried_forward_from) {
+      const { unverified } = this.#priorSettlements(review, row.pr);
+      if (unverified.length) review.unverifiedResolvedIds = unverified;
+      else delete review.unverifiedResolvedIds;
+    }
+    this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
+  }
+  completePublication(row, review, conclusion, now) {
+    this.transaction(() => {
+      const current = this.#publishingReview(row);
+      const { accepted } = this.#priorSettlements(review, row.pr);
+      // Publication can still be superseded after the verdict checkpoint.
+      // Settle blockers only with the finally guarded completion.
+      if (accepted.length) this.saveFindings(current, accepted);
+      this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
     });
   }
   active(pr) { return this.get("SELECT * FROM reviews WHERE pr=? AND status IN ('queued','running','publishing')", pr); }
@@ -619,16 +677,70 @@ export class Store {
     this.run(`DELETE FROM approvals WHERE publication_id=? AND outcome IN ('approval_review_blocked','failed:preflight')
       AND armed=0 AND github_review_id IS NULL`, publicationId);
   }
-  findings(pr, unresolved = false) {
-    // Deferred code stays unchanged: carry its prior identity forward rather than rediscovering it as new.
-    return this.all(`SELECT * FROM findings WHERE pr=?${unresolved ? " AND status!='resolved'" : ''} ORDER BY first_review_id,finding_id`, pr)
+  needsReviewPolicyUpgrade(pr, head) {
+    // A neutral retry does not replace the preceding same-head change request.
+    const effective = this.get(`SELECT result_json FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
+      AND status='completed' AND conclusion IN ('success','failure') ORDER BY id DESC LIMIT 1`, pr, head);
+    if (!effective?.result_json) return false;
+    const review = JSON.parse(effective.result_json);
+    if (review.verdict?.decision === 'approve') return this.findings(pr, true).length > 0;
+    if (review.verdict?.decision !== 'block') return false;
+    const open = review.findings?.filter(({ status }) => status !== 'resolved');
+    return open?.length > 0 && open.every(({ severity }) => severity === 'P2' || severity === 'P3')
+      && this.findings(pr, true).length === 0;
+  }
+  blockerPolicyReceipt(reviewId, findingId) {
+    let receipt;
+    for (let id = reviewId; id;) {
+      const stored = this.get('SELECT result_json FROM reviews WHERE id=?', id)?.result_json;
+      if (!stored) break;
+      const review = JSON.parse(stored);
+      if (!review.result?.pass || !review.findings?.some((finding) =>
+        finding.id === findingId && finding.severity === 'blocking' && finding.status !== 'resolved')) break;
+      if (review.policy?.revision && review.policy.review_policy_sha256) {
+        receipt = { revision: review.policy.revision, sha256: review.policy.review_policy_sha256 };
+      }
+      const prior = review.priorFindings?.find((finding) => finding.id === findingId);
+      if (prior?.severity !== 'blocking' || prior.status === 'resolved' || !(prior.last_review_id < id)) break;
+      if (prior.blocker_policy) return prior.blocker_policy;
+      id = prior.last_review_id;
+    }
+    return receipt;
+  }
+  restoreOpenBlocker(row) {
+    if (row.severity === 'blocking' && row.status !== 'resolved') return row;
+    // Older reports could downgrade or prematurely resolve still-open blockers.
+    for (let id = row.last_review_id; id > row.first_review_id;) {
+      const stored = this.get('SELECT status, result_json FROM reviews WHERE id=?', id);
+      if (!stored?.result_json) break;
+      const report = JSON.parse(stored.result_json);
+      if (stored.status === 'completed' && report.result?.pass && !report.verdict?.reason) {
+        if (report.verdict?.validatedPolicyReclassifiedIds?.includes(row.finding_id)) break;
+        if (verifiesCodeFixes(report.verdict) && report.findings?.some(({ id, status }) => id === row.finding_id
+          && status === 'resolved')) break;
+      }
+      const prior = report.priorFindings?.find((finding) => finding.id === row.finding_id);
+      if (!prior || prior.status === 'resolved') break;
+      if (prior.severity === 'blocking') return { ...row, ...prior, status: 'still_open', comment_id: row.comment_id,
+        blocker_policy: prior.blocker_policy ?? this.blockerPolicyReceipt(prior.last_review_id, prior.id) };
+      if (!(prior.last_review_id < id)) break;
+      id = prior.last_review_id;
+    }
+    return row;
+  }
+  findings(pr, blockersOnly = false) {
+    return this.all('SELECT * FROM findings WHERE pr=? ORDER BY first_review_id,finding_id', pr)
+      .map((row) => this.restoreOpenBlocker(row))
+      .filter((row) => !blockersOnly || (row.severity === 'blocking' && row.status !== 'resolved'))
       .map((row) => ({ ...row, id: row.finding_id,
+        ...(blockersOnly && { blocker_policy: row.blocker_policy
+          ?? this.blockerPolicyReceipt(row.last_review_id, row.finding_id) }),
         introduced_by_pr: row.introduced_by_pr === null ? null : Boolean(row.introduced_by_pr) }));
   }
   saveFindings(row, findings) {
-    let next = this.all('SELECT finding_id FROM findings WHERE pr=?', row.pr)
-      .reduce((highest, finding) => Math.max(highest, Number(finding.finding_id.slice(1))), 0) + 1;
-    const known = new Set(this.findings(row.pr).map((finding) => finding.id));
+    const known = new Set(this.all('SELECT finding_id FROM findings WHERE pr=?', row.pr).map(({ finding_id }) => finding_id));
+    let next = 1;
+    for (const id of known) next = Math.max(next, Number(id.slice(1)) + 1);
     const seen = new Set();
     const assigned = findings.map((finding) => {
       const id = finding.status === 'new' ? `F${next++}` : finding.id;
@@ -638,14 +750,13 @@ export class Store {
       return { ...finding, id };
     });
     this.transaction(() => {
-      for (const finding of assigned) this.run(`INSERT INTO findings(pr,finding_id,first_review_id,last_review_id,severity,file,line,title,scenario,status,category,stock_replacement,introduced_by_pr,deferred_to)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(pr,finding_id) DO UPDATE SET last_review_id=excluded.last_review_id,
+      for (const finding of assigned) this.run(`INSERT INTO findings(pr,finding_id,first_review_id,last_review_id,severity,file,line,title,scenario,status,category,stock_replacement,introduced_by_pr)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(pr,finding_id) DO UPDATE SET last_review_id=excluded.last_review_id,
         severity=excluded.severity,file=excluded.file,line=excluded.line,title=excluded.title,scenario=excluded.scenario,status=excluded.status,
-        category=excluded.category,stock_replacement=excluded.stock_replacement,introduced_by_pr=excluded.introduced_by_pr,deferred_to=excluded.deferred_to`,
+        category=excluded.category,stock_replacement=excluded.stock_replacement,introduced_by_pr=excluded.introduced_by_pr`,
       row.pr, finding.id, row.id, row.id, finding.severity, finding.file, finding.line, finding.title, finding.scenario,
       finding.status, finding.category ?? null, finding.stock_replacement ?? null,
-      typeof finding.introduced_by_pr === 'boolean' ? Number(finding.introduced_by_pr) : null,
-      finding.status === 'deferred' ? finding.deferred_to : null);
+      typeof finding.introduced_by_pr === 'boolean' ? Number(finding.introduced_by_pr) : null);
     });
     return assigned;
   }

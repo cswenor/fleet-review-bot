@@ -3,6 +3,7 @@ import { sanitize } from './evidence.mjs';
 import { builderUser, ownUser } from './approval.mjs';
 import { APPROVER_NAMES } from './identity.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
+import { findingsForPublication } from './verdict.mjs';
 
 export { HUMAN_APPROVERS } from './identity.mjs';
 
@@ -37,9 +38,12 @@ export function statusLines({ number, conflicting, behindBy, update, active, rev
   if (active) lines.push(`**Review in progress** for this head (codex-review \`${active}\`).`);
   else if (review?.result?.pass === false || review?.verdict?.reason || (!review && failedReason)) lines.push(`**codex-review could not complete** (\`${review?.result?.reasons?.[0] ?? review?.verdict?.reason ?? failedReason}\`). Comment \`/rereview\` or re-run the codex-review check.`);
   else if (review?.verdict?.decision === 'block') {
-    const findings = review.findings.filter((finding) => !['resolved', 'deferred'].includes(finding.status));
-    const next = 'Push a fix, or reply with fixing-code file:line evidence (required for P0/P1) and then comment `/rereview`. P2/P3 may instead be deferred with a TASK reference and reason. You can also re-run the codex-review check.';
-    lines.push(`**${findings.length} codex-review finding(s) to fix or answer:** ${findings.map((finding) => finding.id).join(', ')}. ${next}`);
+    const blockers = findingsForPublication(review)
+      .filter(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
+    const rereview = 'Comment `/rereview` or re-run the codex-review check.';
+    lines.push(blockers.length
+      ? `**${blockers.length} codex-review finding(s) to fix or answer:** ${blockers.map(({ id }) => id).join(', ')}. Push a fix or reply with fixing-code file:line evidence. ${rereview}`
+      : `**Prior codex-review verdict blocked this head.** P2/P3 findings are advisory under the current review rules. ${rereview}`);
   } else if (review?.verdict?.decision === 'ambiguous' && review.waitingForHuman === true && !reviewApproved) lines.push(`**Needs a human approval** from ${APPROVER_NAMES} (not the author): codex-review stayed ambiguous after its re-review.`);
   else if (!review) lines.push('**Waiting for codex-review** on this head.');
   if (changesRequestedBy.length) lines.push(`**Changes requested** by ${changesRequestedBy.join(', ')}. Address them and ask for a re-review.`);

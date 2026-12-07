@@ -112,6 +112,7 @@ test('normal held source review finishes checks and exact-head APPROVE without i
   const review = { publication_id: row.id, review_route: { model: 'openai-codex/gpt-6.2-sol', thinking: 'medium' },
     result: { pass: true, evidence: { servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium' } },
     verdict: { decision: 'approve' }, findings: [] };
+  f.store.publicationIntent(f.store.review(row.id), review);
   await f.scheduler.publishNow(f.store.review(row.id), review);
   assert.equal(f.store.review(row.id).status, 'completed');
   assert.equal(f.store.approvalForReview(row.id).outcome, 'approved');
@@ -201,11 +202,13 @@ test('retained sealed carrier reviews freeze at all lifecycle boundaries while s
   const source = f.store.enqueue({ pr: 1, head_sha: sha, base_ref: 'main', due: 0, reason: 'opened' }, 1);
   await f.scheduler.recover();
   assert.equal(f.store.review(source.id).status, 'running', 'frozen running carrier cannot exhaust the single source slot');
-  await f.scheduler.publishNow(f.store.review(source.id), {
+  const sourceReview = {
     publication_id: source.id, review_route: { model: 'openai-codex/gpt-6.2-sol', thinking: 'medium' },
     result: { pass: true, evidence: { servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium' } },
     verdict: { decision: 'approve' }, findings: [],
-  });
+  };
+  f.store.publicationIntent(f.store.review(source.id), sourceReview);
+  await f.scheduler.publishNow(f.store.review(source.id), sourceReview);
   await f.scheduler.tick();
   for (const { row, review } of carriers) {
     await f.scheduler.start(row);

@@ -102,7 +102,7 @@ async function fixture(t, initialHead = "c".repeat(40)) {
     findings: [
       {
         id: null,
-        severity: "P2",
+        severity: "blocking",
         status: "new",
         file: "src/file.mjs",
         line: 1,

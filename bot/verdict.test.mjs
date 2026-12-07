@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { applyDeferrals, buildVerdictRequest, callJev, decide, JEV_QUESTIONS } from './verdict.mjs';
+import { buildVerdictRequest, callJev, findingsForPublication, scoreVerdict } from './verdict.mjs';
 
 const thresholds = { block: 0.5, approveBlockingMax: 0.05, approveSevereMax: 0.05, priorResolvedMin: 0.95 };
 const answers = (blocking = 0.05, severe = 0.05, prior = 0.95) => ({
@@ -9,7 +9,7 @@ const answers = (blocking = 0.05, severe = 0.05, prior = 0.95) => ({
   most_severe: { type: 'choice', choice: 'none', probabilities: { blocking: severe, non_blocking: 0, none: 1 - severe }, confidence: 0.9 },
   prior_resolved: { type: 'noul', noul: prior },
 });
-const decision = (result, extra = {}) => decide({ answers: result, thresholds, structuredFindings: [], hasPrior: false, ...extra });
+const decision = (result, extra = {}) => scoreVerdict({ answers: result, thresholds, structuredFindings: [], hasPrior: false, ...extra }).decision;
 test('clean validated findings approve despite blocking or ambiguous judge scores', () => {
   for (const blocking of [0.050001, 0.4, 0.5, 0.54, 0.69, 1]) {
     for (const structuredFindings of [[], [{ severity: 'blocking', status: 'resolved' }]]) {
@@ -73,50 +73,48 @@ test('unsupported versioned model exposes status without retrying', async () => 
   }), (error) => error.status === 404 && error.terminal);
   assert.equal(calls, 1);
 });
-test('unresolved blocking simplicity cannot approve regardless of clean judge probabilities', () => {
+test('unresolved blocking simplicity blocks despite clean judge probabilities', () => {
   const structuredFindings = [{ category: 'simplicity', severity: 'blocking', status: 'new',
     introduced_by_pr: true, stock_replacement: 'one DB transaction' }];
-  assert.equal(decision(answers(0, 0), { structuredFindings }), 'ambiguous');
+  assert.equal(decision(answers(0, 0), { structuredFindings }), 'block');
   assert.equal(decision(answers(0.5, 0), { structuredFindings }), 'block');
   assert.equal(decision(answers(0, 0), { structuredFindings: [{ ...structuredFindings[0], status: 'resolved' }] }), 'approve');
 });
 
-test('only attributed low-severity tracking evidence defers open prior findings', () => {
-  for (const severity of ['P2', 'P3']) {
-    const finding = { id: 'F4', severity, status: 'still_open', file: 'a.mjs', line: 4,
-      category: 'correctness', scenario: 'edge' };
-    const reply = { finding_id: 'F4', body: 'Deferred to TASK-1953 because this edge needs separate work' };
-    const [deferred] = applyDeferrals([finding], [finding], [reply]);
-    assert.equal(deferred.status, 'deferred');
-    assert.equal(deferred.deferred_to, 'TASK-1953');
-    assert.match(deferred.resolution_reason, /TASK-1953.*because/u);
-    assert.equal(deferred.file, finding.file);
-    assert.equal(deferred.scenario, finding.scenario);
-    assert.equal(finding.status, 'still_open');
-    for (const replies of [undefined, [], [{ ...reply, body: 'Will handle later' }],
-      [{ ...reply, finding_id: 'F5' }],
-      [{ finding_id: null, body: 'F40 TASK-1953\nF4 still needs attention' }],
-      [{ finding_id: null, body: 'F5 TASK-1953\nF4 still needs attention' }]]) {
-      assert.equal(applyDeferrals([finding], [finding], replies)[0].status, 'still_open');
-    }
-    assert.equal(applyDeferrals([{ ...finding, status: 'new' }], [], [reply])[0].status, 'new');
-    assert.equal(applyDeferrals([{ ...finding, status: 'resolved' }], [finding], [reply])[0].status, 'resolved');
-    assert.equal(applyDeferrals([{ ...finding, severity: 'blocking' }], [finding], [reply])[0].status, 'still_open');
-    assert.equal(applyDeferrals([finding], [{ ...finding, severity: 'blocking' }], [reply])[0].status, 'still_open');
-    const [last] = applyDeferrals([finding], [finding], [reply,
-      { finding_id: null, body: 'F4: TASK-2000 then TASK-2001 because separate scope' }]);
-    assert.equal(last.deferred_to, 'TASK-2000');
+test('unanswered first-review or prior P2/P3 never block an otherwise passing report', () => {
+  for (const severity of ['P2', 'P3']) for (const status of ['new', 'still_open']) {
+    assert.equal(decision(answers(1, 1), { structuredFindings: [{ severity, status }] }), 'approve');
   }
 });
 
-test('unanswered first-review or prior P2/P3 hold approval even with clean judge scores', () => {
-  for (const severity of ['P2', 'P3']) for (const status of ['new', 'still_open']) {
-    assert.equal(decision(answers(0, 0), { structuredFindings: [{ severity, status }] }), 'block');
+test('a partial or malformed per-ID response can only reclassify the prior it validated', () => {
+  const policyIds = ['F1', 'F2'];
+  const findings = policyIds.map((id) => ({ id, severity: 'P2', status: 'still_open' }));
+  for (const partial of [undefined, { probabilities: { true: 1 } }, { noul: '1' }, { noul: NaN }, { noul: 1.01 }]) {
+    const verdict = scoreVerdict({ thresholds, structuredFindings: findings, hasPrior: false, policyIds, answers: {
+      ...answers(), policy_reclassified_F1: { noul: 1 }, policy_reclassified_F2: partial, policy_reclassified_F3: { noul: 1 },
+    } });
+    assert.equal(verdict.decision, 'block');
+    assert.deepEqual(verdict.validatedPolicyReclassifiedIds, ['F1']);
+    const published = findingsForPublication({ findings, result: { policyReclassifiedIds: policyIds }, verdict });
+    assert.deepEqual(published.map(({ id, severity, status }) => [id, severity, status]),
+      [['F1', 'P2', 'still_open'], ['F2', 'blocking', 'still_open']]);
+    assert.equal(findings[1].severity, 'P2', 'projection preserves the original review proposal for a retry');
   }
-  for (const severity of ['P2', 'P3']) {
-    assert.equal(decision(answers(0, 0), { structuredFindings: [{ severity, status: 'deferred', deferred_to: 'TASK-1953' }] }), 'approve');
-  }
-  assert.notEqual(decision(answers(0, 0), { structuredFindings: [{ severity: 'blocking', status: 'deferred', deferred_to: 'TASK-1953' }] }), 'approve');
+  const mismatched = findingsForPublication({ findings, result: { policyReclassifiedIds: policyIds },
+    verdict: { validatedPolicyReclassifiedIds: ['F1', 'F3'] } });
+  assert.equal(mismatched[1].severity, 'blocking', 'a same-sized receipt for different IDs cannot excuse F2');
+  const missing = findingsForPublication({ findings, result: { policyReclassifiedIds: policyIds } });
+  assert.deepEqual(missing.map(({ severity }) => severity), ['blocking', 'blocking']);
+});
+
+test('publication retains a prior blocker whose cited fix was not verified', () => {
+  const finding = { id: 'F1', status: 'resolved', severity: 'P2', resolution_reason: 'Added a guard at src/feature.mjs:4' };
+  const [unverified] = findingsForPublication({ findings: [finding], unverifiedResolvedIds: ['F1'] });
+  assert.equal(unverified.status, 'still_open');
+  assert.equal(unverified.severity, 'blocking');
+  assert.match(unverified.resolution_reason, /did not verify the cited code fix/u);
+  assert.equal(finding.status, 'resolved');
 });
 
 test('mixed blocking and unanswered P2/P3 findings stay actionable rather than needs-human', () => {
