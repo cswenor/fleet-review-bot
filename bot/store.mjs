@@ -174,6 +174,9 @@ export class Store {
     if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'bot_revision')) {
       this.db.exec('ALTER TABLE reviews ADD COLUMN bot_revision TEXT');
     }
+    if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'awaiting_dispatch')) {
+      this.db.exec('ALTER TABLE reviews ADD COLUMN awaiting_dispatch INTEGER NOT NULL DEFAULT 0');
+    }
     this.run('UPDATE reviews SET publication_id=id WHERE publication_id IS NULL');
     if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'ambiguous_rereviews')) {
       this.db.exec('ALTER TABLE reviews ADD COLUMN ambiguous_rereviews INTEGER NOT NULL DEFAULT 0');
@@ -566,7 +569,7 @@ export class Store {
     });
   }
   update(id, values) {
-    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision']);
+    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','awaiting_dispatch']);
     const keys = Object.keys(values);
     if (!keys.length || keys.some((key) => !allowed.has(key))) throw new Error('Invalid review update');
     return this.transaction(() => {

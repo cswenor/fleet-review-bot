@@ -185,6 +185,66 @@ for (const sharedHead of [false, true]) {
   });
 }
 
+for (const state of ['open', 'closed']) {
+  for (const legacy of [false, true]) {
+    test(`a draft check rerequest stays bound to its ${state} PR on a shared head (legacy: ${legacy})`, async t => {
+      const f = await fastCiFixture(t, ['Fast / lint']);
+      const [draft, sibling] = f.prs;
+      draft.draft = sibling.draft = true;
+      sibling.head.sha = draft.head.sha;
+      draft.state = state;
+      const check = { id: 700, app: { id: f.github.appId }, name: 'codex-review',
+        head_sha: draft.head.sha, external_id: `draft:1:${draft.head.sha}` };
+      const request = f.github.request;
+      f.github.request = async (method, path, ...args) =>
+        path.endsWith('/check-runs/700') ? check : request(method, path, ...args);
+      const payload = f.webhook('rerequested', legacy ? { ...check, external_id: undefined } : check);
+      f.store.receiveDelivery('draft-rerun', 'check_run', minimalPayload(payload), f.scheduler.now());
+      await f.scheduler.processDelivery('draft-rerun');
+      await f.scheduler.executionPump();
+      assert.equal(f.store.active(2), undefined);
+      assert.equal(f.store.active(1)?.reason, state === 'open' ? 'rerequested' : undefined);
+      assert.equal(f.posts().length, state === 'open' ? 1 : 0);
+    });
+  }
+}
+
+test('a process restart before fast CI responds does not consume the last attempt', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, attempt: 2, reason: 'restart' }, f.scheduler.now());
+  const blocked = Promise.withResolvers(), release = Promise.withResolvers();
+  const paginate = f.github.paginate;
+  f.github.paginate = async (path, key) => {
+    if (key === 'check_runs') {
+      blocked.resolve();
+      await release.promise;
+      return [];
+    }
+    return paginate(path, key);
+  };
+  const interrupted = f.scheduler.start(row);
+  await Promise.race([blocked.promise, interrupted.then(() => assert.fail('review did not wait for CI'))]);
+  const preparing = f.store.review(row.id);
+  await mkdir(join(f.root, 'work', preparing.run_id));
+  f.github.paginate = paginate;
+  const restarted = new Scheduler({
+    store: f.store, github: f.github, publisher: f.scheduler.publisher, mirror: f.scheduler.mirror,
+    fastCiChecks: ['Fast / lint'], mergeLaneEnabled: false, workRoot: f.scheduler.workRoot, now: f.scheduler.now,
+    fetchImpl: async (url, { method }) => { f.calls.push([method, url]); return { status: 202 }; },
+  });
+  try { await restarted.recover(); }
+  finally { release.resolve(); await interrupted; }
+  assert.equal(f.store.review(row.id).status, 'queued');
+  assert.equal(f.store.review(row.id).attempt, 2);
+  assert.deepEqual(await readdir(join(f.root, 'work')), []);
+  assert.deepEqual(f.calls, []);
+  f.state.checks = [fastRun(10, 'Fast / lint')];
+  f.setNow(1061000);
+  await restarted.executionPump();
+  assert.equal(f.posts().length, 1);
+  assert.equal(f.store.active(1).id, row.id);
+});
+
 test('a fast check delivery cannot jump a GitHub budget deadline, but a manual rerequest bypasses red CI', async t => {
   const f = await fastCiFixture(t, ['Fast / lint']);
   const row = await f.push();

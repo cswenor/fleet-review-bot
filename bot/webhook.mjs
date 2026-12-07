@@ -24,6 +24,9 @@ export function minimalPayload(payload) {
   if (payload.check_run) result.check_run = { id: payload.check_run.id, name: payload.check_run.name, head_sha: payload.check_run.head_sha,
     status: payload.check_run.status, conclusion: payload.check_run.conclusion,
     app: { id: payload.check_run.app?.id }, check_suite: { head_branch: payload.check_run.check_suite?.head_branch } };
+  if (payload.action === 'rerequested' && typeof payload.check_run?.external_id === 'string') {
+    result.check_run.external_id = payload.check_run.external_id;
+  }
   if (payload.workflow_run) result.workflow_run = Object.fromEntries(
     ['name', 'head_sha', 'head_branch', 'conclusion', 'id', 'html_url'].map((key) => [key, payload.workflow_run[key]]));
   // Persist only explicit PR commands, never discussion text or finding replies.

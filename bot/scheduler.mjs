@@ -550,6 +550,13 @@ export class Scheduler {
     await this.resumeCancellationTerminals();
     if (this.mode === 'off') { await this.reconcileArmed(); return; }
     const rows = this.store.all("SELECT * FROM reviews WHERE status IN ('running','publishing')");
+    // Fast CI still owns admission. No runner dispatch or in-progress check
+    // PATCH was attempted for these leases; retain their original attempt.
+    for (const row of rows) {
+      if (row.status !== 'running' || !row.awaiting_dispatch || this.frozenCarrier(row.pr)) continue;
+      if (row.run_id) await this.#discardUnstartedWorkspace(row);
+      this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, awaiting_dispatch: 0 });
+    }
     // Priority discovery is retryable execution work, not a prerequisite for
     // durable recovery or installing HTTP intake and the ordinary execution timer.
     let starts = [];
@@ -561,6 +568,7 @@ export class Scheduler {
     const resumes = [];
     for (const row of rows) {
       if (this.frozenCarrier(row.pr)) continue;
+      if (row.status === 'running' && row.awaiting_dispatch) continue;
       if (row.result_json || row.execution_exit_json) {
         resumes.push(this.poll(row).catch((error) => {
           if (error.message !== 'publication_cancelled') this.recordPollFailure(row, error, 'publication_resume_failed');
@@ -660,6 +668,10 @@ export class Scheduler {
     delete carried.findingsAssigned;
     return carried;
   }
+  async #discardUnstartedWorkspace(row) {
+    try { await rm(join(this.workRoot, row.run_id), { recursive: true, force: true }); }
+    catch (error) { this.log({ event: 'unstarted_workspace_cleanup_failed', review: row.id, cause: safeErrorCause(error) }); }
+  }
   #requeuePreparation(row) {
     const lease = this.preparing.get(row.id);
     const current = this.store.review(row.id);
@@ -667,7 +679,7 @@ export class Scheduler {
       || current.pr !== row.pr || current.head_sha !== row.head_sha || current.result_json || current.execution_exit_json) return current;
     // Revoke only this still-local preparation. Never await its promise here:
     // it can itself be waiting for serialized publication behind this delivery.
-    const queued = this.store.update(row.id, { status: 'queued', run_id: null, started_at: null });
+    const queued = this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, awaiting_dispatch: 0 });
     lease.revoked = true;
     return queued;
   }
@@ -729,12 +741,13 @@ export class Scheduler {
     if (!this.queuedDue(row)) return;
     row = this.store.review(row.id);
     const run_id = `${row.id}-${row.head_sha.slice(0, 12)}-${randomBytes(4).toString('hex')}`;
-    row = this.store.update(row.id, { status: 'running', run_id, started_at: this.now(), bot_revision: this.revision });
+    const needsFastCi = this.#requiresFastCi(row);
+    row = this.store.update(row.id, { status: 'running', run_id, started_at: this.now(),
+      bot_revision: this.revision, awaiting_dispatch: Number(needsFastCi) });
     const preparation = { run_id, revoked: false };
     this.preparing.set(row.id, preparation);
     let runnerRequested = false;
     let workspacePrepared = false;
-    const needsFastCi = this.#requiresFastCi(row);
     let statusFailed = false;
     const markStarted = async () => {
       const status = this.publisher.started(row, async () => {
@@ -805,6 +818,7 @@ export class Scheduler {
         return;
       }
       if (!currentPreparation()) return;
+      if (needsFastCi) this.store.update(row.id, { awaiting_dispatch: 0 });
       if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
       runnerRequested = true;
       const response = await this.runner('POST', run_id);
@@ -835,10 +849,7 @@ export class Scheduler {
     } finally {
       if (!runnerRequested && this.pendingCommentRereview(row)) this.#requeuePreparation(row);
       if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
-      if (needsFastCi && workspacePrepared && !runnerRequested) {
-        try { await rm(join(this.workRoot, run_id), { recursive: true, force: true }); }
-        catch (error) { this.log({ event: 'unstarted_workspace_cleanup_failed', review: row.id, cause: safeErrorCause(error) }); }
-      }
+      if (needsFastCi && workspacePrepared && !runnerRequested) await this.#discardUnstartedWorkspace(row);
     }
   }
   deferStart(row, error) {
@@ -849,7 +860,7 @@ export class Scheduler {
       // The runner has not been called. A rate window must not consume an
       // attempt or strand a model that was never started.
       this.store.update(row.id, { status: 'queued', due_at: Math.max(current.due_at, error.retryAt),
-        run_id: null, started_at: null });
+        run_id: null, started_at: null, awaiting_dispatch: 0 });
     }
     this.recordPollFailure(row, error, 'review_start_deferred');
   }
@@ -1042,12 +1053,27 @@ export class Scheduler {
       this.now() + Math.min(600000, 60000 * 2 ** Math.min(request.attempts, 4)), request.id);
     let number = request.pr;
     if (number === null) {
-      // Resolve the actual bot check first; more than one PR can share a head.
-      const checkId = this.store.get("SELECT json_extract(payload_json,'$.check_run.id') AS id FROM deliveries WHERE id=?",
-        request.delivery_id)?.id;
-      if (Number.isSafeInteger(checkId) && checkId > 0) {
+      const delivery = this.store.get('SELECT payload_json FROM deliveries WHERE id=?', request.delivery_id);
+      const check = delivery?.payload_json ? JSON.parse(delivery.payload_json).check_run : null;
+      if (Number.isSafeInteger(check?.id) && check.id > 0) {
         number = this.store.get('SELECT pr FROM reviews WHERE check_run_id=? AND head_sha=? ORDER BY id DESC LIMIT 1',
-          checkId, request.head_sha)?.pr ?? null;
+          check.id, request.head_sha)?.pr ?? null;
+        if (number === null) {
+          // Legacy compact deliveries dropped external_id. Read their originating
+          // check rather than ever assigning it to another PR sharing the SHA.
+          const source = check.external_id === undefined
+            ? await this.github.request('GET', `/repos/${this.github.repo}/check-runs/${check.id}`) : check;
+          if (source?.id !== check.id || source.app?.id !== Number(this.github.appId)
+              || source.name !== 'codex-review' || source.head_sha !== request.head_sha) return false;
+          const draft = /^draft:([1-9]\d*):([a-f0-9]{40})$/u.exec(source.external_id ?? '');
+          const draftPr = Number(draft?.[1]);
+          if (draft && Number.isSafeInteger(draftPr) && draft[2] === request.head_sha) number = draftPr;
+          else if (/^[1-9]\d*$/u.test(source.external_id ?? '') && Number.isSafeInteger(Number(source.external_id))) {
+            number = this.store.get('SELECT pr FROM reviews WHERE publication_id=? AND head_sha=? ORDER BY id DESC LIMIT 1',
+              Number(source.external_id), request.head_sha)?.pr ?? null;
+          }
+          if (number === null) return false;
+        }
       }
     }
     if (number === null) {
