@@ -146,6 +146,20 @@ test('a slower red backlog cannot starve the first probe of an unrelated green h
   assert.equal(f.posts().length, 1);
 });
 
+test('a due green retry wins over newly queued work even without a completion webhook', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  f.scheduler.concurrency = 1;
+  const held = await f.push();
+  await f.scheduler.executionPump();
+  f.setNow(1300000);
+  const newcomer = await f.push(2);
+  f.state.checks = [fastRun(20, 'Fast / lint', 'success', held.head_sha),
+    fastRun(21, 'Fast / lint', 'success', newcomer.head_sha)];
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(held.id).status, 'running');
+  assert.equal(f.store.review(newcomer.id).status, 'queued');
+});
+
 test('an original head restored during preparation cannot use a now-moot rerun to bypass red CI', async t => {
   const f = await fastCiFixture(t, ['Fast / lint']);
   const [pr] = f.prs;

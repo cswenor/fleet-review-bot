@@ -1846,8 +1846,9 @@ export class Scheduler {
         if (!queued.length) return [];
       }
       const priorities = new Map(open.map((pr) => [pr.number, mergePriority(pr) ?? Infinity]));
-      queued.sort((a, b) => retryAt.get(a.id) - retryAt.get(b.id)
-        || (priorities.get(a.pr) ?? Infinity) - (priorities.get(b.pr) ?? Infinity));
+      const opportunity = row => retryAt.get(row.id) || row.created_at;
+      queued.sort((a, b) => (priorities.get(a.pr) ?? Infinity) - (priorities.get(b.pr) ?? Infinity)
+        || opportunity(a) - opportunity(b));
       const starts = [];
       for (const row of queued) {
         if (this.mode === 'off' || this.admission?.state?.mode === 'off') break;
