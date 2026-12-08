@@ -215,9 +215,12 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   const uninspectablePaths = new Set();
   const sides = [['head', headSha], ['base', baseSha]];
   if (deltaPaths) sides.push(['prior', deltaBase]);
+  // An incorrectly attributed baseline finding may be outside the current diff.
+  const priorBlockerPaths = (priorFindings?.findings ?? []).filter(({ severity }) => severity === 'blocking')
+    .map(({ file }) => file);
   for (const [side, sha] of sides) {
-    const exportPaths = side === 'head' ? new Set([...currentPaths, ...strippedPaths, ...symlinkPaths])
-      : side === 'prior' ? deltaPaths.filter((path) => !allTargets[path].length) : currentPaths;
+    const exportPaths = side === 'prior' ? deltaPaths.filter((path) => !allTargets[path].length)
+      : new Set([...currentPaths, ...priorBlockerPaths, ...(side === 'head' ? [...strippedPaths, ...symlinkPaths] : [])]);
     if (side === 'prior' && !exportPaths.length) continue;
     const tree = (await git('ls-tree', '-r', '-z', sha)).toString().split('\0').filter(Boolean);
     const blobs = new Map(tree.map((entry) => {
@@ -246,6 +249,24 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       await put(`${side}/${path}`, await git('cat-file', 'blob', entry[2]));
       if (Object.hasOwn(allTargets, path)) allTargets[path].push(`review/${side}/${path}`);
     }
+  }
+  for (const { id, blocker_origin: origin } of priorFindings?.findings ?? []) {
+    if (!/^F[1-9]\d*$/u.test(id) || !/^[0-9a-f]{40}$/u.test(origin?.sha ?? '')) continue;
+    let content;
+    try {
+      if ((await git('--literal-pathspecs', 'ls-tree', '-z', headSha, '--', origin.file)).length) continue;
+      const entry = (await git('--literal-pathspecs', 'ls-tree', '-l', '-z', origin.sha, '--', origin.file)).toString();
+      const blob = /^100(?:644|755) blob ([a-f0-9]{40}) +(\d+)\t/u.exec(entry);
+      if (!blob || entry.slice(blob[0].length) !== `${origin.file}\0` || Number(blob[2]) > 1024 * 1024) continue;
+      content = await git('cat-file', 'blob', blob[1]);
+    } catch (error) {
+      if (!(error instanceof WorkspaceExportError)) throw error;
+      continue; // An unavailable original object cannot prove a deletion.
+    }
+    if (content.length > budget.limit - budget.used) continue;
+    const path = `original/${id}.txt`;
+    await put(path, content);
+    if (!paths.length && !deltaPaths) (allTargets[origin.file] ??= []).push(`review/${path}`);
   }
   // Oversized or unsupported changed sources cannot borrow credit from a
   // checkout copy, another side, or a generated skip receipt.

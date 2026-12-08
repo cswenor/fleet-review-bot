@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- Verify each prior blocker’s cited code fix independently. An unrelated open blocker no longer prevents a verified fix from settling or causes it to reopen in later reviews.
+- Let a prior blocker settle as unchanged baseline when the judge confirms pinned base/head evidence and trusted policy says it does not block the PR. Unverified claims remain blockers.
+
 ## 0.2.0
 
 - Start with a full PR review at `REVIEW_ROUND1_THINKING`. On compatible follow-ups, narrow to the delta at `REVIEW_THINKING` only when the base tree is unchanged and the last completed review inspected source directly. With a changed base tree, the head-to-head delta is optional context for a full review. Explicit check reruns also get a full review.

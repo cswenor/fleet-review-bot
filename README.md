@@ -96,11 +96,15 @@ the repository's actual threat model rather than assuming it is private.
 
 Only unresolved P0/P1 findings hold a new bot approval. Require a supported
 trigger, observable consequence, violated requirement or boundary, and exact
-file/line evidence. Re-review must account for each prior blocker; resolving one
-requires fixing-code evidence. Reclassification requires a change to the
-applicable trusted policy, a policy line citation and separate judge validation
-against the trusted policy diff. A PR's own policy edits don't count. P2/P3 are
-visible in reviews and checks; they never require a fix, deferral or reply.
+file/line evidence. Re-review must account for each prior blocker. The judge
+verifies each proposed code fix independently against its pinned source. An
+unchanged-baseline finding can close only if pinned base/head evidence and the
+complete PR diff show the PR did not introduce, expose, or worsen it, and the
+judge verifies that the trusted policy excludes it as a blocker. A downgrade based
+on a policy change still requires a trusted policy line citation and separate judge
+validation against the trusted diff.
+A PR's own policy edits don't count. P2/P3 are visible in reviews and checks;
+they never require a fix, deferral or reply.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
 **Simplicity.** Call out unnecessary state, custom protocols, and one-use

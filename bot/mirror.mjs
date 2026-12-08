@@ -4,7 +4,7 @@ import { canCarryForward, fingerprintDiff } from './carry-forward.mjs';
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
-import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
+import { parseSession, classifyRun, matchesReviewRoute, resolutionCitations } from './transcript.mjs';
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
 import { validJob } from './runner.mjs';
@@ -61,12 +61,12 @@ export class Mirror {
     this.gitDir = join(stateRoot, 'mirror.git');
     this.chain = Promise.resolve();
   }
-  async command(args, { fetch = false, env = {}, signal: parentSignal, encoding = 'utf8' } = {}) {
+  async command(args, { fetch = false, env = {}, signal: parentSignal, encoding = 'utf8', maxBuffer = 16 * 1024 * 1024 } = {}) {
     const timeout = fetch ? this.timeouts.fetch : this.timeouts.git;
     const signal = parentSignal ? AbortSignal.any([AbortSignal.timeout(timeout), parentSignal]) : AbortSignal.timeout(timeout);
     const offset = Number(env.GIT_CONFIG_COUNT ?? 0);
     try {
-      return await this.execute('git', args, { maxBuffer: 16 * 1024 * 1024, encoding,
+      return await this.execute('git', args, { maxBuffer, encoding,
         timeout, signal, detached: true, killSignal: 'SIGKILL',
         env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env, GIT_CONFIG_COUNT: String(offset + 2),
           [`GIT_CONFIG_KEY_${offset}`]: 'http.lowSpeedLimit', [`GIT_CONFIG_VALUE_${offset}`]: '1000',
@@ -156,10 +156,12 @@ export class Mirror {
     return prior;
   }
 
-  carry(row, previous, pr) {
+  carry(row, previous, pr, settledBaseline = false) {
     const work = this.chain.then(async () => {
       const prior = this.#matchingPrior(row, previous, pr);
       if (!prior?.reportText) return null;
+      // The normalized PR patch cannot prove the baseline source stayed the same.
+      if (prior.result.baselineIds?.length) return null;
       const validated = prior.verdict.validatedPolicyReclassifiedIds;
       if (prior.result.policyReclassifiedIds?.some((id) => !validated?.includes(id))) return null;
       try { await lstat(this.gitDir); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
@@ -180,6 +182,7 @@ export class Mirror {
       const policy = await this.policyReceipt(mainSha);
       if (!sameReviewPolicy(policy, prior.policy)) return null;
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
+      if (settledBaseline && baseSha !== previous.base_sha) return null;
       const commits = (await this.git('log', '--reverse', '--format=%H%x00%s', `${baseSha}..${row.head_sha}`)).trimEnd()
         .split('\n').filter(Boolean).map((line) => { const [sha, subject] = line.split('\0'); return { sha, subject }; });
       const review = { ...prior, head_sha: row.head_sha, base_sha: baseSha, commits, diff: '',
@@ -195,7 +198,7 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
-  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false) {
+  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -210,6 +213,7 @@ export class Mirror {
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       const policy = await this.policyReceipt(mainSha);
       const baselineReview = allowDelta && previous?.status === 'completed' && previous.head_sha !== row.head_sha
+        && (!settledBaseline || baseSha === previous.base_sha)
         ? this.#matchingPrior(row, previous, pr) : null;
       const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
         ? previous.head_sha : undefined;
@@ -231,6 +235,8 @@ export class Mirror {
         policy, review_route,
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
           .map(({ id, blocker_policy }) => [id, blocker_policy])),
+        priorOrigins: Object.fromEntries(findings.filter(({ blocker_origin }) => blocker_origin)
+          .map(({ id, blocker_origin }) => [id, blocker_origin])),
         pr_context_sha256: prContextDigest(pr) };
       // Prepare fetches again; do not reuse authority from a different snapshot.
       if (sameHeadProof && baseSha === sameHeadProof.base_sha && mainSha === sameHeadProof.carry.main_sha
@@ -269,6 +275,91 @@ export class Mirror {
       changes[id] = diffs.get(key);
     }
     return changes;
+  }
+  async #pinnedDiff({ base_sha: base, head_sha: head }) {
+    try {
+      const { stdout } = await this.command([`--git-dir=${this.gitDir}`, 'diff',
+        '--no-color', '--no-ext-diff', '--no-textconv', '--no-relative', '--no-renames', '--ignore-submodules=none',
+        '--submodule=short', '--binary', '--unified=3', base, head, '--'], { maxBuffer: 256 * 1024 });
+      return stdout.trim() ? stdout : null;
+    } catch {
+      // Unknown or oversize evidence must not authorize settlement.
+      return null;
+    }
+  }
+
+  async #excerpt(sha, file, anchors) {
+    if (anchors.length > 256) return null;
+    const ranges = anchors.split(',').flatMap((range) => range.split('-').map(Number));
+    const first = Math.min(...ranges), last = Math.max(...ranges);
+    if (!Number.isSafeInteger(last) || last - first > 80) return null;
+    try {
+      const entry = await this.git('--literal-pathspecs', 'ls-tree', '-z', sha, '--', file);
+      const match = /^100(?:644|755) blob ([a-f0-9]{40})\t/u.exec(entry);
+      if (!match || entry.slice(match[0].length) !== `${file}\0`) return null;
+      const object = match[1];
+      if (Number(await this.git('cat-file', '-s', object)) > 1024 * 1024) return null;
+      const source = await this.git('cat-file', 'blob', object);
+      const lines = source.replace(/\r?\n$/u, '').split(/\r?\n/u);
+      if (source.includes('\0') || last > lines.length || !lines.slice(first - 1, last).some((line) => line.trim())) return null;
+      const start = Math.max(0, first - 21);
+      const text = lines.slice(start, last + 20).join('\n');
+      return Buffer.byteLength(text) <= 8192 ? { sha, start_line: start + 1, cited_lines: anchors, text } : null;
+    } catch {
+      // A missing blob refuses this citation, not evidence for other IDs.
+      return null;
+    }
+  }
+
+  async codeFixEvidence(review, ids) {
+    const excerptsById = {};
+    const removalDiffs = new Map();
+    for (const id of ids) {
+      const { resolution_reason: reason } = review.findings.find((finding) => finding.id === id);
+      const excerpts = [];
+      for (const { path, lines } of resolutionCitations(reason)) {
+        const original = path === `review/original/${id}.txt`;
+        if (!original && /^review\/(?:symlinks\/)?(?:prior|original)\//u.test(path)) continue;
+        const side = original ? 'original' : path.startsWith('review/base/') ? 'base' : 'head';
+        const origin = original ? review.priorOrigins?.[id] : {
+          sha: side === 'base' ? review.base_sha : review.head_sha,
+          file: path.replace(/^review\/(?:base|head)\//u, ''),
+        };
+        if (!origin || !/^[0-9a-f]{40}$/u.test(origin.sha)) continue;
+        if (side !== 'head') {
+          let current;
+          try { current = await this.git('--literal-pathspecs', 'ls-tree', '-z', review.head_sha, '--', origin.file); }
+          catch { continue; }
+          if (current) continue;
+        }
+        const source = await this.#excerpt(origin.sha, origin.file, lines);
+        if (!source) continue;
+        if (side !== 'head') {
+          if (!removalDiffs.has(origin.sha)) removalDiffs.set(origin.sha,
+            await this.#pinnedDiff({ ...review, base_sha: origin.sha }));
+          if (!removalDiffs.get(origin.sha)) continue;
+        }
+        excerpts.push({ file: origin.file, side, ...source });
+        if (excerpts.length === 4) break;
+      }
+      if (excerpts.length) excerptsById[id] = excerpts;
+    }
+    return { excerpts: excerptsById, removalDiffs: Object.fromEntries([...removalDiffs].filter(([, diff]) => diff)) };
+  }
+
+  async baselineEvidence(review) {
+    const excerpts = {};
+    const diff = await this.#pinnedDiff(review);
+    if (!diff) return { excerpts };
+    for (const id of review.result.baselineIds) {
+      const { file, line, baseline_base_line: baseLine } = review.findings.find((finding) => finding.id === id);
+      const [base, head] = await Promise.all([
+        this.#excerpt(review.base_sha, file, String(baseLine)),
+        this.#excerpt(review.head_sha, file, String(line)),
+      ]);
+      if (base && head) excerpts[id] = { file, base, head };
+    }
+    return { excerpts, diff };
   }
   async result(row, exit) {
     const work = join(this.workRoot, row.run_id);

@@ -88,6 +88,9 @@ function validReport(report) {
         && finding.stock_replacement.trim().length > 0 && typeof finding.introduced_by_pr === 'boolean'
         && (finding.introduced_by_pr || finding.severity === 'P3' || finding.status === 'resolved')))
       && ['new', 'still_open', 'resolved'].includes(finding.status)
+      && (finding.baseline_base_line === undefined || (finding.status === 'resolved'
+        && finding.severity === 'blocking' && finding.introduced_by_pr === false
+        && Number.isSafeInteger(finding.baseline_base_line) && finding.baseline_base_line > 0))
       && typeof finding.file === 'string' && Number.isInteger(finding.line) && finding.line >= 1
       && ['title', 'scenario', 'resolution_reason'].every((key) => typeof finding[key] === 'string'))
     && Array.isArray(report.suggestions) && report.suggestions.every((suggestion) =>
@@ -111,21 +114,28 @@ function isReadSelector(suffix) {
     || (isRange(parts[0]) && parts[1] === 'raw'));
 }
 
-function hasFileLineReference(text, files, allowSourceAliases = true) {
-  if (typeof text !== 'string') return false;
+export function* resolutionCitations(text) {
+  if (typeof text !== 'string') return;
   for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
     const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
-    if (/^review\/(?:symlinks\/)?prior\//u.test(path)) continue;
+    if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${match[2]}`)) {
+      yield { path, lines: match[2] };
+    }
+  }
+}
+
+function hasFileLineReference(text, files, allowSourceAliases = true) {
+  for (const { path } of resolutionCitations(text)) {
     const alias = allowSourceAliases ? path.replace(/^review\/(?:head|base)\//u, '') : path;
-    if (!path.includes('://') && (files.has(path) || files.has(alias))
-      && isReadSelector(`:${match[2]}`)) return true;
+    if (files.has(path) || files.has(alias)) return true;
   }
   return false;
 }
 
 const policyCitation = new Set(['.github/review-policy.md']);
 
-function completePriorFindings(report, priors, entries, reviewPolicyHash, priorPolicies, policyReclassifiedIds) {
+function completePriorFindings(report, priors, entries, inspected, reviewPolicyHash, priorPolicies,
+  policyReclassifiedIds, baselineIds) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
   for (const entry of entries) {
@@ -142,7 +152,22 @@ function completePriorFindings(report, priors, entries, reviewPolicyHash, priorP
   }
   return priors.every(({ id, severity }) => {
     const finding = byId.get(id);
-    if (finding?.status === 'resolved') return hasFileLineReference(finding.resolution_reason, files);
+    if (finding?.baseline_base_line !== undefined) {
+      if (severity !== 'blocking' || !files.has(`review/base/${finding.file}`)
+        || !files.has(`review/head/${finding.file}`)
+        || !inspected(`review/base/${finding.file}`) || !inspected(`review/head/${finding.file}`)
+        || !hasFileLineReference(finding.resolution_reason, policyCitation, false)) return false;
+      baselineIds.push(id);
+      return true;
+    }
+    if (finding?.status === 'resolved') {
+      for (const { path } of resolutionCitations(finding.resolution_reason)) {
+        if (path.startsWith('review/original/')) {
+          if (path === `review/original/${id}.txt` && inspected(path)) return true;
+        } else if (files.has(path) || files.has(path.replace(/^review\/(?:head|base)\//u, ''))) return true;
+      }
+      return false;
+    }
     if (finding?.status !== 'still_open') return false;
     if (severity !== 'blocking' || finding.severity === 'blocking') return true;
     const priorHash = priorPolicies[id]?.sha256;
@@ -185,17 +210,17 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   if (session.json && session.json.reviewed_sha !== headSha) reasons.push('sha_mismatch');
   if (session.json?.inputs_sufficient === false) reasons.push('inputs_insufficient');
   const entries = exportedEntries instanceof Set ? exportedEntries : new Set(exportedEntries);
-  const policyReclassifiedIds = [];
-  if (session.json?.prior_findings_checked === false
-      || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries,
-        reviewPolicyHash, priorPolicies, policyReclassifiedIds))) {
-    reasons.push('prior_findings_incomplete');
-  }
   const changedTargets = Object.values(inspectionTargets).flat().filter((target) => entries.has(target));
   const reads = session.toolReads.filter((read) => read.toolName === 'read' && typeof read.path === 'string')
     .map((read) => read.path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''));
   const inspected = (target) => entries.has(target) && reads.some((path) => path === target
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
+  const policyReclassifiedIds = [], baselineIds = [];
+  if (session.json?.prior_findings_checked === false
+      || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries, inspected,
+        reviewPolicyHash, priorPolicies, policyReclassifiedIds, baselineIds))) {
+    reasons.push('prior_findings_incomplete');
+  }
   // Workspaces staged before the scope receipt used patch presence to select it.
   const patch = inspectionPatch ?? (entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch');
   if (!inspected(patch) || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
@@ -222,5 +247,6 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
       : true)
     : undefined;
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings,
-    ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }) };
+    ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
+    ...(pass && baselineIds.length > 0 && { baselineIds }) };
 }

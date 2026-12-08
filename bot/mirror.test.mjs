@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { loadReviewPolicy, loadThresholds, Mirror } from './mirror.mjs';
 import { createHash } from 'node:crypto';
 import { buildCheckOutput, prContextDigest } from './evidence.mjs';
+import { Store } from './store.mjs';
 const mainSha = 'a'.repeat(40);
 const headSha = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
@@ -130,13 +131,18 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await writeFile(join(source, '.github/review-policy.md'), 'Review criteria\n');
   await writeFile(join(source, '.omp/config.yml'), 'modelRoles:\n  review: openai-codex/gpt-6.2-sol:medium\n');
   await writeFile(join(source, '.omp/unadvised-review.yml'), 'modelFallback: false\n');
+  await writeFile(join(source, 'baseline.txt'), 'already broken\n');
+  await writeFile(join(source, 'obsolete.txt'), 'broken entry point\n');
   const base = commit('Trusted main');
   git('switch', '-qc', 'feature');
   await writeFile(join(source, 'feature.txt'), 'old\n');
+  await writeFile(join(source, 'pr-only.txt'), 'original broken entry point\n');
   const stale = commit('Stale PR head');
   git('update-ref', 'refs/pull/7/head', stale);
   git('switch', '-qc', 'rebased', base);
   await writeFile(join(source, 'feature.txt'), 'rebased\n');
+  await writeFile(join(source, 'caller.mjs'), 'callWithoutGuard();\n');
+  await rm(join(source, 'obsolete.txt'));
   const current = commit('Expected PR head');
   const mirror = new Mirror({ github: { repo: 'example-org/example-project', token: async () => 'fixture-token' },
     stateRoot: root, workRoot: join(root, 'work') });
@@ -152,6 +158,88 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const snapshot = await prepare(current, 'rebased');
   assert.equal(snapshot.base_sha, base);
   assert.equal(await readFile(join(root, 'work', 'rebased', 'repo', 'feature.txt'), 'utf8'), 'rebased\n');
+  const baseline = { id: 'F1', severity: 'blocking', file: 'baseline.txt', line: 1, status: 'still_open' };
+  await mirror.prepare({ pr: 7, base_ref: 'main', head_sha: current, run_id: 'baseline' },
+    pr, [baseline], null, null);
+  for (const side of ['base', 'head']) {
+    assert.equal(await readFile(join(root, 'work', 'baseline', 'repo', 'review', side, 'baseline.txt'), 'utf8'), 'already broken\n');
+  }
+  const receipt = { base_sha: base, head_sha: current, result: { baselineIds: ['F1'] },
+    findings: [{ ...baseline, status: 'resolved', baseline_base_line: 1 }] };
+  const { excerpts, diff } = await mirror.baselineEvidence(receipt);
+  assert.deepEqual(excerpts.F1, {
+    file: 'baseline.txt',
+    base: { sha: base, cited_lines: '1', start_line: 1, text: 'already broken' },
+    head: { sha: current, cited_lines: '1', start_line: 1, text: 'already broken' },
+  });
+  assert.equal(diff, await mirror.git('diff', '--binary', '--no-renames', base, current));
+  assert.match(diff, /\+callWithoutGuard\(\)/u);
+  receipt.findings[0].baseline_base_line = 2;
+  assert.deepEqual((await mirror.baselineEvidence(receipt)).excerpts, {});
+  const { excerpts: fixes, removalDiffs: baseDiffs } = await mirror.codeFixEvidence({ ...receipt, findings: [
+    { id: 'F1', resolution_reason: 'Updated at review/head/feature.txt:1.' },
+    { id: 'F2', resolution_reason: 'Added guard at feature.txt:400.' },
+    { id: 'F3', resolution_reason: 'Removed review/base/obsolete.txt:1.' },
+    { id: 'F4', resolution_reason: 'Fixed review/base/baseline.txt:1.' },
+  ] }, ['F1', 'F2', 'F3', 'F4']);
+  assert.deepEqual(Object.keys(fixes), ['F1', 'F3']);
+  assert.deepEqual(fixes.F1, [{ file: 'feature.txt', side: 'head', sha: current,
+    start_line: 1, cited_lines: '1', text: 'rebased' }]);
+  assert.match(baseDiffs[base], /-broken entry point/u);
+  assert.match(baseDiffs[base], /\+callWithoutGuard\(\)/u, 'the judge sees changed callers outside the deleted path');
+  assert.deepEqual((await mirror.codeFixEvidence({ ...receipt, base_sha: stale, findings: [
+    { id: 'F1', resolution_reason: 'Removed review/base/feature.txt:1.' },
+  ] }, ['F1'])).excerpts, {}, 'modified but surviving paths cannot use a deletion citation');
+
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const first = store.enqueue({ pr: 7, base_ref: 'main', head_sha: stale, due: 0, reason: 'synchronize' }, 1);
+  const originalBlocker = { id: null, file: 'pr-only.txt', severity: 'blocking', status: 'new', line: 1,
+    title: 'Broken entry point', scenario: 'Original file fails' };
+  const firstReview = { result: { pass: true }, findings: [originalBlocker] };
+  const running = store.update(first.id, { status: 'running' });
+  store.publicationIntent(running, firstReview);
+  store.completePublication(running, firstReview, 'failure', 2);
+  const deletionPriors = store.findings(7, true);
+  const deletionMeta = await mirror.prepare({ pr: 7, base_ref: 'main', head_sha: base, run_id: 'rolled-back' },
+    pr, deletionPriors, first, null);
+  const originPath = 'review/original/F1.txt';
+  const deletionDir = join(root, 'work', 'rolled-back', 'repo');
+  const deletionInspection = JSON.parse(await readFile(join(deletionDir, 'review/inspection.json'), 'utf8'));
+  assert.deepEqual(deletionInspection.inspectionTargets, { 'pr-only.txt': [originPath] });
+  assert.equal(await readFile(join(deletionDir, originPath), 'utf8'), 'original broken entry point\n');
+  const deletion = { ...deletionMeta, head_sha: base, findings: [{
+    id: 'F1', file: 'made-up.txt', resolution_reason: `Removed the entry point at ${originPath}:1.`,
+  }] };
+  const { excerpts: rollback, removalDiffs } = await mirror.codeFixEvidence(deletion, ['F1']);
+  const [{ file, side, sha }] = rollback.F1;
+  assert.deepEqual({ file, side, sha }, { file: 'pr-only.txt', side: 'original', sha: stale });
+  assert.match(removalDiffs[stale], /-original broken entry point/u);
+  assert.match(removalDiffs[stale], /diff --git a\/feature\.txt/u, 'judge sees all relevant changes, not just the missing path');
+  assert.deepEqual((await mirror.codeFixEvidence({ ...deletion, head_sha: stale }, ['F1'])).excerpts, {});
+  assert.deepEqual((await mirror.codeFixEvidence({ ...deletion, priorOrigins: {} }, ['F1'])).excerpts, {});
+  git('switch', '-qc', 'relocated-defect', base);
+  await writeFile(join(source, 'relocated.txt'), 'original broken entry point\n');
+  const relocated = commit('Move the failing entry point');
+  await mirror.fetchHead(7, relocated);
+  const moved = await mirror.codeFixEvidence({ ...deletion, head_sha: relocated }, ['F1']);
+  assert.match(moved.removalDiffs[stale], /\+original broken entry point/u);
+  git('switch', '-q', 'rebased');
+
+  git('switch', '-qc', 'oversized-review', current);
+  await writeFile(join(source, 'wide.txt'), 'wide text line\n'.repeat(20_000));
+  const oversized = commit('PR diff beyond the judge budget');
+  await mirror.fetchHead(7, oversized);
+  git('switch', '-q', 'rebased');
+  assert.deepEqual(await mirror.baselineEvidence({ ...receipt, head_sha: oversized,
+    findings: [{ ...receipt.findings[0], baseline_base_line: 1 }] }), { excerpts: {} });
+  assert.deepEqual(Object.keys((await mirror.codeFixEvidence({ ...receipt, head_sha: oversized,
+    findings: [{ id: 'F1', resolution_reason: 'Updated feature.txt:1.' }] }, ['F1'])).excerpts), ['F1']);
+  assert.deepEqual(await mirror.codeFixEvidence({ ...deletion, head_sha: oversized }, ['F1']),
+    { excerpts: {}, removalDiffs: {} });
+  assert.deepEqual(await mirror.codeFixEvidence({ ...receipt, head_sha: oversized,
+    findings: [{ id: 'F1', resolution_reason: 'Removed review/base/obsolete.txt:1.' }] }, ['F1']),
+    { excerpts: {}, removalDiffs: {} });
   const job = async (id) => JSON.parse(await readFile(join(root, 'work', id, 'job.json'), 'utf8'));
   assert.equal((await job('rebased')).thinking, 'high');
   const original = {
@@ -165,6 +253,10 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const sameHead = { pr: 7, base_ref: 'main', head_sha: current };
   const proof = await mirror.carry(sameHead, original, pr);
   assert.equal(proof.carried_forward_from, current);
+  const baselineCarry = JSON.parse(original.result_json);
+  baselineCarry.result.baselineIds = ['F1'];
+  baselineCarry.verdict.validatedBaselineIds = ['F1'];
+  assert.equal(await mirror.carry(sameHead, { ...original, result_json: JSON.stringify(baselineCarry) }, pr), null);
   const prepareRereview = (run_id, context = pr) => mirror.prepare({ ...sameHead, run_id },
     context, [], original, null, proof);
   assert.equal((await prepareRereview('same-head')).sameHeadRereview, true);
@@ -235,6 +327,14 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     pr, [], original, null, null, true);
   assert.equal(equivalentReview.base_sha, equivalentBase);
   assert.equal(equivalentReview.review_route.scope, 'delta');
+  assert.equal((await mirror.prepare({ ...sameHead, head_sha: equivalentHead, run_id: 'settled-base-moved' },
+    pr, [], original, null, null, true, true)).review_route.scope, 'full');
+  git('switch', '-qc', 'clean-round-rebase', followup);
+  git('-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'merge', '-q', '--no-edit', equivalentBase);
+  const mergedHead = git('rev-parse', 'HEAD');
+  const afterClean = { ...sameHead, head_sha: mergedHead };
+  assert.equal((await mirror.carry(afterClean, deltaPrior, pr)).base_sha, equivalentBase);
+  assert.equal(await mirror.carry(afterClean, deltaPrior, pr, true), null, 'a clean delta receipt cannot waive a prior baseline dependency');
   git('switch', '-q', 'main');
   await writeFile(join(source, 'feature.txt'), 'main fix\n');
   const movedBase = commit('Fix on main');

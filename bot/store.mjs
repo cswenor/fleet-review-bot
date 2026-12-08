@@ -25,12 +25,13 @@ const SEALED_BATCH_FIELDS = ['base_sha', 'head_sha', 'tree_sha', 'carrier_branch
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 const sha = (value) => value === null || (typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value));
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
-const verifiesCodeFixes = (verdict) => {
+const verifiesCodeFix = (verdict, id) => {
   if (!verdict || verdict.reason) return false;
-  if (verdict.decision === 'approve') return true;
+  if (verdict.validatedCodeFixIds !== undefined) return verdict.validatedCodeFixIds.includes(id);
+  // Legacy reports retain authority only when the old aggregate actually passed.
   const score = verdict.answers?.prior_resolved?.noul;
   const minimum = verdict.thresholds?.priorResolvedMin;
-  return verdict.decision === 'block' && Number.isFinite(score) && score <= 1
+  return ['approve', 'block'].includes(verdict.decision) && Number.isFinite(score) && score <= 1
     && Number.isFinite(minimum) && minimum >= 0 && score >= minimum;
 };
 
@@ -175,7 +176,8 @@ export class Store {
         COMMIT;`);
     }
     const findingColumns = new Set(this.all('PRAGMA table_info(findings)').map((column) => column.name));
-    for (const [name, type] of Object.entries({ category: 'TEXT', stock_replacement: 'TEXT', introduced_by_pr: 'INTEGER' })) {
+    for (const [name, type] of Object.entries({ category: 'TEXT', stock_replacement: 'TEXT', introduced_by_pr: 'INTEGER',
+      baseline_settled: 'INTEGER NOT NULL DEFAULT 0' })) {
       if (!findingColumns.has(name)) this.db.exec(`ALTER TABLE findings ADD COLUMN ${name} ${type}`);
     }
     if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'rerequest_watermark')) {
@@ -347,13 +349,15 @@ export class Store {
     if (!candidates.length) return { accepted, unverified };
     const blockers = new Set(this.findings(pr, true).map(({ id }) => id));
     const validated = new Set(verdict?.reason ? undefined : verdict?.validatedPolicyReclassifiedIds);
-    const codeFixesVerified = verifiesCodeFixes(verdict);
+    const baselines = new Set(result.baselineIds);
     for (const finding of candidates) {
       const { id, severity, status } = finding;
       if (!blockers.has(id)) continue;
       if (proposed.has(id)) {
         if (validated.has(id) && status === 'still_open' && ['P2', 'P3'].includes(severity)) accepted.push(finding);
-      } else if (codeFixesVerified) accepted.push(finding);
+      } else if (baselines.has(id)) {
+        if (verdict?.validatedBaselineIds?.includes(id) && !verdict.reason && status === 'resolved') accepted.push(finding);
+      } else if (verifiesCodeFix(verdict, id)) accepted.push(finding);
       else unverified.push(id);
     }
     return { accepted, unverified };
@@ -373,7 +377,13 @@ export class Store {
       const { accepted } = this.#priorSettlements(review, row.pr);
       // Publication can still be superseded after the verdict checkpoint.
       // Settle blockers only with the finally guarded completion.
-      if (accepted.length) this.saveFindings(current, accepted);
+      if (accepted.length) {
+        this.saveFindings(current, accepted);
+        const baselines = new Set(review.result.baselineIds);
+        for (const { id } of accepted) if (baselines.has(id)) {
+          this.run('UPDATE findings SET baseline_settled=1 WHERE pr=? AND finding_id=?', row.pr, id);
+        }
+      }
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
     });
   }
@@ -716,8 +726,10 @@ export class Store {
       const report = JSON.parse(stored.result_json);
       if (stored.status === 'completed' && report.result?.pass && !report.verdict?.reason) {
         if (report.verdict?.validatedPolicyReclassifiedIds?.includes(row.finding_id)) break;
-        if (verifiesCodeFixes(report.verdict) && report.findings?.some(({ id, status }) => id === row.finding_id
-          && status === 'resolved')) break;
+        if (report.findings?.some(({ id, status }) => id === row.finding_id && status === 'resolved')
+          && (report.result.baselineIds?.includes(row.finding_id)
+            ? report.verdict?.validatedBaselineIds?.includes(row.finding_id)
+            : verifiesCodeFix(report.verdict, row.finding_id))) break;
       }
       const prior = report.priorFindings?.find((finding) => finding.id === row.finding_id);
       if (!prior || prior.status === 'resolved') break;
@@ -728,13 +740,24 @@ export class Store {
     }
     return row;
   }
+  hasSettledBaseline(pr) {
+    return Boolean(this.get('SELECT 1 FROM findings WHERE pr=? AND baseline_settled=1 LIMIT 1', pr));
+  }
+  #blockerOrigin(pr, reviewId, id) {
+    const first = this.get('SELECT head_sha, result_json FROM reviews WHERE pr=? AND id=?', pr, reviewId);
+    if (!first?.result_json) return null;
+    const original = JSON.parse(first.result_json).findings?.find((finding) =>
+      finding.id === id && finding.severity === 'blocking' && finding.status === 'new');
+    return original ? { sha: first.head_sha, file: original.file } : null;
+  }
   findings(pr, blockersOnly = false) {
     return this.all('SELECT * FROM findings WHERE pr=? ORDER BY first_review_id,finding_id', pr)
       .map((row) => this.restoreOpenBlocker(row))
       .filter((row) => !blockersOnly || (row.severity === 'blocking' && row.status !== 'resolved'))
       .map((row) => ({ ...row, id: row.finding_id,
         ...(blockersOnly && { blocker_policy: row.blocker_policy
-          ?? this.blockerPolicyReceipt(row.last_review_id, row.finding_id) }),
+          ?? this.blockerPolicyReceipt(row.last_review_id, row.finding_id),
+        blocker_origin: this.#blockerOrigin(pr, row.first_review_id, row.finding_id) }),
         introduced_by_pr: row.introduced_by_pr === null ? null : Boolean(row.introduced_by_pr) }));
   }
   saveFindings(row, findings) {

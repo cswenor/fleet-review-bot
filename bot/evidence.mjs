@@ -11,12 +11,12 @@ export function requiresCurrentPrContext(review) {
     || Boolean(review.carried_forward_from) || review.review_route?.scope === 'delta';
 }
 
-export function sanitize(text, { secrets = [], limit = 65000 } = {}) {
+export function sanitize(text, { secrets = [], limit = 65000, neutralizeMentions = true } = {}) {
   let result = String(text ?? '');
   for (const secret of secrets.filter((value) => typeof value === 'string' && value.length)) result = result.split(secret).join('[redacted]');
   result = result.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu, '[redacted]')
-    .replace(/sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_.-]*/gu, '[redacted]')
-    .replace(/@(?=[A-Za-z0-9_-])/gu, '@\u200B');
+    .replace(/sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_.-]*/gu, '[redacted]');
+  if (neutralizeMentions) result = result.replace(/@(?=[A-Za-z0-9_-])/gu, '@\u200B');
   const suffix = '\n…[truncated]';
   return result.length > limit ? result.slice(0, Math.max(0, limit - suffix.length)) + suffix : result;
 }
