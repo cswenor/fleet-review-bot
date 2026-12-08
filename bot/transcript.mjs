@@ -88,11 +88,13 @@ function validReport(report) {
         && finding.stock_replacement.trim().length > 0 && typeof finding.introduced_by_pr === 'boolean'
         && (finding.introduced_by_pr || finding.severity === 'P3' || finding.status === 'resolved')))
       && ['new', 'still_open', 'resolved'].includes(finding.status)
-      && (finding.baseline_base_line === undefined || (finding.status === 'resolved'
+      && (finding.baseline_base_line == null || (finding.status === 'resolved'
         && finding.severity === 'blocking' && finding.introduced_by_pr === false
         && Number.isSafeInteger(finding.baseline_base_line) && finding.baseline_base_line > 0))
       && typeof finding.file === 'string' && Number.isInteger(finding.line) && finding.line >= 1
-      && ['title', 'scenario', 'resolution_reason'].every((key) => typeof finding[key] === 'string'))
+      && typeof finding.title === 'string' && typeof finding.scenario === 'string'
+      && (typeof finding.resolution_reason === 'string'
+        || (finding.status !== 'resolved' && finding.resolution_reason == null)))
     && Array.isArray(report.suggestions) && report.suggestions.every((suggestion) =>
       typeof suggestion?.file === 'string' && Number.isInteger(suggestion.line) && suggestion.line >= 0
       && typeof suggestion.text === 'string');
@@ -206,7 +208,14 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   if (session.stopReason !== 'stop') reasons.push('stop_reason_not_stop');
   if (session.jsonState === 'missing') reasons.push('json_missing');
   else if (session.malformed || !validReport(session.json) || session.json.findings.some((finding) =>
-    finding.status !== 'new' && !priorFindings.some(({ id }) => id === finding.id))) reasons.push('json_invalid');
+    finding.status !== 'new' && !priorFindings.some(({ id }) => id === finding.id))) {
+    reasons.push('json_invalid');
+  } else {
+    for (const finding of session.json.findings) {
+      finding.resolution_reason ??= '';
+      if (finding.baseline_base_line === null) delete finding.baseline_base_line;
+    }
+  }
   if (session.json && session.json.reviewed_sha !== headSha) reasons.push('sha_mismatch');
   if (session.json?.inputs_sufficient === false) reasons.push('inputs_insufficient');
   const entries = exportedEntries instanceof Set ? exportedEntries : new Set(exportedEntries);

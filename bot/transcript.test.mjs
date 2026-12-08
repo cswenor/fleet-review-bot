@@ -136,6 +136,27 @@ test('invalid fence, duplicate fences, schema and malformed JSONL fail closed', 
     assert.ok(classify(parseSession(fixture({ result }))).reasons.includes('json_invalid'));
   }
 });
+
+test('open findings accept omitted or null resolution reasons, but resolved findings require a string', () => {
+  const prior = { id: 'F1', severity: 'blocking' };
+  const resolved = { ...prior, category: 'correctness', file: 'src/example.mjs', line: 12,
+    title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason: 'Fixed in src/example.mjs:12.' };
+  const check = (findings) => classify(parseSession(fixture({ result: { ...report, findings } })),
+    { priorFindings: [prior] });
+  for (const resolution_reason of [undefined, null, 'Still reproduces']) {
+    const newFinding = { ...resolved, id: null, status: 'new', resolution_reason };
+    const stillOpen = { ...resolved, status: 'still_open', resolution_reason };
+    for (const [findings, index] of [[[resolved, newFinding], 1], [[stillOpen], 0]]) {
+      const result = check(findings);
+      assert.deepEqual(result.reasons, [], `${findings[index].status}: ${resolution_reason}`);
+      assert.equal(result.evidence.json.findings[index].resolution_reason, resolution_reason ?? '');
+    }
+  }
+  for (const resolution_reason of [undefined, null]) {
+    assert.ok(check([{ ...resolved, resolution_reason }]).reasons.includes('json_invalid'));
+  }
+  assert.ok(check([{ ...resolved, status: 'still_open', resolution_reason: 42 }]).reasons.includes('json_invalid'));
+});
 test('directory searches cannot substitute for reading diff and changed source', () => {
   const session = parseSession(fixture());
   session.toolReads = [{ toolName: 'glob', path: '**/*.mjs' }, { toolName: 'read', path: 'review/diff.patch' }];
@@ -374,9 +395,18 @@ test('a baseline disposition requires an existing blocker, both scoped reads, an
     return classify(session, { priorFindings: [{ id: 'F1', severity }], ...extra });
   };
   assert.deepEqual(check().baselineIds, ['F1']);
+  const noBaseline = check({ value: { ...finding, baseline_base_line: null,
+    resolution_reason: 'Fixed in src/example.mjs:12.' }, baseRead: false });
+  assert.deepEqual(noBaseline.reasons, []);
+  assert.equal(noBaseline.evidence.json.findings[0].baseline_base_line, undefined);
+  assert.equal(noBaseline.baselineIds, undefined);
+
+  for (const baseline_base_line of [0, -1, 1.5, '12', Number.MAX_SAFE_INTEGER + 1]) {
+    assert.ok(check({ value: { ...finding, baseline_base_line } }).reasons.includes('json_invalid'));
+  }
   for (const invalid of [{ baseRead: false }, { severity: 'P3' },
     { exportedEntries: ['review/diff.patch', 'review/head/src/example.mjs'] },
-    ...[{ status: 'still_open' }, { introduced_by_pr: true }, { baseline_base_line: '12' },
+    ...[{ status: 'still_open' }, { introduced_by_pr: true },
       { resolution_reason: 'PR policy at review/head/.github/review-policy.md:56.' }]
       .map((patch) => ({ value: { ...finding, ...patch } }))]) {
     const result = check(invalid);
