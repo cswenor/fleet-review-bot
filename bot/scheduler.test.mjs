@@ -31,6 +31,7 @@ async function fixture(t, options = {}) {
     prepare: async () => ({ base_sha: sha('d') }), carry: async () => null };
   const verdict = { evaluate: async (review) => ({
     decision: review.findings?.some((finding) => finding.status !== 'resolved') ? 'block' : 'approve',
+    validatedCodeFixIds: review.findings?.filter(({ id, status }) => id && status === 'resolved').map(({ id }) => id) ?? [],
     model: 'jev-1.13.0', request_ids: ['fixture-verdict'],
   }) };
   const fetchImpl = async (url, options) => { calls.push([options.method, url]); return { status: 202, ok: true }; };
@@ -2019,7 +2020,7 @@ test('a remote failure leaves checked closures pending until original publicatio
   report.priorFindingIds = [target];
   report.findings = [{ ...report.priorFindings[0], status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }];
   f.store.publicationIntent(row, report);
-  f.scheduler.verdict.evaluate = async () => ({ decision: 'approve' });
+  f.scheduler.verdict.evaluate = async () => ({ decision: 'approve', validatedCodeFixIds: [target] });
   f.scheduler.publisher.completed = async () => { throw new Error('check write failed'); };
   await assert.rejects(f.scheduler.publishNow(row, report), /check write failed/u);
   assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
@@ -2080,7 +2081,7 @@ test('a late PR description edit cannot settle a judged same-head fix', async (t
     pr_context_sha256: prContextDigest({}), findings: [{ ...priorFindings[0], status: 'resolved' }] };
   f.store.publicationIntent(row, report);
   const original = await f.github.request('GET');
-  f.scheduler.verdict.evaluate = async () => ({ decision: 'approve' });
+  f.scheduler.verdict.evaluate = async () => ({ decision: 'approve', validatedCodeFixIds: [target] });
   f.scheduler.publisher.completed = async () => {
     f.github.request = async () => ({ ...original, body: 'Changed requirements' });
     return 'success';

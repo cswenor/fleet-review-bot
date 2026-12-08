@@ -215,9 +215,12 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   const uninspectablePaths = new Set();
   const sides = [['head', headSha], ['base', baseSha]];
   if (deltaPaths) sides.push(['prior', deltaBase]);
+  // An incorrectly attributed baseline finding may be outside the current diff.
+  const priorBlockerPaths = (priorFindings?.findings ?? []).filter(({ severity }) => severity === 'blocking')
+    .map(({ file }) => file);
   for (const [side, sha] of sides) {
-    const exportPaths = side === 'head' ? new Set([...currentPaths, ...strippedPaths, ...symlinkPaths])
-      : side === 'prior' ? deltaPaths.filter((path) => !allTargets[path].length) : currentPaths;
+    const exportPaths = side === 'prior' ? deltaPaths.filter((path) => !allTargets[path].length)
+      : new Set([...currentPaths, ...priorBlockerPaths, ...(side === 'head' ? [...strippedPaths, ...symlinkPaths] : [])]);
     if (side === 'prior' && !exportPaths.length) continue;
     const tree = (await git('ls-tree', '-r', '-z', sha)).toString().split('\0').filter(Boolean);
     const blobs = new Map(tree.map((entry) => {

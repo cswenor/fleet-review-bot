@@ -345,15 +345,26 @@ test('simplicity requires a replacement and introduction flag; open existing cod
   }
 });
 
-test('a cited prior simplicity finding resolved as baseline code remains a valid report', () => {
+test('a baseline disposition requires an existing blocker, both scoped reads, and a trusted policy citation', () => {
   const finding = { id: 'F1', severity: 'blocking', category: 'simplicity', file: 'src/example.mjs', line: 12,
     title: 'Unused wrapper', scenario: 'The wrapper is unchanged baseline code outside the reviewed diff.',
-    status: 'resolved', resolution_reason: 'src/example.mjs:12 is unchanged baseline code, not introduced by this PR.',
-    stock_replacement: 'Use the existing owned store query directly.', introduced_by_pr: false };
-  const session = parseSession(fixture({ result: { ...report, findings: [finding] } }));
-  const result = classify(session, { priorFindings: [{ id: 'F1', severity: 'blocking' }] });
-  assert.equal(result.pass, true, JSON.stringify(result.reasons));
-  assert.deepEqual(session.json.findings, [finding]);
+    status: 'resolved', resolution_reason: 'Does not block this PR under .github/review-policy.md:56.',
+    stock_replacement: 'Use the existing owned store query directly.', introduced_by_pr: false, baseline_base_line: 12 };
+  const check = ({ value = finding, severity = 'blocking', baseRead = true, ...extra } = {}) => {
+    const session = parseSession(fixture({ result: { ...report, findings: [value] } }));
+    if (baseRead) session.toolReads.push({ toolName: 'read', path: 'review/base/src/example.mjs:1-40' });
+    return classify(session, { priorFindings: [{ id: 'F1', severity }], ...extra });
+  };
+  assert.deepEqual(check().baselineIds, ['F1']);
+  for (const invalid of [{ baseRead: false }, { severity: 'P3' },
+    { exportedEntries: ['review/diff.patch', 'review/head/src/example.mjs'] },
+    ...[{ status: 'still_open' }, { introduced_by_pr: true }, { baseline_base_line: '12' },
+      { resolution_reason: 'PR policy at review/head/.github/review-policy.md:56.' }]
+      .map((patch) => ({ value: { ...finding, ...patch } }))]) {
+    const result = check(invalid);
+    assert.equal(result.pass, false);
+    assert.equal(result.baselineIds, undefined);
+  }
 });
 
 test('tool selectors do not truncate literal colon-containing Git paths', () => {

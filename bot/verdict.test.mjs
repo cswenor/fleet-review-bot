@@ -7,22 +7,22 @@ const thresholds = { block: 0.5, approveBlockingMax: 0.05, approveSevereMax: 0.0
 const answers = (blocking = 0.05, severe = 0.05, prior = 0.95) => ({
   blocking_defect: { type: 'noul', noul: blocking },
   most_severe: { type: 'choice', choice: 'none', probabilities: { blocking: severe, non_blocking: 0, none: 1 - severe }, confidence: 0.9 },
-  prior_resolved: { type: 'noul', noul: prior },
+  prior_resolved_F1: { type: 'noul', noul: prior },
 });
-const decision = (result, extra = {}) => scoreVerdict({ answers: result, thresholds, structuredFindings: [], hasPrior: false, ...extra }).decision;
+const decision = (result, extra = {}) => scoreVerdict({ answers: result, thresholds, structuredFindings: [], ...extra }).decision;
 test('clean validated findings approve despite blocking or ambiguous judge scores', () => {
   for (const blocking of [0.050001, 0.4, 0.5, 0.54, 0.69, 1]) {
-    for (const structuredFindings of [[], [{ severity: 'blocking', status: 'resolved' }]]) {
+    for (const structuredFindings of [[], [{ id: 'F1', severity: 'blocking', status: 'resolved' }]]) {
       assert.equal(decision(answers(blocking, 0.9, 1), {
-        structuredFindings, hasPrior: structuredFindings.length > 0,
+        structuredFindings, fixIds: structuredFindings.map(({ id }) => id),
       }), 'approve');
     }
   }
 });
 test('missing or invalid judge probabilities cannot approve', () => {
-  assert.equal(decision({}, { hasPrior: true }), 'ambiguous');
+  assert.equal(decision({}), 'ambiguous');
   assert.equal(decision(answers(NaN)), 'ambiguous');
-  assert.equal(decision({ ...answers(0, 0), prior_resolved: {} }, { hasPrior: true }), 'ambiguous');
+  assert.equal(decision({ ...answers(0, 0), prior_resolved_F1: {} }, { fixIds: ['F1'] }), 'ambiguous');
 });
 const responseBody = { model: 'jev-1.13.0', answers: answers(), usage: { input_tokens: 20, output_tokens: 2 } };
 const invoke = (fetchImpl) => callJev({ gatewayUrl: 'http://fake.invalid/', token: 'fixture-token',
@@ -91,7 +91,7 @@ test('a partial or malformed per-ID response can only reclassify the prior it va
   const policyIds = ['F1', 'F2'];
   const findings = policyIds.map((id) => ({ id, severity: 'P2', status: 'still_open' }));
   for (const partial of [undefined, { probabilities: { true: 1 } }, { noul: '1' }, { noul: NaN }, { noul: 1.01 }]) {
-    const verdict = scoreVerdict({ thresholds, structuredFindings: findings, hasPrior: false, policyIds, answers: {
+    const verdict = scoreVerdict({ thresholds, structuredFindings: findings, policyIds, answers: {
       ...answers(), policy_reclassified_F1: { noul: 1 }, policy_reclassified_F2: partial, policy_reclassified_F3: { noul: 1 },
     } });
     assert.equal(verdict.decision, 'block');

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { buildCheckOutput } from './evidence.mjs';
 import { VerdictService } from './verdict-service.mjs';
+import { Store } from './store.mjs';
+import { findingsForPublication } from './verdict.mjs';
 import { loadThresholds } from './mirror.mjs';
 const sha = 'a'.repeat(40), revision = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
@@ -90,6 +92,7 @@ test('untrusted report, title and prior data never forward either bearer upstrea
   const f = fixture();
   f.review.reportText = 'fixture-token fixture-judge-token'; f.review.prTitle = 'fixture-token fixture-judge-token';
   f.review.priorFindings = [{ id: 'F1', severity: 'blocking', title: 'fixture-token fixture-judge-token' }];
+  f.review.findings = [{ id: 'F1', status: 'resolved' }];
   await f.service.evaluate(f.review);
   const state = JSON.stringify(f.calls[0].body.state);
   assert.equal(state.includes('fixture-token'), false);
@@ -116,14 +119,14 @@ test('advisories do not waive or add to the prior blocker code-fix requirement',
     { id: 'F5', severity: 'blocking', status: 'resolved', resolution_reason: 'Fixed in a.mjs:4' }];
   f.service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map((finding) => finding.id), ['F5']);
-    assert.ok(body.questions.prior_resolved);
-    return { model: 'jev-1.13.0', answers: { ...answers, prior_resolved: { noul: 0.03 } } };
+    assert.ok(body.questions.prior_resolved_F5);
+    return { model: 'jev-1.13.0', answers: { ...answers, prior_resolved_F5: { noul: 0.03 } } };
   };
   f.review.verdict = await f.service.evaluate(f.review);
   assert.equal(f.review.verdict.decision, 'ambiguous');
   f.review.carry = { main_sha: revision };
   assert.equal((await f.service.carry(f.review)).decision, 'ambiguous');
-  f.review.verdict.answers.prior_resolved.noul = 0.99;
+  f.review.verdict.answers.prior_resolved_F5.noul = 0.99;
   assert.equal((await f.service.carry(f.review)).decision, 'approve');
 });
 
@@ -147,7 +150,7 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
     assert.match(body.questions.policy_reclassified_F2.instructions, /only F2/u);
     assert.equal(body.questions.policy_reclassified_F3, undefined);
     return { model: thresholds.model, answers: { ...answers,
-      prior_resolved: { noul: 0.99 },
+      prior_resolved_F3: { noul: 1 },
       policy_reclassified_F1: { noul: body.state.trusted_policy_changes.F1 === relevant ? 1 : 0.01 },
       policy_reclassified_F2: { noul: body.state.trusted_policy_changes.F2 === relevant ? 0.99 : 0.01 } } };
   };
@@ -169,4 +172,72 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
   service.mirror.policyChanges = async () => { throw new Error('policy_unavailable'); };
   assert.equal((await service.evaluate(review)).reason, 'verdict_unavailable');
   assert.equal(calls, 2, 'missing trusted policy evidence never reaches the judge');
+});
+
+test('a blocked round settles only the verified fixes and keeps them settled on the next review', async (t) => {
+  const { service, review } = fixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const queue = () => store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha, due: 0, reason: 'rerequested' }, 1);
+  const first = queue();
+  const original = store.saveFindings(first, ['guard', 'retry', 'disputed'].map((title) => ({
+    severity: 'blocking', status: 'new', file: 'a.mjs', line: 1, title, scenario: 'Supported path fails',
+  })));
+  store.update(first.id, { status: 'completed' });
+  const current = store.update(queue().id, { status: 'running' });
+  review.priorFindings = store.findings(1, true);
+  review.findings = original.map((finding, i) => ({ ...finding, status: i < 2 ? 'resolved' : 'still_open',
+    resolution_reason: i < 2 ? 'Fixed at a.mjs:4' : 'Developer disputes scope; impact still reproduces' }));
+  store.publicationIntent(current, review);
+  service.judgeImpl = async ({ body }) => {
+    assert.deepEqual(body.state.prior_findings.map(({ id }) => id), ['F1', 'F2']);
+    assert.equal(body.questions.prior_resolved_F3, undefined);
+    return { model: thresholds.model, answers: { ...answers,
+      prior_resolved_F1: { noul: 0.98 }, prior_resolved_F3: { noul: 1 }, prior_resolved: { noul: 0.32 } } };
+  };
+  review.verdict = await service.evaluate(review);
+  assert.equal(review.verdict.decision, 'block');
+  store.recordVerdict(current, review);
+  assert.deepEqual(findingsForPublication(review).map(({ status }) => status), ['resolved', 'still_open', 'still_open']);
+  assert.deepEqual(store.findings(1, true).map(({ id }) => id), ['F1', 'F2', 'F3']);
+  store.completePublication(current, review, 'failure', 2);
+  assert.deepEqual(store.findings(1, true).map(({ id }) => id), ['F2', 'F3']);
+  assert.equal(store.findings(1)[0].status, 'resolved');
+});
+
+test('baseline proposals need pinned evidence and independent judge acceptance before settling', async (t) => {
+  const { service, review } = fixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const queue = () => store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha, due: 0, reason: 'rerequested' }, 1);
+  const first = queue();
+  const [blocker] = store.saveFindings(first, [{ severity: 'blocking', status: 'new', file: 'a.mjs',
+    line: 4, title: 'Missing guard', scenario: 'Unsupported path fails' }]);
+  store.update(first.id, { status: 'completed' });
+  review.policy.review_policy_text = 'Only regressions block.';
+  review.result.baselineIds = [blocker.id];
+  review.findings = [{ ...blocker, status: 'resolved', introduced_by_pr: false, baseline_base_line: 3,
+    resolution_reason: 'Same trigger on both sides; unchanged baseline under .github/review-policy.md:1.' }];
+  const source = { start_line: 1, anchor_line: 3, text: 'callWithoutGuard();' };
+  const pinned = { F1: { file: 'a.mjs', base: { ...source, sha: revision }, head: { ...source, sha, anchor_line: 4 } } };
+  for (const [evidence, confidence, accepted] of [[{}, 1, false], [pinned, 0.1, false], [pinned, 0.99, true]]) {
+    const current = store.update(queue().id, { status: 'running' });
+    review.priorFindings = store.findings(1, true);
+    store.publicationIntent(current, review);
+    service.mirror.baselineEvidence = async () => evidence;
+    service.judgeImpl = async ({ body }) => {
+      assert.deepEqual(body.state.baseline_evidence, evidence);
+      assert.equal(body.state.trusted_policy, review.policy.review_policy_text);
+      assert.equal(Boolean(body.questions.baseline_unchanged_F1), Boolean(evidence.F1));
+      assert.equal(body.questions.prior_resolved_F1, undefined);
+      return { model: thresholds.model, answers: { ...answers, baseline_unchanged_F1: { noul: confidence } } };
+    };
+    review.verdict = await service.evaluate(review);
+    assert.equal(review.verdict.decision, accepted ? 'approve' : 'block');
+    store.recordVerdict(current, review);
+    assert.equal(findingsForPublication(review)[0].status, accepted ? 'resolved' : 'still_open');
+    store.completePublication(current, review, accepted ? 'success' : 'failure', 2);
+    assert.deepEqual(store.findings(1, true).map(({ id }) => id), accepted ? [] : ['F1']);
+    if (accepted) assert.equal(store.findings(1)[0].status, 'resolved');
+  }
 });

@@ -160,6 +160,8 @@ export class Mirror {
     const work = this.chain.then(async () => {
       const prior = this.#matchingPrior(row, previous, pr);
       if (!prior?.reportText) return null;
+      // The normalized PR patch cannot prove the baseline source stayed the same.
+      if (prior.result.baselineIds?.length) return null;
       const validated = prior.verdict.validatedPolicyReclassifiedIds;
       if (prior.result.policyReclassifiedIds?.some((id) => !validated?.includes(id))) return null;
       try { await lstat(this.gitDir); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
@@ -269,6 +271,33 @@ export class Mirror {
       changes[id] = diffs.get(key);
     }
     return changes;
+  }
+  async baselineEvidence(review) {
+    const { base_sha: base, head_sha: head } = review;
+    const excerpts = {};
+    for (const id of review.result.baselineIds) {
+      const { file, line, baseline_base_line: baseLine } = review.findings.find((finding) => finding.id === id);
+      const excerpt = async (sha, anchor) => {
+        const entry = await this.git('--literal-pathspecs', 'ls-tree', '-z', sha, '--', file);
+        const match = /^100(?:644|755) blob ([a-f0-9]{40})\t/u.exec(entry);
+        if (!match || entry.slice(match[0].length) !== `${file}\0`) return null;
+        const object = match[1];
+        if (Number(await this.git('cat-file', '-s', object)) > 1024 * 1024) return null;
+        const source = await this.git('cat-file', 'blob', object);
+        const lines = source.replace(/\r?\n$/u, '').split(/\r?\n/u);
+        if (source.includes('\0') || !lines[anchor - 1]?.trim()) return null;
+        const start = Math.max(0, anchor - 21);
+        const text = lines.slice(start, anchor + 20).join('\n');
+        return text.length <= 8192 ? { sha, start_line: start + 1, anchor_line: anchor, text } : null;
+      };
+      try {
+        const [before, after] = await Promise.all([excerpt(base, baseLine), excerpt(head, line)]);
+        if (before && after) excerpts[id] = { file, base: before, head: after };
+      } catch {
+        // A missing blob refuses this proposal, not independent code-fix evidence.
+      }
+    }
+    return excerpts;
   }
   async result(row, exit) {
     const work = join(this.workRoot, row.run_id);

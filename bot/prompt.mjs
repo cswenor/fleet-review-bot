@@ -38,7 +38,7 @@ ${reviewPolicy}
 
 End with exactly one fenced json block, using this schema:
 \`\`\`json
-{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved","resolution_reason":"","stock_replacement":"required for simplicity","introduced_by_pr":true}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
+{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved","resolution_reason":"","stock_replacement":"required for simplicity","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
 \`\`\`
 Report contract; a report that breaks it cannot pass review:
 - Report each supplied prior blocker exactly once under its prior ID, with status
@@ -47,7 +47,16 @@ Report contract; a report that breaks it cannot pass review:
   report the reclassified advisory as \`still_open\` and explain the change in
   \`resolution_reason\`, citing \`.github/review-policy.md:line\` in the trusted policy above.
   Set \`prior_findings_checked\` to true only after checking every supplied prior.
-- A \`resolved\` finding's \`resolution_reason\` must cite the fixing code as \`repo/relative/path:line\`,
+- If a prior blocker is confirmed unchanged baseline and the trusted policy says it does
+  not block this PR, report the same ID as \`severity: "blocking", status: "resolved",
+  introduced_by_pr: false\` with integer \`baseline_base_line\`. This is a closure proposal,
+  not a code fix. Use the same repo-relative \`file\` for both sides, \`line\` for the head
+  location, and \`baseline_base_line\` for the base location. Read both pinned
+  \`review/base/<file>\` and \`review/head/<file>\`. Cite the trusted
+  \`.github/review-policy.md:line\` and explain why the PR did not introduce, expose, or
+  worsen the reported scenario. Unchanged lines alone do not prove that. If the
+  evidence is insufficient or policy still makes it blocking, keep it \`still_open\`.
+- A code fix's \`resolution_reason\` must cite the fixing code as \`repo/relative/path:line\`,
   \`path:start-end\` or \`path:line,line\`, naming a file listed in review/inspection.json
   \`exportedEntries\` (a review/head/ or review/base/ prefix is allowed). Use plain digits and an
   ASCII hyphen, separated from other text by spaces, backticks or parentheses, for example

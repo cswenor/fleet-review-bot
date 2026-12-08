@@ -130,6 +130,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await writeFile(join(source, '.github/review-policy.md'), 'Review criteria\n');
   await writeFile(join(source, '.omp/config.yml'), 'modelRoles:\n  review: openai-codex/gpt-6.2-sol:medium\n');
   await writeFile(join(source, '.omp/unadvised-review.yml'), 'modelFallback: false\n');
+  await writeFile(join(source, 'baseline.txt'), 'already broken\n');
   const base = commit('Trusted main');
   git('switch', '-qc', 'feature');
   await writeFile(join(source, 'feature.txt'), 'old\n');
@@ -152,6 +153,22 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const snapshot = await prepare(current, 'rebased');
   assert.equal(snapshot.base_sha, base);
   assert.equal(await readFile(join(root, 'work', 'rebased', 'repo', 'feature.txt'), 'utf8'), 'rebased\n');
+  const baseline = { id: 'F1', severity: 'blocking', file: 'baseline.txt', line: 1, status: 'still_open' };
+  await mirror.prepare({ pr: 7, base_ref: 'main', head_sha: current, run_id: 'baseline' },
+    pr, [baseline], null, null);
+  for (const side of ['base', 'head']) {
+    assert.equal(await readFile(join(root, 'work', 'baseline', 'repo', 'review', side, 'baseline.txt'), 'utf8'), 'already broken\n');
+  }
+  const receipt = { base_sha: base, head_sha: current, result: { baselineIds: ['F1'] },
+    findings: [{ ...baseline, status: 'resolved', baseline_base_line: 1 }] };
+  const evidence = await mirror.baselineEvidence(receipt);
+  assert.deepEqual(evidence.F1, {
+    file: 'baseline.txt',
+    base: { sha: base, anchor_line: 1, start_line: 1, text: 'already broken' },
+    head: { sha: current, anchor_line: 1, start_line: 1, text: 'already broken' },
+  });
+  receipt.findings[0].baseline_base_line = 2;
+  assert.deepEqual(await mirror.baselineEvidence(receipt), {});
   const job = async (id) => JSON.parse(await readFile(join(root, 'work', id, 'job.json'), 'utf8'));
   assert.equal((await job('rebased')).thinking, 'high');
   const original = {
@@ -165,6 +182,10 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const sameHead = { pr: 7, base_ref: 'main', head_sha: current };
   const proof = await mirror.carry(sameHead, original, pr);
   assert.equal(proof.carried_forward_from, current);
+  const baselineCarry = JSON.parse(original.result_json);
+  baselineCarry.result.baselineIds = ['F1'];
+  baselineCarry.verdict.validatedBaselineIds = ['F1'];
+  assert.equal(await mirror.carry(sameHead, { ...original, result_json: JSON.stringify(baselineCarry) }, pr), null);
   const prepareRereview = (run_id, context = pr) => mirror.prepare({ ...sameHead, run_id },
     context, [], original, null, proof);
   assert.equal((await prepareRereview('same-head')).sameHeadRereview, true);

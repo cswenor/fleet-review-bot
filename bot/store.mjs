@@ -25,12 +25,13 @@ const SEALED_BATCH_FIELDS = ['base_sha', 'head_sha', 'tree_sha', 'carrier_branch
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 const sha = (value) => value === null || (typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value));
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
-const verifiesCodeFixes = (verdict) => {
+const verifiesCodeFix = (verdict, id) => {
   if (!verdict || verdict.reason) return false;
-  if (verdict.decision === 'approve') return true;
+  if (verdict.validatedCodeFixIds !== undefined) return verdict.validatedCodeFixIds.includes(id);
+  // Legacy reports retain authority only when the old aggregate actually passed.
   const score = verdict.answers?.prior_resolved?.noul;
   const minimum = verdict.thresholds?.priorResolvedMin;
-  return verdict.decision === 'block' && Number.isFinite(score) && score <= 1
+  return ['approve', 'block'].includes(verdict.decision) && Number.isFinite(score) && score <= 1
     && Number.isFinite(minimum) && minimum >= 0 && score >= minimum;
 };
 
@@ -347,13 +348,15 @@ export class Store {
     if (!candidates.length) return { accepted, unverified };
     const blockers = new Set(this.findings(pr, true).map(({ id }) => id));
     const validated = new Set(verdict?.reason ? undefined : verdict?.validatedPolicyReclassifiedIds);
-    const codeFixesVerified = verifiesCodeFixes(verdict);
+    const baselines = new Set(result.baselineIds);
     for (const finding of candidates) {
       const { id, severity, status } = finding;
       if (!blockers.has(id)) continue;
       if (proposed.has(id)) {
         if (validated.has(id) && status === 'still_open' && ['P2', 'P3'].includes(severity)) accepted.push(finding);
-      } else if (codeFixesVerified) accepted.push(finding);
+      } else if (baselines.has(id)) {
+        if (verdict?.validatedBaselineIds?.includes(id) && !verdict.reason && status === 'resolved') accepted.push(finding);
+      } else if (verifiesCodeFix(verdict, id)) accepted.push(finding);
       else unverified.push(id);
     }
     return { accepted, unverified };
@@ -716,8 +719,10 @@ export class Store {
       const report = JSON.parse(stored.result_json);
       if (stored.status === 'completed' && report.result?.pass && !report.verdict?.reason) {
         if (report.verdict?.validatedPolicyReclassifiedIds?.includes(row.finding_id)) break;
-        if (verifiesCodeFixes(report.verdict) && report.findings?.some(({ id, status }) => id === row.finding_id
-          && status === 'resolved')) break;
+        if (report.findings?.some(({ id, status }) => id === row.finding_id && status === 'resolved')
+          && (report.result.baselineIds?.includes(row.finding_id)
+            ? report.verdict?.validatedBaselineIds?.includes(row.finding_id)
+            : verifiesCodeFix(report.verdict, row.finding_id))) break;
       }
       const prior = report.priorFindings?.find((finding) => finding.id === row.finding_id);
       if (!prior || prior.status === 'resolved') break;
