@@ -155,7 +155,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const job = async (id) => JSON.parse(await readFile(join(root, 'work', id, 'job.json'), 'utf8'));
   assert.equal((await job('rebased')).thinking, 'high');
   const original = {
-    base_ref: 'main', head_sha: current, base_sha: base, result_json: JSON.stringify({
+    status: 'completed', base_ref: 'main', head_sha: current, base_sha: base, result_json: JSON.stringify({
       policy: snapshot.policy, review_route: snapshot.review_route,
       pr_context_sha256: snapshot.pr_context_sha256,
       result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'high' } },
@@ -205,6 +205,9 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   for (const [id, prior, options] of [
     ['explicit-full', original, { allowDelta: false }],
     ['missing-prior', { ...original, head_sha: 'f'.repeat(40) }],
+    ['missing-prior-base', { ...original, base_sha: 'f'.repeat(40) }],
+    ['carried-prior', { ...original, result_json: JSON.stringify(proof) }],
+    ['incomplete-prior', { ...original, status: 'publishing' }],
     ['revision-changed', { ...original, bot_revision: 'old-revision' }],
     ['edited-pr', original, { context: edited }],
   ]) {
@@ -223,6 +226,16 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   git('switch', '-q', 'rebased');
 
   git('switch', '-q', 'main');
+  git('-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'commit', '--allow-empty', '-qm', 'Same main tree');
+  const equivalentBase = git('rev-parse', 'HEAD');
+  git('switch', '-qc', 'same-tree-rebase', equivalentBase);
+  await writeFile(join(source, 'feature.txt'), 'second review\n');
+  const equivalentHead = commit('Follow-up on a different commit with the same base tree');
+  const equivalentReview = await mirror.prepare({ ...sameHead, head_sha: equivalentHead, run_id: 'same-base-tree' },
+    pr, [], original, null, null, true);
+  assert.equal(equivalentReview.base_sha, equivalentBase);
+  assert.equal(equivalentReview.review_route.scope, 'delta');
+  git('switch', '-q', 'main');
   await writeFile(join(source, 'feature.txt'), 'main fix\n');
   const movedBase = commit('Fix on main');
   git('switch', '-qc', 'overwrites-main-fix', movedBase);
@@ -234,6 +247,12 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal(advancedReview.base_sha, movedBase);
   assert.equal(advancedReview.review_route.scope, 'full');
   assert.match(await readFile(join(root, 'work', 'advanced', 'repo', 'review', 'diff.patch'), 'utf8'), /-main fix/u);
+  const advancedDir = join(root, 'work', 'advanced', 'repo', 'review');
+  assert.match(await readFile(join(advancedDir, 'delta.patch'), 'utf8'), /additional\.txt/u);
+  const inspection = JSON.parse(await readFile(join(advancedDir, 'inspection.json'), 'utf8'));
+  assert.equal(inspection.inspectionPatch, 'review/diff.patch');
+  assert.ok(inspection.inspectionTargets['feature.txt'].includes('review/base/feature.txt'));
+  assert.match(await readFile(join(advancedDir, 'prompt.md'), 'utf8'), /It is context only; audit the full current PR/u);
   git('switch', '-q', 'rebased');
 
   git('update-ref', '-d', 'refs/pull/7/head');

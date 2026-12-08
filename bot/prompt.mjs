@@ -1,5 +1,5 @@
 export function buildPrompt({ repo, pr, baseSha, headSha, commits, priorFindings, replies, mainSha,
-  reviewPolicy, delta = false }) {
+  reviewPolicy, delta = false, deltaContext = false }) {
   if (typeof reviewPolicy !== 'string' || !reviewPolicy.trim()) throw new Error('policy_unavailable');
   const untrusted = JSON.stringify({ repo, pr, commits, priorFindings, replies }, null, 2)
     .replace(/@/gu, '@\u200B');
@@ -11,7 +11,9 @@ deletion, review/prior/ (or review/symlinks/prior/) holds historical source, not
     : 'Read review/diff.patch first, then review/head/, review/base/ and the checkout for context.';
   return `# Read-only code review
 Review exactly head ${headSha}, against base ${baseSha}. Policy revision: ${mainSha}.
-${scope}
+${scope}${deltaContext ? `
+Optional review/delta.patch compares the two PR heads and can include upstream changes.
+It is context only; audit the full current PR.` : ''}
 Real blob bytes are in review/head/ and review/base/. Inert symlink target text is in
 review/symlinks/head/ and review/symlinks/base/. Size/skip notices in review/skipped/
 are not source inspection. Read review/inspection.json for the exact inspection targets;

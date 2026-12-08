@@ -270,7 +270,7 @@ test('delta inspection credits changed source, including deletions absent from b
   git('add', '.'); git('commit', '-qm', 'first review'); const deltaBase = git('rev-parse', 'HEAD');
   git('rm', 'deleted.mjs'); git('commit', '-qm', 'second review'); const headSha = git('rev-parse', 'HEAD');
   const options = { gitDir: join(source, '.git'), mainRef: baseSha, baseSha, headSha,
-    pr: { repo: 'owner/repo', number: 5 }, reviewPolicy: 'Trusted criteria' };
+    pr: { repo: 'owner/repo', number: 5 }, reviewPolicy: 'Trusted criteria', priorBaseSha: baseSha };
   const result = await exportWorkspace({ ...options, deltaBase, outDir: join(source, 'delta') });
   assert.match(await readFile(join(result.reviewDir, 'diff.patch'), 'utf8'), /original = 1/u);
   assert.match(await readFile(join(result.reviewDir, 'delta.patch'), 'utf8'), /-export const removed = true/u);
