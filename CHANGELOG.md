@@ -8,7 +8,7 @@
 - Finding replies and builder prose no longer start a review. Push a new commit, post `/rereview`, or rerun the `codex-review` check. Explicit comment requests are not capped per head.
 - Report P2/P3 findings as advisory without blocking review approval or requiring deferrals. Continue verifying every prior blocker and require trusted policy-change evidence before accepting a downgrade.
 - Document when a single-writer polling bot should reconcile an uncertain GitHub write and when unnecessary machinery warrants a Simplicity finding.
-- Keep completed review results and settled findings when approval or evidence updates fail; retry those updates without republishing the review.
+- Preserve completed review results and settled findings when optional approval or evidence updates fail.
 
 ## 0.1.3
 
