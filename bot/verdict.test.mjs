@@ -14,7 +14,7 @@ test('clean validated findings approve despite blocking or ambiguous judge score
   for (const blocking of [0.050001, 0.4, 0.5, 0.54, 0.69, 1]) {
     for (const structuredFindings of [[], [{ id: 'F1', severity: 'blocking', status: 'resolved' }]]) {
       assert.equal(decision(answers(blocking, 0.9, 1), {
-        structuredFindings, fixIds: structuredFindings.map(({ id }) => id), fixEvidenceIds: ['F1'],
+        structuredFindings, fixIds: structuredFindings.map(({ id }) => id),
       }), 'approve');
     }
   }
@@ -22,8 +22,9 @@ test('clean validated findings approve despite blocking or ambiguous judge score
 test('missing or invalid judge probabilities cannot approve', () => {
   assert.equal(decision({}), 'ambiguous');
   assert.equal(decision(answers(NaN)), 'ambiguous');
-  assert.equal(decision({ ...answers(0, 0), prior_resolved_F1: {} }, { fixIds: ['F1'], fixEvidenceIds: ['F1'] }), 'ambiguous');
-  assert.equal(decision(answers(0, 0, 1), { fixIds: ['F1'] }), 'ambiguous', 'no pinned evidence means no settlement');
+  assert.equal(decision({ ...answers(0, 0), prior_resolved_F1: {} }, { fixIds: ['F1'] }), 'ambiguous');
+  assert.equal(decision(answers(0, 0, 1), { fixIds: ['F1'], eligibleFixIds: [] }), 'ambiguous',
+    'carry cannot settle a fix absent from the persisted validated IDs');
 });
 const responseBody = { model: 'jev-1.13.0', answers: answers(), usage: { input_tokens: 20, output_tokens: 2 } };
 const invoke = (fetchImpl) => callJev({ gatewayUrl: 'http://fake.invalid/', token: 'fixture-token',

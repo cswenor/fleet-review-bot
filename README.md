@@ -96,9 +96,10 @@ the repository's actual threat model rather than assuming it is private.
 
 Only unresolved P0/P1 findings hold a new bot approval. Require a supported
 trigger, observable consequence, violated requirement or boundary, and exact
-file/line evidence. Re-review must account for each prior blocker. The judge
-verifies each proposed code fix independently against its pinned source. An
-unchanged-baseline finding can close only if pinned base/head evidence and the
+file/line evidence. Re-review must account for each prior blocker. For each
+proposed code fix, the judge checks whether the independent review explicitly
+resolves that blocker with concrete code citations. An unchanged-baseline
+finding can close only if pinned base/head evidence and the
 complete PR diff show the PR did not introduce, expose, or worsen it, and the
 judge verifies that the trusted policy excludes it as a blocker. A downgrade based
 on a policy change still requires a trusted policy line citation and separate judge

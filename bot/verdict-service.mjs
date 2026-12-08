@@ -10,9 +10,9 @@ function settlementInputs(review) {
   return { priors, fixIds, policyIds, baselineIds };
 }
 
-function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, { fixes, policy, baselines }) {
+function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines }) {
   return scoreVerdict({ answers: response.answers, thresholds, model: response.model, structuredFindings: review.findings,
-    fixIds, policyIds, baselineIds, fixEvidenceIds: fixes, policyEvidenceIds: policy, baselineEvidenceIds: baselines });
+    fixIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines });
 }
 
 function redactJudgeState(value, clean) {
@@ -29,17 +29,11 @@ function verificationIntact(value, options) {
     Object.entries(value).every(([key, item]) => verificationIntact(key, options) && verificationIntact(item, options));
 }
 
-function authorizedEvidence({ fixes, policyChanges, baseline, trustedPolicy }, options) {
+function authorizedEvidence({ policyChanges, baseline, trustedPolicy }, options) {
   const intact = (value) => verificationIntact(value, options);
   const filter = (entries) => Object.fromEntries(Object.entries(entries).filter(([, value]) => intact(value)));
-  const removalDiffs = filter(fixes.removalDiffs);
-  const fixEvidence = Object.fromEntries(Object.entries(fixes.excerpts).filter(([, excerpts]) =>
-    intact(excerpts) && excerpts.every(({ side, sha }) => side === 'head' || Object.hasOwn(removalDiffs, sha))));
-  const referenced = new Set(Object.values(fixEvidence).flatMap((excerpts) =>
-    excerpts.filter(({ side }) => side !== 'head').map(({ sha }) => sha)));
   const baselineDiff = baseline.diff && trustedPolicy && intact(baseline.diff) && intact(trustedPolicy) ? baseline.diff : undefined;
   return {
-    fixEvidence, removalDiffs: Object.fromEntries([...referenced].map((sha) => [sha, removalDiffs[sha]])),
     policyChanges: filter(policyChanges),
     baselineEvidence: baselineDiff ? filter(baseline.excerpts) : {},
     baselineDiff, trustedPolicy: baselineDiff ? trustedPolicy : undefined,
@@ -47,8 +41,7 @@ function authorizedEvidence({ fixes, policyChanges, baseline, trustedPolicy }, o
 }
 
 // These fields have already been checked byte-for-byte before authorizing a question.
-const PINNED_EVIDENCE = new Set(['code_fix_evidence', 'removal_diffs', 'trusted_policy_changes',
-  'baseline_evidence', 'baseline_pr_diff', 'trusted_policy']);
+const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'baseline_evidence', 'baseline_pr_diff', 'trusted_policy']);
 
 export class VerdictService {
   constructor({ mirror, token, judgeToken, fetchImpl = fetch, judgeImpl = callJev }) {
@@ -65,10 +58,9 @@ export class VerdictService {
       const { priors, fixIds, policyIds, baselineIds } = inputs;
       const policyChanges = policyIds.length ? await this.mirror.policyChanges(review) : {};
       const trustedPolicy = review.policy.review_policy_text;
-      const fixes = fixIds.length ? await this.mirror.codeFixEvidence(review, fixIds) : { excerpts: {}, removalDiffs: {} };
       const baseline = baselineIds.length && trustedPolicy ? await this.mirror.baselineEvidence(review) : { excerpts: {} };
       const options = { secrets: [this.token, this.judgeToken], limit: Infinity };
-      const evidence = authorizedEvidence({ fixes, policyChanges, baseline, trustedPolicy }, { ...options, neutralizeMentions: false });
+      const evidence = authorizedEvidence({ policyChanges, baseline, trustedPolicy }, { ...options, neutralizeMentions: false });
       const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText,
         priorFindings: priors.filter(({ id }) => fixIds.includes(id)),
         policyPriors: priors.filter(({ id }) => policyIds.includes(id)),
@@ -83,7 +75,7 @@ export class VerdictService {
       const response = await this.judgeImpl({ gatewayUrl: 'https://api.typesafe.ai', token: this.judgeToken, body, fetchImpl: this.fetchImpl });
       return { ...response, request_ids: [response.requestId], thresholds,
         ...score(review, response, thresholds, inputs, {
-          fixes: Object.keys(evidence.fixEvidence), policy: Object.keys(evidence.policyChanges),
+          policy: Object.keys(evidence.policyChanges),
           baselines: Object.keys(evidence.baselineEvidence),
         }) };
     } catch {
@@ -96,7 +88,7 @@ export class VerdictService {
       const thresholds = await this.mirror.thresholds(review.carry.main_sha);
       const { validatedPolicyReclassifiedIds, validatedCodeFixIds, validatedBaselineIds, ...verdict } = review.verdict;
       const rescored = score(review, verdict, thresholds, settlementInputs(review),
-        { fixes: validatedCodeFixIds, policy: validatedPolicyReclassifiedIds });
+        { eligibleFixIds: validatedCodeFixIds ?? [], policy: validatedPolicyReclassifiedIds });
       // Do not change finding history by carrying a verdict under stricter thresholds.
       if (validatedPolicyReclassifiedIds?.some((id) => !rescored.validatedPolicyReclassifiedIds?.includes(id))
         || validatedCodeFixIds?.some((id) => !rescored.validatedCodeFixIds?.includes(id))

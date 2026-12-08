@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3
+
+- Restore the calibrated per-blocker judge question for cited code-fix resolutions instead of asking the judge to re-review source excerpts. Unchanged-baseline and trusted policy checks are unchanged.
+
 ## 0.2.2
 
 - Accept omitted or null resolution reasons on open findings and null baseline lines. Resolved findings still require a resolution reason and the existing citation checks.
