@@ -60,8 +60,11 @@ Report contract; a report that breaks it cannot pass review:
   \`repo/relative/path:line\`, \`path:start-end\`, or \`path:line,line\`. Name an exported
   source file (a \`review/head/\` prefix is allowed). For a removal without surviving
   fixing lines, cite the deleted code as \`review/base/<file>:line\`; the judge checks
-  that file's pinned diff. Use plain digits and an ASCII hyphen, separated from
-  other text by spaces, backticks or parentheses, for example \`path/to/file.mjs:62-77\`.
+  that file's pinned diff. If the file was added and then removed within the PR,
+  read and cite \`review/original/<finding-ID>.txt:line\` when exported. The judge
+  verifies the removal against the head where that blocker was first reported.
+  Use plain digits and an ASCII hyphen, separated from other text by spaces,
+  backticks or parentheses, for example \`path/to/file.mjs:62-77\`.
   The finding's \`file\` field, a bare line number, or “Lines 62–77” is not a citation.
 - A \`simplicity\` finding needs a non-empty \`stock_replacement\` that says how it covers the scenario.
   Set \`introduced_by_pr\` to true for machinery this PR adds. Put unrelated existing-code

@@ -304,6 +304,24 @@ test('closure requires each supplied prior finding exactly once with an explicit
     'full review with no known ID cannot attribute a finding to an existing one');
 });
 
+test('a rollback cites its own inspected original blocker, not another historical file', () => {
+  const target = 'review/original/F1.txt';
+  const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'removed.mjs', line: 1,
+    title: 'Broken entry point', scenario: 'Original file fails', status: 'resolved' };
+  const check = (citation, read) => classify(parseSession(rewriteFixture((entries) => {
+    entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args.path = read;
+  }, { result: { ...report, findings: [{ ...finding, resolution_reason: `Removed at ${citation}:1.` }] } })), {
+    priorFindings: [{ id: 'F1', severity: 'blocking' }],
+    inspectionTargets: { 'removed.mjs': [target] },
+    exportedEntries: ['review/diff.patch', target, 'review/original/F2.txt', 'review/prior/removed.mjs'],
+  });
+  assert.equal(check(target, target).pass, true);
+  assert.ok(check(target, 'review/original/F2.txt').reasons.includes('prior_findings_incomplete'));
+  for (const citation of ['review/original/F2.txt', 'review/prior/removed.mjs']) {
+    assert.ok(check(citation, target).reasons.includes('prior_findings_incomplete'));
+  }
+});
+
 test('only changed trusted policy with a policy citation can propose a prior blocker downgrade', () => {
   const oldHash = 'b'.repeat(64), newHash = 'c'.repeat(64);
   const receipt = { revision: 'd'.repeat(40), sha256: oldHash };

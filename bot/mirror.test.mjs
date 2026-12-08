@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { loadReviewPolicy, loadThresholds, Mirror } from './mirror.mjs';
 import { createHash } from 'node:crypto';
 import { buildCheckOutput, prContextDigest } from './evidence.mjs';
+import { Store } from './store.mjs';
 const mainSha = 'a'.repeat(40);
 const headSha = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
@@ -135,6 +136,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const base = commit('Trusted main');
   git('switch', '-qc', 'feature');
   await writeFile(join(source, 'feature.txt'), 'old\n');
+  await writeFile(join(source, 'pr-only.txt'), 'original broken entry point\n');
   const stale = commit('Stale PR head');
   git('update-ref', 'refs/pull/7/head', stale);
   git('switch', '-qc', 'rebased', base);
@@ -185,6 +187,32 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     start_line: 1, cited_lines: '1', text: 'rebased' }]);
   assert.match(fixes.F3[0].diff, /deleted file mode/u);
   assert.match(fixes.F3[0].diff, /-broken entry point/u);
+
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const first = store.enqueue({ pr: 7, base_ref: 'main', head_sha: stale, due: 0, reason: 'synchronize' }, 1);
+  const originalBlocker = { id: null, file: 'pr-only.txt', severity: 'blocking', status: 'new', line: 1,
+    title: 'Broken entry point', scenario: 'Original file fails' };
+  const firstReview = { result: { pass: true }, findings: [originalBlocker] };
+  const running = store.update(first.id, { status: 'running' });
+  store.publicationIntent(running, firstReview);
+  store.completePublication(running, firstReview, 'failure', 2);
+  const deletionPriors = store.findings(7, true);
+  const deletionMeta = await mirror.prepare({ pr: 7, base_ref: 'main', head_sha: base, run_id: 'rolled-back' },
+    pr, deletionPriors, first, null);
+  const originPath = 'review/original/F1.txt';
+  const deletionDir = join(root, 'work', 'rolled-back', 'repo');
+  const deletionInspection = JSON.parse(await readFile(join(deletionDir, 'review/inspection.json'), 'utf8'));
+  assert.deepEqual(deletionInspection.inspectionTargets, { 'pr-only.txt': [originPath] });
+  assert.equal(await readFile(join(deletionDir, originPath), 'utf8'), 'original broken entry point\n');
+  const deletion = { ...deletionMeta, head_sha: base, findings: [{
+    id: 'F1', file: 'made-up.txt', resolution_reason: `Removed the entry point at ${originPath}:1.`,
+  }] };
+  const [{ file, side, sha, diff: removed }] = (await mirror.codeFixEvidence(deletion, ['F1'])).F1;
+  assert.deepEqual({ file, side, sha }, { file: 'pr-only.txt', side: 'original', sha: stale });
+  assert.match(removed, /-original broken entry point/u);
+  assert.deepEqual(await mirror.codeFixEvidence({ ...deletion, head_sha: stale }, ['F1']), {});
+  assert.deepEqual(await mirror.codeFixEvidence({ ...deletion, priorOrigins: {} }, ['F1']), {});
 
   git('switch', '-qc', 'oversized-review', current);
   await writeFile(join(source, 'wide.txt'), 'wide text line\n'.repeat(20_000));
@@ -282,6 +310,14 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     pr, [], original, null, null, true);
   assert.equal(equivalentReview.base_sha, equivalentBase);
   assert.equal(equivalentReview.review_route.scope, 'delta');
+  assert.equal((await mirror.prepare({ ...sameHead, head_sha: equivalentHead, run_id: 'settled-base-moved' },
+    pr, [], original, null, null, true, true)).review_route.scope, 'full');
+  git('switch', '-qc', 'clean-round-rebase', followup);
+  git('-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'merge', '-q', '--no-edit', equivalentBase);
+  const mergedHead = git('rev-parse', 'HEAD');
+  const afterClean = { ...sameHead, head_sha: mergedHead };
+  assert.equal((await mirror.carry(afterClean, deltaPrior, pr)).base_sha, equivalentBase);
+  assert.equal(await mirror.carry(afterClean, deltaPrior, pr, true), null, 'a clean delta receipt cannot waive a prior baseline dependency');
   git('switch', '-q', 'main');
   await writeFile(join(source, 'feature.txt'), 'main fix\n');
   const movedBase = commit('Fix on main');

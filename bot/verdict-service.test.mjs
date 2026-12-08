@@ -101,6 +101,22 @@ test('untrusted report, title and prior data never forward either bearer upstrea
   assert.equal(state.includes('fixture-judge-token'), false);
 });
 
+test('an unmatched PEM marker cannot drop later judge request fields', async () => {
+  const f = fixture();
+  f.review.priorFindings = [{ id: 'F1', severity: 'blocking' }];
+  f.review.findings = [{ id: 'F1', status: 'resolved' }];
+  f.service.mirror.codeFixEvidence = async () => ({ F1: [{ text: '-----BEGIN PRIVATE KEY-----\nfixture-key-data',
+    diff: 'surviving evidence', 'fixture-token': 'fixture-judge-token' }] });
+  f.service.judgeImpl = async ({ body }) => {
+    const roundTrip = JSON.parse(JSON.stringify(body));
+    assert.deepEqual(roundTrip.state.code_fix_evidence.F1, [{
+      text: '[redacted]', diff: 'surviving evidence', '[redacted]': '[redacted]',
+    }]);
+    return { model: thresholds.model, answers: { ...answers, prior_resolved_F1: { noul: 0.99 } } };
+  };
+  assert.equal((await f.service.evaluate(f.review)).decision, 'approve');
+});
+
 test('unanswered new and prior advisory findings approve in evaluation and carry', async () => {
   const f = fixture();
   f.review.priorFindings = [{ id: 'F4', severity: 'P2', status: 'still_open' }];
@@ -233,6 +249,7 @@ test('baseline proposals need pinned evidence and independent judge acceptance b
   for (const [evidence, diff, confidence, accepted] of [
     [{}, unrelated, 1, false],
     [pinned, undefined, 1, false],
+    [pinned, 'diff --git a/parser.mjs b/parser.mjs\n+-----BEGIN PRIVATE KEY-----\n+fixture-data\n', 1, false],
     [pinned, changedCaller, 0.1, false],
     [pinned, unrelated, 0.99, true],
   ]) {
@@ -243,17 +260,27 @@ test('baseline proposals need pinned evidence and independent judge acceptance b
     service.judgeImpl = async ({ body }) => {
       assert.deepEqual(body.state.baseline_evidence, evidence);
       assert.equal(body.state.trusted_policy, review.policy.review_policy_text);
-      assert.equal(body.state.baseline_pr_diff, diff);
-      assert.equal(Boolean(body.questions.baseline_unchanged_F1), Boolean(evidence.F1 && diff));
+      const complete = diff?.includes('-----BEGIN') ? undefined : diff;
+      assert.equal(body.state.baseline_pr_diff, complete);
+      assert.equal(Boolean(body.questions.baseline_unchanged_F1), Boolean(evidence.F1 && complete));
       assert.equal(body.questions.prior_resolved_F1, undefined);
       return { model: thresholds.model, answers: { ...answers, baseline_unchanged_F1: { noul: confidence } } };
     };
     review.verdict = await service.evaluate(review);
     assert.equal(review.verdict.decision, accepted ? 'approve' : 'block');
     store.recordVerdict(current, review);
+    assert.equal(store.hasSettledBaseline(1), false, 'a verdict checkpoint is not a settlement');
     assert.equal(findingsForPublication(review)[0].status, accepted ? 'resolved' : 'still_open');
     store.completePublication(current, review, accepted ? 'success' : 'failure', 2);
     assert.deepEqual(store.findings(1, true).map(({ id }) => id), accepted ? [] : ['F1']);
+    assert.equal(store.hasSettledBaseline(1), accepted);
+    assert.equal(store.hasSettledBaseline(2), false);
     if (accepted) assert.equal(store.findings(1)[0].status, 'resolved');
   }
+  const cleanDelta = store.update(queue().id, { status: 'running' });
+  const clean = { ...review, result: { pass: true }, findings: [], priorFindings: [] };
+  store.publicationIntent(cleanDelta, clean);
+  store.completePublication(cleanDelta, clean, 'success', 3);
+  assert.equal(store.latest(1).id, cleanDelta.id);
+  assert.equal(store.hasSettledBaseline(1), true, 'a later clean delta cannot forget a settled baseline');
 });

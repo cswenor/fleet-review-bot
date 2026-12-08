@@ -250,6 +250,24 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       if (Object.hasOwn(allTargets, path)) allTargets[path].push(`review/${side}/${path}`);
     }
   }
+  for (const { id, blocker_origin: origin } of priorFindings?.findings ?? []) {
+    if (!/^F[1-9]\d*$/u.test(id) || !/^[0-9a-f]{40}$/u.test(origin?.sha ?? '')) continue;
+    let content;
+    try {
+      if ((await git('--literal-pathspecs', 'ls-tree', '-z', headSha, '--', origin.file)).length) continue;
+      const entry = (await git('--literal-pathspecs', 'ls-tree', '-l', '-z', origin.sha, '--', origin.file)).toString();
+      const blob = /^100(?:644|755) blob ([a-f0-9]{40}) +(\d+)\t/u.exec(entry);
+      if (!blob || entry.slice(blob[0].length) !== `${origin.file}\0` || Number(blob[2]) > 1024 * 1024) continue;
+      content = await git('cat-file', 'blob', blob[1]);
+    } catch (error) {
+      if (!(error instanceof WorkspaceExportError)) throw error;
+      continue; // An unavailable original object cannot prove a deletion.
+    }
+    if (content.length > budget.limit - budget.used) continue;
+    const path = `original/${id}.txt`;
+    await put(path, content);
+    if (!paths.length && !deltaPaths) (allTargets[origin.file] ??= []).push(`review/${path}`);
+  }
   // Oversized or unsupported changed sources cannot borrow credit from a
   // checkout copy, another side, or a generated skip receipt.
   for (const path of uninspectablePaths) {

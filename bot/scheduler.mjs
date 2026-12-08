@@ -786,6 +786,7 @@ export class Scheduler {
       if (!needsFastCi && !row.allow_draft) await markStarted();
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const previous = this.store.latest(row.pr);
+      const settledBaseline = this.store.hasSettledBaseline(row.pr);
       const needsRerequestReview = () => this.#unsatisfiedRerequest(row, previous?.rerequest_watermark);
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
       const branchUpdate = CARRY_REASONS.includes(row.reason) && previous?.head_sha !== row.head_sha;
@@ -794,7 +795,7 @@ export class Scheduler {
       const reusable = previousReport?.carry?.kind !== 'deferral_settlement';
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
-        && !explicitCheckRerequest && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr) : null;
+        && !explicitCheckRerequest && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr, settledBaseline) : null;
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const findings = this.store.findings(row.pr, true);
       // Show every comment since the review that last judged the open findings started.
@@ -839,7 +840,7 @@ export class Scheduler {
         sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
         reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
-          && ledgerMatches(previousReport));
+          && ledgerMatches(previousReport), settledBaseline);
       workspacePrepared = true;
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });

@@ -160,7 +160,14 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
       baselineIds.push(id);
       return true;
     }
-    if (finding?.status === 'resolved') return hasFileLineReference(finding.resolution_reason, files);
+    if (finding?.status === 'resolved') {
+      for (const { path } of resolutionCitations(finding.resolution_reason)) {
+        if (path.startsWith('review/original/')) {
+          if (path === `review/original/${id}.txt` && inspected(path)) return true;
+        } else if (files.has(path) || files.has(path.replace(/^review\/(?:head|base)\//u, ''))) return true;
+      }
+      return false;
+    }
     if (finding?.status !== 'still_open') return false;
     if (severity !== 'blocking' || finding.severity === 'blocking') return true;
     const priorHash = priorPolicies[id]?.sha256;

@@ -156,7 +156,7 @@ export class Mirror {
     return prior;
   }
 
-  carry(row, previous, pr) {
+  carry(row, previous, pr, settledBaseline = false) {
     const work = this.chain.then(async () => {
       const prior = this.#matchingPrior(row, previous, pr);
       if (!prior?.reportText) return null;
@@ -182,6 +182,7 @@ export class Mirror {
       const policy = await this.policyReceipt(mainSha);
       if (!sameReviewPolicy(policy, prior.policy)) return null;
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
+      if (settledBaseline && baseSha !== previous.base_sha) return null;
       const commits = (await this.git('log', '--reverse', '--format=%H%x00%s', `${baseSha}..${row.head_sha}`)).trimEnd()
         .split('\n').filter(Boolean).map((line) => { const [sha, subject] = line.split('\0'); return { sha, subject }; });
       const review = { ...prior, head_sha: row.head_sha, base_sha: baseSha, commits, diff: '',
@@ -197,7 +198,7 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
-  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false) {
+  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -212,6 +213,7 @@ export class Mirror {
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       const policy = await this.policyReceipt(mainSha);
       const baselineReview = allowDelta && previous?.status === 'completed' && previous.head_sha !== row.head_sha
+        && (!settledBaseline || baseSha === previous.base_sha)
         ? this.#matchingPrior(row, previous, pr) : null;
       const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
         ? previous.head_sha : undefined;
@@ -233,6 +235,8 @@ export class Mirror {
         policy, review_route,
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
           .map(({ id, blocker_policy }) => [id, blocker_policy])),
+        priorOrigins: Object.fromEntries(findings.filter(({ blocker_origin }) => blocker_origin)
+          .map(({ id, blocker_origin }) => [id, blocker_origin])),
         pr_context_sha256: prContextDigest(pr) };
       // Prepare fetches again; do not reuse authority from a different snapshot.
       if (sameHeadProof && baseSha === sameHeadProof.base_sha && mainSha === sameHeadProof.carry.main_sha
@@ -276,7 +280,7 @@ export class Mirror {
     try {
       const { stdout } = await this.command([`--git-dir=${this.gitDir}`, '--literal-pathspecs', 'diff',
         '--no-color', '--no-ext-diff', '--no-textconv', '--no-relative', '--no-renames', '--ignore-submodules=none',
-        '--binary', '--unified=3', base, head, '--', ...(path ? [path] : [])], { maxBuffer });
+        '--submodule=short', '--binary', '--unified=3', base, head, '--', ...(path ? [path] : [])], { maxBuffer });
       return stdout.trim() ? stdout : null;
     } catch {
       // Unknown or oversize evidence must not authorize settlement.
@@ -313,6 +317,20 @@ export class Mirror {
       const { resolution_reason: reason } = review.findings.find((finding) => finding.id === id);
       const excerpts = [];
       for (const { path, lines } of resolutionCitations(reason)) {
+        if (path === `review/original/${id}.txt`) {
+          const origin = review.priorOrigins?.[id];
+          if (!origin || !/^[0-9a-f]{40}$/u.test(origin.sha)) continue;
+          let current;
+          try { current = await this.git('--literal-pathspecs', 'ls-tree', '-z', review.head_sha, '--', origin.file); }
+          catch { continue; }
+          if (current) continue;
+          const source = await this.#excerpt(origin.sha, origin.file, lines);
+          const diff = source && await this.#pinnedDiff({ ...review, base_sha: origin.sha }, origin.file, 16 * 1024);
+          if (diff) excerpts.push({ file: origin.file, side: 'original', ...source, diff });
+          if (excerpts.length === 4) break;
+          continue;
+        }
+        if (/^review\/(?:symlinks\/)?(?:prior|original)\//u.test(path)) continue;
         const base = path.startsWith('review/base/');
         const file = path.replace(/^review\/(?:base|head)\//u, '');
         const source = await this.#excerpt(base ? review.base_sha : review.head_sha, file, lines);
