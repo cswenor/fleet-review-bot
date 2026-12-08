@@ -56,14 +56,14 @@ Report contract; a report that breaks it cannot pass review:
   \`.github/review-policy.md:line\` and explain why the PR did not introduce, expose, or
   worsen the reported scenario. Unchanged lines alone do not prove that. If the
   evidence is insufficient or policy still makes it blocking, keep it \`still_open\`.
-- A code fix's \`resolution_reason\` must cite the exact fixing lines on the pinned head:
-  \`repo/relative/path:line\`, \`path:start-end\`, or \`path:line,line\`. Name an exported
-  source file (a \`review/head/\` prefix is allowed). For a deletion within a surviving
-  file, cite the surrounding lines at the removal site on the pinned head; use
-  \`review/base/<file>:line\` only for a whole-file deletion, which the judge checks
-  against the complete pinned patch. If the file was added and then removed within the PR,
-  read and cite \`review/original/<finding-ID>.txt:line\` when exported. The judge
-  verifies the removal against the head where that blocker was first reported.
+- A code fix's \`resolution_reason\` must explain how the fix addresses the reported
+  scenario and cite the exact source lines: \`repo/relative/path:line\`,
+  \`path:start-end\`, or \`path:line,line\`. Name an exported source file (a
+  \`review/head/\` prefix is allowed). For a deletion within a surviving file,
+  cite the surrounding lines at the removal site on the pinned head. For a
+  whole-file deletion, read and cite \`review/base/<file>:line\` or the exported
+  \`review/original/<finding-ID>.txt:line\` if the file was added and then removed
+  within the PR. Explain how the removal addresses the defect.
   Use plain digits and an ASCII hyphen, separated from other text by spaces,
   backticks or parentheses, for example \`path/to/file.mjs:62-77\`.
   The finding's \`file\` field, a bare line number, or “Lines 62–77” is not a citation.

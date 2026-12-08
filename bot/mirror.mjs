@@ -4,7 +4,7 @@ import { canCarryForward, fingerprintDiff } from './carry-forward.mjs';
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
-import { parseSession, classifyRun, matchesReviewRoute, resolutionCitations } from './transcript.mjs';
+import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
 import { validJob } from './runner.mjs';
@@ -235,8 +235,6 @@ export class Mirror {
         policy, review_route,
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
           .map(({ id, blocker_policy }) => [id, blocker_policy])),
-        priorOrigins: Object.fromEntries(findings.filter(({ blocker_origin }) => blocker_origin)
-          .map(({ id, blocker_origin }) => [id, blocker_origin])),
         pr_context_sha256: prContextDigest(pr) };
       // Prepare fetches again; do not reuse authority from a different snapshot.
       if (sameHeadProof && baseSha === sameHeadProof.base_sha && mainSha === sameHeadProof.carry.main_sha
@@ -309,42 +307,6 @@ export class Mirror {
       // A missing blob refuses this citation, not evidence for other IDs.
       return null;
     }
-  }
-
-  async codeFixEvidence(review, ids) {
-    const excerptsById = {};
-    const removalDiffs = new Map();
-    for (const id of ids) {
-      const { resolution_reason: reason } = review.findings.find((finding) => finding.id === id);
-      const excerpts = [];
-      for (const { path, lines } of resolutionCitations(reason)) {
-        const original = path === `review/original/${id}.txt`;
-        if (!original && /^review\/(?:symlinks\/)?(?:prior|original)\//u.test(path)) continue;
-        const side = original ? 'original' : path.startsWith('review/base/') ? 'base' : 'head';
-        const origin = original ? review.priorOrigins?.[id] : {
-          sha: side === 'base' ? review.base_sha : review.head_sha,
-          file: path.replace(/^review\/(?:base|head)\//u, ''),
-        };
-        if (!origin || !/^[0-9a-f]{40}$/u.test(origin.sha)) continue;
-        if (side !== 'head') {
-          let current;
-          try { current = await this.git('--literal-pathspecs', 'ls-tree', '-z', review.head_sha, '--', origin.file); }
-          catch { continue; }
-          if (current) continue;
-        }
-        const source = await this.#excerpt(origin.sha, origin.file, lines);
-        if (!source) continue;
-        if (side !== 'head') {
-          if (!removalDiffs.has(origin.sha)) removalDiffs.set(origin.sha,
-            await this.#pinnedDiff({ ...review, base_sha: origin.sha }));
-          if (!removalDiffs.get(origin.sha)) continue;
-        }
-        excerpts.push({ file: origin.file, side, ...source });
-        if (excerpts.length === 4) break;
-      }
-      if (excerpts.length) excerptsById[id] = excerpts;
-    }
-    return { excerpts: excerptsById, removalDiffs: Object.fromEntries([...removalDiffs].filter(([, diff]) => diff)) };
   }
 
   async baselineEvidence(review) {

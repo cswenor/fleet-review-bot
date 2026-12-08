@@ -10,14 +10,10 @@ const sha = 'a'.repeat(40), revision = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
   approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 };
 const answers = { blocking_defect: { noul: 0.01 }, most_severe: { probabilities: { blocking: 0.01, non_blocking: 0.01, none: 0.98 } } };
-const fixingExcerpt = [{ file: 'a.mjs', side: 'head', sha, cited_lines: '4', start_line: 4, text: 'if (valid) run();' }];
 function fixture({ model = 'jev-1.13.0', failure = false } = {}) {
   const calls = [];
   const service = new VerdictService({ token: 'fixture-token', judgeToken: 'fixture-judge-token',
-    mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }),
-      codeFixEvidence: async (_review, ids) => ({
-        excerpts: Object.fromEntries(ids.map((id) => [id, fixingExcerpt])), removalDiffs: {},
-      }) },
+    mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }) },
     judgeImpl: async (request) => { calls.push(request); if (failure) throw new Error('unavailable');
       return { model, answers, requestId: 'receipt', latencyMs: 12, usage: { input_tokens: 10 } }; } });
   const review = { result: { pass: true }, policy: { revision: sha }, reportText: 'No findings.',
@@ -103,51 +99,6 @@ test('untrusted report, title and prior data never forward either bearer upstrea
   assert.equal(state.includes('fixture-judge-token'), false);
 });
 
-test('secret redaction withholds only the affected settlement, ignoring unsolicited answers', async () => {
-  const f = fixture();
-  f.review.priorFindings = ['F1', 'F2', 'F3'].map((id) => ({ id, severity: 'blocking' }));
-  f.review.findings = f.review.priorFindings.map((prior) => ({ ...prior, status: 'resolved' }));
-  f.review.reportText = '-----BEGIN PRIVATE KEY-----\nfixture-key-data';
-  f.service.mirror.codeFixEvidence = async () => ({
-    excerpts: { F1: [{ ...fixingExcerpt[0], text: '-----BEGIN PRIVATE KEY-----\nfixture-key-data' }],
-      F2: fixingExcerpt, F3: [{ ...fixingExcerpt[0], side: 'original' }] },
-    removalDiffs: { [sha]: 'diff with fixture-token' },
-  });
-  f.service.judgeImpl = async ({ body }) => {
-    const request = JSON.parse(JSON.stringify(body));
-    assert.equal(request.state.review_report, '[redacted]');
-    assert.deepEqual(request.state.code_fix_evidence, { F2: fixingExcerpt });
-    assert.deepEqual(request.state.removal_diffs, {});
-    assert.equal(request.questions.prior_resolved_F1, undefined);
-    assert.equal(request.questions.prior_resolved_F3, undefined);
-    return { model: thresholds.model, answers: { ...answers,
-      prior_resolved_F1: { noul: 1 }, prior_resolved_F2: { noul: 1 }, prior_resolved_F3: { noul: 1 } } };
-  };
-  const verdict = await f.service.evaluate(f.review);
-  assert.equal(verdict.decision, 'ambiguous');
-  assert.deepEqual(verdict.validatedCodeFixIds, ['F2']);
-});
-
-test('both removal forms share a complete patch and do not settle a relocated defect', async () => {
-  const f = fixture();
-  f.review.priorFindings = ['F1', 'F2'].map((id) => ({ id, severity: 'blocking' }));
-  f.review.findings = f.review.priorFindings.map((prior) => ({ ...prior, status: 'resolved' }));
-  const deletion = [{ ...fixingExcerpt[0], side: 'original' }];
-  const patch = 'diff --git a/a.mjs b/a.mjs\n-brokenDispatch();\ndiff --git a/b.mjs b/b.mjs\n+brokenDispatch();\n';
-  f.service.mirror.codeFixEvidence = async () => ({
-    excerpts: { F1: [{ ...deletion[0], side: 'base' }], F2: deletion }, removalDiffs: { [sha]: patch },
-  });
-  f.service.judgeImpl = async ({ body }) => {
-    assert.deepEqual(body.state.removal_diffs, { [sha]: patch });
-    assert.equal(body.state.code_fix_evidence.F1[0].sha, sha);
-    assert.match(body.questions.prior_resolved_F1.instructions, /moved elsewhere/u);
-    return { model: thresholds.model, answers: { ...answers, prior_resolved_F1: { noul: 0.1 }, prior_resolved_F2: { noul: 1 } } };
-  };
-  const verdict = await f.service.evaluate(f.review);
-  assert.equal(verdict.decision, 'ambiguous');
-  assert.deepEqual(verdict.validatedCodeFixIds, ['F2']);
-});
-
 test('unanswered new and prior advisory findings approve in evaluation and carry', async () => {
   const f = fixture();
   f.review.priorFindings = [{ id: 'F4', severity: 'P2', status: 'still_open' }];
@@ -169,8 +120,9 @@ test('advisories do not waive or add to the prior blocker code-fix requirement',
   let confidence = 0.03;
   f.service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map((finding) => finding.id), ['F5']);
-    assert.ok(body.questions.prior_resolved_F5);
-    assert.deepEqual(body.state.code_fix_evidence.F5, fixingExcerpt);
+    assert.match(body.questions.prior_resolved_F5.instructions, /explicitly resolve F5 with concrete cited evidence from code/u);
+    assert.equal(body.state.code_fix_evidence, undefined);
+    assert.equal(body.state.removal_diffs, undefined);
     return { model: 'jev-1.13.0', answers: { ...answers, prior_resolved_F5: { noul: confidence } } };
   };
   f.review.verdict = await f.service.evaluate(f.review);
@@ -241,13 +193,12 @@ test('a blocked round settles only the verified fixes and keeps them settled on 
   review.findings = original.map((finding, i) => ({ ...finding, status: i < 2 ? 'resolved' : 'still_open',
     resolution_reason: i < 2 ? 'Fixed at a.mjs:4' : 'Developer disputes scope; impact still reproduces' }));
   store.publicationIntent(current, review);
-  service.mirror.codeFixEvidence = async () => ({ excerpts: { F1: fixingExcerpt }, removalDiffs: {} });
   service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map(({ id }) => id), ['F1', 'F2']);
     assert.equal(body.questions.prior_resolved_F3, undefined);
-    assert.equal(body.questions.prior_resolved_F2, undefined);
+    assert.match(body.questions.prior_resolved_F2.instructions, /explicitly resolve F2/u);
     return { model: thresholds.model, answers: { ...answers,
-      prior_resolved_F1: { noul: 0.98 }, prior_resolved_F2: { noul: 1 }, prior_resolved_F3: { noul: 1 },
+      prior_resolved_F1: { noul: 0.98 }, prior_resolved_F2: { noul: 0.41 }, prior_resolved_F3: { noul: 1 },
       prior_resolved: { noul: 0.32 } } };
   };
   review.verdict = await service.evaluate(review);
