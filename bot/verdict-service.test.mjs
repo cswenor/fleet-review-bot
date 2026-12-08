@@ -10,10 +10,12 @@ const sha = 'a'.repeat(40), revision = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
   approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 };
 const answers = { blocking_defect: { noul: 0.01 }, most_severe: { probabilities: { blocking: 0.01, non_blocking: 0.01, none: 0.98 } } };
+const fixingExcerpt = [{ file: 'a.mjs', side: 'head', sha, cited_lines: '4', start_line: 4, text: 'if (valid) run();' }];
 function fixture({ model = 'jev-1.13.0', failure = false } = {}) {
   const calls = [];
   const service = new VerdictService({ token: 'fixture-token', judgeToken: 'fixture-judge-token',
-    mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }) },
+    mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }),
+      codeFixEvidence: async (_review, ids) => Object.fromEntries(ids.map((id) => [id, fixingExcerpt])) },
     judgeImpl: async (request) => { calls.push(request); if (failure) throw new Error('unavailable');
       return { model, answers, requestId: 'receipt', latencyMs: 12, usage: { input_tokens: 10 } }; } });
   const review = { result: { pass: true }, policy: { revision: sha }, reportText: 'No findings.',
@@ -117,16 +119,19 @@ test('advisories do not waive or add to the prior blocker code-fix requirement',
   f.review.priorFindings = [{ id: 'F4', severity: 'P3' }, { id: 'F5', severity: 'blocking' }];
   f.review.findings = [{ id: 'F4', severity: 'P3', status: 'still_open' },
     { id: 'F5', severity: 'blocking', status: 'resolved', resolution_reason: 'Fixed in a.mjs:4' }];
+  let confidence = 0.03;
   f.service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map((finding) => finding.id), ['F5']);
     assert.ok(body.questions.prior_resolved_F5);
-    return { model: 'jev-1.13.0', answers: { ...answers, prior_resolved_F5: { noul: 0.03 } } };
+    assert.deepEqual(body.state.code_fix_evidence.F5, fixingExcerpt);
+    return { model: 'jev-1.13.0', answers: { ...answers, prior_resolved_F5: { noul: confidence } } };
   };
   f.review.verdict = await f.service.evaluate(f.review);
   assert.equal(f.review.verdict.decision, 'ambiguous');
   f.review.carry = { main_sha: revision };
   assert.equal((await f.service.carry(f.review)).decision, 'ambiguous');
-  f.review.verdict.answers.prior_resolved_F5.noul = 0.99;
+  confidence = 0.99;
+  f.review.verdict = await f.service.evaluate(f.review);
   assert.equal((await f.service.carry(f.review)).decision, 'approve');
 });
 
@@ -189,11 +194,14 @@ test('a blocked round settles only the verified fixes and keeps them settled on 
   review.findings = original.map((finding, i) => ({ ...finding, status: i < 2 ? 'resolved' : 'still_open',
     resolution_reason: i < 2 ? 'Fixed at a.mjs:4' : 'Developer disputes scope; impact still reproduces' }));
   store.publicationIntent(current, review);
+  service.mirror.codeFixEvidence = async () => ({ F1: fixingExcerpt });
   service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map(({ id }) => id), ['F1', 'F2']);
     assert.equal(body.questions.prior_resolved_F3, undefined);
+    assert.equal(body.questions.prior_resolved_F2, undefined);
     return { model: thresholds.model, answers: { ...answers,
-      prior_resolved_F1: { noul: 0.98 }, prior_resolved_F3: { noul: 1 }, prior_resolved: { noul: 0.32 } } };
+      prior_resolved_F1: { noul: 0.98 }, prior_resolved_F2: { noul: 1 }, prior_resolved_F3: { noul: 1 },
+      prior_resolved: { noul: 0.32 } } };
   };
   review.verdict = await service.evaluate(review);
   assert.equal(review.verdict.decision, 'block');
@@ -218,17 +226,25 @@ test('baseline proposals need pinned evidence and independent judge acceptance b
   review.result.baselineIds = [blocker.id];
   review.findings = [{ ...blocker, status: 'resolved', introduced_by_pr: false, baseline_base_line: 3,
     resolution_reason: 'Same trigger on both sides; unchanged baseline under .github/review-policy.md:1.' }];
-  const source = { start_line: 1, anchor_line: 3, text: 'callWithoutGuard();' };
-  const pinned = { F1: { file: 'a.mjs', base: { ...source, sha: revision }, head: { ...source, sha, anchor_line: 4 } } };
-  for (const [evidence, confidence, accepted] of [[{}, 1, false], [pinned, 0.1, false], [pinned, 0.99, true]]) {
+  const source = { start_line: 1, cited_lines: '3', text: 'callWithoutGuard();' };
+  const pinned = { F1: { file: 'a.mjs', base: { ...source, sha: revision }, head: { ...source, sha, cited_lines: '4' } } };
+  const unrelated = 'diff --git a/README.md b/README.md\n+Fix spelling\n';
+  const changedCaller = 'diff --git a/caller.mjs b/caller.mjs\n+callWithoutGuard();\n';
+  for (const [evidence, diff, confidence, accepted] of [
+    [{}, unrelated, 1, false],
+    [pinned, undefined, 1, false],
+    [pinned, changedCaller, 0.1, false],
+    [pinned, unrelated, 0.99, true],
+  ]) {
     const current = store.update(queue().id, { status: 'running' });
     review.priorFindings = store.findings(1, true);
     store.publicationIntent(current, review);
-    service.mirror.baselineEvidence = async () => evidence;
+    service.mirror.baselineEvidence = async () => ({ excerpts: evidence, diff });
     service.judgeImpl = async ({ body }) => {
       assert.deepEqual(body.state.baseline_evidence, evidence);
       assert.equal(body.state.trusted_policy, review.policy.review_policy_text);
-      assert.equal(Boolean(body.questions.baseline_unchanged_F1), Boolean(evidence.F1));
+      assert.equal(body.state.baseline_pr_diff, diff);
+      assert.equal(Boolean(body.questions.baseline_unchanged_F1), Boolean(evidence.F1 && diff));
       assert.equal(body.questions.prior_resolved_F1, undefined);
       return { model: thresholds.model, answers: { ...answers, baseline_unchanged_F1: { noul: confidence } } };
     };

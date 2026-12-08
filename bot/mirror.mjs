@@ -4,7 +4,7 @@ import { canCarryForward, fingerprintDiff } from './carry-forward.mjs';
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
-import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
+import { parseSession, classifyRun, matchesReviewRoute, resolutionCitations } from './transcript.mjs';
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
 import { validJob } from './runner.mjs';
@@ -61,12 +61,12 @@ export class Mirror {
     this.gitDir = join(stateRoot, 'mirror.git');
     this.chain = Promise.resolve();
   }
-  async command(args, { fetch = false, env = {}, signal: parentSignal, encoding = 'utf8' } = {}) {
+  async command(args, { fetch = false, env = {}, signal: parentSignal, encoding = 'utf8', maxBuffer = 16 * 1024 * 1024 } = {}) {
     const timeout = fetch ? this.timeouts.fetch : this.timeouts.git;
     const signal = parentSignal ? AbortSignal.any([AbortSignal.timeout(timeout), parentSignal]) : AbortSignal.timeout(timeout);
     const offset = Number(env.GIT_CONFIG_COUNT ?? 0);
     try {
-      return await this.execute('git', args, { maxBuffer: 16 * 1024 * 1024, encoding,
+      return await this.execute('git', args, { maxBuffer, encoding,
         timeout, signal, detached: true, killSignal: 'SIGKILL',
         env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env, GIT_CONFIG_COUNT: String(offset + 2),
           [`GIT_CONFIG_KEY_${offset}`]: 'http.lowSpeedLimit', [`GIT_CONFIG_VALUE_${offset}`]: '1000',
@@ -272,32 +272,75 @@ export class Mirror {
     }
     return changes;
   }
+  async #pinnedDiff({ base_sha: base, head_sha: head }, path, maxBuffer) {
+    try {
+      const { stdout } = await this.command([`--git-dir=${this.gitDir}`, '--literal-pathspecs', 'diff',
+        '--no-color', '--no-ext-diff', '--no-textconv', '--no-relative', '--no-renames', '--ignore-submodules=none',
+        '--binary', '--unified=3', base, head, '--', ...(path ? [path] : [])], { maxBuffer });
+      return stdout.trim() ? stdout : null;
+    } catch {
+      // Unknown or oversize evidence must not authorize settlement.
+      return null;
+    }
+  }
+
+  async #excerpt(sha, file, anchors) {
+    if (anchors.length > 256) return null;
+    const ranges = anchors.split(',').flatMap((range) => range.split('-').map(Number));
+    const first = Math.min(...ranges), last = Math.max(...ranges);
+    if (!Number.isSafeInteger(last) || last - first > 80) return null;
+    try {
+      const entry = await this.git('--literal-pathspecs', 'ls-tree', '-z', sha, '--', file);
+      const match = /^100(?:644|755) blob ([a-f0-9]{40})\t/u.exec(entry);
+      if (!match || entry.slice(match[0].length) !== `${file}\0`) return null;
+      const object = match[1];
+      if (Number(await this.git('cat-file', '-s', object)) > 1024 * 1024) return null;
+      const source = await this.git('cat-file', 'blob', object);
+      const lines = source.replace(/\r?\n$/u, '').split(/\r?\n/u);
+      if (source.includes('\0') || last > lines.length || !lines.slice(first - 1, last).some((line) => line.trim())) return null;
+      const start = Math.max(0, first - 21);
+      const text = lines.slice(start, last + 20).join('\n');
+      return Buffer.byteLength(text) <= 8192 ? { sha, start_line: start + 1, cited_lines: anchors, text } : null;
+    } catch {
+      // A missing blob refuses this citation, not evidence for other IDs.
+      return null;
+    }
+  }
+
+  async codeFixEvidence(review, ids) {
+    const evidence = {};
+    for (const id of ids) {
+      const { resolution_reason: reason } = review.findings.find((finding) => finding.id === id);
+      const excerpts = [];
+      for (const { path, lines } of resolutionCitations(reason)) {
+        const base = path.startsWith('review/base/');
+        const file = path.replace(/^review\/(?:base|head)\//u, '');
+        const source = await this.#excerpt(base ? review.base_sha : review.head_sha, file, lines);
+        if (!source) continue;
+        // A base cite is not fixing code by itself. Supply the actual change
+        // at that path (including a deletion) from the exact base/head trees.
+        const diff = base ? await this.#pinnedDiff(review, file, 16 * 1024) : null;
+        if (!base || diff) excerpts.push({ file, side: base ? 'base' : 'head', ...source, ...(diff && { diff }) });
+        if (excerpts.length === 4) break;
+      }
+      if (excerpts.length) evidence[id] = excerpts;
+    }
+    return evidence;
+  }
+
   async baselineEvidence(review) {
-    const { base_sha: base, head_sha: head } = review;
     const excerpts = {};
+    const diff = await this.#pinnedDiff(review, null, 256 * 1024);
+    if (!diff) return { excerpts };
     for (const id of review.result.baselineIds) {
       const { file, line, baseline_base_line: baseLine } = review.findings.find((finding) => finding.id === id);
-      const excerpt = async (sha, anchor) => {
-        const entry = await this.git('--literal-pathspecs', 'ls-tree', '-z', sha, '--', file);
-        const match = /^100(?:644|755) blob ([a-f0-9]{40})\t/u.exec(entry);
-        if (!match || entry.slice(match[0].length) !== `${file}\0`) return null;
-        const object = match[1];
-        if (Number(await this.git('cat-file', '-s', object)) > 1024 * 1024) return null;
-        const source = await this.git('cat-file', 'blob', object);
-        const lines = source.replace(/\r?\n$/u, '').split(/\r?\n/u);
-        if (source.includes('\0') || !lines[anchor - 1]?.trim()) return null;
-        const start = Math.max(0, anchor - 21);
-        const text = lines.slice(start, anchor + 20).join('\n');
-        return text.length <= 8192 ? { sha, start_line: start + 1, anchor_line: anchor, text } : null;
-      };
-      try {
-        const [before, after] = await Promise.all([excerpt(base, baseLine), excerpt(head, line)]);
-        if (before && after) excerpts[id] = { file, base: before, head: after };
-      } catch {
-        // A missing blob refuses this proposal, not independent code-fix evidence.
-      }
+      const [base, head] = await Promise.all([
+        this.#excerpt(review.base_sha, file, String(baseLine)),
+        this.#excerpt(review.head_sha, file, String(line)),
+      ]);
+      if (base && head) excerpts[id] = { file, base, head };
     }
-    return excerpts;
+    return { excerpts, diff };
   }
   async result(row, exit) {
     const work = join(this.workRoot, row.run_id);

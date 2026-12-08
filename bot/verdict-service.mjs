@@ -10,9 +10,9 @@ function settlementInputs(review) {
   return { priors, fixIds, policyIds, baselineIds };
 }
 
-function score(review, response, thresholds, inputs, baselineEvidenceIds) {
+function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, fixEvidenceIds, baselineEvidenceIds) {
   return scoreVerdict({ answers: response.answers, thresholds, model: response.model, structuredFindings: review.findings,
-    ...inputs, baselineEvidenceIds });
+    fixIds, policyIds, baselineIds, fixEvidenceIds, baselineEvidenceIds });
 }
 
 export class VerdictService {
@@ -30,11 +30,13 @@ export class VerdictService {
       const { priors, fixIds, policyIds, baselineIds } = inputs;
       const policyChanges = policyIds.length ? await this.mirror.policyChanges(review) : undefined;
       const trustedPolicy = review.policy.review_policy_text;
-      const baselineEvidence = baselineIds.length && trustedPolicy ? await this.mirror.baselineEvidence(review) : {};
+      const fixEvidence = fixIds.length ? await this.mirror.codeFixEvidence(review, fixIds) : {};
+      const baseline = baselineIds.length && trustedPolicy ? await this.mirror.baselineEvidence(review) : { excerpts: {} };
       const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText,
-        priorFindings: priors.filter(({ id }) => fixIds.includes(id)), fixIds,
+        priorFindings: priors.filter(({ id }) => fixIds.includes(id)), fixEvidence,
         policyPriors: priors.filter(({ id }) => policyIds.includes(id)),
-        baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), baselineEvidence, trustedPolicy,
+        baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), baselineEvidence: baseline.excerpts,
+        baselineDiff: baseline.diff, trustedPolicy,
         replies: review.replies, structuredFindings: review.findings, policyChanges, model: thresholds.model });
       // Reviewer output is untrusted, including any bearer it might have read. Redact
       // the complete JSON state before forwarding it upstream; never truncate verdict inputs.
@@ -44,7 +46,7 @@ export class VerdictService {
       // fallback; its credential remains in this trusted web process only.
       const response = await this.judgeImpl({ gatewayUrl: 'https://api.typesafe.ai', token: this.judgeToken, body, fetchImpl: this.fetchImpl });
       return { ...response, request_ids: [response.requestId], thresholds,
-        ...score(review, response, thresholds, inputs, Object.keys(baselineEvidence)) };
+        ...score(review, response, thresholds, inputs, Object.keys(fixEvidence), baseline.diff ? Object.keys(baseline.excerpts) : []) };
     } catch {
       // Provider/configuration errors are evidence of no verdict, not permission to approve.
       return { decision: 'ambiguous', reason: 'verdict_unavailable', request_ids: [] };
@@ -54,7 +56,7 @@ export class VerdictService {
     try {
       const thresholds = await this.mirror.thresholds(review.carry.main_sha);
       const { validatedPolicyReclassifiedIds, validatedCodeFixIds, validatedBaselineIds, ...verdict } = review.verdict;
-      const rescored = score(review, verdict, thresholds, settlementInputs(review));
+      const rescored = score(review, verdict, thresholds, settlementInputs(review), validatedCodeFixIds);
       // Do not change finding history by carrying a verdict under stricter thresholds.
       if (validatedPolicyReclassifiedIds?.some((id) => !rescored.validatedPolicyReclassifiedIds?.includes(id))
         || validatedCodeFixIds?.some((id) => !rescored.validatedCodeFixIds?.includes(id))

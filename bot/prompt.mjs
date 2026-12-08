@@ -56,12 +56,13 @@ Report contract; a report that breaks it cannot pass review:
   \`.github/review-policy.md:line\` and explain why the PR did not introduce, expose, or
   worsen the reported scenario. Unchanged lines alone do not prove that. If the
   evidence is insufficient or policy still makes it blocking, keep it \`still_open\`.
-- A code fix's \`resolution_reason\` must cite the fixing code as \`repo/relative/path:line\`,
-  \`path:start-end\` or \`path:line,line\`, naming a file listed in review/inspection.json
-  \`exportedEntries\` (a review/head/ or review/base/ prefix is allowed). Use plain digits and an
-  ASCII hyphen, separated from other text by spaces, backticks or parentheses, for example
-  \`path/to/file.mjs:62-77\`. The finding's \`file\` field does not count: "Lines 62–77" or a bare
-  line number is rejected.
+- A code fix's \`resolution_reason\` must cite the exact fixing lines on the pinned head:
+  \`repo/relative/path:line\`, \`path:start-end\`, or \`path:line,line\`. Name an exported
+  source file (a \`review/head/\` prefix is allowed). For a removal without surviving
+  fixing lines, cite the deleted code as \`review/base/<file>:line\`; the judge checks
+  that file's pinned diff. Use plain digits and an ASCII hyphen, separated from
+  other text by spaces, backticks or parentheses, for example \`path/to/file.mjs:62-77\`.
+  The finding's \`file\` field, a bare line number, or “Lines 62–77” is not a citation.
 - A \`simplicity\` finding needs a non-empty \`stock_replacement\` that says how it covers the scenario.
   Set \`introduced_by_pr\` to true for machinery this PR adds. Put unrelated existing-code
   complexity notes in \`suggestions\`, not new P3 findings.${delta ? `

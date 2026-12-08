@@ -131,6 +131,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await writeFile(join(source, '.omp/config.yml'), 'modelRoles:\n  review: openai-codex/gpt-6.2-sol:medium\n');
   await writeFile(join(source, '.omp/unadvised-review.yml'), 'modelFallback: false\n');
   await writeFile(join(source, 'baseline.txt'), 'already broken\n');
+  await writeFile(join(source, 'obsolete.txt'), 'broken entry point\n');
   const base = commit('Trusted main');
   git('switch', '-qc', 'feature');
   await writeFile(join(source, 'feature.txt'), 'old\n');
@@ -138,6 +139,8 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   git('update-ref', 'refs/pull/7/head', stale);
   git('switch', '-qc', 'rebased', base);
   await writeFile(join(source, 'feature.txt'), 'rebased\n');
+  await writeFile(join(source, 'caller.mjs'), 'callWithoutGuard();\n');
+  await rm(join(source, 'obsolete.txt'));
   const current = commit('Expected PR head');
   const mirror = new Mirror({ github: { repo: 'example-org/example-project', token: async () => 'fixture-token' },
     stateRoot: root, workRoot: join(root, 'work') });
@@ -161,14 +164,37 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   }
   const receipt = { base_sha: base, head_sha: current, result: { baselineIds: ['F1'] },
     findings: [{ ...baseline, status: 'resolved', baseline_base_line: 1 }] };
-  const evidence = await mirror.baselineEvidence(receipt);
-  assert.deepEqual(evidence.F1, {
+  const { excerpts, diff } = await mirror.baselineEvidence(receipt);
+  assert.deepEqual(excerpts.F1, {
     file: 'baseline.txt',
-    base: { sha: base, anchor_line: 1, start_line: 1, text: 'already broken' },
-    head: { sha: current, anchor_line: 1, start_line: 1, text: 'already broken' },
+    base: { sha: base, cited_lines: '1', start_line: 1, text: 'already broken' },
+    head: { sha: current, cited_lines: '1', start_line: 1, text: 'already broken' },
   });
+  assert.equal(diff, await mirror.git('diff', '--binary', '--no-renames', base, current));
+  assert.match(diff, /\+callWithoutGuard\(\)/u);
   receipt.findings[0].baseline_base_line = 2;
-  assert.deepEqual(await mirror.baselineEvidence(receipt), {});
+  assert.deepEqual((await mirror.baselineEvidence(receipt)).excerpts, {});
+  const fixes = await mirror.codeFixEvidence({ ...receipt, findings: [
+    { id: 'F1', resolution_reason: 'Updated at review/head/feature.txt:1.' },
+    { id: 'F2', resolution_reason: 'Added guard at feature.txt:400.' },
+    { id: 'F3', resolution_reason: 'Removed review/base/obsolete.txt:1.' },
+    { id: 'F4', resolution_reason: 'Fixed review/base/baseline.txt:1.' },
+  ] }, ['F1', 'F2', 'F3', 'F4']);
+  assert.deepEqual(Object.keys(fixes), ['F1', 'F3']);
+  assert.deepEqual(fixes.F1, [{ file: 'feature.txt', side: 'head', sha: current,
+    start_line: 1, cited_lines: '1', text: 'rebased' }]);
+  assert.match(fixes.F3[0].diff, /deleted file mode/u);
+  assert.match(fixes.F3[0].diff, /-broken entry point/u);
+
+  git('switch', '-qc', 'oversized-review', current);
+  await writeFile(join(source, 'wide.txt'), 'wide text line\n'.repeat(20_000));
+  const oversized = commit('PR diff beyond the judge budget');
+  await mirror.fetchHead(7, oversized);
+  git('switch', '-q', 'rebased');
+  assert.deepEqual(await mirror.baselineEvidence({ ...receipt, head_sha: oversized,
+    findings: [{ ...receipt.findings[0], baseline_base_line: 1 }] }), { excerpts: {} });
+  assert.deepEqual(Object.keys(await mirror.codeFixEvidence({ ...receipt, head_sha: oversized,
+    findings: [{ id: 'F1', resolution_reason: 'Updated feature.txt:1.' }] }, ['F1'])), ['F1']);
   const job = async (id) => JSON.parse(await readFile(join(root, 'work', id, 'job.json'), 'utf8'));
   assert.equal((await job('rebased')).thinking, 'high');
   const original = {

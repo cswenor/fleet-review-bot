@@ -114,14 +114,20 @@ function isReadSelector(suffix) {
     || (isRange(parts[0]) && parts[1] === 'raw'));
 }
 
-function hasFileLineReference(text, files, allowSourceAliases = true) {
-  if (typeof text !== 'string') return false;
+export function* resolutionCitations(text) {
+  if (typeof text !== 'string') return;
   for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
     const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
-    if (/^review\/(?:symlinks\/)?prior\//u.test(path)) continue;
+    if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${match[2]}`)) {
+      yield { path, lines: match[2] };
+    }
+  }
+}
+
+function hasFileLineReference(text, files, allowSourceAliases = true) {
+  for (const { path } of resolutionCitations(text)) {
     const alias = allowSourceAliases ? path.replace(/^review\/(?:head|base)\//u, '') : path;
-    if (!path.includes('://') && (files.has(path) || files.has(alias))
-      && isReadSelector(`:${match[2]}`)) return true;
+    if (files.has(path) || files.has(alias)) return true;
   }
   return false;
 }
