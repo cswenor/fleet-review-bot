@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Start with a full PR review at `REVIEW_ROUND1_THINKING`. On compatible follow-ups, narrow to the delta at `REVIEW_THINKING` only when the base tree is unchanged and the last completed review inspected source directly. With a changed base tree, the head-to-head delta is optional context for a full review. Explicit check reruns also get a full review.
 - Reuse settled reviews on clean rebases and pure main merges only when the normalized PR patch, trusted policy and reviewer route, and PR title/body still match.
