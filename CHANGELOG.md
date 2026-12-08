@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+- Accept omitted or null resolution reasons on open findings and null baseline lines. Resolved findings still require a resolution reason and the existing citation checks.
+
 ## 0.2.1
 
 - Verify each prior blocker’s cited code fix independently. An unrelated open blocker no longer prevents a verified fix from settling or causes it to reopen in later reviews.
