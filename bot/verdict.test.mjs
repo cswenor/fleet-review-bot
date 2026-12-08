@@ -92,7 +92,7 @@ test('a partial or malformed per-ID response can only reclassify the prior it va
   const policyIds = ['F1', 'F2'];
   const findings = policyIds.map((id) => ({ id, severity: 'P2', status: 'still_open' }));
   for (const partial of [undefined, { probabilities: { true: 1 } }, { noul: '1' }, { noul: NaN }, { noul: 1.01 }]) {
-    const verdict = scoreVerdict({ thresholds, structuredFindings: findings, policyIds, answers: {
+    const verdict = scoreVerdict({ thresholds, structuredFindings: findings, policyIds, policyEvidenceIds: policyIds, answers: {
       ...answers(), policy_reclassified_F1: { noul: 1 }, policy_reclassified_F2: partial, policy_reclassified_F3: { noul: 1 },
     } });
     assert.equal(verdict.decision, 'block');
@@ -102,6 +102,9 @@ test('a partial or malformed per-ID response can only reclassify the prior it va
       [['F1', 'P2', 'still_open'], ['F2', 'blocking', 'still_open']]);
     assert.equal(findings[1].severity, 'P2', 'projection preserves the original review proposal for a retry');
   }
+  const unsolicited = scoreVerdict({ thresholds, structuredFindings: findings, policyIds, policyEvidenceIds: ['F1'],
+    answers: { ...answers(), policy_reclassified_F1: { noul: 1 }, policy_reclassified_F2: { noul: 1 } } });
+  assert.deepEqual(unsolicited.validatedPolicyReclassifiedIds, ['F1']);
   const mismatched = findingsForPublication({ findings, result: { policyReclassifiedIds: policyIds },
     verdict: { validatedPolicyReclassifiedIds: ['F1', 'F3'] } });
   assert.equal(mismatched[1].severity, 'blocking', 'a same-sized receipt for different IDs cannot excuse F2');

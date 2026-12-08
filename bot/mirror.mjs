@@ -312,7 +312,8 @@ export class Mirror {
   }
 
   async codeFixEvidence(review, ids) {
-    const evidence = {};
+    const excerptsById = {};
+    const originalDiffs = new Map();
     for (const id of ids) {
       const { resolution_reason: reason } = review.findings.find((finding) => finding.id === id);
       const excerpts = [];
@@ -325,8 +326,10 @@ export class Mirror {
           catch { continue; }
           if (current) continue;
           const source = await this.#excerpt(origin.sha, origin.file, lines);
-          const diff = source && await this.#pinnedDiff({ ...review, base_sha: origin.sha }, origin.file, 16 * 1024);
-          if (diff) excerpts.push({ file: origin.file, side: 'original', ...source, diff });
+          if (!source) continue;
+          if (!originalDiffs.has(origin.sha)) originalDiffs.set(origin.sha,
+            await this.#pinnedDiff({ ...review, base_sha: origin.sha }, null, 256 * 1024));
+          if (originalDiffs.get(origin.sha)) excerpts.push({ file: origin.file, side: 'original', ...source });
           if (excerpts.length === 4) break;
           continue;
         }
@@ -341,9 +344,9 @@ export class Mirror {
         if (!base || diff) excerpts.push({ file, side: base ? 'base' : 'head', ...source, ...(diff && { diff }) });
         if (excerpts.length === 4) break;
       }
-      if (excerpts.length) evidence[id] = excerpts;
+      if (excerpts.length) excerptsById[id] = excerpts;
     }
-    return evidence;
+    return { excerpts: excerptsById, originalDiffs: Object.fromEntries([...originalDiffs].filter(([, diff]) => diff)) };
   }
 
   async baselineEvidence(review) {

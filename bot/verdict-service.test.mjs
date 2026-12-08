@@ -15,7 +15,9 @@ function fixture({ model = 'jev-1.13.0', failure = false } = {}) {
   const calls = [];
   const service = new VerdictService({ token: 'fixture-token', judgeToken: 'fixture-judge-token',
     mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }),
-      codeFixEvidence: async (_review, ids) => Object.fromEntries(ids.map((id) => [id, fixingExcerpt])) },
+      codeFixEvidence: async (_review, ids) => ({
+        excerpts: Object.fromEntries(ids.map((id) => [id, fixingExcerpt])), originalDiffs: {},
+      }) },
     judgeImpl: async (request) => { calls.push(request); if (failure) throw new Error('unavailable');
       return { model, answers, requestId: 'receipt', latencyMs: 12, usage: { input_tokens: 10 } }; } });
   const review = { result: { pass: true }, policy: { revision: sha }, reportText: 'No findings.',
@@ -101,20 +103,47 @@ test('untrusted report, title and prior data never forward either bearer upstrea
   assert.equal(state.includes('fixture-judge-token'), false);
 });
 
-test('an unmatched PEM marker cannot drop later judge request fields', async () => {
+test('secret redaction withholds only the affected settlement, ignoring unsolicited answers', async () => {
   const f = fixture();
-  f.review.priorFindings = [{ id: 'F1', severity: 'blocking' }];
-  f.review.findings = [{ id: 'F1', status: 'resolved' }];
-  f.service.mirror.codeFixEvidence = async () => ({ F1: [{ text: '-----BEGIN PRIVATE KEY-----\nfixture-key-data',
-    diff: 'surviving evidence', 'fixture-token': 'fixture-judge-token' }] });
+  f.review.priorFindings = ['F1', 'F2', 'F3'].map((id) => ({ id, severity: 'blocking' }));
+  f.review.findings = f.review.priorFindings.map((prior) => ({ ...prior, status: 'resolved' }));
+  f.review.reportText = '-----BEGIN PRIVATE KEY-----\nfixture-key-data';
+  f.service.mirror.codeFixEvidence = async () => ({
+    excerpts: { F1: [{ text: '-----BEGIN PRIVATE KEY-----\nfixture-key-data', diff: 'surviving evidence' }],
+      F2: fixingExcerpt, F3: [{ ...fixingExcerpt[0], side: 'original' }] },
+    originalDiffs: { [sha]: 'diff with fixture-token' },
+  });
   f.service.judgeImpl = async ({ body }) => {
-    const roundTrip = JSON.parse(JSON.stringify(body));
-    assert.deepEqual(roundTrip.state.code_fix_evidence.F1, [{
-      text: '[redacted]', diff: 'surviving evidence', '[redacted]': '[redacted]',
-    }]);
-    return { model: thresholds.model, answers: { ...answers, prior_resolved_F1: { noul: 0.99 } } };
+    const request = JSON.parse(JSON.stringify(body));
+    assert.equal(request.state.review_report, '[redacted]');
+    assert.deepEqual(request.state.code_fix_evidence, { F2: fixingExcerpt });
+    assert.deepEqual(request.state.original_fix_diffs, {});
+    assert.equal(request.questions.prior_resolved_F1, undefined);
+    assert.equal(request.questions.prior_resolved_F3, undefined);
+    return { model: thresholds.model, answers: { ...answers,
+      prior_resolved_F1: { noul: 1 }, prior_resolved_F2: { noul: 1 }, prior_resolved_F3: { noul: 1 } } };
   };
-  assert.equal((await f.service.evaluate(f.review)).decision, 'approve');
+  const verdict = await f.service.evaluate(f.review);
+  assert.equal(verdict.decision, 'ambiguous');
+  assert.deepEqual(verdict.validatedCodeFixIds, ['F2']);
+});
+
+test('historical removals share a complete patch and do not settle a relocated defect', async () => {
+  const f = fixture();
+  f.review.priorFindings = ['F1', 'F2'].map((id) => ({ id, severity: 'blocking' }));
+  f.review.findings = f.review.priorFindings.map((prior) => ({ ...prior, status: 'resolved' }));
+  const deletion = [{ ...fixingExcerpt[0], side: 'original' }];
+  const patch = 'diff --git a/a.mjs b/a.mjs\n-brokenDispatch();\ndiff --git a/b.mjs b/b.mjs\n+brokenDispatch();\n';
+  f.service.mirror.codeFixEvidence = async () => ({ excerpts: { F1: deletion, F2: deletion }, originalDiffs: { [sha]: patch } });
+  f.service.judgeImpl = async ({ body }) => {
+    assert.deepEqual(body.state.original_fix_diffs, { [sha]: patch });
+    assert.equal(body.state.code_fix_evidence.F1[0].sha, sha);
+    assert.match(body.questions.prior_resolved_F1.instructions, /moved elsewhere/u);
+    return { model: thresholds.model, answers: { ...answers, prior_resolved_F1: { noul: 0.1 }, prior_resolved_F2: { noul: 1 } } };
+  };
+  const verdict = await f.service.evaluate(f.review);
+  assert.equal(verdict.decision, 'ambiguous');
+  assert.deepEqual(verdict.validatedCodeFixIds, ['F2']);
 });
 
 test('unanswered new and prior advisory findings approve in evaluation and carry', async () => {
@@ -210,7 +239,7 @@ test('a blocked round settles only the verified fixes and keeps them settled on 
   review.findings = original.map((finding, i) => ({ ...finding, status: i < 2 ? 'resolved' : 'still_open',
     resolution_reason: i < 2 ? 'Fixed at a.mjs:4' : 'Developer disputes scope; impact still reproduces' }));
   store.publicationIntent(current, review);
-  service.mirror.codeFixEvidence = async () => ({ F1: fixingExcerpt });
+  service.mirror.codeFixEvidence = async () => ({ excerpts: { F1: fixingExcerpt }, originalDiffs: {} });
   service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map(({ id }) => id), ['F1', 'F2']);
     assert.equal(body.questions.prior_resolved_F3, undefined);
@@ -246,10 +275,11 @@ test('baseline proposals need pinned evidence and independent judge acceptance b
   const pinned = { F1: { file: 'a.mjs', base: { ...source, sha: revision }, head: { ...source, sha, cited_lines: '4' } } };
   const unrelated = 'diff --git a/README.md b/README.md\n+Fix spelling\n';
   const changedCaller = 'diff --git a/caller.mjs b/caller.mjs\n+callWithoutGuard();\n';
-  for (const [evidence, diff, confidence, accepted] of [
+  for (const [evidence, diff, confidence, accepted, usable = diff] of [
     [{}, unrelated, 1, false],
     [pinned, undefined, 1, false],
-    [pinned, 'diff --git a/parser.mjs b/parser.mjs\n+-----BEGIN PRIVATE KEY-----\n+fixture-data\n', 1, false],
+    [pinned, 'diff --git a/parser.mjs b/parser.mjs\n+-----BEGIN PRIVATE KEY-----\n+fixture-data\n', 1, false, null],
+    [{ F1: { ...pinned.F1, base: { ...pinned.F1.base, text: 'fixture-token' } } }, unrelated, 1, false],
     [pinned, changedCaller, 0.1, false],
     [pinned, unrelated, 0.99, true],
   ]) {
@@ -258,11 +288,11 @@ test('baseline proposals need pinned evidence and independent judge acceptance b
     store.publicationIntent(current, review);
     service.mirror.baselineEvidence = async () => ({ excerpts: evidence, diff });
     service.judgeImpl = async ({ body }) => {
-      assert.deepEqual(body.state.baseline_evidence, evidence);
-      assert.equal(body.state.trusted_policy, review.policy.review_policy_text);
-      const complete = diff?.includes('-----BEGIN') ? undefined : diff;
-      assert.equal(body.state.baseline_pr_diff, complete);
-      assert.equal(Boolean(body.questions.baseline_unchanged_F1), Boolean(evidence.F1 && complete));
+      const verified = usable && evidence.F1?.base.text !== 'fixture-token' ? evidence : {};
+      assert.deepEqual(body.state.baseline_evidence, verified);
+      assert.equal(body.state.trusted_policy, usable ? review.policy.review_policy_text : undefined);
+      assert.equal(body.state.baseline_pr_diff, usable || undefined);
+      assert.equal(Boolean(body.questions.baseline_unchanged_F1), Boolean(verified.F1));
       assert.equal(body.questions.prior_resolved_F1, undefined);
       return { model: thresholds.model, answers: { ...answers, baseline_unchanged_F1: { noul: confidence } } };
     };
