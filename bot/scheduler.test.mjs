@@ -2031,6 +2031,46 @@ test('a remote failure leaves checked closures pending until original publicatio
   assert.deepEqual(f.store.findings(1, true), []);
 });
 
+for (const phase of ['approval', 'evidence', 'budget']) {
+  test(`completed publication survives a ${phase} tail failure and reconciles without republishing`, async (t) => {
+    const f = await fixture(t);
+    f.scheduler.mode = 'approve';
+    const { target } = sameHeadPrior(f);
+    const row = publicationRow(f);
+    const priorFindings = f.store.findings(1, true);
+    const report = { ...verdictReport(f), priorFindings, priorFindingIds: [target],
+      findings: [{ ...priorFindings[0], status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }] };
+    f.store.publicationIntent(row, report);
+    let tailAvailable = false;
+    let publications = 0, evidenceWrites = 0;
+    f.scheduler.publisher.completed = async () => { publications++; return 'success'; };
+    f.scheduler.approval = { run: async (_row, _report, guard) => {
+      await guard();
+      if (!tailAvailable && phase === 'approval') throw new Error('github_timeout');
+      if (!tailAvailable && phase === 'budget') throw new GitHubBudgetDeferred('review', 1005000, 'fixture');
+      return { outcome: 'approved' };
+    } };
+    f.scheduler.publisher.updateEvidence = async () => {
+      if (!tailAvailable && phase === 'evidence') throw new Error('pr_context_changed');
+      evidenceWrites++;
+    };
+    await f.scheduler.publishNow(row, report);
+    assert.equal(f.store.latest(1).id, row.id);
+    assert.equal(f.store.latest(1).conclusion, 'success');
+    assert.equal(JSON.parse(f.store.latest(1).result_json).publication_state, 'completed');
+    assert.deepEqual(f.store.findings(1, true), []);
+    assert.equal(f.scheduler.reconcileSoonAt, phase === 'budget' ? 1005000 : 1000000);
+
+    tailAvailable = true;
+    await f.scheduler.recover();
+    await f.scheduler.reconcileReview({ number: 1, head: { sha: row.head_sha } });
+    assert.equal(f.store.latest(1).id, row.id);
+    assert.equal(JSON.parse(f.store.latest(1).result_json).approval.outcome, 'approved');
+    assert.equal(publications, 1);
+    assert.equal(evidenceWrites, 1);
+  });
+}
+
 test('a late PR description edit cannot settle a judged same-head fix', async (t) => {
   const f = await fixture(t);
   const { target } = sameHeadPrior(f);
@@ -2718,7 +2758,7 @@ test('older running review completing after request cannot satisfy it or approve
   f.scheduler.publisher.completed = async () => 'success';
   f.store.receiveDelivery('during-review', 'check_run', rerequestPayload(f), 1000000);
   f.store.publicationIntent(row, report);
-  await assert.rejects(f.scheduler.publishNow(row, report), /publication_cancelled/u);
+  await f.scheduler.publishNow(row, report);
   assert.equal(f.store.review(row.id).status, 'completed');
   assert.equal(f.store.get('SELECT satisfied_by_review_id FROM rerequests').satisfied_by_review_id, null);
   assert.equal(native.calls.some((call) => call.method !== 'GET'), false);

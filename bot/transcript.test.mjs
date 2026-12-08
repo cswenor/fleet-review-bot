@@ -80,6 +80,12 @@ test('a delta admits changed findings, known prior IDs and only the explicit blo
     item.title === 'P1 on changed path' ? { ...item, id: 'F2' } : item) } };
   assert.ok(classify(invalidSession, { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch'],
     priorFindings: [{ id: 'F1', severity: 'P2' }] }).reasons.includes('json_invalid'));
+  const full = { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch'],
+    inspectionPatch: 'review/diff.patch', priorFindings: [{ id: 'F1', severity: 'P2' }] };
+  assert.ok(classify(session, full).reasons.includes('no_source_inspection'), 'context patch does not prove full inspection');
+  const fullReview = classify(parseSession(fixture({ result })), full);
+  assert.equal(fullReview.pass, true);
+  assert.equal(fullReview.scopedFindings, undefined, 'full review does not discard findings outside the delta');
 });
 test('configured primary model and effort must match every successful turn and model change', () => {
   for (const reviewModel of ['openai-codex/gpt-6.2-sol', 'anthropic/claude-opus-5-5']) {

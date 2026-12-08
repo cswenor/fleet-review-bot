@@ -2,12 +2,13 @@
 
 ## Unreleased
 
-- Start with a full PR review at `REVIEW_ROUND1_THINKING`; on compatible follow-up heads, review the delta and verify outstanding findings at `REVIEW_THINKING`. Explicit check reruns and missing or incompatible review baselines get a full review.
+- Start with a full PR review at `REVIEW_ROUND1_THINKING`. On compatible follow-ups, narrow to the delta at `REVIEW_THINKING` only when the base tree is unchanged and the last completed review inspected source directly. With a changed base tree, the head-to-head delta is optional context for a full review. Explicit check reruns also get a full review.
 - Reuse settled reviews on clean rebases and pure main merges only when the normalized PR patch, trusted policy and reviewer route, and PR title/body still match.
 - Opt in to `REVIEW_FAST_CI_CHECKS` to wait for every named check to pass on the exact PR head before starting Codex. Explicit `codex-review` check reruns bypass the wait.
 - Finding replies and builder prose no longer start a review. Push a new commit, post `/rereview`, or rerun the `codex-review` check. Explicit comment requests are not capped per head.
 - Report P2/P3 findings as advisory without blocking review approval or requiring deferrals. Continue verifying every prior blocker and require trusted policy-change evidence before accepting a downgrade.
 - Document when a single-writer polling bot should reconcile an uncertain GitHub write and when unnecessary machinery warrants a Simplicity finding.
+- Preserve completed review results and settled findings when optional approval or evidence updates fail.
 
 ## 0.1.3
 

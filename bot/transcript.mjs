@@ -154,7 +154,7 @@ function completePriorFindings(report, priors, entries, reviewPolicyHash, priorP
 }
 
 export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = false, exitCode, signal,
-  headSha, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash, priorPolicies = {},
+  headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash, priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true }) {
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
@@ -196,7 +196,8 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     .map((read) => read.path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''));
   const inspected = (target) => entries.has(target) && reads.some((path) => path === target
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
-  const patch = entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch';
+  // Workspaces staged before the scope receipt used patch presence to select it.
+  const patch = inspectionPatch ?? (entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch');
   if (!inspected(patch) || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
   const allowedFallback = (change) => allowModelFallback && reviewModel === PRIMARY_MODEL && authorizedFallback(change);
   const allowedTurn = (turn) => turn.servedModel === reviewModel

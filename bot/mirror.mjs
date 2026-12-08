@@ -209,22 +209,20 @@ export class Mirror {
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       const policy = await this.policyReceipt(mainSha);
-      // Comparing heads can miss changes in what the PR overwrites on main.
-      // Carry handles identical PR patches; otherwise a moved base needs full review.
-      const baselineReview = allowDelta && previous?.head_sha !== row.head_sha && previous?.base_sha === baseSha
+      const baselineReview = allowDelta && previous?.status === 'completed' && previous.head_sha !== row.head_sha
         ? this.#matchingPrior(row, previous, pr) : null;
-      const deltaBase = baselineReview?.review_route.scope && sameReviewPolicy(policy, baselineReview.policy)
+      const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
         ? previous.head_sha : undefined;
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
       const prior = { prior_head_sha: previous?.head_sha ?? null, findings };
       const outDir = join(this.workRoot, row.run_id);
       const exported = await exportWorkspace({ gitDir: this.gitDir, mainRef: mainSha, baseSha,
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },
-        priorFindings: prior, replies, outDir, reviewPolicy: policy.review_policy_text, deltaBase });
+        priorFindings: prior, replies, outDir, reviewPolicy: policy.review_policy_text, deltaBase, priorBaseSha: previous?.base_sha });
       const thinking = exported.delta ? this.reviewThinking : this.reviewRound1Thinking;
       const review_route = { model: this.reviewModel, thinking, scope: exported.delta ? 'delta' : 'full' };
       if (exported.delta) review_route.full_review = baselineReview.review_route.full_review ?? {
-        head_sha: baselineReview.source_review_head ?? previous.head_sha,
+        head_sha: previous.head_sha,
         thinking: baselineReview.review_route.thinking,
       };
       await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });

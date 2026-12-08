@@ -109,7 +109,7 @@ export async function exportWorkspace(options) {
 }
 
 async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, priorFindings, replies, outDir,
-  reviewPolicy, deltaBase, maxExportBytes = 512 * 1024 * 1024, maxEntries = 200000 }, onCreated) {
+  reviewPolicy, deltaBase, priorBaseSha, maxExportBytes = 512 * 1024 * 1024, maxEntries = 200000 }, onCreated) {
   const budget = { limit: maxExportBytes, used: 0, take(bytes) {
     this.used += bytes;
     if (this.used > this.limit) throw new SubprocessOutputLimitError(this.limit);
@@ -176,17 +176,29 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     .toString().split('\0').filter(Boolean);
   let deltaPaths;
   let deltaPatch;
-  if (/^[0-9a-f]{40}$/u.test(deltaBase ?? '') && deltaBase !== headSha) {
+  let contextPatch;
+  if (/^[0-9a-f]{40}$/u.test(deltaBase ?? '') && deltaBase !== headSha && /^[0-9a-f]{40}$/u.test(priorBaseSha ?? '')) {
     const revisions = `${deltaBase}..${headSha}`;
     // An unavailable prior object or optional delta that exceeds the budget
     // must not prevent a full review of the current head.
     try {
       const patch = await git('diff', '--no-color', '--no-ext-diff', '--no-textconv', '--find-renames', revisions);
       if (patch.length && patch.length <= budget.limit - budget.used) {
-        const changed = await changedPaths(revisions);
-        if (changed.length) {
-          deltaPaths = changed;
-          deltaPatch = patch;
+        // A head-to-head comparison misses changes in what the PR overwrites on
+        // the base. Only exact base tree identity makes it safe to narrow.
+        const sameBaseTree = priorBaseSha === baseSha
+          || await git('rev-parse', `${priorBaseSha}^{tree}`, `${baseSha}^{tree}`).then((trees) => {
+            const [priorTree, currentTree] = trees.toString().trim().split('\n');
+            return priorTree === currentTree;
+          });
+        if (sameBaseTree) {
+          const changed = await changedPaths(revisions);
+          if (changed.length) {
+            deltaPaths = changed;
+            deltaPatch = patch;
+          }
+        } else {
+          contextPatch = patch;
         }
       }
     } catch (error) {
@@ -243,6 +255,9 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   const delta = deltaPaths?.some((path) => allTargets[path].length > 0) === true
     && deltaPatch.length <= budget.limit - budget.used;
   if (delta) await put('delta.patch', deltaPatch);
+  const deltaContext = contextPatch !== undefined && contextPatch.length <= budget.limit - budget.used;
+  if (deltaContext) await put('delta.patch', contextPatch);
+  const inspectionPatch = delta ? 'review/delta.patch' : 'review/diff.patch';
   const inspectionTargets = deltaPaths
     ? Object.fromEntries((delta ? deltaPaths : paths).map((path) => [path, allTargets[path]]))
     : allTargets;
@@ -256,13 +271,13 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   // Standalone exports must use the same main revision, never a local/image policy.
   if (reviewPolicy === undefined) reviewPolicy = (await git('show', `${mainSha}:.github/review-policy.md`)).toString();
   await put('prompt.md', buildPrompt({ repo: pr.repo, pr, baseSha, headSha, commits,
-    priorFindings: prior, replies: prior.replies, mainSha, reviewPolicy, delta }));
+    priorFindings: prior, replies: prior.replies, mainSha, reviewPolicy, delta, deltaContext }));
   const exportedEntries = new Set();
   await walkCheckout(repoDir, async (path, entry) => {
     exportedEntries.add(path);
     if (entry.isDirectory()) exportedEntries.add(`${path}/`);
   });
   exportedEntries.add('review/inspection.json');
-  await put('inspection.json', JSON.stringify({ inspectionTargets, exportedEntries: [...exportedEntries].sort() }, null, 2));
+  await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets, exportedEntries: [...exportedEntries].sort() }, null, 2));
   return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries, delta };
 }

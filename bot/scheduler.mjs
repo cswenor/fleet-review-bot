@@ -1257,11 +1257,28 @@ export class Scheduler {
   publishNow(row, review) {
     if (this.frozenCarrier(row.pr)) return Promise.resolve();
     return withGitHubPriority(this.reviewGitHubPriority(row), async () => {
-      try { return await this.#publishNow(row, review); }
+      let completed;
+      try { completed = await this.#publishNow(row, review); }
       catch (error) {
         if (error.message !== 'pr_context_changed') throw error;
         return this.fail(row, 'pr_context_changed', true);
       }
+      if (!completed) return;
+      this.dirtySweep({ pr: row.pr, headSha: row.head_sha });
+      this.releasedRuns.delete(row.run_id);
+      // Only completed-row reconciliation retries approval and evidence. A
+      // tail error must never reenter publication or review-start recovery.
+      try { await this.approveCompleted(completed, review); }
+      catch (error) {
+        if (this.deferBudget(error, row.pr, 'approval')) return;
+        if (error.message !== 'publication_cancelled') this.recordPollFailure(completed, error, 'approval_reconcile_pending');
+      }
+      this.reconcileSoon(0);
+      if (review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews < 1) {
+        await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(), reason: 'ambiguous_rereview',
+          attempt: 1, ambiguousRereviews: row.ambiguous_rereviews + 1, allowDraft: Boolean(row.allow_draft) });
+      }
+      if (this.shepherd) this.statusDue.add(row.pr);
     });
   }
   async #publishNow(row, review) {
@@ -1302,15 +1319,7 @@ export class Scheduler {
     delete review.publication_failure;
     if (['running', 'publishing'].includes(this.store.review(row.id).status)) {
       this.store.completePublication(row, review, conclusion, this.now());
-      this.dirtySweep({ pr: row.pr, headSha: row.head_sha });
-      this.releasedRuns.delete(row.run_id);
-      await this.approveCompleted(this.store.review(row.id), review);
-      this.reconcileSoon(0);
-      if (review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews < 1) {
-        await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(), reason: 'ambiguous_rereview',
-          attempt: 1, ambiguousRereviews: row.ambiguous_rereviews + 1, allowDraft: Boolean(row.allow_draft) });
-      }
-      if (this.shepherd) this.statusDue.add(row.pr);
+      return this.store.review(row.id);
     }
   }
   async reconcileArmed() {
