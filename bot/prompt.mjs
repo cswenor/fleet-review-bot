@@ -60,7 +60,7 @@ Report contract; a report that breaks it cannot pass review:
   \`repo/relative/path:line\`, \`path:start-end\`, or \`path:line,line\`. Name an exported
   source file (a \`review/head/\` prefix is allowed). For a removal without surviving
   fixing lines, cite the deleted code as \`review/base/<file>:line\`; the judge checks
-  that file's pinned diff. If the file was added and then removed within the PR,
+  the complete pinned patch for relocation. If the file was added and then removed within the PR,
   read and cite \`review/original/<finding-ID>.txt:line\` when exported. The judge
   verifies the removal against the head where that blocker was first reported.
   Use plain digits and an ASCII hyphen, separated from other text by spaces,

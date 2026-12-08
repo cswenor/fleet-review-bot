@@ -276,11 +276,11 @@ export class Mirror {
     }
     return changes;
   }
-  async #pinnedDiff({ base_sha: base, head_sha: head }, path, maxBuffer) {
+  async #pinnedDiff({ base_sha: base, head_sha: head }) {
     try {
-      const { stdout } = await this.command([`--git-dir=${this.gitDir}`, '--literal-pathspecs', 'diff',
+      const { stdout } = await this.command([`--git-dir=${this.gitDir}`, 'diff',
         '--no-color', '--no-ext-diff', '--no-textconv', '--no-relative', '--no-renames', '--ignore-submodules=none',
-        '--submodule=short', '--binary', '--unified=3', base, head, '--', ...(path ? [path] : [])], { maxBuffer });
+        '--submodule=short', '--binary', '--unified=3', base, head, '--'], { maxBuffer: 256 * 1024 });
       return stdout.trim() ? stdout : null;
     } catch {
       // Unknown or oversize evidence must not authorize settlement.
@@ -313,45 +313,43 @@ export class Mirror {
 
   async codeFixEvidence(review, ids) {
     const excerptsById = {};
-    const originalDiffs = new Map();
+    const removalDiffs = new Map();
     for (const id of ids) {
       const { resolution_reason: reason } = review.findings.find((finding) => finding.id === id);
       const excerpts = [];
       for (const { path, lines } of resolutionCitations(reason)) {
-        if (path === `review/original/${id}.txt`) {
-          const origin = review.priorOrigins?.[id];
-          if (!origin || !/^[0-9a-f]{40}$/u.test(origin.sha)) continue;
+        const original = path === `review/original/${id}.txt`;
+        if (!original && /^review\/(?:symlinks\/)?(?:prior|original)\//u.test(path)) continue;
+        const side = original ? 'original' : path.startsWith('review/base/') ? 'base' : 'head';
+        const origin = original ? review.priorOrigins?.[id] : {
+          sha: side === 'base' ? review.base_sha : review.head_sha,
+          file: path.replace(/^review\/(?:base|head)\//u, ''),
+        };
+        if (!origin || !/^[0-9a-f]{40}$/u.test(origin.sha)) continue;
+        if (side !== 'head') {
           let current;
           try { current = await this.git('--literal-pathspecs', 'ls-tree', '-z', review.head_sha, '--', origin.file); }
           catch { continue; }
           if (current) continue;
-          const source = await this.#excerpt(origin.sha, origin.file, lines);
-          if (!source) continue;
-          if (!originalDiffs.has(origin.sha)) originalDiffs.set(origin.sha,
-            await this.#pinnedDiff({ ...review, base_sha: origin.sha }, null, 256 * 1024));
-          if (originalDiffs.get(origin.sha)) excerpts.push({ file: origin.file, side: 'original', ...source });
-          if (excerpts.length === 4) break;
-          continue;
         }
-        if (/^review\/(?:symlinks\/)?(?:prior|original)\//u.test(path)) continue;
-        const base = path.startsWith('review/base/');
-        const file = path.replace(/^review\/(?:base|head)\//u, '');
-        const source = await this.#excerpt(base ? review.base_sha : review.head_sha, file, lines);
+        const source = await this.#excerpt(origin.sha, origin.file, lines);
         if (!source) continue;
-        // A base cite is not fixing code by itself. Supply the actual change
-        // at that path (including a deletion) from the exact base/head trees.
-        const diff = base ? await this.#pinnedDiff(review, file, 16 * 1024) : null;
-        if (!base || diff) excerpts.push({ file, side: base ? 'base' : 'head', ...source, ...(diff && { diff }) });
+        if (side !== 'head') {
+          if (!removalDiffs.has(origin.sha)) removalDiffs.set(origin.sha,
+            await this.#pinnedDiff({ ...review, base_sha: origin.sha }));
+          if (!removalDiffs.get(origin.sha)) continue;
+        }
+        excerpts.push({ file: origin.file, side, ...source });
         if (excerpts.length === 4) break;
       }
       if (excerpts.length) excerptsById[id] = excerpts;
     }
-    return { excerpts: excerptsById, originalDiffs: Object.fromEntries([...originalDiffs].filter(([, diff]) => diff)) };
+    return { excerpts: excerptsById, removalDiffs: Object.fromEntries([...removalDiffs].filter(([, diff]) => diff)) };
   }
 
   async baselineEvidence(review) {
     const excerpts = {};
-    const diff = await this.#pinnedDiff(review, null, 256 * 1024);
+    const diff = await this.#pinnedDiff(review);
     if (!diff) return { excerpts };
     for (const id of review.result.baselineIds) {
       const { file, line, baseline_base_line: baseLine } = review.findings.find((finding) => finding.id === id);

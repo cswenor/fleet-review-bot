@@ -32,14 +32,14 @@ function verificationIntact(value, options) {
 function authorizedEvidence({ fixes, policyChanges, baseline, trustedPolicy }, options) {
   const intact = (value) => verificationIntact(value, options);
   const filter = (entries) => Object.fromEntries(Object.entries(entries).filter(([, value]) => intact(value)));
-  const originalDiffs = filter(fixes.originalDiffs);
+  const removalDiffs = filter(fixes.removalDiffs);
   const fixEvidence = Object.fromEntries(Object.entries(fixes.excerpts).filter(([, excerpts]) =>
-    intact(excerpts) && excerpts.every(({ side, sha }) => side !== 'original' || Object.hasOwn(originalDiffs, sha))));
+    intact(excerpts) && excerpts.every(({ side, sha }) => side === 'head' || Object.hasOwn(removalDiffs, sha))));
   const referenced = new Set(Object.values(fixEvidence).flatMap((excerpts) =>
-    excerpts.filter(({ side }) => side === 'original').map(({ sha }) => sha)));
+    excerpts.filter(({ side }) => side !== 'head').map(({ sha }) => sha)));
   const baselineDiff = baseline.diff && trustedPolicy && intact(baseline.diff) && intact(trustedPolicy) ? baseline.diff : undefined;
   return {
-    fixEvidence, originalDiffs: Object.fromEntries([...referenced].map((sha) => [sha, originalDiffs[sha]])),
+    fixEvidence, removalDiffs: Object.fromEntries([...referenced].map((sha) => [sha, removalDiffs[sha]])),
     policyChanges: filter(policyChanges),
     baselineEvidence: baselineDiff ? filter(baseline.excerpts) : {},
     baselineDiff, trustedPolicy: baselineDiff ? trustedPolicy : undefined,
@@ -47,7 +47,7 @@ function authorizedEvidence({ fixes, policyChanges, baseline, trustedPolicy }, o
 }
 
 // These fields have already been checked byte-for-byte before authorizing a question.
-const PINNED_EVIDENCE = new Set(['code_fix_evidence', 'original_fix_diffs', 'trusted_policy_changes',
+const PINNED_EVIDENCE = new Set(['code_fix_evidence', 'removal_diffs', 'trusted_policy_changes',
   'baseline_evidence', 'baseline_pr_diff', 'trusted_policy']);
 
 export class VerdictService {
@@ -65,7 +65,7 @@ export class VerdictService {
       const { priors, fixIds, policyIds, baselineIds } = inputs;
       const policyChanges = policyIds.length ? await this.mirror.policyChanges(review) : {};
       const trustedPolicy = review.policy.review_policy_text;
-      const fixes = fixIds.length ? await this.mirror.codeFixEvidence(review, fixIds) : { excerpts: {}, originalDiffs: {} };
+      const fixes = fixIds.length ? await this.mirror.codeFixEvidence(review, fixIds) : { excerpts: {}, removalDiffs: {} };
       const baseline = baselineIds.length && trustedPolicy ? await this.mirror.baselineEvidence(review) : { excerpts: {} };
       const options = { secrets: [this.token, this.judgeToken], limit: Infinity };
       const evidence = authorizedEvidence({ fixes, policyChanges, baseline, trustedPolicy }, { ...options, neutralizeMentions: false });

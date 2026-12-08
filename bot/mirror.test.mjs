@@ -176,7 +176,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.match(diff, /\+callWithoutGuard\(\)/u);
   receipt.findings[0].baseline_base_line = 2;
   assert.deepEqual((await mirror.baselineEvidence(receipt)).excerpts, {});
-  const { excerpts: fixes } = await mirror.codeFixEvidence({ ...receipt, findings: [
+  const { excerpts: fixes, removalDiffs: baseDiffs } = await mirror.codeFixEvidence({ ...receipt, findings: [
     { id: 'F1', resolution_reason: 'Updated at review/head/feature.txt:1.' },
     { id: 'F2', resolution_reason: 'Added guard at feature.txt:400.' },
     { id: 'F3', resolution_reason: 'Removed review/base/obsolete.txt:1.' },
@@ -185,8 +185,11 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.deepEqual(Object.keys(fixes), ['F1', 'F3']);
   assert.deepEqual(fixes.F1, [{ file: 'feature.txt', side: 'head', sha: current,
     start_line: 1, cited_lines: '1', text: 'rebased' }]);
-  assert.match(fixes.F3[0].diff, /deleted file mode/u);
-  assert.match(fixes.F3[0].diff, /-broken entry point/u);
+  assert.match(baseDiffs[base], /-broken entry point/u);
+  assert.match(baseDiffs[base], /\+callWithoutGuard\(\)/u, 'the judge sees changed callers outside the deleted path');
+  assert.deepEqual((await mirror.codeFixEvidence({ ...receipt, base_sha: stale, findings: [
+    { id: 'F1', resolution_reason: 'Removed review/base/feature.txt:1.' },
+  ] }, ['F1'])).excerpts, {}, 'modified but surviving paths cannot use a deletion citation');
 
   const store = new Store(':memory:');
   t.after(() => store.close());
@@ -208,11 +211,11 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const deletion = { ...deletionMeta, head_sha: base, findings: [{
     id: 'F1', file: 'made-up.txt', resolution_reason: `Removed the entry point at ${originPath}:1.`,
   }] };
-  const { excerpts: rollback, originalDiffs } = await mirror.codeFixEvidence(deletion, ['F1']);
+  const { excerpts: rollback, removalDiffs } = await mirror.codeFixEvidence(deletion, ['F1']);
   const [{ file, side, sha }] = rollback.F1;
   assert.deepEqual({ file, side, sha }, { file: 'pr-only.txt', side: 'original', sha: stale });
-  assert.match(originalDiffs[stale], /-original broken entry point/u);
-  assert.match(originalDiffs[stale], /diff --git a\/feature\.txt/u, 'judge sees all relevant changes, not just the missing path');
+  assert.match(removalDiffs[stale], /-original broken entry point/u);
+  assert.match(removalDiffs[stale], /diff --git a\/feature\.txt/u, 'judge sees all relevant changes, not just the missing path');
   assert.deepEqual((await mirror.codeFixEvidence({ ...deletion, head_sha: stale }, ['F1'])).excerpts, {});
   assert.deepEqual((await mirror.codeFixEvidence({ ...deletion, priorOrigins: {} }, ['F1'])).excerpts, {});
   git('switch', '-qc', 'relocated-defect', base);
@@ -220,7 +223,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const relocated = commit('Move the failing entry point');
   await mirror.fetchHead(7, relocated);
   const moved = await mirror.codeFixEvidence({ ...deletion, head_sha: relocated }, ['F1']);
-  assert.match(moved.originalDiffs[stale], /\+original broken entry point/u);
+  assert.match(moved.removalDiffs[stale], /\+original broken entry point/u);
   git('switch', '-q', 'rebased');
 
   git('switch', '-qc', 'oversized-review', current);
@@ -233,7 +236,10 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.deepEqual(Object.keys((await mirror.codeFixEvidence({ ...receipt, head_sha: oversized,
     findings: [{ id: 'F1', resolution_reason: 'Updated feature.txt:1.' }] }, ['F1'])).excerpts), ['F1']);
   assert.deepEqual(await mirror.codeFixEvidence({ ...deletion, head_sha: oversized }, ['F1']),
-    { excerpts: {}, originalDiffs: {} });
+    { excerpts: {}, removalDiffs: {} });
+  assert.deepEqual(await mirror.codeFixEvidence({ ...receipt, head_sha: oversized,
+    findings: [{ id: 'F1', resolution_reason: 'Removed review/base/obsolete.txt:1.' }] }, ['F1']),
+    { excerpts: {}, removalDiffs: {} });
   const job = async (id) => JSON.parse(await readFile(join(root, 'work', id, 'job.json'), 'utf8'));
   assert.equal((await job('rebased')).thinking, 'high');
   const original = {

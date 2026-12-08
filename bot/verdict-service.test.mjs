@@ -16,7 +16,7 @@ function fixture({ model = 'jev-1.13.0', failure = false } = {}) {
   const service = new VerdictService({ token: 'fixture-token', judgeToken: 'fixture-judge-token',
     mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }),
       codeFixEvidence: async (_review, ids) => ({
-        excerpts: Object.fromEntries(ids.map((id) => [id, fixingExcerpt])), originalDiffs: {},
+        excerpts: Object.fromEntries(ids.map((id) => [id, fixingExcerpt])), removalDiffs: {},
       }) },
     judgeImpl: async (request) => { calls.push(request); if (failure) throw new Error('unavailable');
       return { model, answers, requestId: 'receipt', latencyMs: 12, usage: { input_tokens: 10 } }; } });
@@ -109,15 +109,15 @@ test('secret redaction withholds only the affected settlement, ignoring unsolici
   f.review.findings = f.review.priorFindings.map((prior) => ({ ...prior, status: 'resolved' }));
   f.review.reportText = '-----BEGIN PRIVATE KEY-----\nfixture-key-data';
   f.service.mirror.codeFixEvidence = async () => ({
-    excerpts: { F1: [{ text: '-----BEGIN PRIVATE KEY-----\nfixture-key-data', diff: 'surviving evidence' }],
+    excerpts: { F1: [{ ...fixingExcerpt[0], text: '-----BEGIN PRIVATE KEY-----\nfixture-key-data' }],
       F2: fixingExcerpt, F3: [{ ...fixingExcerpt[0], side: 'original' }] },
-    originalDiffs: { [sha]: 'diff with fixture-token' },
+    removalDiffs: { [sha]: 'diff with fixture-token' },
   });
   f.service.judgeImpl = async ({ body }) => {
     const request = JSON.parse(JSON.stringify(body));
     assert.equal(request.state.review_report, '[redacted]');
     assert.deepEqual(request.state.code_fix_evidence, { F2: fixingExcerpt });
-    assert.deepEqual(request.state.original_fix_diffs, {});
+    assert.deepEqual(request.state.removal_diffs, {});
     assert.equal(request.questions.prior_resolved_F1, undefined);
     assert.equal(request.questions.prior_resolved_F3, undefined);
     return { model: thresholds.model, answers: { ...answers,
@@ -128,15 +128,17 @@ test('secret redaction withholds only the affected settlement, ignoring unsolici
   assert.deepEqual(verdict.validatedCodeFixIds, ['F2']);
 });
 
-test('historical removals share a complete patch and do not settle a relocated defect', async () => {
+test('both removal forms share a complete patch and do not settle a relocated defect', async () => {
   const f = fixture();
   f.review.priorFindings = ['F1', 'F2'].map((id) => ({ id, severity: 'blocking' }));
   f.review.findings = f.review.priorFindings.map((prior) => ({ ...prior, status: 'resolved' }));
   const deletion = [{ ...fixingExcerpt[0], side: 'original' }];
   const patch = 'diff --git a/a.mjs b/a.mjs\n-brokenDispatch();\ndiff --git a/b.mjs b/b.mjs\n+brokenDispatch();\n';
-  f.service.mirror.codeFixEvidence = async () => ({ excerpts: { F1: deletion, F2: deletion }, originalDiffs: { [sha]: patch } });
+  f.service.mirror.codeFixEvidence = async () => ({
+    excerpts: { F1: [{ ...deletion[0], side: 'base' }], F2: deletion }, removalDiffs: { [sha]: patch },
+  });
   f.service.judgeImpl = async ({ body }) => {
-    assert.deepEqual(body.state.original_fix_diffs, { [sha]: patch });
+    assert.deepEqual(body.state.removal_diffs, { [sha]: patch });
     assert.equal(body.state.code_fix_evidence.F1[0].sha, sha);
     assert.match(body.questions.prior_resolved_F1.instructions, /moved elsewhere/u);
     return { model: thresholds.model, answers: { ...answers, prior_resolved_F1: { noul: 0.1 }, prior_resolved_F2: { noul: 1 } } };
@@ -239,7 +241,7 @@ test('a blocked round settles only the verified fixes and keeps them settled on 
   review.findings = original.map((finding, i) => ({ ...finding, status: i < 2 ? 'resolved' : 'still_open',
     resolution_reason: i < 2 ? 'Fixed at a.mjs:4' : 'Developer disputes scope; impact still reproduces' }));
   store.publicationIntent(current, review);
-  service.mirror.codeFixEvidence = async () => ({ excerpts: { F1: fixingExcerpt }, originalDiffs: {} });
+  service.mirror.codeFixEvidence = async () => ({ excerpts: { F1: fixingExcerpt }, removalDiffs: {} });
   service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map(({ id }) => id), ['F1', 'F2']);
     assert.equal(body.questions.prior_resolved_F3, undefined);
