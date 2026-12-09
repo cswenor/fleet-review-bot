@@ -174,6 +174,12 @@ current groups after approval returns.
 Only publication receipts and immutable Bot identity are cached; approval,
 hold and queue authority are always read afresh. Unchanged results are not
 republished, avoiding check-event churn and unnecessary review API consumption.
+Direct merge-group evaluation and per-head synthetic ref verification failures
+log a fixed reason code, stage, group SHA, and member SHA when known. A newly
+failed `app-approval` check from either path includes these details in its
+summary. Indirect PR-event and reconciliation fallback revocations retain their
+generic summaries.
+
 Known head/check receipts are scoped to App and repository in SQLite and survive
 restart. A remote write first makes its durable receipt unknown, so a crash or
 lost response forces a GitHub read before any publication shortcut. Incomplete

@@ -8,7 +8,7 @@ const SHA = /^[0-9a-f]{40}$/u;
 // Only the deployed App's installation token publishes this check. Actions
 // callers retain the generic hold-only status; no PR workflow is authority.
 export class ApprovalGate {
-  constructor({ github, store = null, now = Date.now, intervalMs = 300000, reviewer = REVIEW_BOT, wait = sleep }) {
+  constructor({ github, store = null, now = Date.now, intervalMs = 300000, reviewer = REVIEW_BOT, wait = sleep, log = () => {} }) {
     this.github = github;
     this.store = store;
     this.now = now;
@@ -16,6 +16,7 @@ export class ApprovalGate {
     this.nextAt = 0;
     this.reviewer = reviewer;
     this.wait = wait;
+    this.log = log;
     this.checks = new Map();
     this.dependencies = new Map();
     this.observed = null;
@@ -61,7 +62,12 @@ export class ApprovalGate {
     };
   }
 
-  async publish(sha, state, description) {
+  async publish(sha, state, description, diagnostic) {
+    if (diagnostic) {
+      const { stage, reason, group_head, member_head } = diagnostic;
+      this.log({ event: 'app_approval_group_failed', stage, reason, group_head, ...(member_head ? { member_head } : {}) });
+      description += `. Stage: ${stage}; reason: ${reason}; group: ${group_head}${member_head ? `; member: ${member_head}` : ''}.`;
+    }
     if (!SHA.test(sha)) throw new Error('Invalid approval-gate SHA');
     this.observed?.add(sha);
     let existing = this.checks.get(sha);
@@ -144,9 +150,9 @@ export class ApprovalGate {
     const pass = await runHoldCheck({ github: this.adapter,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
-      publishStatus: (sha, state, description) => {
+      publishStatus: (sha, state, description, diagnostic) => {
         if (state === 'success' && eventName !== 'merge_group') this.remember(sha, []);
-        return this.publish(sha, state, description);
+        return this.publish(sha, state, description, diagnostic);
       },
       rememberGroup: (sha, members) => this.remember(sha,
         members.map((member) => ({ number: member.pullRequest.number, head: member.pullRequest.headRefOid }))),
@@ -235,7 +241,8 @@ export class ApprovalGate {
           const matches = refs.filter((ref) => ref.object?.sha === sha
             && ref.ref?.startsWith('refs/heads/gh-readonly-queue/main/'));
           if (matches.length !== 1) {
-            await this.publish(sha, 'failure', 'Current synthetic queue ref could not be verified');
+            await this.publish(sha, 'failure', 'Current synthetic queue ref could not be verified',
+              typeof sha === 'string' && SHA.test(sha) ? { stage: 'resolve', reason: 'ref_unverified', group_head: sha } : undefined);
             continue;
           }
           await this.evaluate('merge_group', { action: 'checks_requested', merge_group: {

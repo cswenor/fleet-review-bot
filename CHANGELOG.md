@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The Review App logs a fixed reason code, stage, and available commit SHAs for direct merge-group evaluation and per-head ref verification failures. Newly failed `app-approval` checks from those paths include the same details. Indirect PR-event and reconciliation fallback revocations retain their generic summaries; unchanged results are not republished.
+
 ## 0.2.5
 
 - Ask one citation-based question for unchanged-baseline findings. Set `baselineUnchangedMin` to calibrate their settlement independently; when omitted, they still use `priorResolvedMin`. Code fixes and policy reclassifications are unchanged.
