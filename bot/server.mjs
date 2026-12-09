@@ -234,7 +234,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   if (mode !== 'off') {
     mirror = new Mirror({ github, stateRoot, workRoot, sessionsRoot, secrets,
       reviewModel: env.REVIEW_MODEL, reviewThinking: env.REVIEW_THINKING, reviewRound1Thinking: env.REVIEW_ROUND1_THINKING });
-    verdict = new VerdictService({ mirror, token, judgeToken });
+    verdict = new VerdictService({ mirror, token, judgeToken, log,
+      secrets: [secret, encodedKey, env.BUILDER_GITHUB_APP_PRIVATE_KEY_B64] });
     if (laneConfig.mergeLaneEnabled) shepherd = new Shepherd({ github, store, secrets, log });
   }
   const scheduler = new Scheduler({ store, github, publisher, mirror, verdict, approval, approvalGate,

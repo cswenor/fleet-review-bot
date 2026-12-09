@@ -99,14 +99,19 @@ trigger, observable consequence, violated requirement or boundary, and exact
 file/line evidence. Re-review must account for each prior blocker. For each
 proposed code fix, the judge checks whether the independent review explicitly
 resolves that blocker with concrete code citations. An unchanged-baseline
-finding can close only if pinned base/head evidence and the
-complete PR diff show the PR did not introduce, expose, or worsen it, and the
-judge verifies that the trusted policy excludes it as a blocker. A downgrade based
-on a policy change still requires a trusted policy line citation and separate judge
-validation against the trusted diff.
+finding can close only if the independent reviewer reads pinned base and head
+source and cites both to show the PR did not introduce, expose, or worsen the
+issue. The judge evaluates that cited explanation and the trusted policy,
+not the raw PR diff or source excerpts. Missing or redaction-altered trusted
+policy prevents baseline settlement but does not stop evaluation of code fixes.
+A downgrade based on a policy change still requires a trusted policy line
+citation and separate judge validation against the trusted diff.
 A PR's own policy edits don't count. P2/P3 are visible in reviews and checks;
 they never require a fix, deferral or reply.
 Independent review, CI, hold and exact-head App approval requirements still apply.
+
+Judge request failures produce a `verdict_unavailable` container log event with
+sanitized diagnostics, including the HTTP status and provider error type when available.
 
 **Simplicity.** Call out unnecessary state, custom protocols, and one-use
 wrappers. Name the smallest direct alternative in `stock_replacement`, such as

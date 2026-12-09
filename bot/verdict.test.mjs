@@ -75,6 +75,39 @@ test('unsupported versioned model exposes status without retrying', async () => 
   }), (error) => error.status === 404 && error.terminal);
   assert.equal(calls, 1);
 });
+test('terminal HTTP errors keep only a machine-readable provider type and status', async () => {
+  for (const [type, message] of [
+    ['max_tokens_exceeded', 'Jev HTTP 400 (max_tokens_exceeded)'],
+    ['Bearer fixture-token', 'Jev HTTP 400'],
+  ]) {
+    await assert.rejects(invoke(async () => Response.json({
+      detail: { error_type: type, message: 'Do not echo fixture-token' },
+    }, { status: 400 })), { message, status: 400 });
+  }
+  await assert.rejects(invoke(async () => new Response('untrusted non-JSON body', { status: 502,
+    headers: { 'retry-after': '60' } })), { message: 'Jev HTTP 502: retry-after exceeds the verdict deadline', status: 502 });
+});
+test('a stalled successful response keeps its timeout classification and HTTP status', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let reading = Promise.withResolvers();
+  const result = assert.rejects(invoke(async (_url, { signal }) => ({
+    ok: true, status: 200,
+    json: () => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      reading.resolve();
+    }),
+  })), { message: 'Jev request timed out after 10 s (HTTP 200)', status: 200 });
+  for (const delay of [1000, 3000, 0]) {
+    await reading.promise;
+    reading = Promise.withResolvers();
+    t.mock.timers.tick(10_000);
+    if (delay) {
+      await new Promise(setImmediate);
+      t.mock.timers.tick(delay);
+    }
+  }
+  await result;
+});
 test('unresolved blocking simplicity blocks despite clean judge probabilities', () => {
   const structuredFindings = [{ category: 'simplicity', severity: 'blocking', status: 'new',
     introduced_by_pr: true, stock_replacement: 'one DB transaction' }];

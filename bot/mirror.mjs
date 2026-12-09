@@ -274,55 +274,6 @@ export class Mirror {
     }
     return changes;
   }
-  async #pinnedDiff({ base_sha: base, head_sha: head }) {
-    try {
-      const { stdout } = await this.command([`--git-dir=${this.gitDir}`, 'diff',
-        '--no-color', '--no-ext-diff', '--no-textconv', '--no-relative', '--no-renames', '--ignore-submodules=none',
-        '--submodule=short', '--binary', '--unified=3', base, head, '--'], { maxBuffer: 256 * 1024 });
-      return stdout.trim() ? stdout : null;
-    } catch {
-      // Unknown or oversize evidence must not authorize settlement.
-      return null;
-    }
-  }
-
-  async #excerpt(sha, file, anchors) {
-    if (anchors.length > 256) return null;
-    const ranges = anchors.split(',').flatMap((range) => range.split('-').map(Number));
-    const first = Math.min(...ranges), last = Math.max(...ranges);
-    if (!Number.isSafeInteger(last) || last - first > 80) return null;
-    try {
-      const entry = await this.git('--literal-pathspecs', 'ls-tree', '-z', sha, '--', file);
-      const match = /^100(?:644|755) blob ([a-f0-9]{40})\t/u.exec(entry);
-      if (!match || entry.slice(match[0].length) !== `${file}\0`) return null;
-      const object = match[1];
-      if (Number(await this.git('cat-file', '-s', object)) > 1024 * 1024) return null;
-      const source = await this.git('cat-file', 'blob', object);
-      const lines = source.replace(/\r?\n$/u, '').split(/\r?\n/u);
-      if (source.includes('\0') || last > lines.length || !lines.slice(first - 1, last).some((line) => line.trim())) return null;
-      const start = Math.max(0, first - 21);
-      const text = lines.slice(start, last + 20).join('\n');
-      return Buffer.byteLength(text) <= 8192 ? { sha, start_line: start + 1, cited_lines: anchors, text } : null;
-    } catch {
-      // A missing blob refuses this citation, not evidence for other IDs.
-      return null;
-    }
-  }
-
-  async baselineEvidence(review) {
-    const excerpts = {};
-    const diff = await this.#pinnedDiff(review);
-    if (!diff) return { excerpts };
-    for (const id of review.result.baselineIds) {
-      const { file, line, baseline_base_line: baseLine } = review.findings.find((finding) => finding.id === id);
-      const [base, head] = await Promise.all([
-        this.#excerpt(review.base_sha, file, String(baseLine)),
-        this.#excerpt(review.head_sha, file, String(line)),
-      ]);
-      if (base && head) excerpts[id] = { file, base, head };
-    }
-    return { excerpts, diff };
-  }
   async result(row, exit) {
     const work = join(this.workRoot, row.run_id);
     const metadata = JSON.parse(await readFile(join(work, 'metadata.json'), 'utf8'));

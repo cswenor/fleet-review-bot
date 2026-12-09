@@ -4,21 +4,22 @@ import { createHash } from 'node:crypto';
 import { buildCheckOutput } from './evidence.mjs';
 import { VerdictService } from './verdict-service.mjs';
 import { Store } from './store.mjs';
-import { findingsForPublication } from './verdict.mjs';
+import { callJev, findingsForPublication } from './verdict.mjs';
 import { loadThresholds } from './mirror.mjs';
 const sha = 'a'.repeat(40), revision = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
   approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 };
 const answers = { blocking_defect: { noul: 0.01 }, most_severe: { probabilities: { blocking: 0.01, non_blocking: 0.01, none: 0.98 } } };
 function fixture({ model = 'jev-1.13.0', failure = false } = {}) {
-  const calls = [];
+  const calls = [], logs = [];
   const service = new VerdictService({ token: 'fixture-token', judgeToken: 'fixture-judge-token',
+    log: (event) => logs.push(event),
     mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }) },
-    judgeImpl: async (request) => { calls.push(request); if (failure) throw new Error('unavailable');
+    judgeImpl: async (request) => { calls.push(request); if (failure) throw new Error('Failure with fixture-judge-token');
       return { model, answers, requestId: 'receipt', latencyMs: 12, usage: { input_tokens: 10 } }; } });
   const review = { result: { pass: true }, policy: { revision: sha }, reportText: 'No findings.',
     prTitle: 'Change', findings: [], priorFindings: [], replies: [] };
-  return { service, calls, review };
+  return { service, calls, review, logs };
 }
 test('pass review uses trusted model and records all verdict evidence', async () => {
   const f = fixture(); const receipt = await f.service.evaluate(f.review);
@@ -37,6 +38,22 @@ test('missing report and judge errors are explicitly unavailable', async () => {
   assert.equal(f.calls.length, 0);
   const failed = fixture({ failure: true });
   assert.equal((await failed.service.evaluate(failed.review)).reason, 'verdict_unavailable');
+  assert.equal(failed.logs[0].event, 'verdict_unavailable');
+  assert.equal(failed.logs[0].message, 'Failure with [redacted]');
+});
+test('Jev max_tokens_exceeded is neutral and logs only safe HTTP diagnostics', async () => {
+  const { service, review, logs } = fixture();
+  service.judgeImpl = callJev;
+  service.fetchImpl = async () => Response.json({
+    detail: { error_type: 'max_tokens_exceeded', message: 'Sensitive provider body fixture-judge-token' },
+  }, { status: 400 });
+  assert.deepEqual(await service.evaluate(review),
+    { decision: 'ambiguous', reason: 'verdict_unavailable', request_ids: [] });
+  assert.deepEqual(logs.map(({ event, status, error_type, message }) => ({ event, status, error_type, message })), [{
+    event: 'verdict_unavailable', status: 400, error_type: 'max_tokens_exceeded',
+    message: 'Jev HTTP 400 (max_tokens_exceeded)',
+  }]);
+  assert.doesNotMatch(JSON.stringify(logs), /Sensitive provider body|fixture-judge-token/u);
 });
 test('missing hosted credentials never call the judge or approve', async () => {
   const f = fixture(); f.service.judgeToken = undefined;
@@ -211,7 +228,7 @@ test('a blocked round settles only the verified fixes and keeps them settled on 
   assert.equal(store.findings(1)[0].status, 'resolved');
 });
 
-test('baseline proposals need pinned evidence and independent judge acceptance before settling', async (t) => {
+test('baseline proposals need intact policy and independent judge acceptance before settling', async (t) => {
   const { service, review } = fixture();
   const store = new Store(':memory:');
   t.after(() => store.close());
@@ -220,32 +237,23 @@ test('baseline proposals need pinned evidence and independent judge acceptance b
   const [blocker] = store.saveFindings(first, [{ severity: 'blocking', status: 'new', file: 'a.mjs',
     line: 4, title: 'Missing guard', scenario: 'Unsupported path fails' }]);
   store.update(first.id, { status: 'completed' });
-  review.policy.review_policy_text = 'Only regressions block.';
   review.result.baselineIds = [blocker.id];
   review.findings = [{ ...blocker, status: 'resolved', introduced_by_pr: false, baseline_base_line: 3,
-    resolution_reason: 'Same trigger on both sides; unchanged baseline under .github/review-policy.md:1.' }];
-  const source = { start_line: 1, cited_lines: '3', text: 'callWithoutGuard();' };
-  const pinned = { F1: { file: 'a.mjs', base: { ...source, sha: revision }, head: { ...source, sha, cited_lines: '4' } } };
-  const unrelated = 'diff --git a/README.md b/README.md\n+Fix spelling\n';
-  const changedCaller = 'diff --git a/caller.mjs b/caller.mjs\n+callWithoutGuard();\n';
-  for (const [evidence, diff, confidence, accepted, usable = diff] of [
-    [{}, unrelated, 1, false],
-    [pinned, undefined, 1, false],
-    [pinned, 'diff --git a/parser.mjs b/parser.mjs\n+-----BEGIN PRIVATE KEY-----\n+fixture-data\n', 1, false, null],
-    [{ F1: { ...pinned.F1, base: { ...pinned.F1.base, text: 'fixture-token' } } }, unrelated, 1, false],
-    [pinned, changedCaller, 0.1, false],
-    [pinned, unrelated, 0.99, true],
+    resolution_reason: 'Same trigger at review/base/a.mjs:3 and review/head/a.mjs:4 under .github/review-policy.md:1.' }];
+  for (const [policy, confidence, accepted, eligible = false] of [
+    [undefined, 1, false],
+    [' \n', 1, false],
+    ['Only regressions block. fixture-token', 1, false],
+    ['Only regressions block.', 0.1, false, true],
+    ['Only regressions block.', 0.99, true, true],
   ]) {
     const current = store.update(queue().id, { status: 'running' });
     review.priorFindings = store.findings(1, true);
     store.publicationIntent(current, review);
-    service.mirror.baselineEvidence = async () => ({ excerpts: evidence, diff });
+    review.policy.review_policy_text = policy;
     service.judgeImpl = async ({ body }) => {
-      const verified = usable && evidence.F1?.base.text !== 'fixture-token' ? evidence : {};
-      assert.deepEqual(body.state.baseline_evidence, verified);
-      assert.equal(body.state.trusted_policy, usable ? review.policy.review_policy_text : undefined);
-      assert.equal(body.state.baseline_pr_diff, usable || undefined);
-      assert.equal(Boolean(body.questions.baseline_unchanged_F1), Boolean(verified.F1));
+      assert.equal(body.state.trusted_policy, eligible ? policy : undefined);
+      assert.equal(Boolean(body.questions.baseline_unchanged_F1), eligible);
       assert.equal(body.questions.prior_resolved_F1, undefined);
       return { model: thresholds.model, answers: { ...answers, baseline_unchanged_F1: { noul: confidence } } };
     };
@@ -266,4 +274,41 @@ test('baseline proposals need pinned evidence and independent judge acceptance b
   store.completePublication(cleanDelta, clean, 'success', 3);
   assert.equal(store.latest(1).id, cleanDelta.id);
   assert.equal(store.hasSettledBaseline(1), true, 'a later clean delta cannot forget a settled baseline');
+});
+
+test('large PR diff stays out of the actual HTTP body; an unavailable baseline question does not lose a code fix', async () => {
+  const { service, review, logs } = fixture();
+  const baseline = { id: 'F1', severity: 'blocking', file: 'a.mjs', line: 4, title: 'Baseline' };
+  const fix = { id: 'F2', severity: 'blocking', file: 'b.mjs', line: 5, title: 'Fixed' };
+  review.result.baselineIds = ['F1'];
+  review.priorFindings = [baseline, fix];
+  review.findings = [
+    { ...baseline, status: 'resolved', baseline_base_line: 3, introduced_by_pr: false,
+      resolution_reason: 'Same trigger at review/base/a.mjs:3 and review/head/a.mjs:4 under .github/review-policy.md:1.' },
+    { ...fix, status: 'resolved', resolution_reason: 'Guarded b.mjs:5.' },
+  ];
+  review.reportText = JSON.stringify({ findings: review.findings });
+  review.diff = '+raw source line\n'.repeat(14_000);
+  service.judgeImpl = callJev;
+  let wire;
+  service.fetchImpl = async (_url, { body }) => {
+    wire = body;
+    return Response.json({ model: thresholds.model, usage: {}, answers: { ...answers,
+      baseline_unchanged_F1: { noul: 1 }, prior_resolved_F2: { noul: 1 } } });
+  };
+  for (const [policy, shouldSettle] of [['Only regressions block.', true], ['fixture-judge-token', false]]) {
+    review.policy.review_policy_text = policy;
+    const verdict = await service.evaluate(review);
+    assert.ok(Buffer.byteLength(wire) < 4000);
+    assert.doesNotMatch(wire, /baseline_pr_diff|baseline_evidence|raw source line|fixture-judge-token/u);
+    const { state, questions } = JSON.parse(wire);
+    assert.deepEqual(state.baseline_priors, [baseline]);
+    assert.equal(state.review_report, review.reportText);
+    assert.equal(Boolean(questions.baseline_unchanged_F1), shouldSettle);
+    assert.ok(questions.prior_resolved_F2);
+    assert.deepEqual(verdict.validatedBaselineIds, shouldSettle ? ['F1'] : []);
+    assert.deepEqual(verdict.validatedCodeFixIds, ['F2']);
+    assert.equal(verdict.decision, shouldSettle ? 'approve' : 'block');
+  }
+  assert.deepEqual(logs, []);
 });

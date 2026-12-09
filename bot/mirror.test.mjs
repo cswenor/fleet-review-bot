@@ -140,7 +140,6 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   git('update-ref', 'refs/pull/7/head', stale);
   git('switch', '-qc', 'rebased', base);
   await writeFile(join(source, 'feature.txt'), 'rebased\n');
-  await writeFile(join(source, 'caller.mjs'), 'callWithoutGuard();\n');
   const current = commit('Expected PR head');
   const mirror = new Mirror({ github: { repo: 'example-org/example-project', token: async () => 'fixture-token' },
     stateRoot: root, workRoot: join(root, 'work') });
@@ -162,18 +161,6 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   for (const side of ['base', 'head']) {
     assert.equal(await readFile(join(root, 'work', 'baseline', 'repo', 'review', side, 'baseline.txt'), 'utf8'), 'already broken\n');
   }
-  const receipt = { base_sha: base, head_sha: current, result: { baselineIds: ['F1'] },
-    findings: [{ ...baseline, status: 'resolved', baseline_base_line: 1 }] };
-  const { excerpts, diff } = await mirror.baselineEvidence(receipt);
-  assert.deepEqual(excerpts.F1, {
-    file: 'baseline.txt',
-    base: { sha: base, cited_lines: '1', start_line: 1, text: 'already broken' },
-    head: { sha: current, cited_lines: '1', start_line: 1, text: 'already broken' },
-  });
-  assert.equal(diff, await mirror.git('diff', '--binary', '--no-renames', base, current));
-  assert.match(diff, /\+callWithoutGuard\(\)/u);
-  receipt.findings[0].baseline_base_line = 2;
-  assert.deepEqual((await mirror.baselineEvidence(receipt)).excerpts, {});
   const store = new Store(':memory:');
   t.after(() => store.close());
   const first = store.enqueue({ pr: 7, base_ref: 'main', head_sha: stale, due: 0, reason: 'synchronize' }, 1);
@@ -191,13 +178,6 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const deletionInspection = JSON.parse(await readFile(join(deletionDir, 'review/inspection.json'), 'utf8'));
   assert.deepEqual(deletionInspection.inspectionTargets, { 'pr-only.txt': [originPath] });
   assert.equal(await readFile(join(deletionDir, originPath), 'utf8'), 'original broken entry point\n');
-  git('switch', '-qc', 'oversized-review', current);
-  await writeFile(join(source, 'wide.txt'), 'wide text line\n'.repeat(20_000));
-  const oversized = commit('PR diff beyond the judge budget');
-  await mirror.fetchHead(7, oversized);
-  git('switch', '-q', 'rebased');
-  assert.deepEqual(await mirror.baselineEvidence({ ...receipt, head_sha: oversized,
-    findings: [{ ...receipt.findings[0], baseline_base_line: 1 }] }), { excerpts: {} });
   const job = async (id) => JSON.parse(await readFile(join(root, 'work', id, 'job.json'), 'utf8'));
   assert.equal((await job('rebased')).thinking, 'high');
   const original = {
