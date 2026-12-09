@@ -69,6 +69,19 @@ test('absent, empty, unreadable and invalid main thresholds fail closed', async 
   }
 });
 
+test('optional baseline threshold accepts only finite numbers greater than zero and at most one', async () => {
+  const load = (field = '') => new Mirror({ github: {}, executeImpl: async () => ({
+    stdout: `${JSON.stringify(thresholds).slice(0, -1)}${field}}`,
+  }) }).thresholds(mainSha);
+  assert.equal((await load()).baselineUnchangedMin, undefined);
+  for (const value of [0.70, 1]) {
+    assert.equal((await load(`,"baselineUnchangedMin":${value}`)).baselineUnchangedMin, value);
+  }
+  for (const token of ['NaN', '1e999', '0', '-0.1', '1.01', '"0.70"', 'null']) {
+    await assert.rejects(load(`,"baselineUnchangedMin":${token}`), /verdict_unavailable/u);
+  }
+});
+
 test('thresholds hash binds raw git-show bytes rather than parsed JSON serialization', async () => {
   const bytes = Buffer.from(`{\r\n  ${JSON.stringify(thresholds).slice(1, -1)}, "note": "é"\r\n}\r\n`);
   let encoding;

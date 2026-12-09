@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.5
+
+- Ask one citation-based question for unchanged-baseline findings. Set `baselineUnchangedMin` to calibrate their settlement independently; when omitted, they still use `priorResolvedMin`. Code fixes and policy reclassifications are unchanged.
+
 ## 0.2.4
 
 - Evaluate unchanged-baseline findings using the independent review's cited base/head evidence and trusted policy, without sending the raw PR diff or source excerpts that could exceed the judge's input limit.
