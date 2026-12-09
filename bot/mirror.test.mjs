@@ -159,7 +159,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await mirror.command(['init', '--bare', mirror.gitDir]);
   await mirror.git('remote', 'add', 'origin', `file://${source}`);
 
-  const pr = { base: { ref: 'main' }, title: 'Review fixture', body: 'Original requirement' };
+  const pr = { base: { ref: 'main' }, title: 'Review fixture', body: 'Original requirement', additions: 110, deletions: 1 };
   const prepare = (head_sha, run_id) => mirror.prepare({ pr: 7, base_ref: 'main', head_sha, run_id },
     pr, [], null, null);
   assert.equal((await prepare(stale, 'matching')).base_sha, base);
@@ -167,6 +167,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await mirror.git('update-ref', 'refs/tags/main', base);
   const snapshot = await prepare(current, 'rebased');
   assert.equal(snapshot.base_sha, base);
+  assert.equal(snapshot.diff_lines, 1, 'measure the pinned patch, not PR stats from a different base');
   assert.equal(await readFile(join(root, 'work', 'rebased', 'repo', 'feature.txt'), 'utf8'), 'rebased\n');
   const baseline = { id: 'F1', severity: 'blocking', file: 'baseline.txt', line: 1, status: 'still_open' };
   await mirror.prepare({ pr: 7, base_ref: 'main', head_sha: current, run_id: 'baseline' },

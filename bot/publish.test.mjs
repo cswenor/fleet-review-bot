@@ -48,13 +48,19 @@ function churnFixture(t) {
   f.publisher.store = store;
   f.review.diff_lines = 20;
   f.review.findings = [];
+  const request = f.publisher.github.request;
+  f.publisher.github.request = async (method, path, body) => method === 'GET'
+    ? { state: 'open', head: { sha: head }, base: { ref: 'main' } }
+    : request(method, path, body);
   f.save = (sha, { pr = 1, diff_lines = 10, findings = [], pass = true, carried = false } = {}) => {
     store.run('INSERT INTO reviews (pr,head_sha,status,result_json) VALUES (?,?,?,?)',
       pr, sha, 'completed', JSON.stringify({ diff_lines, findings, result: { pass },
         ...(carried && { carried_forward_from: head }) }));
   };
   f.publish = async () => {
-    const conclusion = await f.publisher.completed({ check_run_id: 10, check_external_id: 'review:1:fixture' }, f.review, diff);
+    const row = { check_run_id: 10, check_external_id: 'review:1:fixture', pr: 1, head_sha: head, base_ref: 'main' };
+    const conclusion = await f.publisher.completed(row, f.review, diff);
+    await f.publisher.postDivergence(row, f.review, async () => {});
     const post = f.bodies.find(call => call.method === 'POST' && call.path.endsWith('/reviews'));
     const matches = [...(post?.body.body ?? '').matchAll(/^<!-- codex-review divergence (.+) -->$/gmu)];
     assert.ok(matches.length <= 1);
@@ -144,18 +150,17 @@ test('marker bounds files, omits secret paths, and protects the complete JSON su
   assert.equal(post.body.body.match(/<!-- codex-review divergence/gu).length, 1);
 });
 
-test('marker-only comment failure cannot fail the completed check', async (t) => {
+test('marker-only comment is not sent to a different live PR head', async (t) => {
   const f = churnFixture(t);
   f.save('first');
   f.review.diff_lines++;
   const request = f.publisher.github.request;
-  f.publisher.github.request = (method, path, body) => {
-    if (method === 'POST') throw new Error('marker comment unavailable');
-    return request(method, path, body);
-  };
-  const { conclusion, check } = await f.publish();
+  f.publisher.github.request = (method, path, body) => method === 'GET'
+    ? { state: 'open', head: { sha: 'b'.repeat(40) }, base: { ref: 'main' } }
+    : request(method, path, body);
+  const { conclusion, post } = await f.publish();
   assert.equal(conclusion, 'success');
-  assert.equal(check.body.conclusion, 'success');
+  assert.equal(post, undefined);
 });
 test('clean, closure, non-pass, out-of-hunk and draft paths never submit approval or change requests', async () => {
   const f = fixture();

@@ -51,14 +51,15 @@ rerun bypasses the fast CI gate for a model run.
 
 The bot adds a Fleet divergence marker to its PR review when it has reviewed
 four distinct heads, an unresolved blocker cites the same file on three heads,
-or the PR diff exceeds twice its first review's additions plus deletions.
+or the pinned full PR patch exceeds twice its first review's additions plus deletions.
 Repeat reviews on a head and carried-forward results do not add rounds. An
 older first review without a recorded size cannot trigger the growth signal.
 The marker reports counts and up to 20 blocking-finding paths, with an omitted
 count. It is advisory: verdicts, check conclusions and merge gates are unchanged.
 Normal findings reviews reuse their existing GitHub calls. On a divergent round
 with no findings review, the bot attempts a separate marker-only COMMENT after
-the check, using the existing PR review receipt lookup to avoid reposts.
+the check and approval processing, with one current-PR read and the existing
+PR review receipt lookup. Comment failure is not a review failure.
 
 Pre-upgrade checks with numeric external IDs cannot be rerun after upgrading,
 even with fast CI off. The old format does not identify a PR, and a restored

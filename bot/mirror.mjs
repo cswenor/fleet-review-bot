@@ -232,13 +232,9 @@ export class Mirror {
         thinking: baselineReview.review_route.thinking,
       };
       await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });
-      const { additions, deletions } = pr;
-      const diffLines = Number.isSafeInteger(additions) && additions >= 0
-        && Number.isSafeInteger(deletions) && deletions >= 0 && Number.isSafeInteger(additions + deletions)
-        ? additions + deletions : null;
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
-        policy, review_route, diff_lines: diffLines,
+        policy, review_route, diff_lines: exported.diffLines,
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
           .map(({ id, blocker_policy }) => [id, blocker_policy])),
         pr_context_sha256: prContextDigest(pr) };

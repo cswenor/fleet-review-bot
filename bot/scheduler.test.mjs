@@ -1527,6 +1527,45 @@ async function publicationFixture(t) {
   return { ...f, row, review };
 }
 
+test('marker-only rate limit cannot hold the check, durable completion, or approval path', async (t) => {
+  const f = await publicationFixture(t);
+  f.store.run('INSERT INTO reviews (pr,head_sha,status,result_json) VALUES (?,?,?,?)',
+    1, sha('a'), 'completed', JSON.stringify({ diff_lines: 10, findings: [], result: { pass: true } }));
+  Object.assign(f.review, { findings: [], diff_lines: 21 });
+  let patched = false, approvalRan = false, attempts = 0;
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo,
+    privateKey: generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (input, options) => {
+      const path = new URL(input).pathname;
+      if (options.method === 'PATCH') {
+        assert.equal(JSON.parse(options.body).conclusion, 'success');
+        patched = true;
+        return Response.json({});
+      }
+      if (options.method === 'POST' && path.endsWith('/reviews')) {
+        attempts++;
+        return Response.json({ message: 'rate limited' }, { status: 429, headers: { 'Retry-After': '60' } });
+      }
+      if (path.endsWith('/reviews')) return Response.json([]);
+      return Response.json({ state: 'open', draft: false, head: { sha: sha('c'),
+        repo: { full_name: f.github.repo } }, base: { ref: 'main' } });
+    } });
+  github.cachedToken = { token: 'fixture-token', expiresAt: Date.now() + 3600000 };
+  f.scheduler.github = github;
+  f.scheduler.publisher.github = github;
+  f.scheduler.approveCompleted = async (row, review) => {
+    assert.equal(patched, true);
+    assert.equal(f.store.review(row.id).status, 'completed');
+    assert.equal(review.verdict.decision, 'approve');
+    assert.equal(attempts, 0);
+    approvalRan = true;
+  };
+  await f.scheduler.publishNow(f.row, f.review);
+  assert.equal(attempts, 1);
+  assert.equal(approvalRan, true);
+  assert.equal(f.store.review(f.row.id).conclusion, 'success');
+});
+
 for (const exactCarrier of [false, true]) {
   test(`polling publication ${exactCarrier ? 'uses the exact carrier reserve' : 'cannot borrow an unrelated carrier reserve'}`, async (t) => {
     const f = await publicationFixture(t), requests = [];

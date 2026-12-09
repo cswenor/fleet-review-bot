@@ -1280,6 +1280,18 @@ export class Scheduler {
           attempt: 1, ambiguousRereviews: row.ambiguous_rereviews + 1, allowDraft: Boolean(row.allow_draft) });
       }
       if (this.shepherd) this.statusDue.add(row.pr);
+      if (review.diff_lines !== undefined) {
+        const guard = () => {
+          if (this.mode === 'off' || this.admission?.state?.mode === 'off' || this.frozenCarrier(row.pr)
+            || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(completed)
+            || this.store.active(row.pr) || this.store.latest(row.pr)?.id !== row.id) throw new Error('publication_cancelled');
+        };
+        try {
+          await withGitHubPriority('presentation', () => this.publisher.postDivergence(completed, review, guard));
+        } catch (error) {
+          if (error.message !== 'publication_cancelled') this.log({ event: 'divergence_comment_unavailable', pr: row.pr });
+        }
+      }
     });
   }
   async #publishNow(row, review) {

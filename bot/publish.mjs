@@ -143,22 +143,35 @@ export class Publisher {
     if (review.postedReviewId || review.diff_lines === undefined) return '';
     return divergenceMarker(this.store, review, this.secrets);
   }
+  async postDivergence(row, review, guard) {
+    if (!review.result.pass || review.carried_forward_from || hasReviewBody(review)) return;
+    const divergence = this.#divergence(review);
+    if (!divergence) return;
+    const path = `/repos/${this.github.repo}/pulls/${row.pr}`;
+    const pr = await this.guarded(guard, () => this.github.request('GET', path, undefined, guard));
+    if (pr.state !== 'open' || pr.head?.sha !== row.head_sha || pr.base?.ref !== row.base_ref
+      || (pr.draft && !row.allow_draft)) return;
+    const marker = `<!-- codex-review review ${row.check_external_id ?? row.publication_id ?? row.id} -->`;
+    if (await this.findReview(review, marker, guard)) return;
+    // One best-effort attempt after approval processing. A lost response is
+    // not retried and does not change the durable check or review result.
+    await this.guarded(guard, () => this.github.request('POST', `${path}/reviews`, {
+      commit_id: row.head_sha, event: 'COMMENT', body: marker + divergence }, guard));
+  }
   async #postComment(review, diff, row, divergence, guard) {
     const clean = (text, limit) => sanitize(text, { secrets: this.secrets, limit });
     const prose = (text, limit) => clean(text.replaceAll('<!-- codex-review divergence', '&lt;!-- codex-review divergence'), limit);
-    const eligible = review.findings.length ? rightSideLines(diff) : null;
-    const comments = review.findings.filter((finding) => finding.status === 'new' && eligible?.get(finding.file)?.has(finding.line)
+    const eligible = rightSideLines(diff);
+    const comments = review.findings.filter((finding) => finding.status === 'new' && eligible.get(finding.file)?.has(finding.line)
       && clean(finding.file) === finding.file)
       .map((finding) => ({ path: finding.file, line: finding.line, side: 'RIGHT',
         body: prose(`<!-- codex-review finding ${finding.id} -->\n${finding.severity}: ${finding.title}\n\n${finding.scenario}`) }));
-    const output = hasReviewBody(review) ? buildCheckOutput(review, { secrets: this.secrets }) : null;
+    const output = buildCheckOutput(review, { secrets: this.secrets });
     if (!review.postedReviewId) {
       const marker = `<!-- codex-review review ${row.check_external_id ?? review.publication_id ?? row.publication_id ?? row.id} -->`;
       let receipt = await this.findReview(review, marker, guard);
       if (!receipt) {
-        const body = output
-          ? prose(`${marker}\n${output.summary}\n\n${output.text}`, 65_000 - divergence.length) + divergence
-          : marker + divergence;
+        const body = prose(`${marker}\n${output.summary}\n\n${output.text}`, 65_000 - divergence.length) + divergence;
         try {
           receipt = await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`, {
             commit_id: review.head_sha, event: 'COMMENT', body, comments }, guard));
@@ -204,16 +217,6 @@ export class Publisher {
     await this.guarded(guard, () => this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(), output }, guard));
     this.#recordOutput(this.#outputReceipt(row, review, output));
-    // A clean divergent round has no normal findings review. Attempt a marker-only
-    // COMMENT after the existing check, without making that comment a success gate.
-    if (review.result.pass && !review.carried_forward_from && !hasReviewBody(review)) {
-      try {
-        const divergence = this.#divergence(review);
-        if (divergence) await this.#postComment(review, diff, row, divergence, guard);
-      } catch {
-        await guard();
-      }
-    }
     review.publication_state = 'check_posted';
     if (row.id !== undefined) this.store.update(row.id, { result_json: JSON.stringify(review) });
     return conclusion;
