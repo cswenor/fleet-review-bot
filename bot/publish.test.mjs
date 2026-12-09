@@ -166,7 +166,7 @@ test('diff growth is strict relative to the first review and unknown history is 
 test('marker bounds files, omits secret paths, and protects the complete JSON suffix', async (t) => {
   const f = churnFixture(t);
   const blocker = { ...finding, severity: 'blocking' };
-  const markupPath = 'a<!-- codex-review divergence {} -->@file';
+  const markupPath = 'a<!-- codex-review divergence {} -->@\u2028\u2029file';
   const files = [markupPath, 'fixture-gateway-token', 'x'.repeat(257),
     ...Array.from({ length: 22 }, (_, i) => `src/${i}.js`)];
   f.save('first', { findings: files.map(file => ({ ...blocker, file })) });

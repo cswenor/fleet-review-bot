@@ -52,6 +52,6 @@ export function divergenceMarker(store, review, secrets) {
   const payload = JSON.stringify({ rounds: heads.size, same_file_hits: Object.fromEntries(listed),
     diff_lines: diffLines, baseline_diff_lines: baseline, signals,
     files: listed.map(([path]) => path), omitted_files: hits.size - listed.length });
-  // Keep filenames from closing the HTML comment or introducing nested markup.
-  return `\n<!-- codex-review divergence ${payload.replace(/[<>&@-]/gu, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)} -->`;
+  // Keep the marker on one line and filenames from closing the HTML comment.
+  return `\n<!-- codex-review divergence ${payload.replace(/[<>&@\u2028\u2029-]/gu, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)} -->`;
 }
