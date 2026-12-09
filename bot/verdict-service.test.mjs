@@ -129,15 +129,17 @@ test('unanswered new and prior advisory findings approve in evaluation and carry
   assert.equal((await f.service.carry(f.review)).decision, 'approve');
 });
 
-test('advisories do not waive or add to the prior blocker code-fix requirement', async () => {
+test('a cited specification fix can settle its prior blocker without settling an advisory', async () => {
   const f = fixture();
   f.review.priorFindings = [{ id: 'F4', severity: 'P3' }, { id: 'F5', severity: 'blocking' }];
   f.review.findings = [{ id: 'F4', severity: 'P3', status: 'still_open' },
-    { id: 'F5', severity: 'blocking', status: 'resolved', resolution_reason: 'Fixed in a.mjs:4' }];
+    { id: 'F5', severity: 'blocking', status: 'resolved',
+      resolution_reason: 'docs/spec.md:4 now requires a recorded receipt before retrying an ambiguous request.' }];
   let confidence = 0.03;
   f.service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map((finding) => finding.id), ['F5']);
-    assert.match(body.questions.prior_resolved_F5.instructions, /explicitly resolve F5 with concrete cited evidence from code/u);
+    assert.match(body.questions.prior_resolved_F5.instructions, /concrete, cited explanation of how the change addresses the prior finding/u);
+    assert.match(body.questions.prior_resolved_F5.instructions, /whether the same defect counts as blocking is not a fix/u);
     assert.equal(body.state.code_fix_evidence, undefined);
     assert.equal(body.state.removal_diffs, undefined);
     return { model: 'jev-1.13.0', answers: { ...answers, prior_resolved_F5: { noul: confidence } } };
@@ -213,7 +215,7 @@ test('a blocked round settles only the verified fixes and keeps them settled on 
   service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map(({ id }) => id), ['F1', 'F2']);
     assert.equal(body.questions.prior_resolved_F3, undefined);
-    assert.match(body.questions.prior_resolved_F2.instructions, /explicitly resolve F2/u);
+    assert.match(body.questions.prior_resolved_F2.instructions, /Evaluate only F2\b/u);
     return { model: thresholds.model, answers: { ...answers,
       prior_resolved_F1: { noul: 0.98 }, prior_resolved_F2: { noul: 0.41 }, prior_resolved_F3: { noul: 1 },
       prior_resolved: { noul: 0.32 } } };

@@ -59,9 +59,10 @@ Report contract; a report that breaks it cannot pass review:
   The judge evaluates your cited explanation and trusted policy, not the raw source
   or diff. Unchanged lines alone do not prove the scenario is unchanged. If the
   evidence is insufficient or policy still makes it blocking, keep it \`still_open\`.
-- A code fix's \`resolution_reason\` must explain how the fix addresses the reported
-  scenario and cite the exact source lines: \`repo/relative/path:line\`,
-  \`path:start-end\`, or \`path:line,line\`. Name an exported source file (a
+- A fix must explain in \`resolution_reason\` how the change addresses the reported
+  scenario. Cite the exact changed lines in the affected artifact (code,
+  documentation, specification, or configuration): \`repo/relative/path:line\`,
+  \`path:start-end\`, or \`path:line,line\`. Name an exported file (a
   \`review/head/\` prefix is allowed). For a deletion within a surviving file,
   cite the surrounding lines at the removal site on the pinned head. For a
   whole-file deletion, read and cite \`review/base/<file>:line\` or the exported
@@ -70,6 +71,7 @@ Report contract; a report that breaks it cannot pass review:
   Use plain digits and an ASCII hyphen, separated from other text by spaces,
   backticks or parentheses, for example \`path/to/file.mjs:62-77\`.
   The finding's \`file\` field, a bare line number, or “Lines 62–77” is not a citation.
+  Changing the severity or whether the same defect counts as blocking is not a fix.
 - A \`simplicity\` finding needs a non-empty \`stock_replacement\` that says how it covers the scenario.
   Set \`introduced_by_pr\` to true for machinery this PR adds. Put unrelated existing-code
   complexity notes in \`suggestions\`, not new P3 findings.${delta ? `

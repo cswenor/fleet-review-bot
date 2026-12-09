@@ -114,17 +114,22 @@ the repository's actual threat model rather than assuming it is private.
 Only unresolved P0/P1 findings hold a new bot approval. Require a supported
 trigger, observable consequence, violated requirement or boundary, and exact
 file/line evidence. Re-review must account for each prior blocker. For each
-proposed code fix, the judge checks whether the independent review explicitly
-resolves that blocker with concrete code citations. An unchanged-baseline
-finding can close only if the independent reviewer reads pinned base and head
-source and cites both to show the PR did not introduce, expose, or worsen the
-issue. The judge evaluates that cited explanation and the trusted policy,
-not the raw PR diff or source excerpts. Missing or redaction-altered trusted
-policy prevents baseline settlement but does not stop evaluation of code fixes.
-A downgrade based on a policy change still requires a trusted policy line
-citation and separate judge validation against the trusted diff.
-A PR's own policy edits don't count. P2/P3 are visible in reviews and checks;
-they never require a fix, deferral or reply.
+proposed fix, the independent reviewer should inspect the affected artifact
+(code, documentation, specification, or configuration) and cite the change.
+The judge evaluates whether the review gives a concrete, cited explanation of
+how that change addresses the blocker; it does not inspect the artifact itself.
+An unchanged-baseline finding can close only if the independent reviewer reads
+pinned base and head source and cites both to show the PR did not introduce,
+expose, or worsen the issue. The judge evaluates that cited explanation and the
+trusted policy, not the raw PR diff or source excerpts. Missing or redaction-altered
+trusted policy prevents baseline settlement but does not stop evaluation of proposed fixes.
+A repair to the review-policy artifact can fix a defect in that artifact.
+Changing whether the same defect counts as blocking is instead a downgrade,
+which requires a trusted policy citation and separate judge validation against
+the trusted diff. The source reviewer and judge distinguish fixes from downgrades;
+the bot does not verify the cited artifact's line contents. A PR's own policy
+edits are not trusted evidence for a downgrade. P2/P3 are visible in reviews and
+checks; they never require a fix, deferral or reply.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
 Judge request failures produce a `verdict_unavailable` container log event with
