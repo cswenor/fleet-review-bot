@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.4
+
+- Evaluate unchanged-baseline findings using the independent review's cited base/head evidence and trusted policy, without sending the raw PR diff or source excerpts that could exceed the judge's input limit.
+- Log sanitized diagnostics when the hosted judge is unavailable.
+
 ## 0.2.3
 
 - Restore the calibrated per-blocker judge question for cited code-fix resolutions instead of asking the judge to re-review source excerpts. Unchanged-baseline and trusted policy checks are unchanged.

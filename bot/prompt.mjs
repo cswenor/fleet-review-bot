@@ -52,9 +52,12 @@ Report contract; a report that breaks it cannot pass review:
   introduced_by_pr: false\` with integer \`baseline_base_line\`. This is a closure proposal,
   not a code fix. Use the same repo-relative \`file\` for both sides, \`line\` for the head
   location, and \`baseline_base_line\` for the base location. Read both pinned
-  \`review/base/<file>\` and \`review/head/<file>\`. Cite the trusted
-  \`.github/review-policy.md:line\` and explain why the PR did not introduce, expose, or
-  worsen the reported scenario. Unchanged lines alone do not prove that. If the
+  \`review/base/<file>\` and \`review/head/<file>\`. In \`resolution_reason\`, cite
+  \`review/base/<file>:line\`, \`review/head/<file>:line\`, and the trusted
+  \`.github/review-policy.md:line\`. Explain why the PR did not introduce, expose, or
+  worsen the reported scenario, including changes to callers or entry points.
+  The judge evaluates your cited explanation and trusted policy, not the raw source
+  or diff. Unchanged lines alone do not prove the scenario is unchanged. If the
   evidence is insufficient or policy still makes it blocking, keep it \`still_open\`.
 - A code fix's \`resolution_reason\` must explain how the fix addresses the reported
   scenario and cite the exact source lines: \`repo/relative/path:line\`,

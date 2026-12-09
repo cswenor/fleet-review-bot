@@ -29,23 +29,22 @@ function verificationIntact(value, options) {
     Object.entries(value).every(([key, item]) => verificationIntact(key, options) && verificationIntact(item, options));
 }
 
-function authorizedEvidence({ policyChanges, baseline, trustedPolicy }, options) {
+function authorizedEvidence({ policyChanges, trustedPolicy }, options) {
   const intact = (value) => verificationIntact(value, options);
-  const filter = (entries) => Object.fromEntries(Object.entries(entries).filter(([, value]) => intact(value)));
-  const baselineDiff = baseline.diff && trustedPolicy && intact(baseline.diff) && intact(trustedPolicy) ? baseline.diff : undefined;
   return {
-    policyChanges: filter(policyChanges),
-    baselineEvidence: baselineDiff ? filter(baseline.excerpts) : {},
-    baselineDiff, trustedPolicy: baselineDiff ? trustedPolicy : undefined,
+    policyChanges: Object.fromEntries(Object.entries(policyChanges).filter(([, value]) => intact(value))),
+    trustedPolicy: typeof trustedPolicy === 'string' && trustedPolicy.trim() && intact(trustedPolicy)
+      ? trustedPolicy : undefined,
   };
 }
 
 // These fields have already been checked byte-for-byte before authorizing a question.
-const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'baseline_evidence', 'baseline_pr_diff', 'trusted_policy']);
+const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'trusted_policy']);
 
 export class VerdictService {
-  constructor({ mirror, token, judgeToken, fetchImpl = fetch, judgeImpl = callJev }) {
-    Object.assign(this, { mirror, token, judgeToken, fetchImpl, judgeImpl });
+  constructor({ mirror, token, judgeToken, log = (entry) => console.error(JSON.stringify(entry)),
+    secrets = [], fetchImpl = fetch, judgeImpl = callJev }) {
+    Object.assign(this, { mirror, token, judgeToken, log, secrets, fetchImpl, judgeImpl });
   }
   async evaluate(review) {
     if (!review.result.pass) return null;
@@ -57,10 +56,10 @@ export class VerdictService {
       const inputs = settlementInputs(review);
       const { priors, fixIds, policyIds, baselineIds } = inputs;
       const policyChanges = policyIds.length ? await this.mirror.policyChanges(review) : {};
-      const trustedPolicy = review.policy.review_policy_text;
-      const baseline = baselineIds.length && trustedPolicy ? await this.mirror.baselineEvidence(review) : { excerpts: {} };
-      const options = { secrets: [this.token, this.judgeToken], limit: Infinity };
-      const evidence = authorizedEvidence({ policyChanges, baseline, trustedPolicy }, { ...options, neutralizeMentions: false });
+      const options = { secrets: [this.token, this.judgeToken, ...this.secrets], limit: Infinity };
+      const evidence = authorizedEvidence({ policyChanges,
+        trustedPolicy: baselineIds.length ? review.policy.review_policy_text : undefined },
+      { ...options, neutralizeMentions: false });
       const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText,
         priorFindings: priors.filter(({ id }) => fixIds.includes(id)),
         policyPriors: priors.filter(({ id }) => policyIds.includes(id)),
@@ -76,10 +75,15 @@ export class VerdictService {
       return { ...response, request_ids: [response.requestId], thresholds,
         ...score(review, response, thresholds, inputs, {
           policy: Object.keys(evidence.policyChanges),
-          baselines: Object.keys(evidence.baselineEvidence),
+          baselines: evidence.trustedPolicy ? baselineIds : [],
         }) };
-    } catch {
+    } catch (error) {
       // Provider/configuration errors are evidence of no verdict, not permission to approve.
+      const options = { secrets: [this.token, this.judgeToken, ...this.secrets], limit: 500 };
+      this.log({ event: 'verdict_unavailable', pr: review.pr, head_sha: review.head_sha,
+        message: sanitize(error?.message ?? 'Verdict evaluation failed', options),
+        status: Number.isInteger(error?.status) ? error.status : undefined,
+        error_type: typeof error?.errorType === 'string' ? sanitize(error.errorType, options) : undefined });
       return { decision: 'ambiguous', reason: 'verdict_unavailable', request_ids: [] };
     }
   }

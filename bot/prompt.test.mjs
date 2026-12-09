@@ -63,3 +63,11 @@ test('the stated citation form is the one the prior-finding validator accepts', 
   assert.equal(incomplete(`Fixed at ${example}.`), false);
   assert.equal(incomplete('Lines 62–77 now resolve it.'), true);
 });
+
+test('baseline closure asks for explicit base, head and policy citations in the rationale', () => {
+  const prompt = buildPrompt({ repo: 'owner/repo', pr: { title: 't', body: 'b' }, baseSha: 'a'.repeat(40),
+    headSha: 'b'.repeat(40), mainSha: 'c'.repeat(40), reviewPolicy: 'Only regressions block.' });
+  const baseline = prompt.slice(prompt.indexOf('- If a prior blocker'), prompt.indexOf('- A code fix'));
+  assert.match(baseline, /In `resolution_reason`, cite\s+`review\/base\/<file>:line`, `review\/head\/<file>:line`, and the trusted\s+`\.github\/review-policy\.md:line`/u);
+  assert.match(baseline, /not introduce, expose, or\s+worsen/u);
+});
