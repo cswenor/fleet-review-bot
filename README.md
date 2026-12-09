@@ -49,8 +49,8 @@ blocker, push a fix or post an explicit `/rereview` PR comment. You can also
 re-run a `codex-review` check whose receipt identifies the PR. Only the check
 rerun bypasses the fast CI gate for a model run.
 
-The bot adds a Fleet divergence marker when its recorded review history reaches
-four distinct heads or an unresolved blocker cites the same file on three heads.
+The bot adds a Fleet divergence marker when the count reaches four distinct
+source-reviewed heads or an unresolved blocker cites the same file on three heads.
 Repeat reviews on a head and carried-forward results do not add rounds. Fleet
 tracks diff size independently; diff growth is not a bot signal.
 
@@ -61,10 +61,10 @@ unchanged.
 The marker is included only in findings COMMENT reviews the bot already posts,
 with zero additional GitHub calls. A clean divergent round with no findings
 COMMENT emits no marker; Fleet's own PR churn thresholds still apply.
-Round and file-hit counts are advisory lower bounds. History counts distinct
-heads whose source review completed, or whose review was cancelled after saving
-a findings COMMENT receipt. A COMMENT can be visible on GitHub without counting
-in this history.
+Each marker counts the source-reviewed head whose COMMENT carries it, plus
+earlier heads whose source review completed or whose review was cancelled after
+saving a findings COMMENT receipt. Counts are advisory lower bounds: a later
+marker can omit a head whose earlier COMMENT never got a durable receipt.
 
 Pre-upgrade checks with numeric external IDs cannot be rerun after upgrading,
 even with fast CI off. The old format does not identify a PR, and a restored

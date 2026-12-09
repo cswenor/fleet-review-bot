@@ -3,7 +3,7 @@
 ## 0.2.6
 
 - The Review App logs a fixed reason code, stage, and available commit SHAs for direct merge-group evaluation and per-head ref verification failures. Newly failed `app-approval` checks from those paths include the same details. Indirect PR-event and reconciliation fallback revocations retain their generic summaries; unchanged results are not republished.
-- Report advisory review divergence in existing findings comments: four distinct reviewed heads or an unresolved blocker in the same file on three heads. Counts are lower bounds from completed source reviews and cancelled source reviews with saved findings COMMENT receipts. Clean rounds without a comment emit no marker. The marker uses only spare comment space, dropping paths before omitting the marker; diff size remains Fleet's responsibility. No extra GitHub calls or changes to approvals or check conclusions.
+- Report advisory review divergence in existing findings comments: four distinct reviewed heads or an unresolved blocker in the same file on three heads. Counts include the current head and eligible recorded history, so a comment visible on GitHub can go uncounted in later rounds. Clean rounds without a comment emit no marker. The marker uses only spare comment space, dropping paths before omitting the marker; diff size remains Fleet's responsibility. No extra GitHub calls or changes to approvals or check conclusions.
 
 ## 0.2.5
 
