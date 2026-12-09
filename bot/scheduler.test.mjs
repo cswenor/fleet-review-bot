@@ -1529,7 +1529,7 @@ async function publicationFixture(t) {
 
 test('marker-only rate limit cannot hold the check, durable completion, or approval path', async (t) => {
   const f = await publicationFixture(t);
-  f.store.run('INSERT INTO reviews (pr,head_sha,status,result_json) VALUES (?,?,?,?)',
+  f.store.run('INSERT INTO reviews (id,pr,head_sha,status,result_json) VALUES (0,?,?,?,?)',
     1, sha('a'), 'completed', JSON.stringify({ diff_lines: 10, findings: [], result: { pass: true } }));
   Object.assign(f.review, { findings: [], diff_lines: 21 });
   let patched = false, approvalRan = false, attempts = 0;
