@@ -3,6 +3,7 @@ import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
+import { divergenceMarker } from './divergence.mjs';
 
 export function rightSideLines(diff) {
   const lines = new Map();
@@ -132,20 +133,23 @@ export class Publisher {
     if (!review.result.pass || review.carried_forward_from) return;
     if (!review.findings.length && !review.priorFindingIds.length
       && !(review.sameHeadRereview && review.suggestions?.length)) return;
-    const clean = (text) => sanitize(text, { secrets: this.secrets });
+    const clean = (text, limit) => sanitize(text, { secrets: this.secrets, limit });
+    const prose = (text, limit) => clean(text.replaceAll('<!-- codex-review divergence', '< !- codex-review divergence'), limit);
     const eligible = rightSideLines(diff);
     const comments = review.findings.filter((finding) => finding.status === 'new' && eligible.get(finding.file)?.has(finding.line)
       && clean(finding.file) === finding.file)
       .map((finding) => ({ path: finding.file, line: finding.line, side: 'RIGHT',
-        body: clean(`<!-- codex-review finding ${finding.id} -->\n${finding.severity}: ${finding.title}\n\n${finding.scenario}`) }));
+        body: prose(`<!-- codex-review finding ${finding.id} -->\n${finding.severity}: ${finding.title}\n\n${finding.scenario}`) }));
     const output = buildCheckOutput(review, { secrets: this.secrets });
     if (!review.postedReviewId) {
       const marker = `<!-- codex-review review ${row.check_external_id ?? review.publication_id ?? row.publication_id ?? row.id} -->`;
       let receipt = await this.findReview(review, marker, guard);
       if (!receipt) {
+        const findingsBody = prose(`${marker}\n${output.summary}\n\n${output.text}`, 65_000);
+        const body = findingsBody + divergenceMarker(this.store, review, 65_000 - findingsBody.length);
         try {
           receipt = await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`, {
-            commit_id: review.head_sha, event: 'COMMENT', body: clean(`${marker}\n${output.summary}\n\n${output.text}`), comments }, guard));
+            commit_id: review.head_sha, event: 'COMMENT', body, comments }, guard));
         } catch (error) {
           if (githubRequestNotDispatched(error, 'POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`)) throw error;
           if (error.message === 'publication_cancelled') throw error;
@@ -155,7 +159,7 @@ export class Publisher {
             // review and finding body, but make only one body-only attempt.
             try {
               receipt = await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`, {
-                commit_id: review.head_sha, event: 'COMMENT', body: clean(`${marker}\n${output.summary}\n\n${output.text}`) }, guard));
+                commit_id: review.head_sha, event: 'COMMENT', body }, guard));
             } catch (fallbackError) {
               if (githubRequestNotDispatched(fallbackError, 'POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`)) throw fallbackError;
               if (fallbackError.message === 'publication_cancelled') throw fallbackError;

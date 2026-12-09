@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.6
 
 - The Review App logs a fixed reason code, stage, and available commit SHAs for direct merge-group evaluation and per-head ref verification failures. Newly failed `app-approval` checks from those paths include the same details. Indirect PR-event and reconciliation fallback revocations retain their generic summaries; unchanged results are not republished.
+- Report advisory review divergence in existing findings comments at four distinct source-reviewed heads. Counts include the current head and eligible recorded history; an earlier comment visible on GitHub can go uncounted. Clean rounds without a comment emit no marker, and the marker never displaces findings. Diff growth and same-file recurrence are not bot signals; Fleet uses its own diff-size, round, and finding counts for PR churn. No extra GitHub calls or changes to approvals or check conclusions.
 
 ## 0.2.5
 

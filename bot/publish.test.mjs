@@ -4,6 +4,7 @@ import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { Publisher, rightSideLines } from './publish.mjs';
 import { generateKeyPairSync } from 'node:crypto';
 import { GitHubApp } from './github-app.mjs';
+import { Store } from './store.mjs';
 const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 const head = 'a'.repeat(40);
 const finding = { id: 'F1', severity: 'P2', status: 'new', file: 'src/file.mjs', line: 2,
@@ -14,7 +15,8 @@ function fixture() {
   const github = { repo: 'example-org/example-project', request: async (method, path, body) => { bodies.push({ method, path, body }); return { id: 20 }; },
     paginate: async () => [{ id: 30, body: '<!-- codex-review finding F1 -->' }] };
   const updates = [];
-  const store = { update: (id, values) => ({ id, ...values }), run: (...args) => updates.push(args) };
+  const store = { update: (id, values) => ({ id, ...values }), run: (...args) => updates.push(args),
+    get: () => ({ previous: 0 }) };
   const publisher = new Publisher({ github, store, secrets: ['fixture-gateway-token'], now: () => 0 });
   const review = { repo: github.repo, pr: 1, head_sha: head, base_sha: 'b'.repeat(40), policy: { source: 'main@' + head },
     priorFindingIds: [], findings: [finding], suggestions: [], result: { pass: true, reasons: [], evidence: { servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium' } } };
@@ -38,6 +40,112 @@ test('new advisory hunk findings are sanitized exact-head RIGHT-side COMMENT rev
   assert.equal(JSON.stringify(post.body).includes('@bors'), false);
   assert.equal(JSON.stringify(post.body).includes('fixture-gateway-token'), false);
   assert.ok(f.updates.some((args) => args.includes(30)));
+});
+
+function churnFixture(t) {
+  const f = fixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  f.publisher.store = store;
+  f.review.findings = [];
+  f.reads = [];
+  const paginate = f.publisher.github.paginate;
+  f.publisher.github.paginate = (path) => { f.reads.push(path); return paginate(path); };
+  f.save = (sha, { pr = 1, pass = true, carried = false,
+    status = 'completed', postedReviewId } = {}) => {
+    store.run('INSERT INTO reviews (pr,head_sha,status,result_json) VALUES (?,?,?,?)',
+      pr, sha, status, JSON.stringify({ result: { pass }, postedReviewId,
+        ...(carried && { carried_forward_from: head }) }));
+  };
+  f.publish = async () => {
+    const row = { check_run_id: 10, check_external_id: 'review:1:fixture', pr: 1, head_sha: head, base_ref: 'main' };
+    const conclusion = await f.publisher.completed(row, f.review, diff);
+    const post = f.bodies.find(call => call.method === 'POST' && call.path.endsWith('/reviews'));
+    const matches = [...(post?.body.body ?? '').matchAll(/^<!-- codex-review divergence (.+) -->$/gmu)];
+    assert.ok(matches.length <= 1);
+    const check = f.bodies.find(call => call.method === 'PATCH' && call.path.endsWith('/10'));
+    return { conclusion, marker: matches[0] ? JSON.parse(matches[0][1]) : null, check, post };
+  };
+  return f;
+}
+
+test('only four distinct source-reviewed PR heads trigger the round advisory', async (t) => {
+  const f = churnFixture(t);
+  f.review.findings = [finding];
+  f.save('first');
+  f.save('second');
+  f.save('second');
+  f.save('different-pr', { pr: 2 });
+  f.save('failed', { pass: false });
+  f.save('carried', { carried: true });
+  f.save(head);
+  const quiet = await f.publish();
+  assert.equal(quiet.marker, null);
+  assert.equal(quiet.conclusion, 'success');
+  const quietReads = f.reads.splice(0);
+
+  f.bodies.length = 0;
+  delete f.review.postedReviewId;
+  f.save('third');
+  const divergent = await f.publish();
+  assert.deepEqual(divergent.marker, { rounds: 4, signals: ['rounds'] });
+  assert.equal(divergent.post.body.body.slice(0, divergent.post.body.body.lastIndexOf('\n')), quiet.post.body.body);
+  assert.deepEqual(divergent.post.body.comments, quiet.post.body.comments);
+  assert.equal(divergent.post.body.commit_id, head);
+  assert.equal(divergent.post.body.event, 'COMMENT');
+  assert.equal(divergent.conclusion, quiet.conclusion);
+  assert.deepEqual(divergent.check.body, quiet.check.body);
+  assert.deepEqual(f.bodies.map(({ method }) => method), ['POST', 'PATCH']);
+  assert.deepEqual(f.reads, quietReads, 'markers must not add GitHub reads or writes');
+});
+
+test('a cancelled review with a durable COMMENT receipt still counts as a reviewed head', async (t) => {
+  const f = churnFixture(t);
+  f.review.findings = [finding];
+  f.save('unpublished', { status: 'cancelled' });
+  f.save('first', { status: 'cancelled', postedReviewId: 20 });
+  f.save('second');
+  f.save('third');
+  const { marker } = await f.publish();
+  assert.equal(marker.rounds, 4);
+  assert.deepEqual(marker.signals, ['rounds']);
+});
+
+test('a qualifying marker is omitted rather than truncating findings', async (t) => {
+  const f = churnFixture(t);
+  f.review.findings = [{ ...finding, scenario: 'x'.repeat(66_000) }];
+  const quiet = await f.publish();
+  f.bodies.length = 0;
+  delete f.review.postedReviewId;
+  for (const sha of ['first', 'second', 'third']) f.save(sha);
+  const divergent = await f.publish();
+  assert.equal(divergent.marker, null);
+  assert.equal(divergent.post.body.body, quiet.post.body.body);
+  assert.deepEqual(divergent.check.body, quiet.check.body);
+});
+
+test('neutralizing quoted marker syntax preserves the existing findings body budget', async (t) => {
+  const f = churnFixture(t);
+  const quoted = '<!-- codex-review divergence';
+  const neutral = '< !- codex-review divergence';
+  f.review.findings = [{ ...finding, scenario: neutral.repeat(2250) }];
+  const { post: expected } = await f.publish();
+  f.bodies.length = 0;
+  delete f.review.postedReviewId;
+  f.review.findings[0].scenario = quoted.repeat(2250);
+  const { post, marker } = await f.publish();
+  assert.equal(marker, null);
+  assert.equal(post.body.body, expected.body.body);
+});
+
+test('a clean divergent review adds no PR comment, receipt lookup or check output', async (t) => {
+  const f = churnFixture(t);
+  for (const sha of ['first', 'second', 'third']) f.save(sha);
+  const { conclusion, post } = await f.publish();
+  assert.equal(conclusion, 'success');
+  assert.equal(post, undefined);
+  assert.deepEqual(f.reads, []);
+  assert.deepEqual(f.bodies.map(({ method }) => method), ['PATCH']);
 });
 test('clean, closure, non-pass, out-of-hunk and draft paths never submit approval or change requests', async () => {
   const f = fixture();
