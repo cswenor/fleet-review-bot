@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.6
 
 - The Review App logs a fixed reason code, stage, and available commit SHAs for direct merge-group evaluation and per-head ref verification failures. Newly failed `app-approval` checks from those paths include the same details. Indirect PR-event and reconciliation fallback revocations retain their generic summaries; unchanged results are not republished.
+- Report review divergence in PR comments when four distinct heads have been reviewed, an unresolved blocker recurs in the same file on three heads, or the PR more than doubles its first measured diff size. The signal does not change approvals or check conclusions.
 
 ## 0.2.5
 

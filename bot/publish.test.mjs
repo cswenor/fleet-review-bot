@@ -4,6 +4,7 @@ import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { Publisher, rightSideLines } from './publish.mjs';
 import { generateKeyPairSync } from 'node:crypto';
 import { GitHubApp } from './github-app.mjs';
+import { Store } from './store.mjs';
 const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 const head = 'a'.repeat(40);
 const finding = { id: 'F1', severity: 'P2', status: 'new', file: 'src/file.mjs', line: 2,
@@ -38,6 +39,123 @@ test('new advisory hunk findings are sanitized exact-head RIGHT-side COMMENT rev
   assert.equal(JSON.stringify(post.body).includes('@bors'), false);
   assert.equal(JSON.stringify(post.body).includes('fixture-gateway-token'), false);
   assert.ok(f.updates.some((args) => args.includes(30)));
+});
+
+function churnFixture(t) {
+  const f = fixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  f.publisher.store = store;
+  f.review.diff_lines = 20;
+  f.review.findings = [];
+  f.save = (sha, { pr = 1, diff_lines = 10, findings = [], pass = true, carried = false } = {}) => {
+    store.run('INSERT INTO reviews (pr,head_sha,status,result_json) VALUES (?,?,?,?)',
+      pr, sha, 'completed', JSON.stringify({ diff_lines, findings, result: { pass },
+        ...(carried && { carried_forward_from: head }) }));
+  };
+  f.publish = async () => {
+    const conclusion = await f.publisher.completed({ check_run_id: 10, check_external_id: 'review:1:fixture' }, f.review, diff);
+    const post = f.bodies.find(call => call.method === 'POST' && call.path.endsWith('/reviews'));
+    const matches = [...(post?.body.body ?? '').matchAll(/^<!-- codex-review divergence (.+) -->$/gmu)];
+    assert.ok(matches.length <= 1);
+    const check = f.bodies.find(call => call.method === 'PATCH' && call.path.endsWith('/10'));
+    assert.ok(!JSON.stringify(check.body).includes('baseline_diff_lines'));
+    return { conclusion, marker: matches[0] ? JSON.parse(matches[0][1]) : null, check, post };
+  };
+  return f;
+}
+
+test('only four distinct source-reviewed PR heads trigger the round advisory', async (t) => {
+  const f = churnFixture(t);
+  f.save('first');
+  f.save('second');
+  f.save('second');
+  f.save('different-pr', { pr: 2 });
+  f.save('failed', { pass: false });
+  f.save('carried', { carried: true });
+  const quiet = await f.publish();
+  assert.equal(quiet.post, undefined);
+  assert.equal(quiet.conclusion, 'success');
+
+  f.bodies.length = 0;
+  f.save('third');
+  const divergent = await f.publish();
+  assert.deepEqual(divergent.marker, { rounds: 4, same_file_hits: {}, diff_lines: 20,
+    baseline_diff_lines: 10, signals: ['rounds'], files: [], omitted_files: 0 });
+  assert.equal(divergent.post.body.commit_id, head);
+  assert.equal(divergent.post.body.event, 'COMMENT');
+  assert.equal(divergent.conclusion, quiet.conclusion);
+  assert.deepEqual(divergent.check.body, quiet.check.body);
+  assert.deepEqual(f.bodies.map(({ method }) => method), ['PATCH', 'POST']);
+});
+
+test('same-file advisory counts one unresolved blocking hit per reviewed head', async (t) => {
+  const f = churnFixture(t);
+  const blocker = { ...finding, severity: 'blocking' };
+  f.save('first', { findings: [blocker, { ...blocker, id: 'F2' }] });
+  f.save('second', { findings: [{ ...blocker, status: 'resolved' }, finding] });
+  f.review.findings = [blocker];
+  f.review.verdict.decision = 'block';
+  const quiet = await f.publish();
+  assert.equal(quiet.marker, null);
+  assert.equal(quiet.conclusion, 'failure');
+
+  f.bodies.length = 0;
+  delete f.review.postedReviewId;
+  f.save('second', { findings: [blocker] });
+  const divergent = await f.publish();
+  assert.deepEqual(divergent.marker, { rounds: 3, same_file_hits: { [blocker.file]: 3 }, diff_lines: 20,
+    baseline_diff_lines: 10, signals: ['same_file_hits'], files: [blocker.file], omitted_files: 0 });
+  assert.deepEqual(divergent.post.body.comments, quiet.post.body.comments);
+  assert.deepEqual(divergent.check.body, quiet.check.body);
+  assert.equal(divergent.conclusion, quiet.conclusion);
+});
+
+test('diff growth is strict relative to the first review and unknown history is not a zero baseline', async (t) => {
+  for (const baseline of [10, null, 0]) {
+    const f = churnFixture(t);
+    f.save('first', { diff_lines: baseline });
+    f.review.diff_lines = 2 * (baseline ?? 10);
+    assert.equal((await f.publish()).marker, null);
+    f.bodies.length = 0;
+    f.review.diff_lines++;
+    const { marker } = await f.publish();
+    assert.deepEqual(marker?.signals ?? [], baseline === null ? [] : ['diff_growth']);
+    if (marker) assert.equal(marker.baseline_diff_lines, baseline);
+  }
+});
+
+test('marker bounds files, omits secret paths, and protects the complete JSON suffix', async (t) => {
+  const f = churnFixture(t);
+  const blocker = { ...finding, severity: 'blocking' };
+  const markupPath = 'a<!-- codex-review divergence {} -->@file';
+  const files = [markupPath, 'fixture-gateway-token', 'x'.repeat(257),
+    ...Array.from({ length: 22 }, (_, i) => `src/${i}.js`)];
+  f.save('first', { findings: files.map(file => ({ ...blocker, file })) });
+  f.review.findings = [{ ...blocker, title: '<!-- codex-review divergence {} -->' + 'x'.repeat(66_000) }];
+  f.review.diff_lines++;
+  const { marker, post } = await f.publish();
+  assert.equal(marker.files.length, 20);
+  assert.equal(marker.omitted_files, files.length + 1 - 20); // includes the current review's blocker
+  assert.equal(marker.same_file_hits[markupPath], 1);
+  assert.match(post.body.body, / -->$/u);
+  assert.equal(post.body.body.length <= 65_000, true);
+  assert.equal(post.body.body.includes('fixture-gateway-token'), false);
+  assert.equal(post.body.body.match(/<!-- codex-review divergence/gu).length, 1);
+});
+
+test('marker-only comment failure cannot fail the completed check', async (t) => {
+  const f = churnFixture(t);
+  f.save('first');
+  f.review.diff_lines++;
+  const request = f.publisher.github.request;
+  f.publisher.github.request = (method, path, body) => {
+    if (method === 'POST') throw new Error('marker comment unavailable');
+    return request(method, path, body);
+  };
+  const { conclusion, check } = await f.publish();
+  assert.equal(conclusion, 'success');
+  assert.equal(check.body.conclusion, 'success');
 });
 test('clean, closure, non-pass, out-of-hunk and draft paths never submit approval or change requests', async () => {
   const f = fixture();

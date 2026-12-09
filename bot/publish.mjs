@@ -3,6 +3,12 @@ import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
+import { divergenceMarker } from './divergence.mjs';
+
+function hasReviewBody(review) {
+  return review.findings.length || review.priorFindingIds.length
+    || (review.sameHeadRereview && review.suggestions?.length);
+}
 
 export function rightSideLines(diff) {
   const lines = new Map();
@@ -130,22 +136,32 @@ export class Publisher {
   }
   async postReview(review, diff, row, guard = async () => {}) {
     if (!review.result.pass || review.carried_forward_from) return;
-    if (!review.findings.length && !review.priorFindingIds.length
-      && !(review.sameHeadRereview && review.suggestions?.length)) return;
-    const clean = (text) => sanitize(text, { secrets: this.secrets });
-    const eligible = rightSideLines(diff);
-    const comments = review.findings.filter((finding) => finding.status === 'new' && eligible.get(finding.file)?.has(finding.line)
+    if (!hasReviewBody(review)) return;
+    await this.#postComment(review, diff, row, this.#divergence(review), guard);
+  }
+  #divergence(review) {
+    if (review.postedReviewId || review.diff_lines === undefined) return '';
+    return divergenceMarker(this.store, review, this.secrets);
+  }
+  async #postComment(review, diff, row, divergence, guard) {
+    const clean = (text, limit) => sanitize(text, { secrets: this.secrets, limit });
+    const prose = (text, limit) => clean(text.replaceAll('<!-- codex-review divergence', '&lt;!-- codex-review divergence'), limit);
+    const eligible = review.findings.length ? rightSideLines(diff) : null;
+    const comments = review.findings.filter((finding) => finding.status === 'new' && eligible?.get(finding.file)?.has(finding.line)
       && clean(finding.file) === finding.file)
       .map((finding) => ({ path: finding.file, line: finding.line, side: 'RIGHT',
-        body: clean(`<!-- codex-review finding ${finding.id} -->\n${finding.severity}: ${finding.title}\n\n${finding.scenario}`) }));
-    const output = buildCheckOutput(review, { secrets: this.secrets });
+        body: prose(`<!-- codex-review finding ${finding.id} -->\n${finding.severity}: ${finding.title}\n\n${finding.scenario}`) }));
+    const output = hasReviewBody(review) ? buildCheckOutput(review, { secrets: this.secrets }) : null;
     if (!review.postedReviewId) {
       const marker = `<!-- codex-review review ${row.check_external_id ?? review.publication_id ?? row.publication_id ?? row.id} -->`;
       let receipt = await this.findReview(review, marker, guard);
       if (!receipt) {
+        const body = output
+          ? prose(`${marker}\n${output.summary}\n\n${output.text}`, 65_000 - divergence.length) + divergence
+          : marker + divergence;
         try {
           receipt = await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`, {
-            commit_id: review.head_sha, event: 'COMMENT', body: clean(`${marker}\n${output.summary}\n\n${output.text}`), comments }, guard));
+            commit_id: review.head_sha, event: 'COMMENT', body, comments }, guard));
         } catch (error) {
           if (githubRequestNotDispatched(error, 'POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`)) throw error;
           if (error.message === 'publication_cancelled') throw error;
@@ -155,7 +171,7 @@ export class Publisher {
             // review and finding body, but make only one body-only attempt.
             try {
               receipt = await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`, {
-                commit_id: review.head_sha, event: 'COMMENT', body: clean(`${marker}\n${output.summary}\n\n${output.text}`) }, guard));
+                commit_id: review.head_sha, event: 'COMMENT', body }, guard));
             } catch (fallbackError) {
               if (githubRequestNotDispatched(fallbackError, 'POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`)) throw fallbackError;
               if (fallbackError.message === 'publication_cancelled') throw fallbackError;
@@ -188,6 +204,16 @@ export class Publisher {
     await this.guarded(guard, () => this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(), output }, guard));
     this.#recordOutput(this.#outputReceipt(row, review, output));
+    // A clean divergent round has no normal findings review. Attempt a marker-only
+    // COMMENT after the existing check, without making that comment a success gate.
+    if (review.result.pass && !review.carried_forward_from && !hasReviewBody(review)) {
+      try {
+        const divergence = this.#divergence(review);
+        if (divergence) await this.#postComment(review, diff, row, divergence, guard);
+      } catch {
+        await guard();
+      }
+    }
     review.publication_state = 'check_posted';
     if (row.id !== undefined) this.store.update(row.id, { result_json: JSON.stringify(review) });
     return conclusion;
