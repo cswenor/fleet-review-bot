@@ -123,10 +123,13 @@ pinned base and head source and cites both to show the PR did not introduce,
 expose, or worsen the issue. The judge evaluates that cited explanation and the
 trusted policy, not the raw PR diff or source excerpts. Missing or redaction-altered
 trusted policy prevents baseline settlement but does not stop evaluation of proposed fixes.
-A downgrade based on a policy change still requires a trusted policy line
-citation and separate judge validation against the trusted diff.
-A PR's own policy edits don't count. P2/P3 are visible in reviews and checks;
-they never require a fix, deferral or reply.
+A repair to the review-policy artifact can fix a defect in that artifact.
+Changing whether the same defect counts as blocking is instead a downgrade,
+which requires a trusted policy citation and separate judge validation against
+the trusted diff. The source reviewer and judge distinguish fixes from downgrades;
+the bot does not verify the cited artifact's line contents. A PR's own policy
+edits are not trusted evidence for a downgrade. P2/P3 are visible in reviews and
+checks; they never require a fix, deferral or reply.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
 Judge request failures produce a `verdict_unavailable` container log event with

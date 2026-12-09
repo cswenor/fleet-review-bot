@@ -139,6 +139,7 @@ test('a cited specification fix can settle its prior blocker without settling an
   f.service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map((finding) => finding.id), ['F5']);
     assert.match(body.questions.prior_resolved_F5.instructions, /concrete, cited explanation of how the change addresses the prior finding/u);
+    assert.match(body.questions.prior_resolved_F5.instructions, /whether the same defect counts as blocking is not a fix/u);
     assert.equal(body.state.code_fix_evidence, undefined);
     assert.equal(body.state.removal_diffs, undefined);
     return { model: 'jev-1.13.0', answers: { ...answers, prior_resolved_F5: { noul: confidence } } };

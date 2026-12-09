@@ -71,7 +71,7 @@ Report contract; a report that breaks it cannot pass review:
   Use plain digits and an ASCII hyphen, separated from other text by spaces,
   backticks or parentheses, for example \`path/to/file.mjs:62-77\`.
   The finding's \`file\` field, a bare line number, or “Lines 62–77” is not a citation.
-  A review-policy change or downgrade is not evidence that the defect was fixed.
+  Changing the severity or whether the same defect counts as blocking is not a fix.
 - A \`simplicity\` finding needs a non-empty \`stock_replacement\` that says how it covers the scenario.
   Set \`introduced_by_pr\` to true for machinery this PR adds. Put unrelated existing-code
   complexity notes in \`suggestions\`, not new P3 findings.${delta ? `
