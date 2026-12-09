@@ -59,9 +59,10 @@ Report contract; a report that breaks it cannot pass review:
   The judge evaluates your cited explanation and trusted policy, not the raw source
   or diff. Unchanged lines alone do not prove the scenario is unchanged. If the
   evidence is insufficient or policy still makes it blocking, keep it \`still_open\`.
-- A code fix's \`resolution_reason\` must explain how the fix addresses the reported
-  scenario and cite the exact source lines: \`repo/relative/path:line\`,
-  \`path:start-end\`, or \`path:line,line\`. Name an exported source file (a
+- A fix must explain in \`resolution_reason\` how the change addresses the reported
+  scenario. Cite the exact changed lines in the affected artifact (code,
+  documentation, specification, or configuration): \`repo/relative/path:line\`,
+  \`path:start-end\`, or \`path:line,line\`. Name an exported file (a
   \`review/head/\` prefix is allowed). For a deletion within a surviving file,
   cite the surrounding lines at the removal site on the pinned head. For a
   whole-file deletion, read and cite \`review/base/<file>:line\` or the exported

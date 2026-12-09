@@ -176,7 +176,7 @@ test('publication retains a prior blocker whose cited fix was not verified', () 
   const [unverified] = findingsForPublication({ findings: [finding], unverifiedResolvedIds: ['F1'] });
   assert.equal(unverified.status, 'still_open');
   assert.equal(unverified.severity, 'blocking');
-  assert.match(unverified.resolution_reason, /did not verify the cited code fix/u);
+  assert.match(unverified.resolution_reason, /did not verify the cited fix/u);
   assert.equal(finding.status, 'resolved');
 });
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.7
+
+- Let prior blockers settle on concrete cited fixes to specifications, documentation, and configuration as well as code. Unsupported resolutions still leave the blocker open.
+
 ## 0.2.6
 
 - The Review App logs a fixed reason code, stage, and available commit SHAs for direct merge-group evaluation and per-head ref verification failures. Newly failed `app-approval` checks from those paths include the same details. Indirect PR-event and reconciliation fallback revocations retain their generic summaries; unchanged results are not republished.
