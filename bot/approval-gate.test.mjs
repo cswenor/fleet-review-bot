@@ -23,6 +23,7 @@ const approved = (head = sha('a')) => [{ id: 1, user: bot, state: 'APPROVED', co
 function fixture({ pulls = [pr(1)], queue = [], refs = [] } = {}) {
   const checks = [];
   const writes = [];
+  const logs = [];
   const reviews = new Map(pulls.map((pull) => [pull.number, approved(pull.head.sha)]));
   let clock = 100000;
   let sequence = 0;
@@ -59,10 +60,10 @@ function fixture({ pulls = [pr(1)], queue = [], refs = [] } = {}) {
       throw new Error('Unexpected fixture endpoint');
     },
   };
-  const gate = new ApprovalGate({ github, now: () => clock });
+  const gate = new ApprovalGate({ github, now: () => clock, log: (event) => logs.push(event) });
   const delivery = (event, action, pull = pulls[0]) => gate.delivery(event,
     { action, repository: { full_name: repository }, pull_request: pull });
-  return { gate, github, checks, writes, reviews, pulls, delivery, advance: () => { clock += 300001; } };
+  return { gate, github, checks, writes, logs, reviews, pulls, delivery, advance: () => { clock += 300001; } };
 }
 
 const result = (f, head = sha('a')) => f.checks.filter((check) => check.head_sha === head && check.name === APPROVAL_GATE).at(-1);
@@ -294,6 +295,66 @@ const queuedFixture = () => {
   } };
   return { ...f, queue, refs, payload };
 };
+
+const privateInput = 'private fixture value';
+for (const [stage, reason, arrange, member] of [
+  ['setup', 'evaluation_failed', (f) => { f.payload.merge_group.base_ref = privateInput; }],
+  ['resolve', 'ref_unverified', (f) => { f.refs.pop(); }],
+  ['resolve', 'queue_unavailable', (f) => { f.github.graphql = async () => { throw new Error(privateInput); }; }],
+  ['resolve', 'membership_unverified', (f) => { f.queue.pop(); }],
+  ['verify', 'member_unverified', (f) => { f.reviews.set(2, []); }, 'b'],
+  ['verify', 'member_blocked', (f) => {
+    f.pulls[0].labels = [{ name: 'hold' }];
+    f.pulls[0].body = privateInput;
+  }, 'a'],
+  ['recheck', 'queue_changed', (f) => {
+    const graphql = f.github.graphql;
+    let reads = 0;
+    f.github.graphql = async (...args) => {
+      if (++reads === 2) f.queue.pop();
+      return graphql(...args);
+    };
+  }],
+  ['recheck', 'shared_head_unverified', (f) => {
+    const request = f.github.request;
+    let listings = 0;
+    f.github.request = async (method, path, body) => {
+      if (path.includes('/pulls?') && ++listings === 5) throw new Error(privateInput);
+      return request(method, path, body);
+    };
+  }],
+]) {
+  test(`App reports ${reason} at ${stage} on the failed group without raw input`, async () => {
+    const f = queuedFixture();
+    f.gate.wait = async () => {};
+    arrange(f);
+    await f.gate.delivery('merge_group', f.payload);
+    const check = result(f, sha('e'));
+    assert.equal(check.conclusion, 'failure');
+    assert.ok(check.output.summary.includes(`Stage: ${stage}; reason: ${reason}; group: ${sha('e')}`));
+    if (member) assert.ok(check.output.summary.includes(`member: ${sha(member)}`));
+    else assert.ok(!check.output.summary.includes('member:'));
+    assert.ok(!check.output.summary.includes(privateInput));
+    assert.deepEqual(f.logs, [{ event: 'app_approval_group_failed', stage, reason, group_head: sha('e'),
+      ...(member ? { member_head: sha(member) } : {}) }]);
+  });
+}
+
+test('a different diagnostic updates a failed group; repeating it does not rewrite the check', async () => {
+  const f = queuedFixture();
+  f.gate.wait = async () => {};
+  const member = f.queue.pop();
+  await f.gate.delivery('merge_group', f.payload);
+  assert.match(result(f, sha('e')).output.summary, /membership_unverified/u);
+  f.queue.push(member);
+  f.refs.pop();
+  await f.gate.delivery('merge_group', f.payload);
+  assert.match(result(f, sha('e')).output.summary, /ref_unverified/u);
+  const before = f.writes.length;
+  await f.gate.delivery('merge_group', f.payload);
+  assert.equal(f.writes.length, before);
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+});
 
 for (const missing of ['ref', 'membership']) {
   test(`enqueue waits for delayed ${missing} without revoking other authority`, async () => {

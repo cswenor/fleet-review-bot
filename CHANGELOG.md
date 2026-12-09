@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Failed native merge-group `app-approval` checks report a diagnostic stage, reason, and available group and member commit SHAs in GitHub and bot logs. Approval requirements are unchanged.
+
 ## 0.2.5
 
 - Ask one citation-based question for unchanged-baseline findings. Set `baselineUnchangedMin` to calibrate their settlement independently; when omitted, they still use `priorResolvedMin`. Code fixes and policy reclassifications are unchanged.

@@ -128,9 +128,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const pull = event.pull_request;
   const target = group?.head_sha ?? pull?.head?.sha;
   requireData(SHA.test(target), 'Missing event target SHA');
-  const status = async (sha, state, description) => {
+  const status = async (sha, state, description, diagnostic) => {
     requireData(SHA.test(sha), 'Invalid status SHA');
-    if (publishStatus) return publishStatus(sha, state, description);
+    if (publishStatus) return publishStatus(sha, state, description, diagnostic);
     await github.rest.repos.createCommitStatus({ ...repo, sha, state, context: 'merge-gate', description,
       target_url: `${context.serverUrl ?? 'https://github.com'}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}` });
   };
@@ -161,13 +161,18 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     requireData(latest?.review.state === 'APPROVED' && latest.review.commit_id === sha,
       'Missing configured Review App exact-head approval');
   };
+  let stage = 'setup';
+  let reason = 'evaluation_failed';
+  let memberHead;
   const livePull = async (number, head, base) => {
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
     await requireApproval(number, data?.head?.sha);
     if (reviewer && group) {
       const shared = await sharedHeadPulls(head);
-      requireData(shared.pulls.some((candidate) => candidate.number === number)
-        && shared.pulls.every((candidate) => candidate.pass), 'A PR sharing a queue member head lacks authority');
+      const present = shared.pulls.some((candidate) => candidate.number === number);
+      const pass = present && shared.pulls.every((candidate) => candidate.pass);
+      if (present && !pass) reason = 'member_blocked';
+      requireData(pass, 'A PR sharing a queue member head lacks authority');
     }
     return inspectPull(data, { number, head, base });
   };
@@ -213,7 +218,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         && typeof group.head_ref === 'string' && group.head_ref.startsWith('refs/heads/gh-readonly-queue/'), 'Unknown merge group refs');
       base = group.base_ref.slice('refs/heads/'.length);
       if (reviewer) requireData(base === 'main', 'Configured App approval supports main only');
+      stage = 'resolve';
       const checkRef = async () => {
+        reason = 'ref_unverified';
         const { data } = await github.rest.git.getRef({ ...repo, ref: group.head_ref.slice('refs/'.length) });
         requireData(data?.object?.sha === target, 'Stale group head');
       };
@@ -221,18 +228,44 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // Retry discovery only: approval/hold failures must still revoke promptly.
       const members = await settleGroup(async () => {
         await checkRef();
+        reason = 'queue_unavailable';
         const current = await readQueue(github, repo, base);
+        reason = 'membership_unverified';
         const resolved = groupMembers(group, current);
         entries = current;
         return resolved;
       });
+      stage = 'verify';
+      reason = 'evaluation_failed';
       await rememberGroup(target, members);
       const results = [];
-      for (const member of members) results.push(await livePull(member.pullRequest.number, member.pullRequest.headRefOid, base));
-      requireData(results.every((result) => result.pass), 'A merge group member is held, draft, or has an unticked Gate');
-      requireData(snapshot(entries) === snapshot(await readQueue(github, repo, base)), 'Queue changed during evaluation');
+      for (const member of members) {
+        reason = 'member_unverified';
+        memberHead = member.pullRequest.headRefOid;
+        results.push(await livePull(member.pullRequest.number, memberHead, base));
+      }
+      const blocked = results.find((result) => !result.pass);
+      if (blocked) {
+        reason = 'member_blocked';
+        memberHead = blocked.sha;
+      }
+      requireData(!blocked, 'A merge group member is held, draft, or has an unticked Gate');
+      stage = 'recheck';
+      memberHead = undefined;
+      reason = 'queue_unavailable';
+      const expected = snapshot(entries);
+      const freshEntries = await readQueue(github, repo, base);
+      reason = 'queue_changed';
+      requireData(expected === snapshot(freshEntries), 'Queue changed during evaluation');
       // Read each member again after resolving the queue; no cached webhook body is authority.
-      for (const result of results) requireData((await livePull(result.number, result.sha, base)).pass, 'Merge group member changed');
+      for (const result of results) {
+        reason = 'member_unverified';
+        memberHead = result.sha;
+        const fresh = await livePull(result.number, result.sha, base);
+        if (!fresh.pass) reason = 'member_blocked';
+        requireData(fresh.pass, 'Merge group member changed');
+      }
+      memberHead = undefined;
       await checkRef();
     } else {
       requireData(context.eventName === 'pull_request_target'
@@ -245,6 +278,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     // Commit statuses are SHA-scoped, not PR-scoped: another branch with this
     // head must not clear a held PR's failure. Reconcile all matching open PRs.
+    reason = 'shared_head_unverified';
     const shared = await sharedHeadPulls();
     requireData(group || shared.pulls.some((candidate) => candidate.number === pull.number), 'Event PR missing from live membership');
     requireData(shared.pulls.every((candidate) => candidate.pass), 'A PR sharing this head is held, draft, or has an unticked Gate');
@@ -257,10 +291,17 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       }
     }
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
+    stage = 'publish';
+    reason = 'evaluation_failed';
     await status(target, 'success', 'Live hold, draft, and Gate checks passed');
     return true;
   } catch (error) {
-    await status(target, 'failure', 'Hold gate blocked or live membership could not be verified');
+    // No errors, ref names, PR content, or other unchecked data cross this boundary.
+    const diagnostic = group && typeof target === 'string' ? {
+      stage, reason, group_head: target,
+      ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
+    } : undefined;
+    await status(target, 'failure', 'Hold gate blocked or live membership could not be verified', diagnostic);
     if (!group && (base || reviewApp)) {
       // Hold-only callers retain conservative base-wide revocation. When App
       // approvals are required, ordinary unapproved PRs are expected: revoke
