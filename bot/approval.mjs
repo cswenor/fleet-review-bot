@@ -9,23 +9,6 @@ const APPROVE_BODY = 'Automated review verdict: approve. This approval is for th
 export const ownUser = (user) => user?.id === REVIEW_BOT.id && user.login === REVIEW_BOT.login;
 // Orca/OMP workers push and comment as the builder App's bot user.
 export const builderUser = (user) => user?.id === BUILDER_BOT.id && user?.login === BUILDER_BOT.login;
-
-export function latestAppReview(reviews) {
-  let latest, latestTime;
-  for (const review of reviews) {
-    if (!ownUser(review.user) || review.user.type !== 'Bot'
-      || !['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
-    const time = Date.parse(review.submitted_at);
-    if (!Number.isSafeInteger(review.id) || !Number.isFinite(time) || !/^[a-f0-9]{40}$/u.test(review.commit_id)) {
-      throw new Error('app_review_authority_unavailable');
-    }
-    if (!latest || time > latestTime || (time === latestTime && review.id > latest.id)) {
-      latest = review;
-      latestTime = time;
-    }
-  }
-  return latest;
-}
 const AUTHORIZATION_ERRORS = new Set([
   'publication_cancelled', 'approval_admission_failed', 'approval_closed', 'approval_draft',
   'approval_target_changed', 'approval_head_changed', 'approval_conflicts', 'approval_identity_missing',
@@ -73,9 +56,9 @@ export class Approval {
     return pr;
   }
   async find(row, marker = null, guard = async () => {}) {
-    const latest = latestAppReview(await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard));
-    if (latest?.commit_id === row.head_sha && latest.state === 'APPROVED'
-      && (marker === null || latest.body?.split('\n', 1)[0] === marker)) return latest;
+    return (await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard))
+      .find((review) => ownUser(review.user) && review.commit_id === row.head_sha && review.state === 'APPROVED'
+        && (marker === null || review.body?.split('\n', 1)[0] === marker));
   }
   async humanChangesRequested(row, guard) {
     const reviews = await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard);

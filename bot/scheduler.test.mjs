@@ -2278,8 +2278,9 @@ function nativeApprovalFixture(f) {
     await guard('before_send'); calls.push({ method, path, body });
     if (method === 'GET') return structuredClone(pr);
     if (method === 'POST') {
-      const review = { id: reviews.length + 1, user: botUser, submitted_at: '2026-10-10T00:00:00Z',
-        state: { APPROVE: 'APPROVED', COMMENT: 'COMMENTED', REQUEST_CHANGES: 'CHANGES_REQUESTED' }[body.event], ...body };
+      const state = { APPROVE: 'APPROVED', COMMENT: 'COMMENTED' }[body.event];
+      assert.ok(state, `unexpected GitHub review mutation: ${body.event}`);
+      const review = { id: reviews.length + 1, user: botUser, submitted_at: '2026-10-10T00:00:00Z', state, ...body };
       reviews.push(review); return review;
     }
     if (method === 'PUT') { pr.state = 'closed'; pr.merged = true; pr.merged_by = botUser; return { merged: true }; }
@@ -2311,31 +2312,23 @@ function completedApprovalRow(f) {
   return { row: f.store.update(row.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(report) }), report };
 }
 
-for (const scenario of ['verified', 'unverified', 'lost response']) {
+for (const scenario of ['verified', 'unverified']) {
   test(`same-head approval and a proposed blocker fix: ${scenario}`, async (t) => {
     let verified = scenario === 'verified';
     const f = await fixture(t);
     const { pr, reviews, calls } = nativeApprovalFixture(f);
     const request = f.github.request;
-    const paginate = f.github.paginate;
-    let hideRevocation = false;
-    f.github.paginate = async (path, ...args) => {
-      const entries = await paginate(path, ...args);
-      return hideRevocation && path.endsWith('/reviews')
-        ? entries.filter(({ state }) => state !== 'CHANGES_REQUESTED') : entries;
-    };
     f.github.request = async (method, path, body, guard) => {
       if (method === 'PATCH' && path.includes('/check-runs/')) {
         await guard();
         calls.push({ method, path, body });
         return {};
       }
-      const response = await request(method, path, body, guard);
-      if (body?.event === 'REQUEST_CHANGES' && scenario === 'lost response') {
-        hideRevocation = true;
-        throw new Error('Review accepted but response lost');
+      if (method === 'POST' && path.endsWith('/check-runs')) {
+        await guard();
+        return { id: 100 + calls.length };
       }
-      return response;
+      return request(method, path, body, guard);
     };
     f.scheduler.publisher = new Publisher({ github: f.github, store: f.store, now: f.scheduler.now });
     const publish = async (report, row = publicationRow(f)) => {
@@ -2359,21 +2352,20 @@ for (const scenario of ['verified', 'unverified', 'lost response']) {
     const rerequest = f.store.recordRerequest('fix-rerequest', pr.head.sha, f.scheduler.now());
     f.store.bindRerequest(rerequest.id, pr.number, { verified: true });
     const row = publicationRow(f);
-    if (scenario === 'lost response') {
-      await assert.rejects(publish(proposed(), row), /approval_revocation_unconfirmed/u);
-      const resume = () => f.scheduler.publishNow(f.store.review(row.id), JSON.parse(f.store.review(row.id).result_json));
-      await assert.rejects(resume(), /approval_revocation_unconfirmed/u);
-      hideRevocation = false;
-      await resume();
-    } else await publish(proposed(), row);
-    const check = calls.findLast(({ path }) => path.endsWith(`/check-runs/${row.check_run_id}`)).body;
-    const revocations = calls.filter(({ body }) => body?.event === 'REQUEST_CHANGES');
-    assert.equal(revocations.length, verified ? 0 : 1);
-    if (!verified) {
-      assert.equal(revocations[0].body.commit_id, pr.head.sha);
-      assert.match(revocations[0].body.body, /^<!-- [^\n]+ -->\nRevokes the earlier Review App approval\. Open blocking findings: F1\.$/u);
-      assert.equal(reviews.filter(({ state }) => state === 'CHANGES_REQUESTED').length, 1);
+    if (verified) await publish(proposed(), row);
+    else {
+      const finish = f.store.completePublication.bind(f.store);
+      f.store.completePublication = () => { throw new Error('Local completion interrupted after GitHub accepted failure'); };
+      await assert.rejects(publish(proposed(), row), /Local completion interrupted/u);
+      f.store.completePublication = finish;
+      const interrupted = f.store.review(row.id);
+      await f.scheduler.publishNow(interrupted, JSON.parse(interrupted.result_json));
+      assert.equal(calls.filter(({ path }) => path.endsWith(`/check-runs/${row.check_run_id}`)).length, 1,
+        'retry must keep the already accepted failure and its timestamp');
     }
+    const check = calls.findLast(({ path }) => path.endsWith(`/check-runs/${row.check_run_id}`)).body;
+    assert.deepEqual(reviews.filter(({ state }) => state === 'APPROVED'), [approval]);
+    assert.equal(f.store.approvalDenial(pr.number, pr.head.sha), !verified);
     assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), verified ? [] : [blocker.id]);
     if (!verified) {
       assert.match(check.output.text, /blocking still_open/u);
@@ -2396,80 +2388,9 @@ for (const scenario of ['verified', 'unverified', 'lost response']) {
       assert.equal(f.store.active(pr.number), undefined);
       verified = true;
       assert.equal((await publish(proposed())).conclusion, 'success');
-      const restored = reviews.filter(({ state }) => state === 'APPROVED').at(-1);
-      assert.equal(restored.commit_id, pr.head.sha);
-      assert.ok(restored.id > approval.id, 'a clean review must post, not adopt the revoked approval');
-      assert.equal(calls.filter(({ body }) => body?.event === 'REQUEST_CHANGES').length, 1);
+      assert.deepEqual(reviews.filter(({ state }) => state === 'APPROVED'), [approval]);
+      assert.equal(f.store.approvalDenial(pr.number, pr.head.sha), false);
     }
-  });
-}
-
-for (const change of ['id', 'state', 'head', 'superseded']) {
-  test(`same-head revocation rechecks authority and orders replacement: ${change}`, async (t) => {
-    const f = await fixture(t);
-    const { pr, reviews, calls } = nativeApprovalFixture(f);
-    const request = f.github.request;
-    let remoteWrite;
-    f.github.request = async (method, path, body, guard = async () => {}) => {
-      if (method === 'PATCH' && path.includes('/check-runs/')) {
-        await guard();
-        calls.push({ method, path, body });
-        return {};
-      }
-      if (body?.event !== 'REQUEST_CHANGES') return request(method, path, body, guard);
-      const approval = reviews.find(({ state }) => state === 'APPROVED');
-      if (change === 'id') approval.id += 100;
-      if (change === 'state') approval.state = 'DISMISSED';
-      if (change === 'head') approval.commit_id = sha('b');
-      await guard('before_send');
-      remoteWrite = { ...body, id: reviews.length + 1, user: botUser, submitted_at: '2026-10-10T00:00:00Z',
-        state: 'CHANGES_REQUESTED' };
-      throw new Error('Remote outcome unknown');
-    };
-    f.scheduler.publisher = new Publisher({ github: f.github, store: f.store, now: f.scheduler.now });
-    const publish = (row, report) => {
-      f.store.publicationIntent(row, report);
-      return f.scheduler.publishNow(row, report);
-    };
-    const approve = () => ({ ...verdictReport(f), verdict: { decision: 'approve' } });
-    await publish(publicationRow(f), approve());
-    const [blocker] = f.store.saveFindings(f.store.latest(pr.number), [{
-      severity: 'blocking', status: 'new', file: 'a.mjs', line: 1, title: 'Broken', scenario: 'Fails',
-    }]);
-    const blocked = { ...verdictReport(f), findings: [blocker], verdict: { decision: 'block' } };
-    const first = publicationRow(f);
-    if (change !== 'superseded') {
-      await assert.rejects(publish(first, blocked), /approval_revocation_authority_changed/u);
-      assert.equal(remoteWrite, undefined, 'no POST crossed the send fence');
-      assert.equal(calls.findLast(({ path }) => path.endsWith(`/check-runs/${first.check_run_id}`)).body.conclusion, 'failure');
-      return;
-    }
-
-    await assert.rejects(publish(first, blocked), /approval_revocation_unconfirmed/u);
-    await f.scheduler.cancel(pr.number, 'superseded');
-    const second = publicationRow(f);
-    const clean = { ...approve(), priorFindings: [blocker], priorFindingIds: [blocker.id],
-      findings: [{ ...blocker, status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }],
-      verdict: { decision: 'approve', validatedCodeFixIds: [blocker.id] } };
-    await assert.rejects(publish(second, clean), /approval_revocation_unconfirmed/u);
-    assert.ok(f.store.latest(pr.number).id < first.id);
-    assert.equal(f.store.approvalForReview(second.id), undefined, 'do not adopt the approval a pending write can revoke');
-    assert.equal(calls.some(({ path, body }) => path.endsWith(`/check-runs/${second.check_run_id}`)
-      && body?.conclusion === 'success'), false);
-    reviews.push({ ...remoteWrite, body: 'A different change request' });
-    const resume = () => {
-      const current = f.store.review(second.id);
-      return f.scheduler.publishNow(current, JSON.parse(current.result_json));
-    };
-    await assert.rejects(resume(), /approval_revocation_unconfirmed/u);
-    reviews.pop();
-    reviews.push(remoteWrite);
-    await resume();
-    assert.equal(f.store.latest(pr.number).id, second.id);
-    assert.equal(f.store.approvalDenial(pr.number, pr.head.sha), undefined);
-    const approvals = reviews.filter(({ state }) => state === 'APPROVED');
-    assert.equal(approvals.length, 2);
-    assert.ok(approvals.at(-1).id > remoteWrite.id, 'the replacement approval follows the old remote mutation');
   });
 }
 

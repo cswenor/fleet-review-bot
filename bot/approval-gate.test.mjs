@@ -134,7 +134,7 @@ test('periodic queue checks require every member and recover after valid approva
   assert.equal(result(f, sha('e')).conclusion, 'success');
 });
 
-test('a restart before dispatch still revokes native approval for the affected queue prefix', async (t) => {
+test('durable blocker denies only the affected head and queue prefix across restart', async (t) => {
   const pulls = [pr(1), pr(2, sha('b'))];
   const queue = [
     { position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: sha('d') }, pullRequest: { number: 1, headRefOid: sha('a') } },
@@ -149,7 +149,16 @@ test('a restart before dispatch still revokes native approval for the affected q
   await new ApprovalGate({ github: f.github, store }).reconcile();
   assert.equal(result(f, sha('e')).conclusion, 'success');
 
-  store.reserveRevocation({ pr: 2, head_sha: sha('b') }, '<!-- codex-review revoke before-crash -->');
+  const begin = (review) => {
+    const queued = store.enqueue({ pr: 2, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'rerequested' }, 1);
+    const row = store.update(queued.id, { status: 'running' });
+    store.publicationIntent(row, review);
+    store.recordVerdict(row, review);
+    return row;
+  };
+  const blocked = { result: { pass: true }, verdict: { decision: 'block' }, priorFindings: [],
+    findings: [{ severity: 'blocking', status: 'new', file: 'a.mjs', line: 1, title: 'Bug', scenario: 'Broken' }] };
+  const row = begin(blocked);
   store.close(); store = new Store(path);
   let now = 0;
   const gate = new ApprovalGate({ github: f.github, store, now: () => now });
@@ -159,7 +168,17 @@ test('a restart before dispatch still revokes native approval for the affected q
   assert.equal(result(f, sha('d')).conclusion, 'success');
   now += 86_400_000;
   await gate.reconcile();
-  assert.equal(result(f, sha('e')).conclusion, 'failure', 'time and a still-live GitHub approval cannot clear a pending write');
+  assert.equal(result(f, sha('e')).conclusion, 'failure', 'time and a still-live GitHub approval cannot clear a blocker');
+  store.completePublication(row, blocked, 'failure', now);
+  const prior = store.findings(2, true);
+  const clean = { result: { pass: true }, verdict: { decision: 'approve', validatedCodeFixIds: [prior[0].id] },
+    priorFindings: prior, findings: prior.map((finding) => ({ ...finding, status: 'resolved' })) };
+  store.completePublication(begin(clean), clean, 'success', now);
+  now += 86_400_000;
+  await gate.reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'success', 'the existing live approval can count after a clean review');
+
+  begin({ ...blocked, findings: prior });
   pulls[1].head.sha = sha('f');
   f.reviews.set(2, approved(sha('f')));
   queue.length = 0;

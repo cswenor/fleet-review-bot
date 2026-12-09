@@ -221,8 +221,7 @@ async function fixture(t, { carrierRef = 'integration/carrier', collectSeconds =
       verdict: { decision: 'approve' } }) });
     f.store.reserveApproval({ ...row, publication_id: row.id }, pr.node_id, ++f.clock);
     f.store.updateApproval(row.id, { github_review_id: row.id * 100, outcome: 'approved' }, ++f.clock);
-    f.reviews.set(number, [{ id: row.id * 100, user: { ...REVIEW_BOT, type: 'Bot' },
-      state: 'APPROVED', commit_id: pr.head.sha, submitted_at: new Date(f.clock).toISOString() }]);
+    f.reviews.set(number, [{ id: row.id * 100, user: { ...REVIEW_BOT, type: 'Bot' }, state: 'APPROVED', commit_id: pr.head.sha }]);
     f.ci.set(pr.head.sha, { id: row.id * 10, run_attempt: 1, status: 'completed', conclusion: 'success' });
     return row;
   };
@@ -1044,7 +1043,7 @@ for (const change of ['native-review', 'local-review', 'head']) test(`fresh ${ch
     const member = retired.members[0];
     f.store.updateApproval(member.publication_id, { github_review_id: 9876 }, ++f.clock);
     f.reviews.get(1).push({ id: 9876, user: { ...REVIEW_BOT, type: 'Bot' },
-      state: 'APPROVED', commit_id: member.head_sha, submitted_at: new Date(f.clock).toISOString() });
+      state: 'APPROVED', commit_id: member.head_sha });
   } else {
     if (change === 'head') f.prs.get(1).head.sha = sha(444);
     f.approve(1);

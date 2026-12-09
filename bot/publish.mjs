@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
-import { latestAppReview, ownUser } from './approval.mjs';
+import { ownUser } from './approval.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
@@ -183,72 +183,25 @@ export class Publisher {
       }
     }
   }
-  async #reviewApproval(row, blockers, guard) {
-    const path = `/repos/${this.github.repo}/pulls/${row.pr}/reviews`;
-    const list = () => this.guarded(guard, () => this.github.paginate(path, null, guard));
-    const isLiveApproval = (entry) => entry?.state === 'APPROVED' && entry.commit_id === row.head_sha;
-    const pending = this.store.approvalDenial(row.pr, row.head_sha)?.revocation_marker;
-    const observed = (entries, marker) => entries.some((entry) => ownUser(entry.user)
-      && entry.user.type === 'Bot' && entry.commit_id === row.head_sha
-      && ['CHANGES_REQUESTED', 'DISMISSED'].includes(entry.state) && entry.body?.split('\n', 1)[0] === marker);
-    if (pending) {
-      // The old send may still land. Neither absence nor a newly listed
-      // approval/dismissal proves it unsent, even after a restart or rereview.
-      if (!observed(await list(), pending)) throw new Error('approval_revocation_unconfirmed');
-      this.store.resolveRevocation(row);
-      return;
-    }
-    if (!blockers.length) return;
-    const prior = latestAppReview(await list());
-    if (!isLiveApproval(prior)) return;
-    const marker = `<!-- codex-review revoke ${randomUUID()} -->`;
-    const ids = [...new Set(blockers.map(({ id }) => id).filter((id) => /^F[1-9]\d*$/u.test(id)))];
-    const body = `${marker}\nRevokes the earlier Review App approval. Open blocking findings: ${ids.join(', ')}.`;
-    let reserved = false;
-    try {
-      const posted = await this.github.request('POST', path, {
-        commit_id: row.head_sha, event: 'REQUEST_CHANGES', body,
-      }, async (phase) => {
-        await guard();
-        if (phase !== 'before_send') return;
-        const fresh = latestAppReview(await list());
-        if (fresh?.id !== prior.id || !isLiveApproval(fresh)) throw new Error('approval_revocation_authority_changed');
-        await guard();
-        this.store.reserveRevocation(row, marker);
-        reserved = true;
-      });
-      if (!ownUser(posted?.user) || posted.commit_id !== row.head_sha || posted.state !== 'CHANGES_REQUESTED') {
-        throw new Error('approval_revocation_receipt_invalid');
-      }
-    } catch (error) {
-      if (!reserved) throw error;
-      if (githubRequestNotDispatched(error, 'POST', path)
-        || (error.github?.status >= 400 && error.github.status < 500
-          && error.message === `GitHub request failed: POST ${path} HTTP ${error.github.status}`)) {
-        this.store.resolveRevocation(row);
-        throw error;
-      }
-      if (!observed(await list(), marker)) throw new Error('approval_revocation_unconfirmed');
-      this.store.resolveRevocation(row);
-    }
-  }
 
   async completed(row, review, diff, guard = async () => {}) {
     // A previous exact-head approval can still be live when a fix fails verification.
-    const blockers = findingsForPublication(review)
-      .filter(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
-    const blocking = review.verdict?.decision === 'block' || blockers.length > 0;
+    const blocking = review.verdict?.decision === 'block' || findingsForPublication(review)
+      .some(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
     const conclusion = blocking ? 'failure'
       : review.result.pass && review.verdict?.decision === 'approve' ? 'success' : 'neutral';
     review.outcome = conclusion;
-    if (conclusion === 'success') await this.#reviewApproval(row, blockers, guard);
     await this.guarded(guard, () => this.postReview(review, diff, row, guard));
     const output = buildCheckOutput(review, { secrets: this.secrets });
-    this.#forgetOutput(row);
-    await this.guarded(guard, () => this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
-      status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(), output }, guard));
-    this.#recordOutput(this.#outputReceipt(row, review, output));
-    if (blockers.length) await this.#reviewApproval(row, blockers, guard);
+    const receipt = this.#outputReceipt(row, review, output);
+    // The identical failure was accepted on a prior attempt. Preserve its
+    // timestamp and still finish the local publication.
+    if (conclusion !== 'failure' || !this.#hasOutput(receipt)) {
+      this.#forgetOutput(row);
+      await this.guarded(guard, () => this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
+        status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(), output }, guard));
+      this.#recordOutput(receipt);
+    }
     review.publication_state = 'check_posted';
     if (row.id !== undefined) this.store.update(row.id, { result_json: JSON.stringify(review) });
     return conclusion;
@@ -263,6 +216,10 @@ export class Publisher {
       VALUES(?,?,?,?,?,?) ON CONFLICT(app_id,repo,check_run_id) DO UPDATE SET
       publication_id=excluded.publication_id,head_sha=excluded.head_sha,output_sha256=excluded.output_sha256`, ...receipt);
   }
+  #hasOutput(receipt) {
+    return this.store.get(`SELECT 1 FROM check_output_receipts WHERE app_id=? AND repo=? AND check_run_id=?
+      AND publication_id=? AND head_sha=? AND output_sha256=?`, ...receipt);
+  }
   #forgetOutput(row) {
     this.store.run('DELETE FROM check_output_receipts WHERE app_id=? AND repo=? AND check_run_id=?',
       Number(this.github.appId ?? REVIEW_APP_ID), this.github.repo, row.check_run_id);
@@ -273,8 +230,7 @@ export class Publisher {
     const receipt = this.#outputReceipt(row, review, output);
     // Scheduler serializes publication. This is only an accepted display-output
     // receipt, never review/approval/admission authority or a completion shortcut.
-    if (this.store.get(`SELECT 1 FROM check_output_receipts WHERE app_id=? AND repo=? AND check_run_id=?
-      AND publication_id=? AND head_sha=? AND output_sha256=?`, ...receipt)) return;
+    if (this.#hasOutput(receipt)) return;
     // A failed response may still mean GitHub accepted the idempotent PATCH.
     // Invalidate the old receipt before sending, not just after a known success.
     this.#forgetOutput(row);

@@ -78,8 +78,8 @@ async function fixture(t) {
       ];
       if (method === 'POST' && url.endsWith('/reviews')) {
         await guard?.('before_send');
-        const review = { id: number * 1000 + f.reviews.get(number).length, user: { ...REVIEW_BOT, type: 'Bot' },
-          commit_id: body.commit_id, state: 'APPROVED', submitted_at: '2026-10-10T00:00:00Z', body: body.body };
+        const review = { id: number * 100, user: { ...REVIEW_BOT, type: 'Bot' },
+          commit_id: body.commit_id, state: 'APPROVED', body: body.body };
         f.reviews.get(number).push(review);
         return review;
       }
