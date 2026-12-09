@@ -40,7 +40,9 @@ export function loadThresholds({ git, mainSha }) {
     validate: (value) => typeof value?.model === 'string' && /^jev-\d+\.\d+\.\d+$/u.test(value.model)
       && value.calibratedModel === value.model
       && ['block', 'approveBlockingMax', 'approveSevereMax', 'priorResolvedMin']
-        .every((key) => Number.isFinite(value[key]) && value[key] >= 0 && value[key] <= 1) });
+        .every((key) => Number.isFinite(value[key]) && value[key] >= 0 && value[key] <= 1)
+      && (!Object.hasOwn(value, 'baselineUnchangedMin')
+        || (Number.isFinite(value.baselineUnchangedMin) && value.baselineUnchangedMin > 0 && value.baselineUnchangedMin <= 1)) });
 }
 
 function sameReviewPolicy(current, previous) {
