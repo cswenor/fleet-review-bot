@@ -49,15 +49,13 @@ blocker, push a fix or post an explicit `/rereview` PR comment. You can also
 re-run a `codex-review` check whose receipt identifies the PR. Only the check
 rerun bypasses the fast CI gate for a model run.
 
-The bot adds a Fleet divergence marker when the count reaches four distinct
-source-reviewed heads or an unresolved blocker cites the same file on three heads.
-Repeat reviews on a head and carried-forward results do not add rounds. Fleet
-tracks diff size independently; diff growth is not a bot signal.
+The bot adds a Fleet divergence marker at four distinct source-reviewed heads.
+Repeat reviews on a head and carried-forward results do not add rounds. The
+marker reports review rounds, not diff growth or same-file recurrence. Fleet
+uses its own diff size, review-round and finding-count thresholds for PR churn.
 
-The advisory marker reports counts and up to 20 blocking-finding paths. It uses
-only spare space in the findings comment: path evidence is dropped first, then
-the whole marker if necessary. Verdicts, check conclusions and merge gates are
-unchanged.
+The advisory marker uses only spare space in the findings comment. If it does
+not fit, it is omitted. Verdicts, check conclusions and merge gates are unchanged.
 The marker is included only in findings COMMENT reviews the bot already posts,
 with zero additional GitHub calls. A clean divergent round with no findings
 COMMENT emits no marker; Fleet's own PR churn thresholds still apply.

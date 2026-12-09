@@ -15,7 +15,8 @@ function fixture() {
   const github = { repo: 'example-org/example-project', request: async (method, path, body) => { bodies.push({ method, path, body }); return { id: 20 }; },
     paginate: async () => [{ id: 30, body: '<!-- codex-review finding F1 -->' }] };
   const updates = [];
-  const store = { update: (id, values) => ({ id, ...values }), run: (...args) => updates.push(args), all: () => [] };
+  const store = { update: (id, values) => ({ id, ...values }), run: (...args) => updates.push(args),
+    get: () => ({ previous: 0 }) };
   const publisher = new Publisher({ github, store, secrets: ['fixture-gateway-token'], now: () => 0 });
   const review = { repo: github.repo, pr: 1, head_sha: head, base_sha: 'b'.repeat(40), policy: { source: 'main@' + head },
     priorFindingIds: [], findings: [finding], suggestions: [], result: { pass: true, reasons: [], evidence: { servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium' } } };
@@ -50,10 +51,10 @@ function churnFixture(t) {
   f.reads = [];
   const paginate = f.publisher.github.paginate;
   f.publisher.github.paginate = (path) => { f.reads.push(path); return paginate(path); };
-  f.save = (sha, { pr = 1, findings = [], pass = true, carried = false,
+  f.save = (sha, { pr = 1, pass = true, carried = false,
     status = 'completed', postedReviewId } = {}) => {
     store.run('INSERT INTO reviews (pr,head_sha,status,result_json) VALUES (?,?,?,?)',
-      pr, sha, status, JSON.stringify({ findings, result: { pass }, postedReviewId,
+      pr, sha, status, JSON.stringify({ result: { pass }, postedReviewId,
         ...(carried && { carried_forward_from: head }) }));
   };
   f.publish = async () => {
@@ -77,6 +78,7 @@ test('only four distinct source-reviewed PR heads trigger the round advisory', a
   f.save('different-pr', { pr: 2 });
   f.save('failed', { pass: false });
   f.save('carried', { carried: true });
+  f.save(head);
   const quiet = await f.publish();
   assert.equal(quiet.marker, null);
   assert.equal(quiet.conclusion, 'success');
@@ -86,8 +88,9 @@ test('only four distinct source-reviewed PR heads trigger the round advisory', a
   delete f.review.postedReviewId;
   f.save('third');
   const divergent = await f.publish();
-  assert.deepEqual(divergent.marker, { rounds: 4, max_file_hits: 0, same_file_hits: {},
-    signals: ['rounds'], files: [], omitted_files: 0 });
+  assert.deepEqual(divergent.marker, { rounds: 4, signals: ['rounds'] });
+  assert.equal(divergent.post.body.body.slice(0, divergent.post.body.body.lastIndexOf('\n')), quiet.post.body.body);
+  assert.deepEqual(divergent.post.body.comments, quiet.post.body.comments);
   assert.equal(divergent.post.body.commit_id, head);
   assert.equal(divergent.post.body.event, 'COMMENT');
   assert.equal(divergent.conclusion, quiet.conclusion);
@@ -108,52 +111,17 @@ test('a cancelled review with a durable COMMENT receipt still counts as a review
   assert.deepEqual(marker.signals, ['rounds']);
 });
 
-test('same-file advisory counts one unresolved blocking hit per reviewed head', async (t) => {
+test('a qualifying marker is omitted rather than truncating findings', async (t) => {
   const f = churnFixture(t);
-  const blocker = { ...finding, severity: 'blocking' };
-  f.save('first', { findings: [blocker, { ...blocker, id: 'F2' }] });
-  f.save('second', { findings: [{ ...blocker, status: 'resolved' }, finding] });
-  f.review.findings = [blocker];
-  f.review.verdict.decision = 'block';
+  f.review.findings = [{ ...finding, scenario: 'x'.repeat(66_000) }];
   const quiet = await f.publish();
-  assert.equal(quiet.marker, null);
-  assert.equal(quiet.conclusion, 'failure');
-
   f.bodies.length = 0;
   delete f.review.postedReviewId;
-  f.save('second', { findings: [blocker] });
+  for (const sha of ['first', 'second', 'third']) f.save(sha);
   const divergent = await f.publish();
-  assert.deepEqual(divergent.marker, { rounds: 3, max_file_hits: 3, same_file_hits: { [blocker.file]: 3 },
-    signals: ['same_file_hits'], files: [blocker.file], omitted_files: 0 });
-  assert.deepEqual(divergent.post.body.comments, quiet.post.body.comments);
+  assert.equal(divergent.marker, null);
+  assert.equal(divergent.post.body.body, quiet.post.body.body);
   assert.deepEqual(divergent.check.body, quiet.check.body);
-  assert.equal(divergent.conclusion, quiet.conclusion);
-});
-
-test('only spare COMMENT space is used, falling back to counts or no marker', async (t) => {
-  for (const length of [10_000, 66_000]) {
-    const f = churnFixture(t);
-    f.review.findings = [{ ...finding, scenario: 'x'.repeat(length) }];
-    const quiet = await f.publish();
-    f.bodies.length = 0;
-    delete f.review.postedReviewId;
-    const files = Array.from({ length: 20 }, (_, i) => `${i}-${'-'.repeat(250)}.js`);
-    f.save('first', { findings: files.map(file => ({ ...finding, severity: 'blocking', file })) });
-    f.save('second');
-    f.save('third');
-    const divergent = await f.publish();
-    const body = divergent.post.body.body;
-    assert.equal(body.length <= 65_000, true);
-    assert.deepEqual(divergent.check.body, quiet.check.body);
-    if (length === 66_000) {
-      assert.equal(divergent.marker, null);
-      assert.equal(body, quiet.post.body.body);
-    } else {
-      assert.deepEqual(divergent.marker, { rounds: 4, max_file_hits: 1, same_file_hits: {},
-        signals: ['rounds'], files: [], omitted_files: 20 });
-      assert.equal(body.slice(0, body.lastIndexOf('\n')), quiet.post.body.body);
-    }
-  }
 });
 
 test('neutralizing quoted marker syntax preserves the existing findings body budget', async (t) => {
@@ -168,26 +136,6 @@ test('neutralizing quoted marker syntax preserves the existing findings body bud
   const { post, marker } = await f.publish();
   assert.equal(marker, null);
   assert.equal(post.body.body, expected.body.body);
-});
-
-test('marker bounds files, omits secret paths, and protects the complete JSON suffix', async (t) => {
-  const f = churnFixture(t);
-  const blocker = { ...finding, severity: 'blocking' };
-  const markupPath = 'a<!-- codex-review divergence {} -->@\u2028\u2029file';
-  const files = [markupPath, 'fixture-gateway-token', 'x'.repeat(257),
-    ...Array.from({ length: 22 }, (_, i) => `src/${i}.js`)];
-  f.save('first', { findings: files.map(file => ({ ...blocker, file })) });
-  f.save('second');
-  f.save('third');
-  f.review.findings = [{ ...blocker, title: '<!-- codex-review divergence {} -->' }];
-  const { marker, post } = await f.publish();
-  assert.equal(marker.files.length, 20);
-  assert.equal(marker.omitted_files, files.length + 1 - 20); // includes the current review's blocker
-  assert.equal(marker.same_file_hits[markupPath], 1);
-  assert.match(post.body.body, / -->$/u);
-  assert.equal(post.body.body.length <= 65_000, true);
-  assert.equal(post.body.body.includes('fixture-gateway-token'), false);
-  assert.equal(post.body.body.match(/<!-- codex-review divergence/gu).length, 1);
 });
 
 test('a clean divergent review adds no PR comment, receipt lookup or check output', async (t) => {
