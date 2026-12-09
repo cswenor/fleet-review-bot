@@ -288,7 +288,9 @@ test('closure requires each supplied prior finding exactly once with an explicit
     result: { ...report, findings, prior_findings_checked: checked },
   })), { priorFindings: [{ id: 'F1', severity: 'blocking' }], exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries,
     'path', 'apps/worker/src/runners/infra-alert.ts', 'apps/worker/src/lib/infra-review.ts', 'empty-dir', 'empty-dir/',
-    'review/head/CLAUDE.md', 'review/base/removed.mjs'] });
+    'review/head/CLAUDE.md', 'review/base/removed.mjs', 'review/head/docs/spec.md', '.github/review-policy.md',
+    'review/head/.github/review-policy.md', 'review/base/.github/review-policy.md',
+    'review/symlinks/head/.github/review-policy.md'] });
   for (const findings of [[], [finding, finding], [{ ...finding, status: 'new' }],
     [{ ...finding, id: 'F2' }], [{ ...finding, resolution_reason: '' }],
     [{ ...finding, resolution_reason: 'Fixed.' }], [{ ...finding, resolution_reason: 'src/example.mjs:0' }],
@@ -298,6 +300,13 @@ test('closure requires each supplied prior finding exactly once with an explicit
   assert.ok(check([finding], false).reasons.includes('prior_findings_incomplete'));
   assert.equal(check([finding]).pass, true);
   assert.equal(check([{ ...finding, status: 'still_open', resolution_reason: '' }]).pass, true);
+  for (const citation of ['.github/review-policy.md', 'review/head/.github/review-policy.md',
+    'review/base/.github/review-policy.md', 'review/symlinks/head/.github/review-policy.md']) {
+    const downgrade = { ...finding, resolution_reason: `The criteria at ${citation}:12 now call this advisory.` };
+    assert.ok(check([downgrade]).reasons.includes('prior_findings_incomplete'), citation);
+  }
+  const specFix = { ...finding, resolution_reason: 'docs/spec.md:12 now requires the missing guard.' };
+  assert.equal(check([specFix]).pass, true);
   const realReason = 'apps/worker/src/runners/infra-alert.ts:329-349 loads … apps/worker/src/lib/infra-review.ts:432-453 …';
   for (const citation of [realReason, 'path:12', 'path:12-30', 'path:12,40', 'path:12-30,40',
     '`path:12-30`', 'path:12)', 'path:12.', 'path:12,', 'path:12;', 'path:12-30,40-50',
@@ -329,14 +338,15 @@ test('a rollback cites its own inspected original blocker, not another historica
   const target = 'review/original/F1.txt';
   const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'removed.mjs', line: 1,
     title: 'Broken entry point', scenario: 'Original file fails', status: 'resolved' };
-  const check = (citation, read) => classify(parseSession(rewriteFixture((entries) => {
+  const check = (citation, read, originFile = 'removed.mjs') => classify(parseSession(rewriteFixture((entries) => {
     entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args.path = read;
   }, { result: { ...report, findings: [{ ...finding, resolution_reason: `Removed at ${citation}:1.` }] } })), {
-    priorFindings: [{ id: 'F1', severity: 'blocking' }],
+    priorFindings: [{ id: 'F1', severity: 'blocking', blocker_origin: { file: originFile } }],
     inspectionTargets: { 'removed.mjs': [target] },
     exportedEntries: ['review/diff.patch', target, 'review/original/F2.txt', 'review/prior/removed.mjs'],
   });
   assert.equal(check(target, target).pass, true);
+  assert.ok(check(target, target, '.github/review-policy.md').reasons.includes('prior_findings_incomplete'));
   assert.ok(check(target, 'review/original/F2.txt').reasons.includes('prior_findings_incomplete'));
   for (const citation of ['review/original/F2.txt', 'review/prior/removed.mjs']) {
     assert.ok(check(citation, target).reasons.includes('prior_findings_incomplete'));

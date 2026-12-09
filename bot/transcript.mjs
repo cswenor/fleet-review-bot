@@ -152,7 +152,7 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     if (byId.has(finding.id)) return false;
     byId.set(finding.id, finding);
   }
-  return priors.every(({ id, severity }) => {
+  return priors.every(({ id, severity, blocker_origin }) => {
     const finding = byId.get(id);
     if (finding?.baseline_base_line !== undefined) {
       if (severity !== 'blocking' || !files.has(`review/base/${finding.file}`)
@@ -165,8 +165,14 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     if (finding?.status === 'resolved') {
       for (const { path } of resolutionCitations(finding.resolution_reason)) {
         if (path.startsWith('review/original/')) {
+          if (severity === 'blocking' && policyCitation.has(blocker_origin?.file)) continue;
           if (path === `review/original/${id}.txt` && inspected(path)) return true;
-        } else if (files.has(path) || files.has(path.replace(/^review\/(?:head|base)\//u, ''))) return true;
+        } else {
+          // A candidate policy edit cannot supply the evidence for its own downgrade.
+          const target = path.replace(/^review\/(?:head|base)\//u, '');
+          if (severity === 'blocking' && policyCitation.has(target.replace(/^review\/symlinks\/(?:head|base)\//u, ''))) continue;
+          if (files.has(path) || files.has(target)) return true;
+        }
       }
       return false;
     }
