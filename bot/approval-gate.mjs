@@ -90,8 +90,7 @@ export class ApprovalGate {
     // head needs an in-progress check; a temporary failure ejects healthy queues.
     if (pending && existing) return;
     const conclusion = state === 'success' ? 'success' : 'failure';
-    if (!pending && existing?.status === 'completed' && existing.conclusion === conclusion
-      && (!diagnostic || existing.output?.summary === description)) return;
+    if (!pending && existing?.status === 'completed' && existing.conclusion === conclusion) return;
     const body = {
       name: APPROVAL_GATE, external_id: `fleet-app-approval:${sha}`,
       status: pending ? 'in_progress' : 'completed',

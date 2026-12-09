@@ -340,20 +340,38 @@ for (const [stage, reason, arrange, member] of [
   });
 }
 
-test('a different diagnostic updates a failed group; repeating it does not rewrite the check', async () => {
+test('a later failure reason is logged after restart without rewriting an already failed check', async (t) => {
   const f = queuedFixture();
-  f.gate.wait = async () => {};
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = () => new ApprovalGate({ github: f.github, store, wait: async () => {},
+    log: (event) => f.logs.push(event) });
   const member = f.queue.pop();
-  await f.gate.delivery('merge_group', f.payload);
+  await gate().delivery('merge_group', f.payload);
   assert.match(result(f, sha('e')).output.summary, /membership_unverified/u);
+  const before = f.writes.length;
+  await gate().delivery('merge_group', f.payload);
+  assert.equal(f.writes.length, before, 'the same failure is not republished after restart');
   f.queue.push(member);
   f.refs.pop();
-  await f.gate.delivery('merge_group', f.payload);
-  assert.match(result(f, sha('e')).output.summary, /ref_unverified/u);
-  const before = f.writes.length;
-  await f.gate.delivery('merge_group', f.payload);
+  await gate().delivery('merge_group', f.payload);
+  assert.equal(f.logs.at(-1).reason, 'ref_unverified');
+  assert.match(result(f, sha('e')).output.summary, /membership_unverified/u);
   assert.equal(f.writes.length, before);
   assert.equal(result(f, sha('e')).conclusion, 'failure');
+});
+
+test('PR revocation identifies the affected synthetic head and member in the new failure', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.pulls[1].labels = [{ name: 'hold' }];
+  await f.delivery('pull_request', 'labeled', f.pulls[1]);
+  assert.equal(result(f, sha('d')).conclusion, 'success');
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+  assert.ok(result(f, sha('e')).output.summary.includes(
+    `Stage: revoke; reason: pr_authority_revoked; group: ${sha('e')}; member: ${sha('b')}`));
+  assert.deepEqual(f.logs, [{ event: 'app_approval_group_failed', stage: 'revoke',
+    reason: 'pr_authority_revoked', group_head: sha('e'), member_head: sha('b') }]);
 });
 
 for (const missing of ['ref', 'membership']) {

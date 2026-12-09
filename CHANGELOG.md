@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Failed native merge-group `app-approval` checks report a diagnostic stage, reason, and available group and member commit SHAs in GitHub and bot logs. Approval requirements are unchanged.
+- The Review App logs why it could not verify a native merge group or why a PR event revoked that group's authority. Newly failed `app-approval` checks include the same stage, reason, and available group and member commit SHAs. Approval requirements and repeat check-write suppression are unchanged.
 
 ## 0.2.5
 

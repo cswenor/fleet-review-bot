@@ -310,12 +310,22 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // guarantee. A revoked group requires a fresh group evaluation.
       try {
         entries = await readQueue(github, repo, reviewApp ? 'main' : base);
-        const affected = reviewApp ? entries.filter((entry) =>
-          groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
-            .some((member) => member.pullRequest.number === pull.number || member.pullRequest.headRefOid === target))
-          : entries;
-        for (const sha of new Set(affected.map((entry) => entry?.headCommit?.oid))) {
-          await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required');
+        const affected = new Map();
+        for (const entry of entries) {
+          const sha = entry?.headCommit?.oid;
+          if (!reviewApp) {
+            affected.set(sha, undefined);
+            continue;
+          }
+          const member = groupMembers({ head_sha: sha, base_sha: entry?.baseCommit?.oid }, entries)
+            .find((candidate) => candidate.pullRequest.number === pull.number || candidate.pullRequest.headRefOid === target);
+          if (member) affected.set(sha, member.pullRequest.headRefOid);
+        }
+        for (const [sha, head] of affected) {
+          const diagnostic = typeof sha === 'string' && typeof head === 'string' ? {
+            stage: 'revoke', reason: 'pr_authority_revoked', group_head: sha, member_head: head,
+          } : undefined;
+          await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required', diagnostic);
         }
       } catch (invalidationError) {
         core.error(`Queue authority could not be fully invalidated: ${invalidationError.message}`,
