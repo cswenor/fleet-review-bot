@@ -305,7 +305,7 @@ test('closure requires each supplied prior finding exactly once with an explicit
     const downgrade = { ...finding, resolution_reason: `The criteria at ${citation}:12 now call this advisory.` };
     assert.ok(check([downgrade]).reasons.includes('prior_findings_incomplete'), citation);
   }
-  const specFix = { ...finding, resolution_reason: 'docs/spec.md:12 now requires the missing guard.' };
+  const specFix = { ...finding, resolution_reason: 'review/head/docs/spec.md:12 now requires the missing guard.' };
   assert.equal(check([specFix]).pass, true);
   const realReason = 'apps/worker/src/runners/infra-alert.ts:329-349 loads … apps/worker/src/lib/infra-review.ts:432-453 …';
   for (const citation of [realReason, 'path:12', 'path:12-30', 'path:12,40', 'path:12-30,40',
