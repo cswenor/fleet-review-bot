@@ -15,7 +15,7 @@ function fixture() {
   const github = { repo: 'example-org/example-project', request: async (method, path, body) => { bodies.push({ method, path, body }); return { id: 20 }; },
     paginate: async () => [{ id: 30, body: '<!-- codex-review finding F1 -->' }] };
   const updates = [];
-  const store = { update: (id, values) => ({ id, ...values }), run: (...args) => updates.push(args) };
+  const store = { update: (id, values) => ({ id, ...values }), run: (...args) => updates.push(args), all: () => [] };
   const publisher = new Publisher({ github, store, secrets: ['fixture-gateway-token'], now: () => 0 });
   const review = { repo: github.repo, pr: 1, head_sha: head, base_sha: 'b'.repeat(40), policy: { source: 'main@' + head },
     priorFindingIds: [], findings: [finding], suggestions: [], result: { pass: true, reasons: [], evidence: { servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium' } } };
@@ -51,9 +51,10 @@ function churnFixture(t) {
   f.reads = [];
   const paginate = f.publisher.github.paginate;
   f.publisher.github.paginate = (path) => { f.reads.push(path); return paginate(path); };
-  f.save = (sha, { pr = 1, diff_lines = 10, findings = [], pass = true, carried = false } = {}) => {
+  f.save = (sha, { pr = 1, diff_lines = 10, findings = [], pass = true, carried = false,
+    status = 'completed', postedReviewId } = {}) => {
     store.run('INSERT INTO reviews (pr,head_sha,status,result_json) VALUES (?,?,?,?)',
-      pr, sha, 'completed', JSON.stringify({ diff_lines, findings, result: { pass },
+      pr, sha, status, JSON.stringify({ diff_lines, findings, result: { pass }, postedReviewId,
         ...(carried && { carried_forward_from: head }) }));
   };
   f.publish = async () => {
@@ -95,6 +96,33 @@ test('only four distinct source-reviewed PR heads trigger the round advisory', a
   assert.deepEqual(divergent.check.body, quiet.check.body);
   assert.deepEqual(f.bodies.map(({ method }) => method), ['POST', 'PATCH']);
   assert.deepEqual(f.reads, quietReads, 'markers must not add GitHub reads or writes');
+});
+
+test('a cancelled review with a durable COMMENT receipt still counts as a reviewed head', async (t) => {
+  const f = churnFixture(t);
+  f.review.findings = [finding];
+  f.save('unpublished', { diff_lines: 1, status: 'cancelled' });
+  f.save('first', { diff_lines: 5, status: 'cancelled', postedReviewId: 20 });
+  f.save('second');
+  f.save('third');
+  const { marker } = await f.publish();
+  assert.equal(marker.rounds, 4);
+  assert.equal(marker.baseline_diff_lines, 5);
+  assert.deepEqual(marker.signals, ['rounds', 'diff_growth']);
+});
+
+test('a resumed legacy review with no diff size can report rounds and recurring blockers', async (t) => {
+  const f = churnFixture(t);
+  const blocker = { ...finding, severity: 'blocking' };
+  for (const sha of ['first', 'second', 'third']) f.save(sha, { findings: [blocker] });
+  f.review.findings = [blocker];
+  delete f.review.diff_lines;
+  const { marker } = await f.publish();
+  assert.equal(marker.diff_lines, null);
+  assert.equal(marker.baseline_diff_lines, 10);
+  assert.equal(marker.rounds, 4);
+  assert.equal(marker.same_file_hits[blocker.file], 4);
+  assert.deepEqual(marker.signals, ['rounds', 'same_file_hits']);
 });
 
 test('same-file advisory counts one unresolved blocking hit per reviewed head', async (t) => {

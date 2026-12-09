@@ -12,7 +12,8 @@ export function divergenceMarker(store, review, secrets) {
     'result', json_extract(result_json, '$.result'),
     'verdict', json_extract(result_json, '$.verdict'),
     'unverifiedResolvedIds', json_extract(result_json, '$.unverifiedResolvedIds')) AS evidence
-    FROM reviews WHERE pr=? AND status='completed' AND json_valid(result_json)
+    FROM reviews WHERE pr=? AND json_valid(result_json)
+      AND (status='completed' OR (status='cancelled' AND json_type(result_json, '$.postedReviewId')='integer'))
       AND json_extract(result_json, '$.result.pass')=1
       AND json_extract(result_json, '$.carried_forward_from') IS NULL ORDER BY id`, review.pr);
   const heads = new Map();
@@ -23,7 +24,8 @@ export function divergenceMarker(store, review, secrets) {
       if (severity === 'blocking' && status !== 'resolved' && typeof file === 'string' && file) files.add(file);
     }
   };
-  let baseline = review.diff_lines;
+  const diffLines = review.diff_lines ?? null;
+  let baseline = diffLines;
   for (const [index, row] of history.entries()) {
     const evidence = JSON.parse(row.evidence);
     if (index === 0) baseline = evidence.diff_lines;
@@ -37,7 +39,7 @@ export function divergenceMarker(store, review, secrets) {
   const signals = [];
   if (heads.size >= 4) signals.push('rounds');
   if ([...hits.values()].some(count => count >= 3)) signals.push('same_file_hits');
-  if (baseline !== null && review.diff_lines !== null && review.diff_lines > 2 * baseline) signals.push('diff_growth');
+  if (baseline !== null && diffLines !== null && diffLines > 2 * baseline) signals.push('diff_growth');
   if (!signals.length) return '';
 
   const ranked = [...hits].sort(([a, x], [b, y]) => y - x || (a < b ? -1 : a > b ? 1 : 0));
@@ -48,7 +50,7 @@ export function divergenceMarker(store, review, secrets) {
     if (listed.length === MAX_FILES) break;
   }
   const payload = JSON.stringify({ rounds: heads.size, same_file_hits: Object.fromEntries(listed),
-    diff_lines: review.diff_lines, baseline_diff_lines: baseline, signals,
+    diff_lines: diffLines, baseline_diff_lines: baseline, signals,
     files: listed.map(([path]) => path), omitted_files: hits.size - listed.length });
   // Keep filenames from closing the HTML comment or introducing nested markup.
   return `\n<!-- codex-review divergence ${payload.replace(/[<>&@-]/gu, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)} -->`;
