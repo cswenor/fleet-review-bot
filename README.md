@@ -59,10 +59,10 @@ count. It is advisory: verdicts, check conclusions and merge gates are unchanged
 The marker is included only in findings COMMENT reviews the bot already posts,
 with zero additional GitHub calls. A clean divergent round with no findings
 COMMENT emits no marker; Fleet's own PR churn thresholds still apply.
-Round and file-hit counts are advisory lower bounds. History includes distinct
-heads with a completed source review or a saved findings COMMENT receipt, and
-the growth baseline comes from the earliest such review. A COMMENT that GitHub
-accepted but that was cancelled before its receipt was saved can go uncounted.
+Round and file-hit counts are advisory lower bounds. History counts distinct
+heads whose source review completed, or whose review was cancelled after saving
+a findings COMMENT receipt. The growth baseline comes from the earliest such
+review. A COMMENT can be visible on GitHub without counting in this history.
 
 Pre-upgrade checks with numeric external IDs cannot be rerun after upgrading,
 even with fast CI off. The old format does not identify a PR, and a restored
