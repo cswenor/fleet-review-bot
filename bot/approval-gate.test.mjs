@@ -121,12 +121,14 @@ test('periodic queue checks require every member and recover after valid approva
   assert.ok(f.writes.filter((write) => [sha('d'), sha('e')].includes(write.head_sha))
     .every((write) => write.status === 'in_progress' || write.conclusion === 'success'),
   'Healthy queue heads must never receive a temporary failure while being checked');
-  f.reviews.set(2, [{ ...approved(sha('b'))[0], state: 'DISMISSED' }]);
+  const approval = approved(sha('b'))[0];
+  const revoked = { ...approval, id: 2, state: 'CHANGES_REQUESTED' };
+  f.reviews.set(2, [revoked, approval]);
   f.advance();
   await f.gate.reconcile();
   assert.equal(result(f, sha('d')).conclusion, 'success');
   assert.equal(result(f, sha('e')).conclusion, 'failure');
-  f.reviews.set(2, approved(sha('b')));
+  f.reviews.set(2, [revoked, { ...approval, id: 3 }, approval]);
   f.advance();
   await f.gate.reconcile();
   assert.equal(result(f, sha('e')).conclusion, 'success');

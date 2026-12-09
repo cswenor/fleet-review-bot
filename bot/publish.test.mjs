@@ -397,6 +397,8 @@ test('check and review keep rejected downgrades and unverified fixes visibly ope
     { ...finding, id: 'F3', severity: 'blocking', status: 'resolved', resolution_reason: 'src/file.mjs:2 fixed' }];
   f.review.verdict = { decision: 'block', validatedPolicyReclassifiedIds: ['F1'] };
   assert.equal(await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff), 'failure');
+  assert.equal(f.bodies.some(({ body }) => body?.event === 'REQUEST_CHANGES'), false,
+    'a blocking check without a prior App approval must not request changes');
   const comment = f.bodies.find((call) => call.path.endsWith('/reviews')).body.body;
   assert.match(comment, /F2 blocking still_open/u);
   assert.match(comment, /F3 blocking still_open/u);

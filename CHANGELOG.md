@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.8
+
+- Fail `codex-review` when a blocker remains open, including when a proposed fix cannot be verified. Revoke a live same-head Review App approval with `REQUEST_CHANGES`, so native merge groups also lose approval authority.
+
 ## 0.2.7
 
 - Let prior blockers settle on concrete cited fixes to specifications, documentation, and configuration as well as code. The source reviewer and judge distinguish artifact fixes from changes in severity; the bot does not independently verify cited line contents. Policy downgrades still require trusted policy evidence.

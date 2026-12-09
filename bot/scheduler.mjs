@@ -1199,7 +1199,7 @@ export class Scheduler {
       || this.store.latest(row.pr)?.id !== row.id) throw new Error('publication_cancelled');
   }
   async approveCompleted(row, review) {
-    if (this.mode !== 'approve' || review.verdict?.decision !== 'approve') return;
+    if (this.mode !== 'approve' || row.conclusion === 'failure' || review.verdict?.decision !== 'approve') return;
     if (this.frozenCarrier(row.pr)) return;
     // Older evidence could claim approval while silently downgrading an open
     // blocker. Don't create fresh approval authority from it during migration.
@@ -1630,7 +1630,8 @@ export class Scheduler {
     if (failed && (!row || failed.id > row.id)) return { state: 'blocked' };
     if (!row || row.status !== 'completed' || !row.result_json) return { state: 'wait', reason: 'review_pending' };
     const review = JSON.parse(row.result_json);
-    if (!review.result?.pass || review.verdict?.reason || review.verdict?.decision !== 'approve') return { state: 'blocked' };
+    if (row.conclusion === 'failure' || !review.result?.pass || review.verdict?.reason
+      || review.verdict?.decision !== 'approve') return { state: 'blocked' };
     if (requiresCurrentPrContext(review) && prContextDigest(pr) !== review.pr_context_sha256) {
       return { state: 'blocked', reason: 'pr_context_changed' };
     }

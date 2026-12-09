@@ -132,6 +132,12 @@ edits are not trusted evidence for a downgrade. P2/P3 are visible in reviews and
 checks; they never require a fix, deferral or reply.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
+If a later evaluation leaves a blocker open, `codex-review` fails. If the Review App
+still has a live approval on that exact head, it also submits `REQUEST_CHANGES` to
+revoke it, naming the open finding IDs. This invalidates approval authority for
+native merge groups containing the PR. Without a live exact-head App approval,
+the bot does not request changes. A later clean evaluation can approve again.
+
 Judge request failures produce a `verdict_unavailable` container log event with
 sanitized diagnostics, including the HTTP status and provider error type when available.
 

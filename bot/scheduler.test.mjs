@@ -2278,7 +2278,8 @@ function nativeApprovalFixture(f) {
     await guard('before_send'); calls.push({ method, path, body });
     if (method === 'GET') return structuredClone(pr);
     if (method === 'POST') {
-      const review = { id: reviews.length + 1, user: botUser, state: 'APPROVED', ...body };
+      const review = { id: reviews.length + 1, user: botUser, submitted_at: '2026-10-10T00:00:00Z',
+        state: { APPROVE: 'APPROVED', COMMENT: 'COMMENTED', REQUEST_CHANGES: 'CHANGES_REQUESTED' }[body.event], ...body };
       reviews.push(review); return review;
     }
     if (method === 'PUT') { pr.state = 'closed'; pr.merged = true; pr.merged_by = botUser; return { merged: true }; }
@@ -2308,6 +2309,99 @@ function completedApprovalRow(f) {
   report.verdict = { decision: 'approve', model: 'jev-1.13.0' };
   f.store.publicationIntent(row, report);
   return { row: f.store.update(row.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(report) }), report };
+}
+
+for (const scenario of ['verified', 'unverified', 'lost response']) {
+  test(`same-head approval and a proposed blocker fix: ${scenario}`, async (t) => {
+    let verified = scenario === 'verified';
+    const f = await fixture(t);
+    const { pr, reviews, calls } = nativeApprovalFixture(f);
+    const request = f.github.request;
+    const paginate = f.github.paginate;
+    let hideRevocation = false;
+    f.github.paginate = async (path, ...args) => {
+      const entries = await paginate(path, ...args);
+      return hideRevocation && path.endsWith('/reviews')
+        ? entries.filter(({ state }) => state !== 'CHANGES_REQUESTED') : entries;
+    };
+    f.github.request = async (method, path, body, guard) => {
+      if (method === 'PATCH' && path.includes('/check-runs/')) {
+        await guard();
+        calls.push({ method, path, body });
+        return {};
+      }
+      const response = await request(method, path, body, guard);
+      if (body?.event === 'REQUEST_CHANGES' && scenario === 'lost response') {
+        hideRevocation = true;
+        throw new Error('Review accepted but response lost');
+      }
+      return response;
+    };
+    f.scheduler.publisher = new Publisher({ github: f.github, store: f.store, now: f.scheduler.now });
+    const publish = async (report, row = publicationRow(f)) => {
+      f.store.publicationIntent(row, report);
+      await f.scheduler.publishNow(row, report);
+      return calls.findLast(({ path }) => path.endsWith(`/check-runs/${row.check_run_id}`)).body;
+    };
+    assert.equal((await publish(verdictReport(f))).conclusion, 'success');
+    const approval = reviews.find(({ state, commit_id }) => state === 'APPROVED' && commit_id === pr.head.sha);
+    assert.ok(approval, 'the Review App approved this exact head');
+
+    // A legacy review recorded a blocker without revoking the approval.
+    const [blocker] = f.store.saveFindings(f.store.latest(pr.number), [{
+      severity: 'blocking', status: 'new', file: 'a.mjs', line: 1, title: 'Broken', scenario: 'Fails',
+    }]);
+
+    f.scheduler.verdict.evaluate = async () => ({ decision: verified ? 'approve' : 'ambiguous',
+      validatedCodeFixIds: verified ? [blocker.id] : [] });
+    const proposed = () => ({ ...verdictReport(f), priorFindings: [blocker], priorFindingIds: [blocker.id],
+      findings: [{ ...blocker, status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }] });
+    const rerequest = f.store.recordRerequest('fix-rerequest', pr.head.sha, f.scheduler.now());
+    f.store.bindRerequest(rerequest.id, pr.number, { verified: true });
+    const row = publicationRow(f);
+    if (scenario === 'lost response') {
+      await assert.rejects(publish(proposed(), row), /approval_revocation_unconfirmed/u);
+      const resume = () => f.scheduler.publishNow(f.store.review(row.id), JSON.parse(f.store.review(row.id).result_json));
+      await assert.rejects(resume(), /approval_revocation_unconfirmed/u);
+      hideRevocation = false;
+      await resume();
+    } else await publish(proposed(), row);
+    const check = calls.findLast(({ path }) => path.endsWith(`/check-runs/${row.check_run_id}`)).body;
+    const revocations = calls.filter(({ body }) => body?.event === 'REQUEST_CHANGES');
+    assert.equal(revocations.length, verified ? 0 : 1);
+    if (!verified) {
+      assert.equal(revocations[0].body.commit_id, pr.head.sha);
+      assert.match(revocations[0].body.body, /^<!-- [^\n]+ -->\nRevokes the earlier Review App approval\. Open blocking findings: F1\.$/u);
+      assert.equal(reviews.filter(({ state }) => state === 'CHANGES_REQUESTED').length, 1);
+    }
+    assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), verified ? [] : [blocker.id]);
+    if (!verified) {
+      assert.match(check.output.text, /blocking still_open/u);
+      assert.match(check.output.text, /judge did not verify/u);
+    }
+    assert.equal(check.conclusion, verified ? 'success' : 'failure',
+      'GitHub must not see a passing or neutral check alongside a live approval and an open blocker');
+    const pending = () => f.store.get('SELECT * FROM rerequests WHERE id=?', rerequest.id);
+    if (verified) {
+      assert.equal(pending().satisfied_by_review_id, f.store.latest(pr.number).id);
+    } else {
+      assert.equal(pending().satisfied_by_review_id, null);
+      const retry = f.store.active(pr.number);
+      assert.equal(retry.reason, 'ambiguous_rereview');
+      const last = await publish(proposed(), f.store.update(retry.id, { status: 'running' }));
+      assert.equal(last.conclusion, 'failure');
+      assert.doesNotMatch(last.output.summary, /waiting for a human/u);
+      assert.equal(pending().parked, 1);
+      assert.equal(pending().satisfied_by_review_id, null);
+      assert.equal(f.store.active(pr.number), undefined);
+      verified = true;
+      assert.equal((await publish(proposed())).conclusion, 'success');
+      const restored = reviews.filter(({ state }) => state === 'APPROVED').at(-1);
+      assert.equal(restored.commit_id, pr.head.sha);
+      assert.ok(restored.id > approval.id, 'a clean review must post, not adopt the revoked approval');
+      assert.equal(calls.filter(({ body }) => body?.event === 'REQUEST_CHANGES').length, 1);
+    }
+  });
 }
 
 for (const reserved of [false, true]) test(`a changed PR queues fresh review after approval veto (reserved=${reserved})`, async (t) => {

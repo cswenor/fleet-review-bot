@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
-import { ownUser } from './approval.mjs';
+import { latestAppReview, ownUser } from './approval.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
+import { findingsForPublication } from './verdict.mjs';
 
 export function rightSideLines(diff) {
   const lines = new Map();
@@ -182,9 +183,54 @@ export class Publisher {
       }
     }
   }
+  async #revokeApproval(row, review, blockers, guard) {
+    const path = `/repos/${this.github.repo}/pulls/${row.pr}/reviews`;
+    const latest = async () => latestAppReview(await this.guarded(guard, () => this.github.paginate(path, null, guard)));
+    const isLiveApproval = (entry) => entry?.state === 'APPROVED' && entry.commit_id === row.head_sha;
+    const prior = await latest();
+    if (!isLiveApproval(prior)) {
+      delete review.revocation_pending;
+      return;
+    }
+    if (review.revocation_pending) throw new Error('approval_revocation_unconfirmed');
+    const marker = `<!-- codex-review revoke ${row.check_external_id ?? row.check_run_id} -->`;
+    const ids = [...new Set(blockers.map(({ id }) => id).filter((id) => /^F[1-9]\d*$/u.test(id)))];
+    const body = `${marker}\nRevokes the earlier Review App approval. Open blocking findings: ${ids.join(', ')}.`;
+    try {
+      const posted = await this.github.request('POST', path, {
+        commit_id: row.head_sha, event: 'REQUEST_CHANGES', body,
+      }, async (phase) => {
+        await guard();
+        if (phase !== 'before_send') return;
+        if ((await latest())?.id !== prior.id) throw new Error('approval_revocation_authority_changed');
+        await guard();
+        this.store.update(row.id, { result_json: JSON.stringify({ ...review, revocation_pending: true }) });
+        review.revocation_pending = true;
+      });
+      if (!ownUser(posted?.user) || posted.commit_id !== row.head_sha || posted.state !== 'CHANGES_REQUESTED') {
+        throw new Error('approval_revocation_receipt_invalid');
+      }
+    } catch (error) {
+      if (!review.revocation_pending) throw error;
+      if (githubRequestNotDispatched(error, 'POST', path)
+        || (error.github?.status >= 400 && error.github.status < 500
+          && error.message === `GitHub request failed: POST ${path} HTTP ${error.github.status}`)) {
+        delete review.revocation_pending;
+        this.store.update(row.id, { result_json: JSON.stringify(review) });
+        throw error;
+      }
+      if (isLiveApproval(await latest())) throw new Error('approval_revocation_unconfirmed');
+    }
+    delete review.revocation_pending;
+  }
+
   async completed(row, review, diff, guard = async () => {}) {
-    const conclusion = !review.result.pass ? 'neutral'
-      : review.verdict?.decision === 'approve' ? 'success' : review.verdict?.decision === 'block' ? 'failure' : 'neutral';
+    // A previous exact-head approval can still be live when a fix fails verification.
+    const blockers = findingsForPublication(review)
+      .filter(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
+    const blocking = review.verdict?.decision === 'block' || blockers.length > 0;
+    const conclusion = blocking ? 'failure'
+      : review.result.pass && review.verdict?.decision === 'approve' ? 'success' : 'neutral';
     review.outcome = conclusion;
     await this.guarded(guard, () => this.postReview(review, diff, row, guard));
     const output = buildCheckOutput(review, { secrets: this.secrets });
@@ -192,6 +238,7 @@ export class Publisher {
     await this.guarded(guard, () => this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(), output }, guard));
     this.#recordOutput(this.#outputReceipt(row, review, output));
+    if (blockers.length) await this.#revokeApproval(row, review, blockers, guard);
     review.publication_state = 'check_posted';
     if (row.id !== undefined) this.store.update(row.id, { result_json: JSON.stringify(review) });
     return conclusion;
