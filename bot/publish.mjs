@@ -183,45 +183,54 @@ export class Publisher {
       }
     }
   }
-  async #revokeApproval(row, review, blockers, guard) {
+  async #reviewApproval(row, blockers, guard) {
     const path = `/repos/${this.github.repo}/pulls/${row.pr}/reviews`;
-    const latest = async () => latestAppReview(await this.guarded(guard, () => this.github.paginate(path, null, guard)));
+    const list = () => this.guarded(guard, () => this.github.paginate(path, null, guard));
     const isLiveApproval = (entry) => entry?.state === 'APPROVED' && entry.commit_id === row.head_sha;
-    const prior = await latest();
-    if (!isLiveApproval(prior)) {
-      delete review.revocation_pending;
+    const pending = this.store.approvalDenial(row.pr, row.head_sha)?.revocation_marker;
+    const observed = (entries, marker) => entries.some((entry) => ownUser(entry.user)
+      && entry.user.type === 'Bot' && entry.commit_id === row.head_sha
+      && ['CHANGES_REQUESTED', 'DISMISSED'].includes(entry.state) && entry.body?.split('\n', 1)[0] === marker);
+    if (pending) {
+      // The old send may still land. Neither absence nor a newly listed
+      // approval/dismissal proves it unsent, even after a restart or rereview.
+      if (!observed(await list(), pending)) throw new Error('approval_revocation_unconfirmed');
+      this.store.resolveRevocation(row);
       return;
     }
-    if (review.revocation_pending) throw new Error('approval_revocation_unconfirmed');
-    const marker = `<!-- codex-review revoke ${row.check_external_id ?? row.check_run_id} -->`;
+    if (!blockers.length) return;
+    const prior = latestAppReview(await list());
+    if (!isLiveApproval(prior)) return;
+    const marker = `<!-- codex-review revoke ${randomUUID()} -->`;
     const ids = [...new Set(blockers.map(({ id }) => id).filter((id) => /^F[1-9]\d*$/u.test(id)))];
     const body = `${marker}\nRevokes the earlier Review App approval. Open blocking findings: ${ids.join(', ')}.`;
+    let reserved = false;
     try {
       const posted = await this.github.request('POST', path, {
         commit_id: row.head_sha, event: 'REQUEST_CHANGES', body,
       }, async (phase) => {
         await guard();
         if (phase !== 'before_send') return;
-        if ((await latest())?.id !== prior.id) throw new Error('approval_revocation_authority_changed');
+        const fresh = latestAppReview(await list());
+        if (fresh?.id !== prior.id || !isLiveApproval(fresh)) throw new Error('approval_revocation_authority_changed');
         await guard();
-        this.store.update(row.id, { result_json: JSON.stringify({ ...review, revocation_pending: true }) });
-        review.revocation_pending = true;
+        this.store.reserveRevocation(row, marker);
+        reserved = true;
       });
       if (!ownUser(posted?.user) || posted.commit_id !== row.head_sha || posted.state !== 'CHANGES_REQUESTED') {
         throw new Error('approval_revocation_receipt_invalid');
       }
     } catch (error) {
-      if (!review.revocation_pending) throw error;
+      if (!reserved) throw error;
       if (githubRequestNotDispatched(error, 'POST', path)
         || (error.github?.status >= 400 && error.github.status < 500
           && error.message === `GitHub request failed: POST ${path} HTTP ${error.github.status}`)) {
-        delete review.revocation_pending;
-        this.store.update(row.id, { result_json: JSON.stringify(review) });
+        this.store.resolveRevocation(row);
         throw error;
       }
-      if (isLiveApproval(await latest())) throw new Error('approval_revocation_unconfirmed');
+      if (!observed(await list(), marker)) throw new Error('approval_revocation_unconfirmed');
+      this.store.resolveRevocation(row);
     }
-    delete review.revocation_pending;
   }
 
   async completed(row, review, diff, guard = async () => {}) {
@@ -232,13 +241,14 @@ export class Publisher {
     const conclusion = blocking ? 'failure'
       : review.result.pass && review.verdict?.decision === 'approve' ? 'success' : 'neutral';
     review.outcome = conclusion;
+    if (conclusion === 'success') await this.#reviewApproval(row, blockers, guard);
     await this.guarded(guard, () => this.postReview(review, diff, row, guard));
     const output = buildCheckOutput(review, { secrets: this.secrets });
     this.#forgetOutput(row);
     await this.guarded(guard, () => this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(), output }, guard));
     this.#recordOutput(this.#outputReceipt(row, review, output));
-    if (blockers.length) await this.#revokeApproval(row, review, blockers, guard);
+    if (blockers.length) await this.#reviewApproval(row, blockers, guard);
     review.publication_state = 'check_posted';
     if (row.id !== undefined) this.store.update(row.id, { result_json: JSON.stringify(review) });
     return conclusion;

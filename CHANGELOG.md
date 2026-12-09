@@ -2,7 +2,7 @@
 
 ## 0.2.8
 
-- Fail `codex-review` when a blocker remains open, including when a proposed fix cannot be verified. Revoke a live same-head Review App approval with `REQUEST_CHANGES`, so native merge groups also lose approval authority.
+- Fail `codex-review` when a blocker remains open, including when a proposed fix cannot be verified. Withhold approval for the affected head and native merge groups, and request changes if the Review App previously approved that exact head. An uncertain change request keeps that head held until the bot can resolve it and publish a clean re-review.
 
 ## 0.2.7
 

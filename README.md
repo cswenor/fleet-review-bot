@@ -136,7 +136,11 @@ If a later evaluation leaves a blocker open, `codex-review` fails. If the Review
 still has a live approval on that exact head, it also submits `REQUEST_CHANGES` to
 revoke it, naming the open finding IDs. This invalidates approval authority for
 native merge groups containing the PR. Without a live exact-head App approval,
-the bot does not request changes. A later clean evaluation can approve again.
+the bot does not request changes. The App also withholds `app-approval` on that
+head and its queue groups locally, even if GitHub still lists the prior approval.
+After fixing the blocker, use `/rereview` (or push a new head). On the same head,
+a clean evaluation clears the local denial only after any uncertain change
+request is resolved; waiting alone does not clear it.
 
 Judge request failures produce a `verdict_unavailable` container log event with
 sanitized diagnostics, including the HTTP status and provider error type when available.

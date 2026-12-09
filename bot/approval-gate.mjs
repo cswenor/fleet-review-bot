@@ -150,6 +150,7 @@ export class ApprovalGate {
     const pass = await runHoldCheck({ github: this.adapter,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
+      approvalDenied: (number, sha) => Boolean(this.store?.approvalDenial(number, sha)),
       publishStatus: (sha, state, description, diagnostic) => {
         if (state === 'success' && eventName !== 'merge_group') this.remember(sha, []);
         return this.publish(sha, state, description, diagnostic);

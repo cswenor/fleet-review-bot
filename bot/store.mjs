@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
+import { findingsForPublication } from './verdict.mjs';
 
 const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals(publication_id INTEGER PRIMARY KEY,
   pr INTEGER NOT NULL,head_sha TEXT NOT NULL,review_id INTEGER NOT NULL,pull_request_id TEXT NOT NULL,
@@ -122,6 +123,8 @@ export class Store {
         publication_id TEXT NOT NULL,head_sha TEXT NOT NULL,output_sha256 TEXT NOT NULL,PRIMARY KEY(app_id,repo,check_run_id));
       CREATE TABLE IF NOT EXISTS approval_gate_heads(app_id INTEGER NOT NULL,repo TEXT NOT NULL,
         head_sha TEXT NOT NULL,check_run_id INTEGER,conclusion TEXT,PRIMARY KEY(app_id,repo,head_sha));
+      CREATE TABLE IF NOT EXISTS approval_denials(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,revocation_marker TEXT,
+        PRIMARY KEY(pr,head_sha));
       CREATE TABLE IF NOT EXISTS findings(pr INTEGER,finding_id TEXT,first_review_id INTEGER,last_review_id INTEGER,
         severity TEXT,file TEXT,line INTEGER,title TEXT,scenario TEXT,status TEXT,comment_id INTEGER,PRIMARY KEY(pr,finding_id));
       CREATE TABLE IF NOT EXISTS shepherd(pr INTEGER PRIMARY KEY,comment_id INTEGER,status_sha256 TEXT,updated_at INTEGER NOT NULL);
@@ -372,7 +375,23 @@ export class Store {
       if (unverified.length) review.unverifiedResolvedIds = unverified;
       else delete review.unverifiedResolvedIds;
     }
-    this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
+    const blocking = findingsForPublication(review)
+      .some(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
+    return this.transaction(() => {
+      this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
+      return blocking && this.run('INSERT OR IGNORE INTO approval_denials(pr,head_sha) VALUES(?,?)',
+        row.pr, row.head_sha).changes > 0;
+    });
+  }
+  approvalDenial(pr, head) {
+    return this.get('SELECT revocation_marker FROM approval_denials WHERE pr=? AND head_sha=?', pr, head);
+  }
+  reserveRevocation(row, marker) {
+    this.run(`INSERT INTO approval_denials(pr,head_sha,revocation_marker) VALUES(?,?,?)
+      ON CONFLICT(pr,head_sha) DO UPDATE SET revocation_marker=excluded.revocation_marker`, row.pr, row.head_sha, marker);
+  }
+  resolveRevocation(row) {
+    this.run('UPDATE approval_denials SET revocation_marker=NULL WHERE pr=? AND head_sha=?', row.pr, row.head_sha);
   }
   completePublication(row, review, conclusion, now) {
     this.transaction(() => {
@@ -388,6 +407,8 @@ export class Store {
         }
       }
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
+      if (conclusion === 'success') this.run(`DELETE FROM approval_denials
+        WHERE pr=? AND head_sha=? AND revocation_marker IS NULL`, current.pr, current.head_sha);
     });
   }
   active(pr) { return this.get("SELECT * FROM reviews WHERE pr=? AND status IN ('queued','running','publishing')", pr); }

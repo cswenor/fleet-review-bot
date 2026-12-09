@@ -1193,6 +1193,7 @@ export class Scheduler {
     if (this.frozenCarrier(row.pr)) throw new Error('publication_cancelled');
     const persisted = this.store.review(row.id);
     if (!persisted?.result_json || !this.reviewRouteMatches(JSON.parse(persisted.result_json))) throw new Error('publication_cancelled');
+    if (this.store.approvalDenial(row.pr, row.head_sha)) throw new Error('publication_cancelled');
     if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
       || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(persisted)
       || persisted.status !== 'completed' || this.store.active(row.pr)
@@ -1308,7 +1309,17 @@ export class Scheduler {
       review.waitingForHuman = review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews >= 1;
     }
     await guard();
-    this.store.recordVerdict(row, review);
+    const denied = this.store.recordVerdict(row, review);
+    if (denied && this.approvalGate) {
+      try {
+        await this.approvalGate.delivery('pull_request', { action: 'edited', repository: { full_name: this.github.repo },
+          pull_request: { number: row.pr, head: { sha: row.head_sha } } });
+      } catch {
+        // The independently reconciled gate has durable deny evidence even if
+        // GitHub cannot accept the immediate check update.
+        this.log({ event: 'approval_denial_publication_deferred', pr: row.pr });
+      }
+    }
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
     await guard();
     if (this.pendingCancels.has(row.id)) {

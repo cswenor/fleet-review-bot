@@ -134,6 +134,40 @@ test('periodic queue checks require every member and recover after valid approva
   assert.equal(result(f, sha('e')).conclusion, 'success');
 });
 
+test('a restart before dispatch still revokes native approval for the affected queue prefix', async (t) => {
+  const pulls = [pr(1), pr(2, sha('b'))];
+  const queue = [
+    { position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: sha('d') }, pullRequest: { number: 1, headRefOid: sha('a') } },
+    { position: 2, baseCommit: { oid: sha('d') }, headCommit: { oid: sha('e') }, pullRequest: { number: 2, headRefOid: sha('b') } },
+  ];
+  const refs = queue.map((entry, i) => ({ ref: `refs/heads/gh-readonly-queue/main/pr-${i + 1}-fixture`, object: { sha: entry.headCommit.oid } }));
+  const f = fixture({ pulls, queue, refs });
+  const directory = await mkdtemp(join(tmpdir(), 'approval-denial-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  await new ApprovalGate({ github: f.github, store }).reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'success');
+
+  store.reserveRevocation({ pr: 2, head_sha: sha('b') }, '<!-- codex-review revoke before-crash -->');
+  store.close(); store = new Store(path);
+  let now = 0;
+  const gate = new ApprovalGate({ github: f.github, store, now: () => now });
+  await gate.reconcile();
+  assert.equal(result(f, sha('b')).conclusion, 'failure');
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+  assert.equal(result(f, sha('d')).conclusion, 'success');
+  now += 86_400_000;
+  await gate.reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'failure', 'time and a still-live GitHub approval cannot clear a pending write');
+  pulls[1].head.sha = sha('f');
+  f.reviews.set(2, approved(sha('f')));
+  queue.length = 0;
+  now += 86_400_000;
+  await gate.reconcile();
+  assert.equal(result(f, sha('f')).conclusion, 'success', 'the old head denial does not carry to a new head');
+});
+
 test('review API loss cannot preserve prior success', async () => {
   const f = fixture();
   await f.delivery('pull_request_review', 'submitted');
