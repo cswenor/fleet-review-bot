@@ -3,7 +3,7 @@
 ## 0.2.6
 
 - The Review App logs a fixed reason code, stage, and available commit SHAs for direct merge-group evaluation and per-head ref verification failures. Newly failed `app-approval` checks from those paths include the same details. Indirect PR-event and reconciliation fallback revocations retain their generic summaries; unchanged results are not republished.
-- Report review divergence in existing findings comments when four distinct heads have been reviewed, an unresolved blocker recurs in the same file on three heads, or the PR more than doubles its first review's diff size. Clean rounds without a findings comment emit no marker. No extra GitHub calls, and no change to approvals or check conclusions.
+- Report advisory review divergence in existing findings comments: four distinct reviewed heads, an unresolved blocker in the same file on three heads, or more than double the earliest recorded review's diff size. Counts are lower bounds from completed source reviews and saved findings COMMENT receipts. A COMMENT accepted just before cancellation can go uncounted if its receipt wasn't saved. Clean rounds without a findings comment emit no marker. No extra GitHub calls or changes to approvals or check conclusions.
 
 ## 0.2.5
 
