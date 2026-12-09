@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- The Review App logs why it could not verify a native merge group or why a PR event revoked that group's authority. Newly failed `app-approval` checks include the same stage, reason, and available group and member commit SHAs. Approval requirements and repeat check-write suppression are unchanged.
+- The Review App logs a fixed reason code, stage, and available commit SHAs for direct merge-group evaluation and per-head ref verification failures. Newly failed `app-approval` checks from those paths include the same details. Indirect PR-event and reconciliation fallback revocations retain their generic summaries; unchanged results are not republished.
 
 ## 0.2.5
 

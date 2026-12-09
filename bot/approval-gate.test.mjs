@@ -361,17 +361,16 @@ test('a later failure reason is logged after restart without rewriting an alread
   assert.equal(result(f, sha('e')).conclusion, 'failure');
 });
 
-test('PR revocation identifies the affected synthetic head and member in the new failure', async () => {
+test('per-head reconciliation reports the missing ref without failing another group', async () => {
   const f = queuedFixture();
+  f.refs.pop();
   await f.gate.reconcile();
-  f.pulls[1].labels = [{ name: 'hold' }];
-  await f.delivery('pull_request', 'labeled', f.pulls[1]);
   assert.equal(result(f, sha('d')).conclusion, 'success');
-  assert.equal(result(f, sha('e')).conclusion, 'failure');
-  assert.ok(result(f, sha('e')).output.summary.includes(
-    `Stage: revoke; reason: pr_authority_revoked; group: ${sha('e')}; member: ${sha('b')}`));
-  assert.deepEqual(f.logs, [{ event: 'app_approval_group_failed', stage: 'revoke',
-    reason: 'pr_authority_revoked', group_head: sha('e'), member_head: sha('b') }]);
+  const failed = result(f, sha('e'));
+  assert.equal(failed.conclusion, 'failure');
+  assert.ok(failed.output.summary.includes(`Stage: resolve; reason: ref_unverified; group: ${sha('e')}`));
+  assert.deepEqual(f.logs, [{ event: 'app_approval_group_failed', stage: 'resolve',
+    reason: 'ref_unverified', group_head: sha('e') }]);
 });
 
 for (const missing of ['ref', 'membership']) {
@@ -496,6 +495,7 @@ test('PR enqueue discovery loss revokes only its durable dependents and recovers
   assert.deepEqual(f.writes.slice(before).map((write) => write.head_sha).sort(), [sha('b'), sha('e')].sort());
   assert.equal(result(f, sha('b')).conclusion, 'failure');
   assert.equal(result(f, sha('e')).conclusion, 'failure');
+  assert.equal(result(f, sha('e')).output.summary, 'Live approval membership unavailable; prior authority revoked');
   for (const head of ['a', 'f', 'd']) assert.equal(result(f, sha(head)).conclusion, 'success');
   f.github.graphql = graphql;
   await gate.delivery('pull_request', {
