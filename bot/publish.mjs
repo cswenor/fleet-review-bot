@@ -5,11 +5,6 @@ import { ownUser } from './approval.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
 
-function hasReviewBody(review) {
-  return review.findings.length || review.priorFindingIds.length
-    || (review.sameHeadRereview && review.suggestions?.length);
-}
-
 export function rightSideLines(diff) {
   const lines = new Map();
   let path = null;
@@ -136,29 +131,8 @@ export class Publisher {
   }
   async postReview(review, diff, row, guard = async () => {}) {
     if (!review.result.pass || review.carried_forward_from) return;
-    if (!hasReviewBody(review)) return;
-    await this.#postComment(review, diff, row, this.#divergence(review), guard);
-  }
-  #divergence(review) {
-    if (review.postedReviewId || review.diff_lines === undefined) return '';
-    return divergenceMarker(this.store, review, this.secrets);
-  }
-  async postDivergence(row, review, guard) {
-    if (!review.result.pass || review.carried_forward_from || hasReviewBody(review)) return;
-    const divergence = this.#divergence(review);
-    if (!divergence) return;
-    const path = `/repos/${this.github.repo}/pulls/${row.pr}`;
-    const pr = await this.guarded(guard, () => this.github.request('GET', path, undefined, guard));
-    if (pr.state !== 'open' || pr.head?.sha !== row.head_sha || pr.base?.ref !== row.base_ref
-      || (pr.draft && !row.allow_draft)) return;
-    const marker = `<!-- codex-review review ${row.check_external_id ?? row.publication_id ?? row.id} -->`;
-    if (await this.findReview(review, marker, guard)) return;
-    // One best-effort attempt after approval processing. A lost response is
-    // not retried and does not change the durable check or review result.
-    await this.guarded(guard, () => this.github.request('POST', `${path}/reviews`, {
-      commit_id: row.head_sha, event: 'COMMENT', body: marker + divergence }, guard));
-  }
-  async #postComment(review, diff, row, divergence, guard) {
+    if (!review.findings.length && !review.priorFindingIds.length
+      && !(review.sameHeadRereview && review.suggestions?.length)) return;
     const clean = (text, limit) => sanitize(text, { secrets: this.secrets, limit });
     const prose = (text, limit) => clean(text.replaceAll('<!-- codex-review divergence', '&lt;!-- codex-review divergence'), limit);
     const eligible = rightSideLines(diff);
@@ -171,6 +145,7 @@ export class Publisher {
       const marker = `<!-- codex-review review ${row.check_external_id ?? review.publication_id ?? row.publication_id ?? row.id} -->`;
       let receipt = await this.findReview(review, marker, guard);
       if (!receipt) {
+        const divergence = review.diff_lines === undefined ? '' : divergenceMarker(this.store, review, this.secrets);
         const body = prose(`${marker}\n${output.summary}\n\n${output.text}`, 65_000 - divergence.length) + divergence;
         try {
           receipt = await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`, {

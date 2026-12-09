@@ -48,10 +48,9 @@ function churnFixture(t) {
   f.publisher.store = store;
   f.review.diff_lines = 20;
   f.review.findings = [];
-  const request = f.publisher.github.request;
-  f.publisher.github.request = async (method, path, body) => method === 'GET'
-    ? { state: 'open', head: { sha: head }, base: { ref: 'main' } }
-    : request(method, path, body);
+  f.reads = [];
+  const paginate = f.publisher.github.paginate;
+  f.publisher.github.paginate = (path) => { f.reads.push(path); return paginate(path); };
   f.save = (sha, { pr = 1, diff_lines = 10, findings = [], pass = true, carried = false } = {}) => {
     store.run('INSERT INTO reviews (pr,head_sha,status,result_json) VALUES (?,?,?,?)',
       pr, sha, 'completed', JSON.stringify({ diff_lines, findings, result: { pass },
@@ -60,7 +59,6 @@ function churnFixture(t) {
   f.publish = async () => {
     const row = { check_run_id: 10, check_external_id: 'review:1:fixture', pr: 1, head_sha: head, base_ref: 'main' };
     const conclusion = await f.publisher.completed(row, f.review, diff);
-    await f.publisher.postDivergence(row, f.review, async () => {});
     const post = f.bodies.find(call => call.method === 'POST' && call.path.endsWith('/reviews'));
     const matches = [...(post?.body.body ?? '').matchAll(/^<!-- codex-review divergence (.+) -->$/gmu)];
     assert.ok(matches.length <= 1);
@@ -73,6 +71,7 @@ function churnFixture(t) {
 
 test('only four distinct source-reviewed PR heads trigger the round advisory', async (t) => {
   const f = churnFixture(t);
+  f.review.findings = [finding];
   f.save('first');
   f.save('second');
   f.save('second');
@@ -80,10 +79,12 @@ test('only four distinct source-reviewed PR heads trigger the round advisory', a
   f.save('failed', { pass: false });
   f.save('carried', { carried: true });
   const quiet = await f.publish();
-  assert.equal(quiet.post, undefined);
+  assert.equal(quiet.marker, null);
   assert.equal(quiet.conclusion, 'success');
+  const quietReads = f.reads.splice(0);
 
   f.bodies.length = 0;
+  delete f.review.postedReviewId;
   f.save('third');
   const divergent = await f.publish();
   assert.deepEqual(divergent.marker, { rounds: 4, same_file_hits: {}, diff_lines: 20,
@@ -92,7 +93,8 @@ test('only four distinct source-reviewed PR heads trigger the round advisory', a
   assert.equal(divergent.post.body.event, 'COMMENT');
   assert.equal(divergent.conclusion, quiet.conclusion);
   assert.deepEqual(divergent.check.body, quiet.check.body);
-  assert.deepEqual(f.bodies.map(({ method }) => method), ['PATCH', 'POST']);
+  assert.deepEqual(f.bodies.map(({ method }) => method), ['POST', 'PATCH']);
+  assert.deepEqual(f.reads, quietReads, 'markers must not add GitHub reads or writes');
 });
 
 test('same-file advisory counts one unresolved blocking hit per reviewed head', async (t) => {
@@ -120,10 +122,12 @@ test('same-file advisory counts one unresolved blocking hit per reviewed head', 
 test('diff growth is strict relative to the first review and unknown history is not a zero baseline', async (t) => {
   for (const baseline of [10, null, 0]) {
     const f = churnFixture(t);
+    f.review.findings = [finding];
     f.save('first', { diff_lines: baseline });
     f.review.diff_lines = 2 * (baseline ?? 10);
     assert.equal((await f.publish()).marker, null);
     f.bodies.length = 0;
+    delete f.review.postedReviewId;
     f.review.diff_lines++;
     const { marker } = await f.publish();
     assert.deepEqual(marker?.signals ?? [], baseline === null ? [] : ['diff_growth']);
@@ -150,17 +154,15 @@ test('marker bounds files, omits secret paths, and protects the complete JSON su
   assert.equal(post.body.body.match(/<!-- codex-review divergence/gu).length, 1);
 });
 
-test('marker-only comment is not sent to a different live PR head', async (t) => {
+test('a clean divergent review adds no PR comment, receipt lookup or check output', async (t) => {
   const f = churnFixture(t);
-  f.save('first');
+  for (const sha of ['first', 'second', 'third']) f.save(sha);
   f.review.diff_lines++;
-  const request = f.publisher.github.request;
-  f.publisher.github.request = (method, path, body) => method === 'GET'
-    ? { state: 'open', head: { sha: 'b'.repeat(40) }, base: { ref: 'main' } }
-    : request(method, path, body);
   const { conclusion, post } = await f.publish();
   assert.equal(conclusion, 'success');
   assert.equal(post, undefined);
+  assert.deepEqual(f.reads, []);
+  assert.deepEqual(f.bodies.map(({ method }) => method), ['PATCH']);
 });
 test('clean, closure, non-pass, out-of-hunk and draft paths never submit approval or change requests', async () => {
   const f = fixture();
