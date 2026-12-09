@@ -156,6 +156,20 @@ test('only spare COMMENT space is used, falling back to counts or no marker', as
   }
 });
 
+test('neutralizing quoted marker syntax preserves the existing findings body budget', async (t) => {
+  const f = churnFixture(t);
+  const quoted = '<!-- codex-review divergence';
+  const neutral = '< !- codex-review divergence';
+  f.review.findings = [{ ...finding, scenario: neutral.repeat(2250) }];
+  const { post: expected } = await f.publish();
+  f.bodies.length = 0;
+  delete f.review.postedReviewId;
+  f.review.findings[0].scenario = quoted.repeat(2250);
+  const { post, marker } = await f.publish();
+  assert.equal(marker, null);
+  assert.equal(post.body.body, expected.body.body);
+});
+
 test('marker bounds files, omits secret paths, and protects the complete JSON suffix', async (t) => {
   const f = churnFixture(t);
   const blocker = { ...finding, severity: 'blocking' };

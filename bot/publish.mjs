@@ -134,7 +134,7 @@ export class Publisher {
     if (!review.findings.length && !review.priorFindingIds.length
       && !(review.sameHeadRereview && review.suggestions?.length)) return;
     const clean = (text, limit) => sanitize(text, { secrets: this.secrets, limit });
-    const prose = (text, limit) => clean(text.replaceAll('<!-- codex-review divergence', '&lt;!-- codex-review divergence'), limit);
+    const prose = (text, limit) => clean(text.replaceAll('<!-- codex-review divergence', '< !- codex-review divergence'), limit);
     const eligible = rightSideLines(diff);
     const comments = review.findings.filter((finding) => finding.status === 'new' && eligible.get(finding.file)?.has(finding.line)
       && clean(finding.file) === finding.file)
