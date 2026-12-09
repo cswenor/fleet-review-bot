@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
+import { findingsForPublication } from './verdict.mjs';
 
 const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals(publication_id INTEGER PRIMARY KEY,
   pr INTEGER NOT NULL,head_sha TEXT NOT NULL,review_id INTEGER NOT NULL,pull_request_id TEXT NOT NULL,
@@ -122,6 +123,7 @@ export class Store {
         publication_id TEXT NOT NULL,head_sha TEXT NOT NULL,output_sha256 TEXT NOT NULL,PRIMARY KEY(app_id,repo,check_run_id));
       CREATE TABLE IF NOT EXISTS approval_gate_heads(app_id INTEGER NOT NULL,repo TEXT NOT NULL,
         head_sha TEXT NOT NULL,check_run_id INTEGER,conclusion TEXT,PRIMARY KEY(app_id,repo,head_sha));
+      CREATE TABLE IF NOT EXISTS approval_denials(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,PRIMARY KEY(pr,head_sha));
       CREATE TABLE IF NOT EXISTS findings(pr INTEGER,finding_id TEXT,first_review_id INTEGER,last_review_id INTEGER,
         severity TEXT,file TEXT,line INTEGER,title TEXT,scenario TEXT,status TEXT,comment_id INTEGER,PRIMARY KEY(pr,finding_id));
       CREATE TABLE IF NOT EXISTS shepherd(pr INTEGER PRIMARY KEY,comment_id INTEGER,status_sha256 TEXT,updated_at INTEGER NOT NULL);
@@ -254,12 +256,15 @@ export class Store {
     // Delta evidence cannot fulfill an explicit request for a full review.
     if (review.review_route?.scope === 'delta') return;
     // A human decision gate keeps the fence but terminates automatic recovery.
-    if (row.conclusion === 'neutral' && review.waitingForHuman === true) {
+    if (review.waitingForHuman === true) {
       if (gated) return;
       this.run(`UPDATE rerequests SET parked=1 WHERE pr=? AND head_sha=? AND id<=?
         AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.pr, row.head_sha, row.rerequest_watermark);
       return;
     }
+    // An ambiguous judge can produce a failing check when a blocker is still
+    // open, but that does not make the verdict definitive for rerequest recovery.
+    if (review.verdict?.decision === 'ambiguous') return;
     if (!['success', 'failure'].includes(row.conclusion) || review.result?.pass !== true) return;
     this.run(`UPDATE rerequests SET satisfied_by_review_id=? WHERE pr=? AND head_sha=? AND id<=?
       AND (?=0 OR parked=1) AND satisfied_by_review_id IS NULL AND moot_at IS NULL`,
@@ -369,7 +374,16 @@ export class Store {
       if (unverified.length) review.unverifiedResolvedIds = unverified;
       else delete review.unverifiedResolvedIds;
     }
-    this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
+    const blocking = findingsForPublication(review)
+      .some(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
+    return this.transaction(() => {
+      this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
+      return blocking && this.run('INSERT OR IGNORE INTO approval_denials(pr,head_sha) VALUES(?,?)',
+        row.pr, row.head_sha).changes > 0;
+    });
+  }
+  approvalDenial(pr, head) {
+    return Boolean(this.get('SELECT 1 FROM approval_denials WHERE pr=? AND head_sha=?', pr, head));
   }
   completePublication(row, review, conclusion, now) {
     this.transaction(() => {
@@ -385,6 +399,7 @@ export class Store {
         }
       }
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
+      if (conclusion === 'success') this.run('DELETE FROM approval_denials WHERE pr=? AND head_sha=?', current.pr, current.head_sha);
     });
   }
   active(pr) { return this.get("SELECT * FROM reviews WHERE pr=? AND status IN ('queued','running','publishing')", pr); }

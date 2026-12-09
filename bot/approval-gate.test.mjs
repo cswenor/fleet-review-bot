@@ -121,15 +121,70 @@ test('periodic queue checks require every member and recover after valid approva
   assert.ok(f.writes.filter((write) => [sha('d'), sha('e')].includes(write.head_sha))
     .every((write) => write.status === 'in_progress' || write.conclusion === 'success'),
   'Healthy queue heads must never receive a temporary failure while being checked');
-  f.reviews.set(2, [{ ...approved(sha('b'))[0], state: 'DISMISSED' }]);
+  const approval = approved(sha('b'))[0];
+  const revoked = { ...approval, id: 2, state: 'CHANGES_REQUESTED' };
+  f.reviews.set(2, [revoked, approval]);
   f.advance();
   await f.gate.reconcile();
   assert.equal(result(f, sha('d')).conclusion, 'success');
   assert.equal(result(f, sha('e')).conclusion, 'failure');
-  f.reviews.set(2, approved(sha('b')));
+  f.reviews.set(2, [revoked, { ...approval, id: 3 }, approval]);
   f.advance();
   await f.gate.reconcile();
   assert.equal(result(f, sha('e')).conclusion, 'success');
+});
+
+test('durable blocker denies only the affected head and queue prefix across restart', async (t) => {
+  const pulls = [pr(1), pr(2, sha('b'))];
+  const queue = [
+    { position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: sha('d') }, pullRequest: { number: 1, headRefOid: sha('a') } },
+    { position: 2, baseCommit: { oid: sha('d') }, headCommit: { oid: sha('e') }, pullRequest: { number: 2, headRefOid: sha('b') } },
+  ];
+  const refs = queue.map((entry, i) => ({ ref: `refs/heads/gh-readonly-queue/main/pr-${i + 1}-fixture`, object: { sha: entry.headCommit.oid } }));
+  const f = fixture({ pulls, queue, refs });
+  const directory = await mkdtemp(join(tmpdir(), 'approval-denial-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  await new ApprovalGate({ github: f.github, store }).reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'success');
+
+  const begin = (review) => {
+    const queued = store.enqueue({ pr: 2, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'rerequested' }, 1);
+    const row = store.update(queued.id, { status: 'running' });
+    store.publicationIntent(row, review);
+    store.recordVerdict(row, review);
+    return row;
+  };
+  const blocked = { result: { pass: true }, verdict: { decision: 'block' }, priorFindings: [],
+    findings: [{ severity: 'blocking', status: 'new', file: 'a.mjs', line: 1, title: 'Bug', scenario: 'Broken' }] };
+  const row = begin(blocked);
+  store.close(); store = new Store(path);
+  let now = 0;
+  const gate = new ApprovalGate({ github: f.github, store, now: () => now });
+  await gate.reconcile();
+  assert.equal(result(f, sha('b')).conclusion, 'failure');
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+  assert.equal(result(f, sha('d')).conclusion, 'success');
+  now += 86_400_000;
+  await gate.reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'failure', 'time and a still-live GitHub approval cannot clear a blocker');
+  store.completePublication(row, blocked, 'failure', now);
+  const prior = store.findings(2, true);
+  const clean = { result: { pass: true }, verdict: { decision: 'approve', validatedCodeFixIds: [prior[0].id] },
+    priorFindings: prior, findings: prior.map((finding) => ({ ...finding, status: 'resolved' })) };
+  store.completePublication(begin(clean), clean, 'success', now);
+  now += 86_400_000;
+  await gate.reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'success', 'the existing live approval can count after a clean review');
+
+  begin({ ...blocked, findings: prior });
+  pulls[1].head.sha = sha('f');
+  f.reviews.set(2, approved(sha('f')));
+  queue.length = 0;
+  now += 86_400_000;
+  await gate.reconcile();
+  assert.equal(result(f, sha('f')).conclusion, 'success', 'the old head denial does not carry to a new head');
 });
 
 test('review API loss cannot preserve prior success', async () => {

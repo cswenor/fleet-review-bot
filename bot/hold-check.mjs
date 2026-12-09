@@ -90,7 +90,8 @@ function snapshot(entries) {
   return JSON.stringify([...entries].sort((a, b) => a.position - b.position));
 }
 
-export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, settleGroup = (resolve) => resolve(), rememberGroup = () => {} }) {
+export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus,
+  settleGroup = (resolve) => resolve(), rememberGroup = () => {}, approvalDenied = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -112,7 +113,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       requireData(complete, 'Review-signal PR pagination limit exceeded');
       let pass = true;
       for (const pr of pulls) {
-        const result = await runHoldCheck({ github, core, reviewApp, publishStatus,
+        const result = await runHoldCheck({ github, core, reviewApp, publishStatus, approvalDenied,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -137,6 +138,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let reviewer;
   const requireApproval = async (number, sha) => {
     if (!reviewer) return;
+    requireData(!approvalDenied(number, sha), 'Local review evidence withholds exact-head approval');
     let latest;
     let complete = false;
     const seen = new Set();

@@ -64,7 +64,7 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
     title: sanitize(`codex-review ${review.outcome} · ${(evidence.servedModel ?? 'unavailable').split('/').at(-1)} ${evidence.thinkingLevel ?? 'unknown'} · ${review.head_sha.slice(0, 12)}`, { secrets, limit: 256 }),
     summary: sanitize(fields.map(([key, value]) => `${key}: ${clean(value)}`).join('\n')
       + (review.carried_forward_from ? `\ncarried_forward_from ${review.carried_forward_from}` : '')
-      + (review.waitingForHuman ? `\nverdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})` : '')
+      + (review.waitingForHuman && review.outcome === 'neutral' ? `\nverdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})` : '')
       + (findings.some(({ severity }) => severity === 'P2' || severity === 'P3')
         ? '\nP2/P3 are advisory; no fix, deferral, or reply is required.' : '')
       + '\n\n' + table.join('\n'), { secrets }),

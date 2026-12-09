@@ -29,7 +29,7 @@ async function fixture(t, options = {}) {
       await fence('before_send'); calls.push({ method, path, body });
       if (method === 'GET') return structuredClone(pr);
       if (method === 'POST') {
-        const receipt = { id: reviews.length + 1, user: BOT, state: 'APPROVED', ...body };
+        const receipt = { id: reviews.length + 1, user: BOT, state: 'APPROVED', submitted_at: '2026-10-10T00:00:00Z', ...body };
         if (!options.rejectPost) reviews.push(receipt);
         if (options.uncertainPost || options.rejectPost) throw new Error('lost response');
         return receipt;
@@ -118,7 +118,7 @@ for (const nativeApproved of [false, true]) test(`a known-unsent preflight read 
   assert.equal(posts(f).length, 0);
   f.github.request = request;
   if (nativeApproved) f.reviews.push({ id: 901, user: BOT, state: 'APPROVED', commit_id: HEAD,
-    body: '<!-- codex-review approval 99 -->\nAn existing exact-head approval.' });
+    submitted_at: '2026-10-10T00:00:00Z', body: '<!-- codex-review approval 99 -->\nAn existing exact-head approval.' });
   restartApproval(f);
   const recovered = await approve(f);
   assert.equal(recovered.outcome, 'approved');
@@ -160,7 +160,7 @@ test('real transport reserve refusal after APPROVE authorization persists unsent
     fetchImpl: async (_url, options) => {
       attempts++;
       const body = JSON.parse(options.body);
-      const approved = { id: 99, user: BOT, state: 'APPROVED', ...body };
+      const approved = { id: 99, user: BOT, state: 'APPROVED', submitted_at: new Date(now).toISOString(), ...body };
       f.reviews.push(approved);
       return new Response(JSON.stringify(approved), { status: 201 });
     } });
@@ -240,6 +240,7 @@ for (const match of ['exact', 'absent', 'wrong-marker', 'wrong-head', 'wrong-bot
     f.store.reserveApproval(f.row, f.pr.node_id, 123);
     if (match !== 'absent') f.reviews.push({ id: 9, user: match === 'wrong-bot' ? HUMAN : BOT, state: 'APPROVED',
       commit_id: match === 'wrong-head' ? 'b'.repeat(40) : HEAD,
+      submitted_at: '2026-10-10T00:00:00Z',
       body: `<!-- codex-review approval ${match === 'wrong-marker' ? 102 : 101} -->\nApproved` });
     const receipt = await approve(f);
     assert.equal(receipt.outcome, match === 'exact' ? 'approved' : 'failed:approval_interrupted');

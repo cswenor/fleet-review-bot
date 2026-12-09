@@ -37,7 +37,7 @@ export function statusLines({ number, conflicting, behindBy, update, active, rev
   else if (update?.startsWith('failed:')) lines.push(`**Behind \`main\`.** Can't update automatically (GitHub refused the bot's branch update: \`${update}\`); merge \`main\` into the branch and push.`);
   if (active) lines.push(`**Review in progress** for this head (codex-review \`${active}\`).`);
   else if (review?.result?.pass === false || review?.verdict?.reason || (!review && failedReason)) lines.push(`**codex-review could not complete** (\`${review?.result?.reasons?.[0] ?? review?.verdict?.reason ?? failedReason}\`). Comment \`/rereview\` or re-run the codex-review check.`);
-  else if (review?.verdict?.decision === 'block') {
+  else if (review?.outcome === 'failure' || review?.verdict?.decision === 'block') {
     const blockers = findingsForPublication(review)
       .filter(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
     const rereview = 'Comment `/rereview` or re-run the codex-review check.';

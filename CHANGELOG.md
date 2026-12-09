@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.8
+
+- Fail `codex-review` when an evaluated blocker remains open, including when the judge cannot verify a proposed fix. Withhold `app-approval` from the exact head and its native merge groups without changing previously submitted GitHub reviews.
+
 ## 0.2.7
 
 - Let prior blockers settle on concrete cited fixes to specifications, documentation, and configuration as well as code. The source reviewer and judge distinguish artifact fixes from changes in severity; the bot does not independently verify cited line contents. Policy downgrades still require trusted policy evidence.

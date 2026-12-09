@@ -4,6 +4,7 @@ import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
+import { findingsForPublication } from './verdict.mjs';
 
 export function rightSideLines(diff) {
   const lines = new Map();
@@ -182,16 +183,25 @@ export class Publisher {
       }
     }
   }
+
   async completed(row, review, diff, guard = async () => {}) {
-    const conclusion = !review.result.pass ? 'neutral'
-      : review.verdict?.decision === 'approve' ? 'success' : review.verdict?.decision === 'block' ? 'failure' : 'neutral';
+    // A previous exact-head approval can still be live when a fix fails verification.
+    const blocking = review.verdict?.decision === 'block' || findingsForPublication(review)
+      .some(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
+    const conclusion = blocking ? 'failure'
+      : review.result.pass && review.verdict?.decision === 'approve' ? 'success' : 'neutral';
     review.outcome = conclusion;
     await this.guarded(guard, () => this.postReview(review, diff, row, guard));
     const output = buildCheckOutput(review, { secrets: this.secrets });
-    this.#forgetOutput(row);
-    await this.guarded(guard, () => this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
-      status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(), output }, guard));
-    this.#recordOutput(this.#outputReceipt(row, review, output));
+    const receipt = this.#outputReceipt(row, review, output);
+    // The identical failure was accepted on a prior attempt. Preserve its
+    // timestamp and still finish the local publication.
+    if (conclusion !== 'failure' || !this.#hasOutput(receipt)) {
+      this.#forgetOutput(row);
+      await this.guarded(guard, () => this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
+        status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(), output }, guard));
+      this.#recordOutput(receipt);
+    }
     review.publication_state = 'check_posted';
     if (row.id !== undefined) this.store.update(row.id, { result_json: JSON.stringify(review) });
     return conclusion;
@@ -206,6 +216,10 @@ export class Publisher {
       VALUES(?,?,?,?,?,?) ON CONFLICT(app_id,repo,check_run_id) DO UPDATE SET
       publication_id=excluded.publication_id,head_sha=excluded.head_sha,output_sha256=excluded.output_sha256`, ...receipt);
   }
+  #hasOutput(receipt) {
+    return this.store.get(`SELECT 1 FROM check_output_receipts WHERE app_id=? AND repo=? AND check_run_id=?
+      AND publication_id=? AND head_sha=? AND output_sha256=?`, ...receipt);
+  }
   #forgetOutput(row) {
     this.store.run('DELETE FROM check_output_receipts WHERE app_id=? AND repo=? AND check_run_id=?',
       Number(this.github.appId ?? REVIEW_APP_ID), this.github.repo, row.check_run_id);
@@ -216,8 +230,7 @@ export class Publisher {
     const receipt = this.#outputReceipt(row, review, output);
     // Scheduler serializes publication. This is only an accepted display-output
     // receipt, never review/approval/admission authority or a completion shortcut.
-    if (this.store.get(`SELECT 1 FROM check_output_receipts WHERE app_id=? AND repo=? AND check_run_id=?
-      AND publication_id=? AND head_sha=? AND output_sha256=?`, ...receipt)) return;
+    if (this.#hasOutput(receipt)) return;
     // A failed response may still mean GitHub accepted the idempotent PATCH.
     // Invalidate the old receipt before sending, not just after a known success.
     this.#forgetOutput(row);

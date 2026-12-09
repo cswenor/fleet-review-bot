@@ -132,6 +132,13 @@ edits are not trusted evidence for a downgrade. P2/P3 are visible in reviews and
 checks; they never require a fix, deferral or reply.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
+If an evaluated blocker remains open, `codex-review` fails and the Review App
+withholds `app-approval` on that exact head and any native merge group containing
+it. An earlier GitHub approval may remain visible, but does not satisfy these
+required checks. Fix the blocker and push a new head or use `/rereview` for a
+fresh evaluation. A clean same-head review clears the denial; GitHub must still
+show a valid exact-head App approval.
+
 Judge request failures produce a `verdict_unavailable` container log event with
 sanitized diagnostics, including the HTTP status and provider error type when available.
 

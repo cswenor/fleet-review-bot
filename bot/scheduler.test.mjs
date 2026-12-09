@@ -2278,7 +2278,9 @@ function nativeApprovalFixture(f) {
     await guard('before_send'); calls.push({ method, path, body });
     if (method === 'GET') return structuredClone(pr);
     if (method === 'POST') {
-      const review = { id: reviews.length + 1, user: botUser, state: 'APPROVED', ...body };
+      const state = { APPROVE: 'APPROVED', COMMENT: 'COMMENTED' }[body.event];
+      assert.ok(state, `unexpected GitHub review mutation: ${body.event}`);
+      const review = { id: reviews.length + 1, user: botUser, submitted_at: '2026-10-10T00:00:00Z', state, ...body };
       reviews.push(review); return review;
     }
     if (method === 'PUT') { pr.state = 'closed'; pr.merged = true; pr.merged_by = botUser; return { merged: true }; }
@@ -2308,6 +2310,88 @@ function completedApprovalRow(f) {
   report.verdict = { decision: 'approve', model: 'jev-1.13.0' };
   f.store.publicationIntent(row, report);
   return { row: f.store.update(row.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(report) }), report };
+}
+
+for (const scenario of ['verified', 'unverified']) {
+  test(`same-head approval and a proposed blocker fix: ${scenario}`, async (t) => {
+    let verified = scenario === 'verified';
+    const f = await fixture(t);
+    const { pr, reviews, calls } = nativeApprovalFixture(f);
+    const request = f.github.request;
+    f.github.request = async (method, path, body, guard) => {
+      if (method === 'PATCH' && path.includes('/check-runs/')) {
+        await guard();
+        calls.push({ method, path, body });
+        return {};
+      }
+      if (method === 'POST' && path.endsWith('/check-runs')) {
+        await guard();
+        return { id: 100 + calls.length };
+      }
+      return request(method, path, body, guard);
+    };
+    f.scheduler.publisher = new Publisher({ github: f.github, store: f.store, now: f.scheduler.now });
+    const publish = async (report, row = publicationRow(f)) => {
+      f.store.publicationIntent(row, report);
+      await f.scheduler.publishNow(row, report);
+      return calls.findLast(({ path }) => path.endsWith(`/check-runs/${row.check_run_id}`)).body;
+    };
+    assert.equal((await publish(verdictReport(f))).conclusion, 'success');
+    const approval = reviews.find(({ state, commit_id }) => state === 'APPROVED' && commit_id === pr.head.sha);
+    assert.ok(approval, 'the Review App approved this exact head');
+
+    // A legacy review recorded a blocker without revoking the approval.
+    const [blocker] = f.store.saveFindings(f.store.latest(pr.number), [{
+      severity: 'blocking', status: 'new', file: 'a.mjs', line: 1, title: 'Broken', scenario: 'Fails',
+    }]);
+
+    f.scheduler.verdict.evaluate = async () => ({ decision: verified ? 'approve' : 'ambiguous',
+      validatedCodeFixIds: verified ? [blocker.id] : [] });
+    const proposed = () => ({ ...verdictReport(f), priorFindings: [blocker], priorFindingIds: [blocker.id],
+      findings: [{ ...blocker, status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }] });
+    const rerequest = f.store.recordRerequest('fix-rerequest', pr.head.sha, f.scheduler.now());
+    f.store.bindRerequest(rerequest.id, pr.number, { verified: true });
+    const row = publicationRow(f);
+    if (verified) await publish(proposed(), row);
+    else {
+      const finish = f.store.completePublication.bind(f.store);
+      f.store.completePublication = () => { throw new Error('Local completion interrupted after GitHub accepted failure'); };
+      await assert.rejects(publish(proposed(), row), /Local completion interrupted/u);
+      f.store.completePublication = finish;
+      const interrupted = f.store.review(row.id);
+      await f.scheduler.publishNow(interrupted, JSON.parse(interrupted.result_json));
+      assert.equal(calls.filter(({ path }) => path.endsWith(`/check-runs/${row.check_run_id}`)).length, 1,
+        'retry must keep the already accepted failure and its timestamp');
+    }
+    const check = calls.findLast(({ path }) => path.endsWith(`/check-runs/${row.check_run_id}`)).body;
+    assert.deepEqual(reviews.filter(({ state }) => state === 'APPROVED'), [approval]);
+    assert.equal(f.store.approvalDenial(pr.number, pr.head.sha), !verified);
+    assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), verified ? [] : [blocker.id]);
+    if (!verified) {
+      assert.match(check.output.text, /blocking still_open/u);
+      assert.match(check.output.text, /judge did not verify/u);
+    }
+    assert.equal(check.conclusion, verified ? 'success' : 'failure',
+      'GitHub must not see a passing or neutral check alongside a live approval and an open blocker');
+    const pending = () => f.store.get('SELECT * FROM rerequests WHERE id=?', rerequest.id);
+    if (verified) {
+      assert.equal(pending().satisfied_by_review_id, f.store.latest(pr.number).id);
+    } else {
+      assert.equal(pending().satisfied_by_review_id, null);
+      const retry = f.store.active(pr.number);
+      assert.equal(retry.reason, 'ambiguous_rereview');
+      const last = await publish(proposed(), f.store.update(retry.id, { status: 'running' }));
+      assert.equal(last.conclusion, 'failure');
+      assert.doesNotMatch(last.output.summary, /waiting for a human/u);
+      assert.equal(pending().parked, 1);
+      assert.equal(pending().satisfied_by_review_id, null);
+      assert.equal(f.store.active(pr.number), undefined);
+      verified = true;
+      assert.equal((await publish(proposed())).conclusion, 'success');
+      assert.deepEqual(reviews.filter(({ state }) => state === 'APPROVED'), [approval]);
+      assert.equal(f.store.approvalDenial(pr.number, pr.head.sha), false);
+    }
+  });
 }
 
 for (const reserved of [false, true]) test(`a changed PR queues fresh review after approval veto (reserved=${reserved})`, async (t) => {
