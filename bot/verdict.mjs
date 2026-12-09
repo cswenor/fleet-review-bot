@@ -77,8 +77,17 @@ export async function callJev({ gatewayUrl, token, body, fetchImpl = fetch }) {
         const deadline = overDeadline ? ': retry-after exceeds the verdict deadline' : '';
         throw Object.assign(new Error(`Jev HTTP ${status}${reason}${deadline}`), { status, errorType, terminal });
       }
-      const result = await response.json().catch(() => null);
-      if (typeof result?.model !== 'string' || !result.answers || !result.usage) throw new Error('Invalid Jev response');
+      let result;
+      try {
+        result = await response.json();
+      } catch (error) {
+        const message = controller.signal.aborted ? controller.signal.reason.message
+          : error instanceof SyntaxError ? 'Invalid Jev response' : 'Jev response body unavailable';
+        throw Object.assign(new Error(`${message} (HTTP ${response.status})`), { status: response.status });
+      }
+      if (typeof result?.model !== 'string' || !result.answers || !result.usage) {
+        throw Object.assign(new Error(`Invalid Jev response (HTTP ${response.status})`), { status: response.status });
+      }
       return { model: result.model, answers: result.answers, usage: result.usage,
         latencyMs: performance.now() - started,
         requestId: response.headers.get('x-request-id') ?? response.headers.get('request-id')
