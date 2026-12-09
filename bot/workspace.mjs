@@ -172,11 +172,6 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   };
   const range = `${baseSha}..${headSha}`;
   await put('diff.patch', await git('diff', '--no-color', '--find-renames', range));
-  const numstat = (await git('diff', '--numstat', '--find-renames', range)).toString();
-  let diffLines = 0;
-  for (const [, additions, deletions] of numstat.matchAll(/(?:^|\n)(\d+)\t(\d+)\t/gu)) {
-    diffLines += Number(additions) + Number(deletions);
-  }
   const changedPaths = async (revisions) => (await git('diff', '--name-only', '--no-renames', '-z', revisions))
     .toString().split('\0').filter(Boolean);
   let deltaPaths;
@@ -305,5 +300,5 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   });
   exportedEntries.add('review/inspection.json');
   await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets, exportedEntries: [...exportedEntries].sort() }, null, 2));
-  return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries, delta, diffLines };
+  return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries, delta };
 }

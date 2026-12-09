@@ -234,7 +234,7 @@ export class Mirror {
       await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
-        policy, review_route, diff_lines: exported.diffLines,
+        policy, review_route,
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
           .map(({ id, blocker_policy }) => [id, blocker_policy])),
         pr_context_sha256: prContextDigest(pr) };

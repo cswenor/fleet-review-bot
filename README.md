@@ -50,19 +50,21 @@ re-run a `codex-review` check whose receipt identifies the PR. Only the check
 rerun bypasses the fast CI gate for a model run.
 
 The bot adds a Fleet divergence marker when its recorded review history reaches
-four distinct heads, an unresolved blocker cites the same file on three heads,
-or the pinned full PR patch exceeds twice the additions plus deletions of the
-earliest recorded review. Repeat reviews on a head and carried-forward results
-do not add rounds. Growth is not evaluated if either patch size is unknown.
-The marker reports counts and up to 20 blocking-finding paths, with an omitted
-count. It is advisory: verdicts, check conclusions and merge gates are unchanged.
+four distinct heads or an unresolved blocker cites the same file on three heads.
+Repeat reviews on a head and carried-forward results do not add rounds. Fleet
+tracks diff size independently; diff growth is not a bot signal.
+
+The advisory marker reports counts and up to 20 blocking-finding paths. It uses
+only spare space in the findings comment: path evidence is dropped first, then
+the whole marker if necessary. Verdicts, check conclusions and merge gates are
+unchanged.
 The marker is included only in findings COMMENT reviews the bot already posts,
 with zero additional GitHub calls. A clean divergent round with no findings
 COMMENT emits no marker; Fleet's own PR churn thresholds still apply.
 Round and file-hit counts are advisory lower bounds. History counts distinct
 heads whose source review completed, or whose review was cancelled after saving
-a findings COMMENT receipt. The growth baseline comes from the earliest such
-review. A COMMENT can be visible on GitHub without counting in this history.
+a findings COMMENT receipt. A COMMENT can be visible on GitHub without counting
+in this history.
 
 Pre-upgrade checks with numeric external IDs cannot be rerun after upgrading,
 even with fast CI off. The old format does not identify a PR, and a restored
