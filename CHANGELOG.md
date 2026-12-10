@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Publish a failing `codex-review` when a blocking finding remains open, including an unverified fix on a previously approved head. `app-approval` requires the Review App's latest completed `codex-review` to succeed on the exact PR head and on each PR head in a merge group. Existing GitHub approvals stay visible; a later successful check can restore the gate.
+
 ## 0.2.7
 
 - Let prior blockers settle on concrete cited fixes to specifications, documentation, and configuration as well as code. The source reviewer and judge distinguish artifact fixes from changes in severity; the bot does not independently verify cited line contents. Policy downgrades still require trusted policy evidence.

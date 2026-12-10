@@ -170,13 +170,15 @@ Callers must pass literal `source_repository: cswenor/fleet-review-bot` and `sou
 The App supports `main` only; other PR/queue base branches always fail its
 approval gate rather than gaining authority without periodic reconciliation.
 With `MERGE_LANE_ENABLED=false`, the independently deployed Review App publishes
-`app-approval` check runs using its own installation identity. Require both
-`app-approval` and `codex-review` bound to that Review App integration ID, plus
-the project's required CI. The generic Actions `merge-gate` remains hold-only;
-it is not the configured App's approval authority.
+`app-approval` check runs using its own installation identity. Require
+`app-approval` bound to that Review App integration ID plus the project's
+required CI. Also require the App's `codex-review` outside the native merge
+queue; it is not published on synthetic queue heads. The generic Actions
+`merge-gate` remains hold-only, not App approval authority.
 
-Signed `pull_request_review` submitted/edited/dismissed, PR head/hold/body/draft
-changes, and `merge_group: checks_requested` cause fresh live-state evaluation.
+Signed `pull_request_review` submitted/edited/dismissed, the App's completed
+`codex-review` check runs, PR head/hold/body/draft changes, and
+`merge_group: checks_requested` cause fresh live-state evaluation.
 The scheduler also rechecks every open PR and current synthetic queue ref every
 300 seconds, independently of whether a review job is active. PR-controlled
 workflows, webhook review bodies, workflow artifacts and human approvals never
@@ -187,8 +189,11 @@ is needed.
 The gate resolves the App's canonical Bot identity and requires its latest
 decisive review to be `APPROVED` on the exact live head, for every queue member
 and every open PR sharing a check head. Stale, dismissed, wrong-App or human
-reviews do not satisfy it. Missing identity, API failures or incomplete
-pagination block the gate. New heads have no success until evaluated.
+reviews do not satisfy it. The same App's latest completed `codex-review` must
+be successful on the exact PR head, or on every member's PR head for a merge
+group. A missing, failing, or neutral review check blocks `app-approval` even
+when an earlier GitHub approval is still visible. Missing identity, API failures
+or incomplete pagination block the gate. New heads have no success until evaluated.
 Missing approvals revoke only queue prefixes containing that PR or its shared
 head, not unrelated approved groups; periodic reconciliation reevaluates
 current groups after approval returns.

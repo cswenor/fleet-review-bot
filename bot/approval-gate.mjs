@@ -143,6 +143,24 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
+  async #hasSuccessfulReview(sha) {
+    const app = Number(this.github.appId);
+    const runs = await this.github.paginate(
+      `${this.base}/commits/${sha}/check-runs?check_name=codex-review&status=completed&app_id=${app}&filter=all`, 'check_runs');
+    let latest;
+    let latestTime = -Infinity;
+    for (const run of runs) {
+      if (run.name !== 'codex-review' || run.head_sha !== sha || run.app?.id !== app || run.status !== 'completed') continue;
+      const time = Date.parse(run.completed_at);
+      if (!Number.isFinite(time) || !Number.isSafeInteger(run.id)) return false;
+      if (time > latestTime || (time === latestTime && run.id > latest.id)) {
+        latest = run;
+        latestTime = time;
+      }
+    }
+    return latest?.conclusion === 'success';
+  }
+
   async evaluate(eventName, payload) {
     let failed = false;
     const incomplete = [];
@@ -150,6 +168,7 @@ export class ApprovalGate {
     const pass = await runHoldCheck({ github: this.adapter,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
+      hasSuccessfulReview: (sha) => this.#hasSuccessfulReview(sha),
       publishStatus: (sha, state, description, diagnostic) => {
         if (state === 'success' && eventName !== 'merge_group') this.remember(sha, []);
         return this.publish(sha, state, description, diagnostic);
@@ -183,6 +202,15 @@ export class ApprovalGate {
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {
         await this.evaluate('merge_group', payload);
+      } else if (event === 'check_run' && payload.action === 'completed'
+        && payload.check_run?.name === 'codex-review' && payload.check_run.status === 'completed'
+        && payload.check_run.app?.id === Number(this.github.appId) && SHA.test(payload.check_run.head_sha)) {
+        // The delivery only identifies a head to refresh; the live check list grants authority.
+        head = payload.check_run.head_sha;
+        const pulls = await this.github.paginate(`${this.base}/commits/${head}/pulls`);
+        for (const pr of pulls) if (pr.state === 'open' && pr.head?.sha === head) {
+          await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr });
+        }
       } else if ((event === 'pull_request_review' && ['submitted', 'edited', 'dismissed'].includes(payload.action))
         || (event === 'pull_request' && ['opened', 'reopened', 'synchronize', 'edited', 'labeled', 'unlabeled',
           'ready_for_review', 'converted_to_draft'].includes(payload.action))) {
