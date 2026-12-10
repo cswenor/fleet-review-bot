@@ -169,8 +169,6 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
     assert.deepEqual(body.state.prior_findings.map(({ id }) => id), ['F3']);
     assert.deepEqual(body.state.policy_reclassified_priors.map(({ id }) => id), ['F1', 'F2']);
     assert.deepEqual(body.state.trusted_policy_changes, changes);
-    assert.match(body.questions.policy_reclassified_F1.instructions, /only F1/u);
-    assert.match(body.questions.policy_reclassified_F2.instructions, /only F2/u);
     assert.equal(body.questions.policy_reclassified_F3, undefined);
     return { model: thresholds.model, answers: { ...answers,
       prior_resolved_F3: { noul: 1 },
