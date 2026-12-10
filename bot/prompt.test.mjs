@@ -54,14 +54,14 @@ test('the stated citation form is the one the prior-finding validator accepts', 
   const contract = prompt.slice(prompt.indexOf('## End TRUSTED review policy'));
   const example = /for example\s+`([^`]+)`/u.exec(contract)?.[1];
   assert.ok(example && contract.includes('resolution_reason'));
-  const incomplete = (reason) => classifyRun({ stdout: '', exitCode: 0, signal: null, headSha: 'b'.repeat(40),
+  const status = (reason) => classifyRun({ stdout: '', exitCode: 0, signal: null, headSha: 'b'.repeat(40),
     exportedEntries: [example.slice(0, example.indexOf(':'))], priorFindings: [{ id: 'F1', severity: 'blocking' }],
     session: { toolReads: [], modelChanges: [], assistantTurns: [], json: { reviewed_sha: 'b'.repeat(40),
       inputs_sufficient: true, prior_findings_checked: true, suggestions: [], findings: [{ id: 'F1',
         severity: 'blocking', category: 'correctness', file: 'x', line: 1, title: 't', scenario: 's',
-        status: 'resolved', resolution_reason: reason }] } } }).reasons.includes('prior_findings_incomplete');
-  assert.equal(incomplete(`Fixed at ${example}.`), false);
-  assert.equal(incomplete('Lines 62–77 now resolve it.'), true);
+        status: 'resolved', resolution_reason: reason }] } } }).evidence.json.findings[0].status;
+  assert.equal(status(`Fixed at ${example}.`), 'resolved');
+  assert.equal(status('Lines 62–77 now resolve it.'), 'still_open');
 });
 
 test('baseline closure asks for explicit base, head and policy citations in the rationale', () => {

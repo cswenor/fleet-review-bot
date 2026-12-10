@@ -137,7 +137,7 @@ function hasFileLineReference(text, files, allowSourceAliases = true) {
 const policyCitation = new Set(['.github/review-policy.md']);
 
 function completePriorFindings(report, priors, entries, inspected, reviewPolicyHash, priorPolicies,
-  policyReclassifiedIds, baselineIds) {
+  settlements) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
   for (const entry of entries) {
@@ -148,18 +148,20 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
   }
   const files = new Set([...entries].filter((entry) => !entry.endsWith('/') && !directories.has(entry)));
   const byId = new Map();
-  for (const finding of report.findings) if (finding?.id != null) {
+  for (const [index, finding] of report.findings.entries()) if (finding?.id != null) {
     if (byId.has(finding.id)) return false;
-    byId.set(finding.id, finding);
+    byId.set(finding.id, index);
   }
-  return priors.every(({ id, severity }) => {
-    const finding = byId.get(id);
+  return priors.every((prior) => {
+    const { id, severity } = prior;
+    const index = byId.get(id);
+    const finding = report.findings[index];
     if (finding?.baseline_base_line !== undefined) {
       if (severity !== 'blocking' || !files.has(`review/base/${finding.file}`)
         || !files.has(`review/head/${finding.file}`)
         || !inspected(`review/base/${finding.file}`) || !inspected(`review/head/${finding.file}`)
         || !hasFileLineReference(finding.resolution_reason, policyCitation, false)) return false;
-      baselineIds.push(id);
+      settlements.baselineIds.push(id);
       return true;
     }
     if (finding?.status === 'resolved') {
@@ -168,14 +170,20 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
           if (path === `review/original/${id}.txt` && inspected(path)) return true;
         } else if (files.has(path) || files.has(path.replace(/^review\/(?:head|base)\//u, ''))) return true;
       }
-      return false;
+      // Reject the proposed fix without replacing the stored defect with its attempted repair.
+      const { file, line, title, scenario, category, stock_replacement, introduced_by_pr } = prior;
+      report.findings[index] = { id, severity, file, line, title, scenario, category, stock_replacement,
+        introduced_by_pr, status: 'still_open',
+        resolution_reason: 'The proposed fix did not cite a verifiable source location.' };
+      settlements.reopenedFix = true;
+      return true;
     }
     if (finding?.status !== 'still_open') return false;
     if (severity !== 'blocking' || finding.severity === 'blocking') return true;
     const priorHash = priorPolicies[id]?.sha256;
     if (!/^[0-9a-f]{64}$/u.test(priorHash ?? '') || !/^[0-9a-f]{64}$/u.test(reviewPolicyHash ?? '')
       || priorHash === reviewPolicyHash || !hasFileLineReference(finding.resolution_reason, policyCitation, false)) return false;
-    policyReclassifiedIds.push(id);
+    settlements.policyReclassifiedIds.push(id);
     return true;
   });
 }
@@ -224,10 +232,10 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     .map((read) => read.path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''));
   const inspected = (target) => entries.has(target) && reads.some((path) => path === target
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
-  const policyReclassifiedIds = [], baselineIds = [];
+  const settlements = { policyReclassifiedIds: [], baselineIds: [], reopenedFix: false };
   if (session.json?.prior_findings_checked === false
       || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries, inspected,
-        reviewPolicyHash, priorPolicies, policyReclassifiedIds, baselineIds))) {
+        reviewPolicyHash, priorPolicies, settlements))) {
     reasons.push('prior_findings_incomplete');
   }
   // Workspaces staged before the scope receipt used patch presence to select it.
@@ -255,7 +263,9 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
         || (finding.severity === 'blocking' && ['security', 'data-loss', 'outage'].includes(finding.p0_scope_exception))
       : true)
     : undefined;
+  const { policyReclassifiedIds, baselineIds, reopenedFix } = settlements;
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings,
+    ...(pass && reopenedFix && { reopenedFix }),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && baselineIds.length > 0 && { baselineIds }) };
 }
