@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSession, classifyRun } from './transcript.mjs';
+import { parseSession, classifyRun, resolutionCitations } from './transcript.mjs';
 
 // Sanitized fixtures follow the real JSONL paths documented in transcript.mjs.
 const sha = 'a'.repeat(40);
@@ -281,6 +281,63 @@ test('every successful assistant turn and non-primary model change must be autho
   assert.equal(classify(parseSession(fixture({ fallback: true }))).pass, true);
 });
 
+test('resolution citations preserve whole quoted paths and legacy unquoted selectors', () => {
+  const reason = 'Fixed `docs/Retry Policy.md:14-18` and ``docs/Other Policy.md:20``; '
+    + 'see `./src/example.mjs:12` and (/work/repo/src/other.mjs:5-7,10).';
+  assert.deepEqual([...resolutionCitations(reason)], [
+    { path: 'docs/Retry Policy.md', lines: '14-18' },
+    { path: 'docs/Other Policy.md', lines: '20' },
+    { path: 'src/example.mjs', lines: '12' },
+    { path: 'src/other.mjs', lines: '5-7,10' },
+  ]);
+});
+
+test('quoted citations accept Markdown padding and the workspace alias, but require closed selectors', () => {
+  const reason = '`  docs/Retry Policy.md:14 `, `/work/repo/docs/Retry Policy.md:14-18,20`, '
+    + '`docs/Retry Policy.md:14-` and `docs/Retry Policy.md:14-,20`';
+  assert.deepEqual([...resolutionCitations(reason)], [
+    { path: ' docs/Retry Policy.md', lines: '14' },
+    { path: 'docs/Retry Policy.md', lines: '14-18,20' },
+  ]);
+});
+
+test('only matching unescaped opener runs mask otherwise bare citations', () => {
+  const reason = 'Fixed handling of \\` in src/example.mjs:12; previously \\` failed. '
+    + '\\\\`docs/Retry Policy.md:14` and \\``docs/Other Policy.md:20` '
+    + 'and ``docs/Literal ` Tick.md:21``; unmatched ``` then src/other.mjs:22.';
+  assert.deepEqual([...resolutionCitations(reason)], [
+    { path: 'src/example.mjs', lines: '12' },
+    { path: 'docs/Retry Policy.md', lines: '14' },
+    { path: 'docs/Other Policy.md', lines: '20' },
+    { path: 'docs/Literal ` Tick.md', lines: '21' },
+    { path: 'src/other.mjs', lines: '22' },
+  ]);
+});
+
+test('POSIX path segments do not treat literal backslashes as separators', () => {
+  assert.deepEqual([...resolutionCitations('`review/head/docs/Retry\\..\\Policy Notes.md:14`')], [
+    { path: 'review/head/docs/Retry\\..\\Policy Notes.md', lines: '14' },
+  ]);
+});
+
+test('invalid quoted paths never fall back to their final whitespace-delimited token', () => {
+  for (const citation of [
+    '`../Retry Policy.md:14`',
+    '`docs/../Retry Policy.md:14`',
+    '`/other/docs/Retry Policy.md:14`',
+    '`/work/repo/docs/../Retry Policy.md:14`',
+    '`/work/repo//docs/Retry Policy.md:14`',
+    '`./docs/../Retry Policy.md:14`',
+    '`docs/Retry\tPolicy.md:14`',
+    '`docs/Retry\nPolicy.md:14`',
+    '`docs/Retry \x7fPolicy.md:14`',
+  ]) {
+    assert.deepEqual([...resolutionCitations(`${citation} (valid.md:7).`)], [
+      { path: 'valid.md', lines: '7' },
+    ], JSON.stringify(citation));
+  }
+});
+
 test('closure requires each supplied prior finding exactly once with an explicit status and cited resolution', () => {
   const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'src/example.mjs', line: 12,
     title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason: 'Fixed in src/example.mjs:12.' };
@@ -288,7 +345,8 @@ test('closure requires each supplied prior finding exactly once with an explicit
     result: { ...report, findings, prior_findings_checked: checked },
   })), { priorFindings: [{ id: 'F1', severity: 'blocking' }], exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries,
     'path', 'apps/worker/src/runners/infra-alert.ts', 'apps/worker/src/lib/infra-review.ts', 'empty-dir', 'empty-dir/',
-    'review/head/CLAUDE.md', 'review/base/removed.mjs'] });
+    'review/head/CLAUDE.md', 'review/base/removed.mjs', 'docs/Retry Policy.md',
+    'review/head/docs/Retry Policy.md', 'review/head/docs/Retry\\..\\Policy Notes.md', 'Trap.md'] });
   for (const findings of [[], [finding, finding], [{ ...finding, status: 'new' }],
     [{ ...finding, id: 'F2' }], [{ ...finding, resolution_reason: '' }],
     [{ ...finding, resolution_reason: 'Fixed.' }], [{ ...finding, resolution_reason: 'src/example.mjs:0' }],
@@ -304,17 +362,22 @@ test('closure requires each supplied prior finding exactly once with an explicit
     './src/example.mjs:12', '/work/repo/src/example.mjs:12', 'review/head/src/example.mjs:12',
     'review/base/src/example.mjs:12', 'review/head/CLAUDE.md:12', 'review/base/removed.mjs:1',
     './review/head/CLAUDE.md:12', '/work/repo/review/base/removed.mjs:1',
-    'review/head/path:12', 'review/base/path:12', 'Fixed (path:12).',
+    'Fixed (path:12).',
     'see (review/head/src/example.mjs:12-30,40); done', '(src/example.mjs:12)',
     'Head assigns it (review/head/src/example.mjs:76-78,103-107); disabled policy returns early (review/base/removed.mjs:1).',
-    'path:62-77 now resolves the newest main push Build image run.']) {
+    'Fixed in `review/head/docs/Retry\\..\\Policy Notes.md:14`.',
+    'path:62-77 now resolves the newest main push Build image run.',
+    'Fixed in `review/head/docs/Retry Policy.md:14-18`.']) {
     assert.equal(check([{ ...finding, resolution_reason: citation }]).pass, true, citation);
   }
   for (const citation of ['https://x:443', 'line 12', '12', '12:30', 'Fixed in release v1.2:3.',
     '12.5:30', 'example.com:443', 'nonexistent.mjs:12', 'src:12', 'empty-dir:12', 'path:30-12',
     'CLAUDE.md:12', 'removed.mjs:1', 'review/head/nonexistent.mjs:12', 'review/base/nonexistent.mjs:1',
     '(nonexistent.mjs:12)', '((https://x:443))',
-    'Lines 62–77 now resolve the newest main push Build image run.', 'path:62–77']) {
+    'Lines 62–77 now resolve the newest main push Build image run.', 'path:62–77',
+    'review/head/path:12', 'review/base/path:12',
+    'Fixed in `review/base/docs/Retry Policy.md:14`.',
+    'Fixed in `review/head/docs/../Retry Trap.md:14`.']) {
     assert.ok(check([{ ...finding, resolution_reason: citation }]).reasons.includes('prior_findings_incomplete'), citation);
   }
   const twoPrior = classify(parseSession(fixture({ result: { ...report, findings: [finding] } })),

@@ -116,14 +116,64 @@ function isReadSelector(suffix) {
     || (isRange(parts[0]) && parts[1] === 'raw'));
 }
 
-export function* resolutionCitations(text) {
-  if (typeof text !== 'string') return;
-  for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
-    const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
-    if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${match[2]}`)) {
-      yield { path, lines: match[2] };
+const citationLines = /[1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*/u.source;
+const bareCitation = new RegExp(
+  /(?:^|[\s`(])([^\s`(][^\s`]*):/.source + `(${citationLines})` + /(?=$|[\s`),.;])/.source, 'gu');
+const quotedCitation = new RegExp(`^(.+):(${citationLines})$`, 'su');
+
+// Match CommonMark backtick runs, not other Markdown syntax. Outside a span an
+// odd backslash run escapes the first tick; inside, backslashes are literal.
+function* codeSpans(text) {
+  const openTicks = /`+/gu;
+  const closeTicks = /`+/gu;
+  for (let open; (open = openTicks.exec(text));) {
+    let before = open.index;
+    while (before > 0 && text[before - 1] === '\\') before--;
+    const start = open.index + ((open.index - before) % 2);
+    const contentStart = openTicks.lastIndex;
+    const width = contentStart - start;
+    if (!width) continue;
+    closeTicks.lastIndex = contentStart;
+    for (let close; (close = closeTicks.exec(text));) {
+      if (close[0].length !== width) continue;
+      openTicks.lastIndex = closeTicks.lastIndex;
+      yield { start, contentStart, contentEnd: close.index, end: closeTicks.lastIndex };
+      break;
     }
   }
+}
+
+function citation(rawPath, lines, quoted) {
+  const path = rawPath.replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
+  if (quoted && (!path || path.startsWith('/') || /(?:^|\/)\.\.(?:\/|$)|\p{Cc}/u.test(path))) return;
+  if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${lines}`)) {
+    return { path, lines };
+  }
+}
+
+function* bareCitations(text) {
+  for (const [, path, lines] of text.matchAll(bareCitation)) {
+    const reference = citation(path, lines, false);
+    if (reference) yield reference;
+  }
+}
+
+export function* resolutionCitations(text) {
+  if (typeof text !== 'string') return;
+  let offset = 0;
+  for (const { start, contentStart, contentEnd, end } of codeSpans(text)) {
+    // Both slice edges replace a backtick, which is already a bare delimiter.
+    yield* bareCitations(text.slice(offset, start));
+    offset = end;
+    const content = text.slice(contentStart, contentEnd);
+    // Drop exactly one padding space at each end, not the filename's spaces.
+    const span = content.startsWith(' ') && content.endsWith(' ') ? content.slice(1, -1) : content;
+    const match = quotedCitation.exec(span);
+    if (!match) continue;
+    const reference = citation(match[1], match[2], true);
+    if (reference) yield reference;
+  }
+  yield* bareCitations(text.slice(offset));
 }
 
 function hasFileLineReference(text, files, allowSourceAliases = true) {
@@ -166,7 +216,7 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
       for (const { path } of resolutionCitations(finding.resolution_reason)) {
         if (path.startsWith('review/original/')) {
           if (path === `review/original/${id}.txt` && inspected(path)) return true;
-        } else if (files.has(path) || files.has(path.replace(/^review\/(?:head|base)\//u, ''))) return true;
+        } else if (files.has(path)) return true;
       }
       return false;
     }
