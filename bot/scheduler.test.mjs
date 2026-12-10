@@ -2031,7 +2031,7 @@ test('recovery cannot publish a legacy report that did not check a restored bloc
   f.scheduler.verdict.evaluate = () => assert.fail('an old report must not reach the new judge');
   f.scheduler.publisher.completed = () => assert.fail('an old report must not publish success');
   await f.scheduler.recover();
-  assert.equal(f.store.review(pending.id).conclusion, 'neutral');
+  assert.equal(f.store.review(pending.id).conclusion, 'failure');
   assert.equal(f.store.active(1)?.reason, 'review_policy_changed');
   assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
 });
@@ -2111,7 +2111,7 @@ test('a late PR description edit cannot settle a judged same-head fix', async (t
     return 'success';
   };
   await f.scheduler.publishNow(row, report);
-  assert.equal(f.store.review(row.id).conclusion, 'neutral');
+  assert.equal(f.store.review(row.id).conclusion, 'failure');
   assert.equal(f.store.active(1)?.reason, 'pr_context_changed');
   assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
 });
@@ -2235,7 +2235,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
     await f.scheduler.poll(f.store.review(row.id));
     const completed = f.store.review(row.id);
     if (scenario === 'description-during-run') {
-      assert.equal(completed.conclusion, 'neutral');
+      assert.equal(completed.conclusion, 'failure');
       assert.equal(f.store.active(1)?.reason, 'pr_context_changed');
       return;
     }
