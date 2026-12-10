@@ -305,9 +305,10 @@ export class Mirror {
       allowModelFallback: false,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });
     const findings = result.pass ? scopedFindings ?? session.json.findings : [];
-    // The judge sees only findings admitted by the delta scope. The raw report
+    // Keep judge text consistent with the admitted findings; the raw report
     // remains in the transcript.
-    const reportText = scopedFindings ? JSON.stringify({ findings }) : session.finalText;
+    const reportText = scopedFindings ? JSON.stringify({ findings })
+      : result.reopenedFix ? JSON.stringify(session.json) : session.finalText;
     return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript,
       prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings,
       suggestions: result.pass ? session.json.suggestions : [], exit,
