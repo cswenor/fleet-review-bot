@@ -148,12 +148,14 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
   }
   const files = new Set([...entries].filter((entry) => !entry.endsWith('/') && !directories.has(entry)));
   const byId = new Map();
-  for (const finding of report.findings) if (finding?.id != null) {
+  for (const [index, finding] of report.findings.entries()) if (finding?.id != null) {
     if (byId.has(finding.id)) return false;
-    byId.set(finding.id, finding);
+    byId.set(finding.id, index);
   }
-  return priors.every(({ id, severity }) => {
-    const finding = byId.get(id);
+  return priors.every((prior) => {
+    const { id, severity } = prior;
+    const index = byId.get(id);
+    const finding = report.findings[index];
     if (finding?.baseline_base_line !== undefined) {
       if (severity !== 'blocking' || !files.has(`review/base/${finding.file}`)
         || !files.has(`review/head/${finding.file}`)
@@ -168,10 +170,11 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
           if (path === `review/original/${id}.txt` && inspected(path)) return true;
         } else if (files.has(path) || files.has(path.replace(/^review\/(?:head|base)\//u, ''))) return true;
       }
-      // Reject the proposed fix without losing the known finding or its prior severity.
-      finding.status = 'still_open';
-      finding.severity = severity;
-      finding.resolution_reason = 'The proposed fix did not cite a verifiable source location.';
+      // Reject the proposed fix without replacing the stored defect with its attempted repair.
+      const { file, line, title, scenario, category, stock_replacement, introduced_by_pr } = prior;
+      report.findings[index] = { id, severity, file, line, title, scenario, category, stock_replacement,
+        introduced_by_pr, status: 'still_open',
+        resolution_reason: 'The proposed fix did not cite a verifiable source location.' };
       settlements.reopenedFix = true;
       return true;
     }

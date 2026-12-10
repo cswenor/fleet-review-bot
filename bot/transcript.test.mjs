@@ -286,9 +286,11 @@ test('every successful assistant turn and non-primary model change must be autho
 test('closure requires each supplied prior finding exactly once with an explicit status and cited resolution', () => {
   const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'src/example.mjs', line: 12,
     title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason: 'Fixed in src/example.mjs:12.' };
+  const prior = { ...finding, file: 'src/ledger.mjs', line: 42, title: 'Ledger retains stale state',
+    scenario: 'An expired entry remains visible', category: 'data_integrity', status: 'still_open' };
   const check = (findings, checked = true) => classify(parseSession(fixture({
     result: { ...report, findings, prior_findings_checked: checked },
-  })), { priorFindings: [{ id: 'F1', severity: 'blocking' }], exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries,
+  })), { priorFindings: [prior], exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries,
     'path', 'apps/worker/src/runners/infra-alert.ts', 'apps/worker/src/lib/infra-review.ts', 'empty-dir', 'empty-dir/',
     'review/head/CLAUDE.md', 'review/base/removed.mjs', 'docs/Example Policy.md'] });
   for (const findings of [[], [finding, finding], [{ ...finding, status: 'new' }],
@@ -321,13 +323,15 @@ test('closure requires each supplied prior finding exactly once with an explicit
     assert.deepEqual(result.reasons, [], citation);
     const [open] = result.evidence.json.findings;
     assert.deepEqual([open.id, open.severity, open.status], ['F1', 'blocking', 'still_open'], citation);
+    assert.deepEqual([open.file, open.line, open.title, open.scenario, open.category],
+      [prior.file, prior.line, prior.title, prior.scenario, prior.category], citation);
   }
   const result = check([{ ...finding, resolution_reason: 'nonexistent.mjs:12' }]);
   const review = { result, findings: result.evidence.json.findings, head_sha: sha };
   review.verdict = scoreVerdict({ structuredFindings: review.findings, thresholds: {},
     answers: { blocking_defect: { noul: 0 }, most_severe: { probabilities: { blocking: 0, non_blocking: 0, none: 1 } } } });
   assert.equal(review.verdict.decision, 'block');
-  assert.match(buildCheckOutput(review).summary, /\| F1 \| blocking \| still_open \|/u);
+  assert.match(buildCheckOutput(review).summary, /\| F1 \| blocking \| still_open \| src\/ledger\.mjs:42 \| Ledger retains stale state \|/u);
   const twoPrior = classify(parseSession(fixture({ result: { ...report, findings: [finding] } })),
     { priorFindings: [{ id: 'F1', severity: 'blocking' }, { id: 'F2', severity: 'blocking' }] });
   assert.ok(twoPrior.reasons.includes('prior_findings_incomplete'));
