@@ -19,12 +19,13 @@ const pr = (number, head = sha('a')) => ({ number, state: 'open', draft: false, 
   head: { sha: head }, base: { ref: 'main' } });
 const approved = (head = sha('a')) => [{ id: 1, user: bot, state: 'APPROVED', commit_id: head,
   submitted_at: '2026-11-12T12:00:00Z' }];
-const reviewCheck = (head_sha, conclusion, id, completed_at = '2026-11-12T12:00:00Z') =>
-  ({ name: 'codex-review', head_sha, conclusion, id, completed_at, status: 'completed', app: { id: 1007 } });
+const reviewCheck = (head_sha, conclusion, id, completed_at = '2026-11-12T12:00:00Z', number = 1) =>
+  ({ name: 'codex-review', head_sha, conclusion, id, completed_at, status: 'completed', app: { id: 1007 },
+    external_id: `review:${number}:fixture` });
 
 function fixture({ pulls = [pr(1)], queue = [], refs = [] } = {}) {
   const checks = [];
-  const reviewChecks = pulls.map((pull, i) => reviewCheck(pull.head.sha, 'success', 100 + i));
+  const reviewChecks = pulls.map((pull, i) => reviewCheck(pull.head.sha, 'success', 100 + i, undefined, pull.number));
   const writes = [];
   const logs = [];
   const reviews = new Map(pulls.map((pull) => [pull.number, approved(pull.head.sha)]));
@@ -198,6 +199,21 @@ test('periodic group evaluation cannot restore authority revoked by an unapprove
   f.advance();
   await f.gate.reconcile();
   assert.equal(result(f, sha('d')).conclusion, 'success');
+
+  f.reviewChecks.push(
+    { ...reviewCheck(sha('a'), 'failure', 200, '2026-11-12T12:01:00Z'), external_id: 'review:2:blocked' },
+    { ...reviewCheck(sha('a'), 'success', 201, '2026-11-12T12:02:00Z'), external_id: 'review:1:clean' });
+  f.advance();
+  await f.gate.reconcile();
+  assert.equal(result(f).conclusion, 'failure', 'a success from PR 1 cannot clear PR 2');
+  assert.equal(result(f, sha('d')).conclusion, 'failure', 'other open PRs sharing a member head must also pass');
+
+  f.reviewChecks.push({ ...reviewCheck(sha('a'), 'success', 202, '2026-11-12T12:03:00Z'),
+    external_id: 'review:2:clean' });
+  f.advance();
+  await f.gate.reconcile();
+  assert.equal(result(f).conclusion, 'success');
+  assert.equal(result(f, sha('d')).conclusion, 'success');
 });
 
 test('App approval cannot authorize unsupported base branches or their synthetic heads', async () => {
@@ -310,10 +326,10 @@ test('completed same-head rereviews block and restore App approval without chang
   assert.equal(result(f, sha('b')).conclusion, 'success');
   assert.equal(result(f, sha('e')).conclusion, 'success');
 
-  const failure = reviewCheck(sha('b'), 'failure', 200, '2026-11-12T12:01:00Z');
+  const failure = reviewCheck(sha('b'), 'failure', 200, '2026-11-12T12:01:00Z', 2);
   f.reviewChecks.unshift(failure);
-  f.reviewChecks.push({ ...reviewCheck(sha('b'), 'success', 201, '2026-11-12T12:02:00Z'), app: { id: 9999 } });
-  f.reviewChecks.push({ ...reviewCheck(sha('b'), null, 202, null), status: 'in_progress' });
+  f.reviewChecks.push({ ...reviewCheck(sha('b'), 'success', 201, '2026-11-12T12:02:00Z', 2), app: { id: 9999 } });
+  f.reviewChecks.push({ ...reviewCheck(sha('b'), null, 202, null, 2), status: 'in_progress' });
   const deliver = (check_run) => f.gate.delivery('check_run',
     { action: 'completed', repository: { full_name: repository }, check_run });
   await deliver(failure);
@@ -323,7 +339,7 @@ test('completed same-head rereviews block and restore App approval without chang
   assert.equal(result(f, sha('e')).conclusion, 'failure');
   assert.deepEqual(f.reviews.get(2), approved(sha('b')));
 
-  const clean = reviewCheck(sha('b'), 'success', 199, '2026-11-12T12:03:00Z');
+  const clean = reviewCheck(sha('b'), 'success', 199, '2026-11-12T12:03:00Z', 2);
   f.reviewChecks.push(clean);
   await deliver(clean);
   await f.gate.delivery('merge_group', f.payload);
@@ -334,7 +350,7 @@ test('completed same-head rereviews block and restore App approval without chang
 for (const conclusion of [null, 'neutral', 'skipped', 'failure']) {
   test(`fresh PR and group evaluation deny ${conclusion ?? 'missing'} member codex-review`, async () => {
     const f = queuedFixture();
-    f.reviewChecks.splice(1, 1, ...(conclusion ? [reviewCheck(sha('b'), conclusion, 101)] : []));
+    f.reviewChecks.splice(1, 1, ...(conclusion ? [reviewCheck(sha('b'), conclusion, 101, undefined, 2)] : []));
     f.reviewChecks.push(reviewCheck(sha('e'), 'success', 201));
     await f.gate.delivery('merge_group', f.payload);
     assert.equal(result(f, sha('e')).conclusion, 'failure', 'a success on the synthetic SHA is irrelevant');
@@ -581,7 +597,7 @@ test('an early group publication error cannot skip later stale-group validation'
   f.gate.checks.set(sha('d'), { ...result(f, sha('d')), conclusion: 'failure' });
   f.pulls[1].head.sha = sha('8');
   f.reviews.set(2, approved(sha('8')));
-  f.reviewChecks.push(reviewCheck(sha('8'), 'success', 110));
+  f.reviewChecks.push(reviewCheck(sha('8'), 'success', 110, undefined, 2));
   const request = f.github.request;
   f.github.request = async (method, path, body) => {
     const response = await request(method, path, body);

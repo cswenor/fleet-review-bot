@@ -143,22 +143,25 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async #hasSuccessfulReview(sha) {
+  async #hasSuccessfulReviews(sha, pulls) {
     const app = Number(this.github.appId);
     const runs = await this.github.paginate(
       `${this.base}/commits/${sha}/check-runs?check_name=codex-review&status=completed&app_id=${app}&filter=all`, 'check_runs');
-    let latest;
-    let latestTime = -Infinity;
+    const required = new Set(pulls.map(({ number }) => number));
+    const latest = new Map();
     for (const run of runs) {
       if (run.name !== 'codex-review' || run.head_sha !== sha || run.app?.id !== app || run.status !== 'completed') continue;
+      const pr = Number(/^review:([1-9]\d*):.+$/u.exec(run.external_id ?? '')?.[1]);
+      if (!required.has(pr)) continue;
       const time = Date.parse(run.completed_at);
       if (!Number.isFinite(time) || !Number.isSafeInteger(run.id)) return false;
-      if (time > latestTime || (time === latestTime && run.id > latest.id)) {
-        latest = run;
-        latestTime = time;
+      const previous = latest.get(pr);
+      if (!previous || time > previous.time || (time === previous.time && run.id > previous.run.id)) {
+        latest.set(pr, { run, time });
       }
     }
-    return latest?.conclusion === 'success';
+    for (const pr of required) if (latest.get(pr)?.run.conclusion !== 'success') return false;
+    return true;
   }
 
   async evaluate(eventName, payload) {
@@ -168,7 +171,7 @@ export class ApprovalGate {
     const pass = await runHoldCheck({ github: this.adapter,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
-      hasSuccessfulReview: (sha) => this.#hasSuccessfulReview(sha),
+      hasSuccessfulReviews: (sha, pulls) => this.#hasSuccessfulReviews(sha, pulls),
       publishStatus: (sha, state, description, diagnostic) => {
         if (state === 'success' && eventName !== 'merge_group') this.remember(sha, []);
         return this.publish(sha, state, description, diagnostic);

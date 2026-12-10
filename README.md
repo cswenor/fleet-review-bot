@@ -189,9 +189,10 @@ is needed.
 The gate resolves the App's canonical Bot identity and requires its latest
 decisive review to be `APPROVED` on the exact live head, for every queue member
 and every open PR sharing a check head. Stale, dismissed, wrong-App or human
-reviews do not satisfy it. The same App's latest completed `codex-review` must
-be successful on the exact PR head, or on every member's PR head for a merge
-group. A missing, failing, or neutral review check blocks `app-approval` even
+reviews do not satisfy it. Each PR needs its own latest completed
+`codex-review` from the same App to succeed on its exact live head, including
+every merge-group member and open PRs sharing those heads.
+A missing, failing, or neutral review check blocks `app-approval` even
 when an earlier GitHub approval is still visible. Missing identity, API failures
 or incomplete pagination block the gate. New heads have no success until evaluated.
 Missing approvals revoke only queue prefixes containing that PR or its shared

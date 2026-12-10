@@ -189,7 +189,6 @@ export class Publisher {
       || findings?.some(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
     const conclusion = blocked ? 'failure'
       : review.result.pass && review.verdict?.decision === 'approve' ? 'success' : 'neutral';
-    if (blocked && review.waitingForHuman) review.waitingForHuman = false;
     review.outcome = conclusion;
     await this.guarded(guard, () => this.postReview(review, diff, row, guard));
     const output = buildCheckOutput(review, { secrets: this.secrets });

@@ -90,7 +90,7 @@ function snapshot(entries) {
   return JSON.stringify([...entries].sort((a, b) => a.position - b.position));
 }
 
-export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, hasSuccessfulReview,
+export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, hasSuccessfulReviews,
   settleGroup = (resolve) => resolve(), rememberGroup = () => {} }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
@@ -113,7 +113,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       requireData(complete, 'Review-signal PR pagination limit exceeded');
       let pass = true;
       for (const pr of pulls) {
-        const result = await runHoldCheck({ github, core, reviewApp, publishStatus, hasSuccessfulReview,
+        const result = await runHoldCheck({ github, core, reviewApp, publishStatus, hasSuccessfulReviews,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -165,6 +165,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let stage = 'setup';
   let reason = 'evaluation_failed';
   let memberHead;
+  const memberReviews = hasSuccessfulReviews && new Map();
   const livePull = async (number, head, base) => {
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
     await requireApproval(number, data?.head?.sha);
@@ -174,6 +175,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       const pass = present && shared.pulls.every((candidate) => candidate.pass);
       if (present && !pass) reason = 'member_blocked';
       requireData(pass, 'A PR sharing a queue member head lacks authority');
+      memberReviews?.set(head, shared.pulls);
     }
     return inspectPull(data, { number, head, base });
   };
@@ -202,7 +204,6 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   };
   let entries;
   let base;
-  let members;
   try {
     await status(target, 'pending', 'Inspecting live holds and complete queue membership');
     requireData(typeof reviewApp === 'string' && (!reviewApp
@@ -228,7 +229,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       };
       // A checks_requested delivery can precede visibility of its queue/ref.
       // Retry discovery only: approval/hold failures must still revoke promptly.
-      members = await settleGroup(async () => {
+      const members = await settleGroup(async () => {
         await checkRef();
         reason = 'queue_unavailable';
         const current = await readQueue(github, repo, base);
@@ -293,13 +294,13 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       }
     }
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
-    if (hasSuccessfulReview) {
+    if (hasSuccessfulReviews) {
       stage = 'review_check';
       reason = 'codex_review_not_success';
-      const heads = group ? new Set(members.map((member) => member.pullRequest.headRefOid)) : [target];
-      for (const sha of heads) {
+      if (!group) memberReviews.set(target, shared.pulls);
+      for (const [sha, pulls] of memberReviews) {
         if (group) memberHead = sha;
-        requireData(await hasSuccessfulReview(sha), 'Latest completed codex-review is missing or not successful');
+        requireData(await hasSuccessfulReviews(sha, pulls), 'Latest completed codex-review is missing or not successful');
       }
     }
     stage = 'publish';
