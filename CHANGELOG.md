@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Accept backtick-quoted file and line citations for paths with spaces when verifying fixes to prior findings.
+- Accept backtick-quoted file and line citations for paths with spaces when verifying fixes to prior findings. Citations explicitly naming a pinned head or base file must match that exported copy.
 
 ## 0.2.7
 

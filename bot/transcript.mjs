@@ -116,23 +116,27 @@ function isReadSelector(suffix) {
     || (isRange(parts[0]) && parts[1] === 'raw'));
 }
 
+const citationLines = /[1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*/u.source;
+// Consume each code span as a unit so a rejected citation cannot yield a path suffix.
+const citationTokens = new RegExp(
+  /(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)|(?<=^|[\s`(])([^\s`(][^\s`]*):/.source
+    + `(${citationLines})` + /(?=$|[\s`),.;])/.source, 'gu');
+const quotedCitation = new RegExp(`^(.+):(${citationLines})$`, 'su');
+
 export function* resolutionCitations(text) {
   if (typeof text !== 'string') return;
-  // Consume each code span as a unit so a rejected citation cannot yield a path suffix.
-  for (const match of text.matchAll(/(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)|(?<=^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
-    const [, , quoted, barePath, bareLines] = match;
-    let path, lines;
+  for (const [, , quoted, barePath, bareLines] of text.matchAll(citationTokens)) {
+    let path = barePath, lines = bareLines;
     if (quoted !== undefined) {
-      const separator = quoted.lastIndexOf(':');
-      if (separator <= 0) continue;
-      path = quoted.slice(0, separator).replace(/^(?:\.\/)+/u, '');
-      lines = quoted.slice(separator + 1);
-      if (!path || /^(?:[\\/]|[A-Za-z]:[\\/])|(?:^|[\\/])\.\.(?:[\\/]|$)|\p{Cc}/u.test(path)
-        || !/^[1-9][\d,-]*$/u.test(lines)) continue;
-    } else {
-      path = barePath.replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
-      lines = bareLines;
+      // Markdown removes one padding space at each end, not the filename's spaces.
+      const span = quoted.startsWith(' ') && quoted.endsWith(' ') ? quoted.slice(1, -1) : quoted;
+      const match = quotedCitation.exec(span);
+      if (!match) continue;
+      [, path, lines] = match;
     }
+    path = path.replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
+    if (quoted !== undefined && (!path
+      || /^(?:[\\/]|[A-Za-z]:[\\/])|(?:^|[\\/])\.\.(?:[\\/]|$)|\p{Cc}/u.test(path))) continue;
     if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${lines}`)) {
       yield { path, lines };
     }
@@ -179,7 +183,7 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
       for (const { path } of resolutionCitations(finding.resolution_reason)) {
         if (path.startsWith('review/original/')) {
           if (path === `review/original/${id}.txt` && inspected(path)) return true;
-        } else if (files.has(path) || files.has(path.replace(/^review\/(?:head|base)\//u, ''))) return true;
+        } else if (files.has(path)) return true;
       }
       return false;
     }

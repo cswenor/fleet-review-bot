@@ -292,11 +292,22 @@ test('resolution citations preserve whole quoted paths and legacy unquoted selec
   ]);
 });
 
+test('quoted citations accept Markdown padding and the workspace alias, but require closed selectors', () => {
+  const reason = '`  docs/Retry Policy.md:14 `, `/work/repo/docs/Retry Policy.md:14-18,20`, '
+    + '`docs/Retry Policy.md:14-` and `docs/Retry Policy.md:14-,20`';
+  assert.deepEqual([...resolutionCitations(reason)], [
+    { path: ' docs/Retry Policy.md', lines: '14' },
+    { path: 'docs/Retry Policy.md', lines: '14-18,20' },
+  ]);
+});
+
 test('invalid quoted paths never fall back to their final whitespace-delimited token', () => {
   for (const citation of [
     '`../Retry Policy.md:14`',
     '`docs/../Retry Policy.md:14`',
-    '`/work/repo/docs/Retry Policy.md:14`',
+    '`/other/docs/Retry Policy.md:14`',
+    '`/work/repo/docs/../Retry Policy.md:14`',
+    '`/work/repo//docs/Retry Policy.md:14`',
     '`./C:\\docs\\Retry Policy.md:14`',
     '`docs/Retry\tPolicy.md:14`',
     '`docs/Retry\nPolicy.md:14`',
@@ -315,7 +326,7 @@ test('closure requires each supplied prior finding exactly once with an explicit
     result: { ...report, findings, prior_findings_checked: checked },
   })), { priorFindings: [{ id: 'F1', severity: 'blocking' }], exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries,
     'path', 'apps/worker/src/runners/infra-alert.ts', 'apps/worker/src/lib/infra-review.ts', 'empty-dir', 'empty-dir/',
-    'review/head/CLAUDE.md', 'review/base/removed.mjs', 'review/head/docs/Retry Policy.md', 'Trap.md'] });
+    'review/head/CLAUDE.md', 'review/base/removed.mjs', 'docs/Retry Policy.md', 'review/head/docs/Retry Policy.md', 'Trap.md'] });
   for (const findings of [[], [finding, finding], [{ ...finding, status: 'new' }],
     [{ ...finding, id: 'F2' }], [{ ...finding, resolution_reason: '' }],
     [{ ...finding, resolution_reason: 'Fixed.' }], [{ ...finding, resolution_reason: 'src/example.mjs:0' }],
@@ -331,7 +342,7 @@ test('closure requires each supplied prior finding exactly once with an explicit
     './src/example.mjs:12', '/work/repo/src/example.mjs:12', 'review/head/src/example.mjs:12',
     'review/base/src/example.mjs:12', 'review/head/CLAUDE.md:12', 'review/base/removed.mjs:1',
     './review/head/CLAUDE.md:12', '/work/repo/review/base/removed.mjs:1',
-    'review/head/path:12', 'review/base/path:12', 'Fixed (path:12).',
+    'Fixed (path:12).',
     'see (review/head/src/example.mjs:12-30,40); done', '(src/example.mjs:12)',
     'Head assigns it (review/head/src/example.mjs:76-78,103-107); disabled policy returns early (review/base/removed.mjs:1).',
     'path:62-77 now resolves the newest main push Build image run.',
@@ -343,6 +354,8 @@ test('closure requires each supplied prior finding exactly once with an explicit
     'CLAUDE.md:12', 'removed.mjs:1', 'review/head/nonexistent.mjs:12', 'review/base/nonexistent.mjs:1',
     '(nonexistent.mjs:12)', '((https://x:443))',
     'Lines 62–77 now resolve the newest main push Build image run.', 'path:62–77',
+    'review/head/path:12', 'review/base/path:12',
+    'Fixed in `review/base/docs/Retry Policy.md:14`.',
     'Fixed in `review/head/docs/../Retry Trap.md:14`.']) {
     assert.ok(check([{ ...finding, resolution_reason: citation }]).reasons.includes('prior_findings_incomplete'), citation);
   }
