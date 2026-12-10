@@ -301,6 +301,25 @@ test('quoted citations accept Markdown padding and the workspace alias, but requ
   ]);
 });
 
+test('only matching unescaped opener runs mask otherwise bare citations', () => {
+  const reason = 'Fixed handling of \\` in src/example.mjs:12; previously \\` failed. '
+    + '\\\\`docs/Retry Policy.md:14` and \\``docs/Other Policy.md:20` '
+    + 'and ``docs/Literal ` Tick.md:21``; unmatched ``` then src/other.mjs:22.';
+  assert.deepEqual([...resolutionCitations(reason)], [
+    { path: 'src/example.mjs', lines: '12' },
+    { path: 'docs/Retry Policy.md', lines: '14' },
+    { path: 'docs/Other Policy.md', lines: '20' },
+    { path: 'docs/Literal ` Tick.md', lines: '21' },
+    { path: 'src/other.mjs', lines: '22' },
+  ]);
+});
+
+test('POSIX path segments do not treat literal backslashes as separators', () => {
+  assert.deepEqual([...resolutionCitations('`review/head/docs/Retry\\..\\Policy Notes.md:14`')], [
+    { path: 'review/head/docs/Retry\\..\\Policy Notes.md', lines: '14' },
+  ]);
+});
+
 test('invalid quoted paths never fall back to their final whitespace-delimited token', () => {
   for (const citation of [
     '`../Retry Policy.md:14`',
@@ -308,7 +327,7 @@ test('invalid quoted paths never fall back to their final whitespace-delimited t
     '`/other/docs/Retry Policy.md:14`',
     '`/work/repo/docs/../Retry Policy.md:14`',
     '`/work/repo//docs/Retry Policy.md:14`',
-    '`./C:\\docs\\Retry Policy.md:14`',
+    '`./docs/../Retry Policy.md:14`',
     '`docs/Retry\tPolicy.md:14`',
     '`docs/Retry\nPolicy.md:14`',
     '`docs/Retry \x7fPolicy.md:14`',
@@ -326,7 +345,8 @@ test('closure requires each supplied prior finding exactly once with an explicit
     result: { ...report, findings, prior_findings_checked: checked },
   })), { priorFindings: [{ id: 'F1', severity: 'blocking' }], exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries,
     'path', 'apps/worker/src/runners/infra-alert.ts', 'apps/worker/src/lib/infra-review.ts', 'empty-dir', 'empty-dir/',
-    'review/head/CLAUDE.md', 'review/base/removed.mjs', 'docs/Retry Policy.md', 'review/head/docs/Retry Policy.md', 'Trap.md'] });
+    'review/head/CLAUDE.md', 'review/base/removed.mjs', 'docs/Retry Policy.md',
+    'review/head/docs/Retry Policy.md', 'review/head/docs/Retry\\..\\Policy Notes.md', 'Trap.md'] });
   for (const findings of [[], [finding, finding], [{ ...finding, status: 'new' }],
     [{ ...finding, id: 'F2' }], [{ ...finding, resolution_reason: '' }],
     [{ ...finding, resolution_reason: 'Fixed.' }], [{ ...finding, resolution_reason: 'src/example.mjs:0' }],
@@ -345,6 +365,7 @@ test('closure requires each supplied prior finding exactly once with an explicit
     'Fixed (path:12).',
     'see (review/head/src/example.mjs:12-30,40); done', '(src/example.mjs:12)',
     'Head assigns it (review/head/src/example.mjs:76-78,103-107); disabled policy returns early (review/base/removed.mjs:1).',
+    'Fixed in `review/head/docs/Retry\\..\\Policy Notes.md:14`.',
     'path:62-77 now resolves the newest main push Build image run.',
     'Fixed in `review/head/docs/Retry Policy.md:14-18`.']) {
     assert.equal(check([{ ...finding, resolution_reason: citation }]).pass, true, citation);

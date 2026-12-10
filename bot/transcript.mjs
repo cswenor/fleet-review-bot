@@ -117,30 +117,63 @@ function isReadSelector(suffix) {
 }
 
 const citationLines = /[1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*/u.source;
-// Consume each code span as a unit so a rejected citation cannot yield a path suffix.
-const citationTokens = new RegExp(
-  /(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)|(?<=^|[\s`(])([^\s`(][^\s`]*):/.source
-    + `(${citationLines})` + /(?=$|[\s`),.;])/.source, 'gu');
+const bareCitation = new RegExp(
+  /(?:^|[\s`(])([^\s`(][^\s`]*):/.source + `(${citationLines})` + /(?=$|[\s`),.;])/.source, 'gu');
 const quotedCitation = new RegExp(`^(.+):(${citationLines})$`, 'su');
+
+// Match CommonMark backtick runs, not other Markdown syntax. Outside a span an
+// odd backslash run escapes the first tick; inside, backslashes are literal.
+function* codeSpans(text) {
+  const openTicks = /`+/gu;
+  const closeTicks = /`+/gu;
+  for (let open; (open = openTicks.exec(text));) {
+    let before = open.index;
+    while (before > 0 && text[before - 1] === '\\') before--;
+    const start = open.index + ((open.index - before) % 2);
+    const contentStart = openTicks.lastIndex;
+    const width = contentStart - start;
+    if (!width) continue;
+    closeTicks.lastIndex = contentStart;
+    for (let close; (close = closeTicks.exec(text));) {
+      if (close[0].length !== width) continue;
+      openTicks.lastIndex = closeTicks.lastIndex;
+      yield { start, contentStart, contentEnd: close.index, end: closeTicks.lastIndex };
+      break;
+    }
+  }
+}
+
+function citation(rawPath, lines, quoted) {
+  const path = rawPath.replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
+  if (quoted && (!path || path.startsWith('/') || /(?:^|\/)\.\.(?:\/|$)|\p{Cc}/u.test(path))) return;
+  if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${lines}`)) {
+    return { path, lines };
+  }
+}
+
+function* bareCitations(text) {
+  for (const [, path, lines] of text.matchAll(bareCitation)) {
+    const reference = citation(path, lines, false);
+    if (reference) yield reference;
+  }
+}
 
 export function* resolutionCitations(text) {
   if (typeof text !== 'string') return;
-  for (const [, , quoted, barePath, bareLines] of text.matchAll(citationTokens)) {
-    let path = barePath, lines = bareLines;
-    if (quoted !== undefined) {
-      // Markdown removes one padding space at each end, not the filename's spaces.
-      const span = quoted.startsWith(' ') && quoted.endsWith(' ') ? quoted.slice(1, -1) : quoted;
-      const match = quotedCitation.exec(span);
-      if (!match) continue;
-      [, path, lines] = match;
-    }
-    path = path.replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
-    if (quoted !== undefined && (!path
-      || /^(?:[\\/]|[A-Za-z]:[\\/])|(?:^|[\\/])\.\.(?:[\\/]|$)|\p{Cc}/u.test(path))) continue;
-    if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${lines}`)) {
-      yield { path, lines };
-    }
+  let offset = 0;
+  for (const { start, contentStart, contentEnd, end } of codeSpans(text)) {
+    // Both slice edges replace a backtick, which is already a bare delimiter.
+    yield* bareCitations(text.slice(offset, start));
+    offset = end;
+    const content = text.slice(contentStart, contentEnd);
+    // Drop exactly one padding space at each end, not the filename's spaces.
+    const span = content.startsWith(' ') && content.endsWith(' ') ? content.slice(1, -1) : content;
+    const match = quotedCitation.exec(span);
+    if (!match) continue;
+    const reference = citation(match[1], match[2], true);
+    if (reference) yield reference;
   }
+  yield* bareCitations(text.slice(offset));
 }
 
 function hasFileLineReference(text, files, allowSourceAliases = true) {
