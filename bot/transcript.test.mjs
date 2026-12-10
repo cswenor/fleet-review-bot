@@ -353,7 +353,7 @@ test('a rollback cites its own inspected original blocker, not another historica
   for (const [citation, read] of [[target, 'review/original/F2.txt'],
     ['review/original/F2.txt', target], ['review/prior/removed.mjs', target]]) {
     const result = check(citation, read);
-    assert.deepEqual(result.reasons, []);
+    assert.deepEqual(result.reasons, read === target ? [] : ['no_source_inspection']);
     assert.equal(result.evidence.json.findings[0].status, 'still_open');
   }
 });
