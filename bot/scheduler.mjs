@@ -630,7 +630,10 @@ export class Scheduler {
         continue;
       }
       try {
-        await this.publisher.terminal(row, row.conclusion, 'restart');
+        // An older version may have staged a neutral terminal before the upgrade.
+        const conclusion = row.conclusion === 'failure' ? 'failure' : this.#failedReviewConclusion(row.pr);
+        if (conclusion !== row.conclusion) this.store.update(row.id, { conclusion });
+        await this.publisher.terminal(row, conclusion, 'restart');
         const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
         const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
         if (row.attempt < 2 && retryAllowed() && !replaced()) {

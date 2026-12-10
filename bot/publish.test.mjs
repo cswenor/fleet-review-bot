@@ -426,7 +426,13 @@ test('inconclusive rereview with a previously known blocker publishes failure', 
   f.review.findings = [];
   f.review.result.pass = false;
   await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff);
-  assert.equal(f.bodies.find(({ path }) => path.endsWith('/check-runs/10')).body.conclusion, 'failure');
+  const { conclusion, output } = f.bodies.find(({ path }) => path.endsWith('/check-runs/10')).body;
+  assert.equal(conclusion, 'failure');
+  assert.match(output.summary, /Prior blockers.+not revalidated/u);
+  assert.match(output.summary, /findings\.source_head: none/u);
+  assert.deepEqual(findingEnvelope(output), [
+    { id: 'F1', severity: 'blocking', status: 'still_open', path: 'src/file.mjs', line: 2 },
+  ]);
 });
 
 test('same-head advisory suggestions appear in the check and in a new PR COMMENT', async () => {

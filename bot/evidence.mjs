@@ -24,7 +24,10 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
   const evidence = review.result?.evidence ?? {};
   const clean = (value) => sanitize(typeof value === 'string' ? value : JSON.stringify(value ?? 'none'), { secrets });
   const policy = review.policy ?? {};
-  const findings = findingsForPublication(review);
+  const priorBlockers = review.result?.pass === false
+    ? (review.priorFindings ?? []).filter(({ severity, status }) => severity === 'blocking' && status !== 'resolved')
+    : null;
+  const findings = priorBlockers ?? findingsForPublication(review);
   const reads = evidence.toolReads ?? [];
   const fallback = (evidence.modelChanges ?? []).filter((change) => change.role === 'fallback');
   const fields = [
@@ -50,7 +53,7 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
     ['verdict.thresholds_sha256', review.verdict?.thresholds?.sha256 ?? 'none'],
     ['verdict.usage', review.verdict?.usage ?? 'none'], ['verdict.latency_ms', review.verdict?.latencyMs ?? 'none'],
     ['approval', review.approval ?? 'none'], ['carry', review.carry ?? 'none'],
-    ['findings.source_head', review.source_review_head ?? review.head_sha],
+    ['findings.source_head', priorBlockers?.length ? 'none' : review.source_review_head ?? review.head_sha],
   ];
   const table = ['| id | severity | status | file:line | title |', '|---|---|---|---|---|',
     ...findings.map((finding) => `| ${finding.id} | ${finding.severity} | ${finding.status} | ${finding.file}:${finding.line} | ${finding.title} |`)];
@@ -64,6 +67,7 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
     title: sanitize(`codex-review ${review.outcome} · ${(evidence.servedModel ?? 'unavailable').split('/').at(-1)} ${evidence.thinkingLevel ?? 'unknown'} · ${review.head_sha.slice(0, 12)}`, { secrets, limit: 256 }),
     summary: sanitize(fields.map(([key, value]) => `${key}: ${clean(value)}`).join('\n')
       + (review.carried_forward_from ? `\ncarried_forward_from ${review.carried_forward_from}` : '')
+      + (priorBlockers?.length ? '\nPrior blockers remain open; their locations were not revalidated on this head.' : '')
       + (review.outcome === 'neutral' && review.waitingForHuman
         ? `\nverdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})` : '')
       + (findings.some(({ severity }) => severity === 'P2' || severity === 'P3')

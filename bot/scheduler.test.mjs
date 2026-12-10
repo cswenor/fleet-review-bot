@@ -1345,6 +1345,21 @@ for (const restart of [false, true]) {
   });
 }
 
+test('upgrade replays a pending legacy neutral restart as failure when an open blocker remains', async (t) => {
+  const f = await fixture(t);
+  const head_sha = sha('c');
+  const first = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha, due: 0, reason: 'opened' }, 1);
+  f.store.saveFindings(first, [{ severity: 'blocking', status: 'new', file: 'bot/example.mjs', line: 42,
+    title: 'Known blocker', scenario: 'Normal use fails' }]);
+  f.store.update(first.id, { status: 'completed', conclusion: 'failure' });
+  const row = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha, due: 0, reason: 'restart', attempt: 2 }, 1);
+  f.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion: 'neutral', check_run_id: 91 });
+  await f.scheduler.recover();
+  assert.deepEqual(f.calls.filter(([kind, id]) => kind === 'check' && id === row.id), [['check', row.id, 'failure', 'restart']]);
+  assert.equal(f.store.review(row.id).conclusion, 'failure');
+  assert.equal(f.store.active(1), undefined);
+});
+
 test('completed execution re-checks head, persists findings and publishes once after transient check failure', async (t) => {
   const f = await fixture(t);
   const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });
