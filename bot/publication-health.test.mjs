@@ -259,7 +259,7 @@ test("a carried-result start timeout records the first publication failure witho
   await scheduler.start(row);
   const failed = f.store.review(row.id);
   assert.equal(failed.reason, "github_timeout");
-  assert.equal(failed.conclusion, "neutral", "The existing timeout retry outcome is unchanged");
+  assert.equal(failed.conclusion, "failure", "Publication timeout cannot clear the known blocker");
   const unhealthy = await health();
   assert.equal(unhealthy.status, 503);
   assert.equal(unhealthy.body.publicationFailures[0].review, row.id);

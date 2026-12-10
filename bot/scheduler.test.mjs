@@ -1318,7 +1318,46 @@ test('lost runner is neutral and re-enqueued only once', async (t) => {
   f.scheduler.fetch = async () => ({ status: 404 });
   await f.scheduler.poll(running);
   assert.equal(f.store.review(row.id).reason, 'runner_lost');
+  assert.equal(f.store.review(row.id).conclusion, 'neutral');
+  assert.deepEqual(f.calls.find(([kind, id]) => kind === 'check' && id === row.id),
+    ['check', row.id, 'neutral', 'runner_lost']);
   assert.equal(f.store.active(1).attempt, 2);
+});
+
+for (const restart of [false, true]) {
+  test(`known blocker makes ${restart ? 'restart recovery' : 'runner loss'} publish failure and still retry`, async (t) => {
+    const f = await fixture(t);
+    const head_sha = sha('c');
+    const first = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha, due: 0, reason: 'opened' }, 1);
+    f.store.saveFindings(first, [{ severity: 'blocking', status: 'new', file: 'bot/example.mjs', line: 42,
+      title: 'Known blocker', scenario: 'Normal use fails' }]);
+    f.store.update(first.id, { status: 'completed', conclusion: 'failure' });
+    const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha, due: 0, reason: 'rerequested' });
+    const running = f.store.update(row.id, { status: 'running', run_id: '1-cccccccccccc-12345678' });
+    f.scheduler.fetch = async () => ({ status: 404 });
+    const reason = restart ? 'restart' : 'runner_lost';
+    if (restart) await f.scheduler.recover();
+    else await f.scheduler.poll(running);
+    assert.equal(f.store.review(row.id).reason, reason);
+    assert.equal(f.store.review(row.id).conclusion, 'failure');
+    assert.deepEqual(f.calls.filter(([kind, id]) => kind === 'check' && id === row.id), [['check', row.id, 'failure', reason]]);
+    assert.equal(f.store.active(1).attempt, 2);
+  });
+}
+
+test('upgrade replays a pending legacy neutral restart as failure when an open blocker remains', async (t) => {
+  const f = await fixture(t);
+  const head_sha = sha('c');
+  const first = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha, due: 0, reason: 'opened' }, 1);
+  f.store.saveFindings(first, [{ severity: 'blocking', status: 'new', file: 'bot/example.mjs', line: 42,
+    title: 'Known blocker', scenario: 'Normal use fails' }]);
+  f.store.update(first.id, { status: 'completed', conclusion: 'failure' });
+  const row = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha, due: 0, reason: 'restart', attempt: 2 }, 1);
+  f.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion: 'neutral', check_run_id: 91 });
+  await f.scheduler.recover();
+  assert.deepEqual(f.calls.filter(([kind, id]) => kind === 'check' && id === row.id), [['check', row.id, 'failure', 'restart']]);
+  assert.equal(f.store.review(row.id).conclusion, 'failure');
+  assert.equal(f.store.active(1), undefined);
 });
 
 test('completed execution re-checks head, persists findings and publishes once after transient check failure', async (t) => {
@@ -2007,7 +2046,7 @@ test('recovery cannot publish a legacy report that did not check a restored bloc
   f.scheduler.verdict.evaluate = () => assert.fail('an old report must not reach the new judge');
   f.scheduler.publisher.completed = () => assert.fail('an old report must not publish success');
   await f.scheduler.recover();
-  assert.equal(f.store.review(pending.id).conclusion, 'neutral');
+  assert.equal(f.store.review(pending.id).conclusion, 'failure');
   assert.equal(f.store.active(1)?.reason, 'review_policy_changed');
   assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
 });
@@ -2087,7 +2126,7 @@ test('a late PR description edit cannot settle a judged same-head fix', async (t
     return 'success';
   };
   await f.scheduler.publishNow(row, report);
-  assert.equal(f.store.review(row.id).conclusion, 'neutral');
+  assert.equal(f.store.review(row.id).conclusion, 'failure');
   assert.equal(f.store.active(1)?.reason, 'pr_context_changed');
   assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
 });
@@ -2211,7 +2250,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
     await f.scheduler.poll(f.store.review(row.id));
     const completed = f.store.review(row.id);
     if (scenario === 'description-during-run') {
-      assert.equal(completed.conclusion, 'neutral');
+      assert.equal(completed.conclusion, 'failure');
       assert.equal(f.store.active(1)?.reason, 'pr_context_changed');
       return;
     }
