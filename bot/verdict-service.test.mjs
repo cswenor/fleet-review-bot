@@ -180,6 +180,8 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
   const partial = await service.evaluate(review);
   assert.equal(partial.decision, 'block');
   assert.deepEqual(partial.validatedPolicyReclassifiedIds, ['F1']);
+  assert.deepEqual(findingsForPublication({ ...review, verdict: partial }).map(({ id, severity, status }) =>
+    [id, severity, status]), [['F1', 'P2', 'still_open'], ['F2', 'blocking', 'still_open'], ['F3', 'blocking', 'resolved']]);
 
   changes = { F1: relevant, F2: relevant };
   review.verdict = await service.evaluate(review);

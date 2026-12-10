@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep a prior finding advisory when the judge confirms that a trusted policy change makes that specific defect non-blocking, even if the defect itself was not fixed. Unsupported severity downgrades still block.
+
 ## 0.2.7
 
 - Let prior blockers settle on concrete cited fixes to specifications, documentation, and configuration as well as code. The source reviewer and judge distinguish artifact fixes from changes in severity; the bot does not independently verify cited line contents. Policy downgrades still require trusted policy evidence.
