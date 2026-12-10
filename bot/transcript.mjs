@@ -118,10 +118,23 @@ function isReadSelector(suffix) {
 
 export function* resolutionCitations(text) {
   if (typeof text !== 'string') return;
-  for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
-    const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
-    if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${match[2]}`)) {
-      yield { path, lines: match[2] };
+  // Consume each code span as a unit so a rejected citation cannot yield a path suffix.
+  for (const match of text.matchAll(/(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)|(?<=^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
+    const [, , quoted, barePath, bareLines] = match;
+    let path, lines;
+    if (quoted !== undefined) {
+      const separator = quoted.lastIndexOf(':');
+      if (separator <= 0) continue;
+      path = quoted.slice(0, separator).replace(/^(?:\.\/)+/u, '');
+      lines = quoted.slice(separator + 1);
+      if (!path || /^(?:[\\/]|[A-Za-z]:[\\/])|(?:^|[\\/])\.\.(?:[\\/]|$)|\p{Cc}/u.test(path)
+        || !/^[1-9][\d,-]*$/u.test(lines)) continue;
+    } else {
+      path = barePath.replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
+      lines = bareLines;
+    }
+    if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${lines}`)) {
+      yield { path, lines };
     }
   }
 }

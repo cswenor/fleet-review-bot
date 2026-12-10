@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Accept backtick-quoted file and line citations for paths with spaces when verifying fixes to prior findings.
+
 ## 0.2.7
 
 - Let prior blockers settle on concrete cited fixes to specifications, documentation, and configuration as well as code. The source reviewer and judge distinguish artifact fixes from changes in severity; the bot does not independently verify cited line contents. Policy downgrades still require trusted policy evidence.
