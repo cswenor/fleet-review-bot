@@ -90,7 +90,8 @@ function snapshot(entries) {
   return JSON.stringify([...entries].sort((a, b) => a.position - b.position));
 }
 
-export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, settleGroup = (resolve) => resolve(), rememberGroup = () => {} }) {
+export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, hasSuccessfulReviews,
+  settleGroup = (resolve) => resolve(), rememberGroup = () => {} }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -112,7 +113,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       requireData(complete, 'Review-signal PR pagination limit exceeded');
       let pass = true;
       for (const pr of pulls) {
-        const result = await runHoldCheck({ github, core, reviewApp, publishStatus,
+        const result = await runHoldCheck({ github, core, reviewApp, publishStatus, hasSuccessfulReviews,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -164,6 +165,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let stage = 'setup';
   let reason = 'evaluation_failed';
   let memberHead;
+  const memberReviews = hasSuccessfulReviews && new Map();
   const livePull = async (number, head, base) => {
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
     await requireApproval(number, data?.head?.sha);
@@ -173,6 +175,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       const pass = present && shared.pulls.every((candidate) => candidate.pass);
       if (present && !pass) reason = 'member_blocked';
       requireData(pass, 'A PR sharing a queue member head lacks authority');
+      memberReviews?.set(head, shared.pulls);
     }
     return inspectPull(data, { number, head, base });
   };
@@ -291,6 +294,15 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       }
     }
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
+    if (hasSuccessfulReviews) {
+      stage = 'review_check';
+      reason = 'codex_review_not_success';
+      if (!group) memberReviews.set(target, shared.pulls);
+      for (const [sha, pulls] of memberReviews) {
+        if (group) memberHead = sha;
+        requireData(await hasSuccessfulReviews(sha, pulls), 'Latest completed codex-review is missing or not successful');
+      }
+    }
     stage = 'publish';
     reason = 'evaluation_failed';
     await status(target, 'success', 'Live hold, draft, and Gate checks passed');
@@ -301,7 +313,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage, reason, group_head: target,
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
-    await status(target, 'failure', 'Hold gate blocked or live membership could not be verified', diagnostic);
+    await status(target, 'failure', reason === 'codex_review_not_success'
+      ? 'Latest completed codex-review is missing, unsuccessful, or unavailable on the exact head'
+      : 'Hold gate blocked or live membership could not be verified', diagnostic);
     if (!group && (base || reviewApp)) {
       // Hold-only callers retain conservative base-wide revocation. When App
       // approvals are required, ordinary unapproved PRs are expected: revoke

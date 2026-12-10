@@ -4,6 +4,7 @@ import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
+import { findingsForPublication } from './verdict.mjs';
 
 export function rightSideLines(diff) {
   const lines = new Map();
@@ -183,8 +184,11 @@ export class Publisher {
     }
   }
   async completed(row, review, diff, guard = async () => {}) {
-    const conclusion = !review.result.pass ? 'neutral'
-      : review.verdict?.decision === 'approve' ? 'success' : review.verdict?.decision === 'block' ? 'failure' : 'neutral';
+    const findings = review.result.pass ? findingsForPublication(review) : review.priorFindings;
+    const blocked = review.verdict?.decision === 'block'
+      || findings?.some(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
+    const conclusion = blocked ? 'failure'
+      : review.result.pass && review.verdict?.decision === 'approve' ? 'success' : 'neutral';
     review.outcome = conclusion;
     await this.guarded(guard, () => this.postReview(review, diff, row, guard));
     const output = buildCheckOutput(review, { secrets: this.secrets });

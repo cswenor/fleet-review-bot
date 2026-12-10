@@ -338,7 +338,18 @@ test('durable rerequest IDs and review watermarks require completed same-PR pass
   const fulfilled = store.enqueue({ base_ref: 'main', pr: 1, head_sha: head, due: 0, reason: 'rerequested' }, 1);
   store.update(fulfilled.id, { status: 'completed', conclusion: 'neutral', result_json: '{"result":{"pass":false}}' });
   assert.equal(store.get('SELECT satisfied_by_review_id FROM rerequests WHERE id=?', second.id).satisfied_by_review_id, null);
-  store.update(fulfilled.id, { conclusion: 'failure', result_json: '{"result":{"pass":true}}' });
+  store.update(fulfilled.id, { conclusion: 'failure', result_json: JSON.stringify({
+    result: { pass: true }, verdict: { decision: 'ambiguous', reason: 'verdict_unavailable' },
+  }) });
+  assert.equal(store.get('SELECT satisfied_by_review_id FROM rerequests WHERE id=?', second.id).satisfied_by_review_id, null);
+  assert.equal(store.get('SELECT parked FROM rerequests WHERE id=?', second.id).parked, 0);
+  store.update(fulfilled.id, { result_json: JSON.stringify({
+    result: { pass: true }, verdict: { decision: 'ambiguous' }, waitingForHuman: true,
+  }) });
+  assert.equal(store.get('SELECT parked FROM rerequests WHERE id=?', second.id).parked, 1);
+  assert.equal(store.get('SELECT satisfied_by_review_id FROM rerequests WHERE id=?', second.id).satisfied_by_review_id, null);
+  store.update(fulfilled.id, { conclusion: 'failure',
+    result_json: JSON.stringify({ result: { pass: true }, verdict: { decision: 'block' } }) });
   assert.equal(store.get('SELECT satisfied_by_review_id FROM rerequests WHERE id=?', second.id).satisfied_by_review_id, fulfilled.id);
   store.receiveDelivery('R2', 'check_run', payload, 2);
   assert.equal(store.get('SELECT COUNT(*) AS n FROM rerequests').n, 2);
