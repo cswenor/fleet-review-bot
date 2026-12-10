@@ -1318,8 +1318,32 @@ test('lost runner is neutral and re-enqueued only once', async (t) => {
   f.scheduler.fetch = async () => ({ status: 404 });
   await f.scheduler.poll(running);
   assert.equal(f.store.review(row.id).reason, 'runner_lost');
+  assert.equal(f.store.review(row.id).conclusion, 'neutral');
+  assert.deepEqual(f.calls.find(([kind, id]) => kind === 'check' && id === row.id),
+    ['check', row.id, 'neutral', 'runner_lost']);
   assert.equal(f.store.active(1).attempt, 2);
 });
+
+for (const restart of [false, true]) {
+  test(`known blocker makes ${restart ? 'restart recovery' : 'runner loss'} publish failure and still retry`, async (t) => {
+    const f = await fixture(t);
+    const head_sha = sha('c');
+    const first = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha, due: 0, reason: 'opened' }, 1);
+    f.store.saveFindings(first, [{ severity: 'blocking', status: 'new', file: 'bot/example.mjs', line: 42,
+      title: 'Known blocker', scenario: 'Normal use fails' }]);
+    f.store.update(first.id, { status: 'completed', conclusion: 'failure' });
+    const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha, due: 0, reason: 'rerequested' });
+    const running = f.store.update(row.id, { status: 'running', run_id: '1-cccccccccccc-12345678' });
+    f.scheduler.fetch = async () => ({ status: 404 });
+    const reason = restart ? 'restart' : 'runner_lost';
+    if (restart) await f.scheduler.recover();
+    else await f.scheduler.poll(running);
+    assert.equal(f.store.review(row.id).reason, reason);
+    assert.equal(f.store.review(row.id).conclusion, 'failure');
+    assert.deepEqual(f.calls.filter(([kind, id]) => kind === 'check' && id === row.id), [['check', row.id, 'failure', reason]]);
+    assert.equal(f.store.active(1).attempt, 2);
+  });
+}
 
 test('completed execution re-checks head, persists findings and publishes once after transient check failure', async (t) => {
   const f = await fixture(t);

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `codex-review` fails when a known blocking finding remains open, including when a rereview can't verify a claimed fix or a review runner is lost. No changes to GitHub approvals or the separate `app-approval` check.
+
 ## 0.2.7
 
 - Let prior blockers settle on concrete cited fixes to specifications, documentation, and configuration as well as code. The source reviewer and judge distinguish artifact fixes from changes in severity; the bot does not independently verify cited line contents. Policy downgrades still require trusted policy evidence.

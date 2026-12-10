@@ -405,6 +405,30 @@ test('check and review keep rejected downgrades and unverified fixes visibly ope
     [['F1', 'P2', 'still_open'], ['F2', 'blocking', 'still_open'], ['F3', 'blocking', 'still_open']]);
 });
 
+test('same-head rereview with an unverified fix publishes failure, not neutral', async () => {
+  const f = fixture();
+  assert.equal(await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff), 'success');
+
+  f.review = { ...f.review, sameHeadRereview: true, postedReviewId: undefined,
+    priorFindingIds: ['F1'], unverifiedResolvedIds: ['F1'], waitingForHuman: true,
+    verdict: { decision: 'ambiguous' },
+    findings: [{ ...finding, severity: 'blocking', status: 'resolved', resolution_reason: 'src/file.mjs:2 fixed' }] };
+  await f.publisher.completed({ id: 2, check_run_id: 11 }, f.review, diff);
+  const check = f.bodies.find(({ path }) => path.endsWith('/check-runs/11')).body;
+  assert.equal(check.conclusion, 'failure');
+  assert.equal(findingEnvelope(check.output)[0].status, 'still_open');
+  assert.doesNotMatch(check.output.summary, /waiting for a human/u);
+});
+
+test('inconclusive rereview with a previously known blocker publishes failure', async () => {
+  const f = fixture();
+  f.review.priorFindings = [{ ...finding, severity: 'blocking', status: 'still_open' }];
+  f.review.findings = [];
+  f.review.result.pass = false;
+  await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff);
+  assert.equal(f.bodies.find(({ path }) => path.endsWith('/check-runs/10')).body.conclusion, 'failure');
+});
+
 test('same-head advisory suggestions appear in the check and in a new PR COMMENT', async () => {
   const f = fixture();
   f.review.sameHeadRereview = true;

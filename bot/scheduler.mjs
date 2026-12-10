@@ -601,7 +601,8 @@ export class Scheduler {
         await this.fail(row, 'review_evidence_failed');
         continue;
       }
-      this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion: 'neutral', finished_at: this.now() });
+      this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending',
+        conclusion: this.#failedReviewConclusion(row.pr), finished_at: this.now() });
       if (row.run_id) { try { await this.runner('DELETE', row.run_id); } catch { /* Runner may also have restarted. */ } }
     }
     await this.resumeRestartTerminals();
@@ -629,7 +630,7 @@ export class Scheduler {
         continue;
       }
       try {
-        await this.publisher.terminal(row, 'neutral', 'restart');
+        await this.publisher.terminal(row, row.conclusion, 'restart');
         const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
         const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
         if (row.attempt < 2 && retryAllowed() && !replaced()) {
@@ -905,20 +906,25 @@ export class Scheduler {
     }
     this.recordPollFailure(row, error, 'review_start_deferred');
   }
+  #failedReviewConclusion(pr) {
+    return this.store.findings(pr, true).length ? 'failure' : 'neutral';
+  }
+
   async fail(row, reason, retry = false) {
     if (this.frozenCarrier(row.pr)) return;
     const current = this.store.review(row.id);
     if (!['queued', 'running', 'publishing'].includes(current.status)) return;
     if (this.pendingCancels.has(row.id)) return this.cancel(row.pr, this.pendingCancels.get(row.id));
+    const conclusion = this.#failedReviewConclusion(row.pr);
     if ((current.result_json || current.execution_exit_json) && ['github_timeout', 'mirror_timeout'].includes(reason)) {
       // An unavailable publisher does not erase its durable identity or rerun the reviewer.
-      this.store.update(row.id, { reason, conclusion: 'neutral' });
-      try { await this.publisher.terminal(row, 'neutral', reason); }
+      this.store.update(row.id, { reason, conclusion });
+      try { await this.publisher.terminal(row, conclusion, reason); }
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
       return;
     }
-    this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now() });
-    await this.publisher.terminal(row, 'neutral', reason);
+    this.store.update(row.id, { status: 'failed', reason, conclusion, finished_at: this.now() });
+    await this.publisher.terminal(row, conclusion, reason);
     if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),
       reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) });
   }
