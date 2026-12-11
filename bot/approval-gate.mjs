@@ -218,7 +218,7 @@ export class ApprovalGate {
     const failures = [];
     try {
       let entries;
-      let refs;
+      let refs = [];
       try {
         try { await this.evaluate('approval_reconcile', { action: 'reconcile' }); }
         catch (error) {
@@ -235,9 +235,11 @@ export class ApprovalGate {
         throw error;
       }
       // One group's failed publication must not skip validation of later heads.
+      const built = new Set();
       for (const entry of entries) {
         if (isUnbuiltQueueEntry(entry)) continue;
         const sha = entry?.headCommit?.oid;
+        built.add(sha);
         try {
           const matches = refs.filter((ref) => ref.object?.sha === sha
             && ref.ref?.startsWith('refs/heads/gh-readonly-queue/main/'));
@@ -254,6 +256,18 @@ export class ApprovalGate {
           catch (revocationError) { failures.push(revocationError); }
           failures.push(error);
         }
+      }
+      // Queue data and refs are read separately. A known ref without a built
+      // entry is unverified, not retired. Revoke it and keep its receipt.
+      const unmatched = new Set();
+      for (const ref of refs) {
+        const sha = ref.object?.sha;
+        if (ref.ref?.startsWith('refs/heads/gh-readonly-queue/main/')
+          && this.checks.has(sha) && !built.has(sha)) unmatched.add(sha);
+      }
+      if (unmatched.size) {
+        try { await this.revokeKnown(unmatched); }
+        catch (error) { failures.push(error); }
       }
       complete = failures.length === 0;
       if (failures.length) throw new AggregateError(failures, 'Approval-gate reconciliation incomplete');

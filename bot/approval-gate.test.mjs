@@ -330,6 +330,19 @@ test('a later unbuilt queue entry does not block the earlier group or acquire au
   assert.equal(result(f, sha('d')).conclusion, 'failure');
 });
 
+test('a known synthetic ref that outlives its queue head loses approval during reconciliation', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'success');
+
+  Object.assign(f.queue[1], { state: 'QUEUED', headCommit: null, baseCommit: null });
+  f.pulls[1].labels = [{ name: 'hold' }];
+  f.advance();
+  await f.gate.reconcile();
+  assert.equal(result(f, sha('d')).conclusion, 'success');
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+});
+
 test('headless entries at or before the target, or without QUEUED evidence, still deny approval', async () => {
   for (const change of [
     ({ queue }) => { queue[1].state = 'AWAITING_CHECKS'; },
