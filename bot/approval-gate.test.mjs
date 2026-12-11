@@ -296,6 +296,70 @@ const queuedFixture = () => {
   return { ...f, queue, refs, payload };
 };
 
+function unbuiltTailFixture() {
+  const f = queuedFixture();
+  f.queue[0].state = 'AWAITING_CHECKS';
+  Object.assign(f.queue[1], { state: 'QUEUED', headCommit: null, baseCommit: null });
+  f.refs.pop();
+  Object.assign(f.payload.merge_group, {
+    head_sha: sha('d'), base_sha: sha('c'), head_ref: f.refs[0].ref,
+  });
+  f.gate.wait = async () => {};
+  return f;
+}
+
+test('a later unbuilt queue entry does not block the earlier group or acquire authority itself', async () => {
+  const f = unbuiltTailFixture();
+  f.pulls[1].labels = [{ name: 'hold' }];
+  const graphql = f.github.graphql;
+  let reads = 0;
+  f.github.graphql = async (...args) => {
+    if (++reads === 2) f.queue[0].state = 'MERGEABLE';
+    return graphql(...args);
+  };
+  await f.gate.delivery('merge_group', f.payload);
+  assert.equal(result(f, sha('d')).conclusion, 'success', JSON.stringify(f.logs));
+  const laterWrites = f.writes.length;
+  await f.gate.delivery('pull_request', { ...f.payload, action: 'labeled', pull_request: f.pulls[1] });
+  await f.gate.reconcile();
+  assert.equal(result(f, sha('d')).conclusion, 'success');
+  assert.equal(result(f, sha('b')).conclusion, 'failure');
+  assert.ok(f.writes.slice(laterWrites).every((write) => write.head_sha !== sha('d') || write.conclusion !== 'failure'));
+  f.pulls[0].labels = [{ name: 'hold' }];
+  await f.gate.delivery('pull_request', { ...f.payload, action: 'labeled', pull_request: f.pulls[0] });
+  assert.equal(result(f, sha('d')).conclusion, 'failure');
+});
+
+test('a known synthetic ref that outlives its queue head loses approval during reconciliation', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'success');
+
+  Object.assign(f.queue[1], { state: 'QUEUED', headCommit: null, baseCommit: null });
+  f.pulls[1].labels = [{ name: 'hold' }];
+  f.advance();
+  await f.gate.reconcile();
+  assert.equal(result(f, sha('d')).conclusion, 'success');
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+});
+
+test('headless entries at or before the target, or without QUEUED evidence, still deny approval', async () => {
+  for (const change of [
+    ({ queue }) => { queue[1].state = 'AWAITING_CHECKS'; },
+    ({ queue }) => { queue[1].position = 1; queue[0].position = 2; },
+    ({ queue }) => {
+      queue[0].state = 'QUEUED';
+      queue[0].headCommit = null;
+    },
+  ]) {
+    const f = unbuiltTailFixture();
+    change(f);
+    await f.gate.delivery('merge_group', f.payload);
+    assert.equal(result(f, sha('d')).conclusion, 'failure');
+    assert.match(result(f, sha('d')).output.summary, /membership_unverified/u);
+  }
+});
+
 const privateInput = 'private fixture value';
 for (const [stage, reason, arrange, member] of [
   ['setup', 'evaluation_failed', (f) => { f.payload.merge_group.base_ref = privateInput; }],
