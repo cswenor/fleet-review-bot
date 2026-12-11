@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.8
 
 - Fix `app-approval` failures when a later GitHub merge-queue entry is still queued without a synthetic head. The earlier group still requires a verified queue prefix and live approval for every member.
 
