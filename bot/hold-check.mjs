@@ -6,27 +6,33 @@ const requireData = (condition, message) => {
   if (!condition) throw new Error(message);
 };
 
+export function isUnbuiltQueueEntry(entry) {
+  return entry?.state === 'QUEUED' && entry.headCommit === null;
+}
+
 // Queue entry baseCommit is not a documented membership chain. Inspect the
-// conservative complete queue prefix through the uniquely matching group head,
-// including entries whose baseCommit is shared. This can overblock an earlier
-// queued PR not present in this group, but never skips it based on chain guesses.
+// conservative complete queue prefix through the uniquely matching group head.
+// Only explicitly unbuilt entries after that prefix may lack synthetic commits.
+// Earlier entries still count even when their baseCommit is shared.
 export function groupMembers(group, entries) {
   requireData(SHA.test(group?.head_sha) && SHA.test(group?.base_sha), 'Unknown group SHA');
   requireData(Array.isArray(entries) && entries.length > 0, 'Empty merge queue');
-  const byHead = new Map();
+  requireData(group.head_sha !== group.base_sha, 'Empty merge group');
+  const target = entries.find((entry) => entry?.headCommit?.oid === group.head_sha);
+  requireData(target, 'Unknown synthetic queue head');
+  const heads = new Set();
   const numbers = new Set();
   for (const entry of entries) {
-    requireData(SHA.test(entry?.headCommit?.oid) && SHA.test(entry?.baseCommit?.oid)
-      && Number.isSafeInteger(entry?.pullRequest?.number) && entry.pullRequest.number > 0
+    requireData(Number.isSafeInteger(entry?.pullRequest?.number) && entry.pullRequest.number > 0
       && SHA.test(entry.pullRequest.headRefOid)
       && Number.isSafeInteger(entry.position) && entry.position > 0, 'Incomplete queue entry');
-    requireData(!byHead.has(entry.headCommit.oid) && !numbers.has(entry.pullRequest.number), 'Ambiguous queue entries');
-    byHead.set(entry.headCommit.oid, entry);
+    requireData(!numbers.has(entry.pullRequest.number), 'Ambiguous queue entries');
     numbers.add(entry.pullRequest.number);
+    if (entry.position > target.position && isUnbuiltQueueEntry(entry)) continue;
+    requireData(SHA.test(entry.headCommit?.oid) && SHA.test(entry.baseCommit?.oid), 'Incomplete queue entry');
+    requireData(!heads.has(entry.headCommit.oid), 'Ambiguous queue entries');
+    heads.add(entry.headCommit.oid);
   }
-  requireData(group.head_sha !== group.base_sha, 'Empty merge group');
-  const target = byHead.get(group.head_sha);
-  requireData(target, 'Unknown synthetic queue head');
   const members = entries.filter((entry) => entry.position <= target.position)
     .sort((a, b) => a.position - b.position);
   requireData(members.length === target.position
@@ -51,7 +57,7 @@ const QUEUE_QUERY = `query($owner:String!,$repo:String!,$branch:String!,$after:S
     mergeQueue(branch:$branch) {
       entries(first:100,after:$after) {
         totalCount pageInfo { hasNextPage endCursor }
-        nodes { position baseCommit { oid } headCommit { oid } pullRequest { number headRefOid } }
+        nodes { position state baseCommit { oid } headCommit { oid } pullRequest { number headRefOid } }
       }
     }
   }
@@ -87,7 +93,11 @@ export async function readQueue(github, repo, branch) {
 }
 
 function snapshot(entries) {
-  return JSON.stringify([...entries].sort((a, b) => a.position - b.position));
+  // State transitions on built entries don't change membership. Retain the
+  // state of headless entries because it's what proves they are unbuilt.
+  return JSON.stringify([...entries].sort((a, b) => a.position - b.position), function (key, value) {
+    return key === 'state' && this.headCommit !== null ? undefined : value;
+  });
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, settleGroup = (resolve) => resolve(), rememberGroup = () => {} }) {
@@ -310,10 +320,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // guarantee. A revoked group requires a fresh group evaluation.
       try {
         entries = await readQueue(github, repo, reviewApp ? 'main' : base);
-        const affected = reviewApp ? entries.filter((entry) =>
-          groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
-            .some((member) => member.pullRequest.number === pull.number || member.pullRequest.headRefOid === target))
-          : entries;
+        const affected = entries.filter((entry) => !isUnbuiltQueueEntry(entry) && (!reviewApp
+          || groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
+            .some((member) => member.pullRequest.number === pull.number || member.pullRequest.headRefOid === target)));
         for (const sha of new Set(affected.map((entry) => entry?.headCommit?.oid))) {
           await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required');
         }

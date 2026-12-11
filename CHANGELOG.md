@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix `app-approval` failures when a later GitHub merge-queue entry is still queued without a synthetic head. The earlier group still requires a verified queue prefix and live approval for every member.
+
 ## 0.2.7
 
 - Let prior blockers settle on concrete cited fixes to specifications, documentation, and configuration as well as code. The source reviewer and judge distinguish artifact fixes from changes in severity; the bot does not independently verify cited line contents. Policy downgrades still require trusted policy evidence.

@@ -1,5 +1,5 @@
 import { REVIEW_BOT } from './identity.mjs';
-import { readQueue, runHoldCheck } from './hold-check.mjs';
+import { isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const APPROVAL_GATE = 'app-approval';
@@ -236,6 +236,7 @@ export class ApprovalGate {
       }
       // One group's failed publication must not skip validation of later heads.
       for (const entry of entries) {
+        if (isUnbuiltQueueEntry(entry)) continue;
         const sha = entry?.headCommit?.oid;
         try {
           const matches = refs.filter((ref) => ref.object?.sha === sha
