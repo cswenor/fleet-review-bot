@@ -320,6 +320,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // guarantee. A revoked group requires a fresh group evaluation.
       try {
         entries = await readQueue(github, repo, reviewApp ? 'main' : base);
+        // GitHub checks the rebuilt group, not superseded refs. The App sweep
+        // revokes unmatched known refs when it reads a nonempty queue.
         const affected = entries.filter((entry) => !isUnbuiltQueueEntry(entry) && (!reviewApp
           || groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
             .some((member) => member.pullRequest.number === pull.number || member.pullRequest.headRefOid === target)));

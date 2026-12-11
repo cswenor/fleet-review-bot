@@ -192,6 +192,11 @@ pagination block the gate. New heads have no success until evaluated.
 Missing approvals revoke only queue prefixes containing that PR or its shared
 head, not unrelated approved groups; periodic reconciliation reevaluates
 current groups after approval returns.
+GitHub [rebuilds temporary queue branches after membership changes](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue#failing-ci)
+and uses checks on the rebuilt group. A superseded ref is not merge authority
+for its replacement. During a nonempty-queue sweep, the App revokes known refs
+still visible without a matching queue head. Their old checks can remain visible
+until that sweep.
 Only publication receipts and immutable Bot identity are cached; approval,
 hold and queue authority are always read afresh. Unchanged results are not
 republished, avoiding check-event churn and unnecessary review API consumption.
