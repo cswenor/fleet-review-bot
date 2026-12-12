@@ -160,7 +160,7 @@ export class Store {
     const columns = new Set(this.all('PRAGMA table_info(deliveries)').map((column) => column.name));
     for (const [name, definition] of Object.entries({
       state: "TEXT NOT NULL DEFAULT 'received'", payload_json: 'TEXT', attempts: 'INTEGER NOT NULL DEFAULT 0',
-      updated_at: 'INTEGER NOT NULL DEFAULT 0',
+      updated_at: 'INTEGER NOT NULL DEFAULT 0', native_operations_applied: 'INTEGER NOT NULL DEFAULT 0',
     })) if (!columns.has(name)) this.db.exec(`ALTER TABLE deliveries ADD COLUMN ${name} ${definition}`);
     if (columns.has('review_floor_id')) this.db.exec('ALTER TABLE deliveries DROP COLUMN review_floor_id');
     if (!this.all('PRAGMA table_info(rerequests)').some((column) => column.name === 'parked')) {

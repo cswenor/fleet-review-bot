@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApprovalGate, APPROVAL_GATE } from './approval-gate.mjs';
-import { REVIEW_BOT } from './identity.mjs';
+import { REPOSITORY, REVIEW_BOT } from './identity.mjs';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -14,7 +14,7 @@ import { Scheduler } from './scheduler.mjs';
 import { createWebhookServer } from './server.mjs';
 
 const sha = (digit) => digit.repeat(40);
-const repository = 'example/project';
+const repository = REPOSITORY;
 const root = `/repos/${repository}`;
 const bot = { ...REVIEW_BOT, type: 'Bot', html_url: `https://github.com/apps/${REVIEW_BOT.graphqlLogin}` };
 const pr = (number, head = sha('a')) => ({ number, state: 'open', draft: false, body: '', labels: [],
@@ -906,6 +906,74 @@ test('a same-head recovery does not erase the veto already observed by this deli
   await f.delivery('pull_request', 'edited');
   assert.equal(result(f, pull.head.sha).conclusion, 'success', 'the next delivery evaluates fresh evidence');
 });
+
+for (const scenario of ['supplemental', 'legacy', 'ready before retry']) {
+  test(`${scenario}: revocation error preserves draft cancellation and delivery boundaries`, async (t) => {
+    const f = queuedFixture();
+    await f.gate.reconcile();
+    f.queue.length = 0;
+    const directory = await mkdtemp(join(tmpdir(), 'approval-draft-cancel-'));
+    const path = join(directory, 'state.sqlite');
+    let store = new Store(path);
+    t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+    const [pull] = f.pulls;
+    const supplemental = scenario !== 'legacy';
+    pull.head.repo = { full_name: repository };
+    pull.draft = true;
+    const review = store.enqueue({ pr: pull.number, head_sha: pull.head.sha,
+      base_ref: 'main', due: 0, reason: 'synchronize' }, f.gate.now());
+    const runId = '123-012345abcdef-00000001';
+    store.update(review.id, { status: 'running', run_id: runId });
+    const deletes = [];
+    const makeScheduler = () => new Scheduler({
+      store, github: f.github, publisher: { terminal: async () => {}, queued: async () => {} }, approvalGate: f.gate,
+      mergeLaneEnabled: false, now: f.gate.now,
+      fetchImpl: async (url, { method }) => { deletes.push([method, url]); return { status: 202, ok: true }; },
+    });
+    let scheduler = makeScheduler();
+    const id = 'draft-cancel-fixture';
+    store.receiveDelivery(id, 'pull_request', { action: 'converted_to_draft',
+      repository: { full_name: repository }, pull_request: pull }, f.gate.now(), f.github.appId);
+
+    const receipt = result(f, supplemental ? sha('e') : pull.head.sha);
+    const { request } = f.github;
+    f.github.request = (method, endpoint, body) => {
+      if (method === 'PATCH' && endpoint === `${root}/check-runs/${receipt.id}`) {
+        throw new Error('Check PATCH unavailable');
+      }
+      return request(method, endpoint, body);
+    };
+    await assert.rejects(scheduler.processDeliveryNow(id));
+    const delivery = () => store.get('SELECT state,attempts FROM deliveries WHERE id=?', id);
+    assert.deepEqual({ ...delivery() }, { state: 'received', attempts: 1 });
+    const state = () => store.review(review.id).status;
+    assert.equal(state(), supplemental ? 'cancelled' : 'running');
+    const deletion = ['DELETE', `http://runner:8081/runs/${runId}`];
+    assert.deepEqual(deletes, supplemental ? [deletion] : []);
+
+    f.github.request = request;
+    let replacement;
+    if (scenario === 'ready before retry') {
+      pull.draft = false;
+      store.receiveDelivery('ready-fixture', 'pull_request', { action: 'ready_for_review',
+        repository: { full_name: repository }, pull_request: pull }, f.gate.now(), f.github.appId);
+      await scheduler.processDeliveryNow('ready-fixture');
+      replacement = store.active(pull.number);
+      store.update(replacement.id, { status: 'running', run_id: '124-abcdef012345-00000001' });
+      store.close();
+      store = new Store(path);
+      scheduler = makeScheduler();
+    }
+
+    f.advance();
+    await scheduler.retryReceivedNow();
+    assert.deepEqual({ ...delivery() }, { state: 'processed', attempts: 2 });
+    assert.equal(state(), 'cancelled');
+    assert.deepEqual(deletes, [deletion], 'receipt retry must not cancel a runner again');
+    if (replacement) assert.equal(store.review(replacement.id).status, 'running');
+    else assert.equal(result(f, sha('e')).conclusion, 'failure');
+  });
+}
 
 test('an edit without a validated Gate denial does not run supplemental draft receipt revocation', async () => {
   const f = queuedFixture();

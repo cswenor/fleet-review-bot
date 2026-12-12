@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { resolvePullRequests, routeEvent } from './webhook.mjs';
 import { RUN_ID } from './runner.mjs';
 import { builderUser, effectiveHumanReviews } from './approval.mjs';
+import { SupplementalRevocationError } from './approval-gate.mjs';
 import { botMayUpdateBranch, HUMAN_APPROVERS, renovatePr, statusBody } from './shepherd.mjs';
 import { mergeGate } from './merge-gate.mjs';
 import { prContextDigest, requiresCurrentPrContext, sanitize } from './evidence.mjs';
@@ -264,7 +265,7 @@ export class Scheduler {
     const delivery = this.store.get('SELECT * FROM deliveries WHERE id=?', id);
     const marked = [];
     const pending = [];
-    if (delivery?.state === 'received' && delivery.payload_json) {
+    if (delivery?.state === 'received' && delivery.payload_json && !delivery.native_operations_applied) {
       const payload = JSON.parse(delivery.payload_json);
       this.dirtyDelivery(delivery.event, payload);
       const head = payload.workflow_run?.head_sha ?? payload.check_run?.head_sha ?? payload.check_suite?.head_sha
@@ -311,12 +312,26 @@ export class Scheduler {
     const payload = JSON.parse(delivery.payload_json);
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
     this.dirtyDelivery(delivery.event, payload);
-    await this.approvalGate?.delivery(delivery.event, payload);
-    const pr = payload.pull_request;
-    const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
-    if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
-      appId: this.github.appId, now: this.now(), completed,
-    })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+    let supplementalError;
+    try {
+      await this.approvalGate?.delivery(delivery.event, payload);
+    } catch (error) {
+      // A new receipt failure must not block existing operations like draft
+      // cancellation, but the delivery must stay retryable.
+      if (!(error instanceof SupplementalRevocationError)) throw error;
+      supplementalError = error;
+    }
+    if (this.mode !== 'off' && !delivery.native_operations_applied) {
+      const pr = payload.pull_request;
+      const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
+      for (const operation of this.deliveryOperations(delivery.event, payload, {
+        appId: this.github.appId, now: this.now(), completed,
+      })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+      if (supplementalError) {
+        this.store.run('UPDATE deliveries SET native_operations_applied=1 WHERE id=?', id);
+      }
+    }
+    if (supplementalError) throw supplementalError;
     this.store.processedDelivery(id, this.now());
   }
   async retryReceivedNow() {

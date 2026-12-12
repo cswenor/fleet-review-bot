@@ -8,6 +8,13 @@ export const APPROVAL_GATE = 'app-approval';
 const SHA = /^[0-9a-f]{40}$/u;
 const HEAD_CHANGED = 'PR head changed during evaluation; re-evaluating';
 
+export class SupplementalRevocationError extends Error {
+  constructor(cause) {
+    super(cause.message, { cause });
+    this.name = 'SupplementalRevocationError';
+  }
+}
+
 // Only the deployed App's installation token publishes this check. Actions
 // callers retain the generic hold-only status; no PR workflow is authority.
 export class ApprovalGate {
@@ -223,6 +230,7 @@ export class ApprovalGate {
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
+    let supplementalError;
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {
         await this.evaluate('merge_group', payload);
@@ -311,11 +319,11 @@ export class ApprovalGate {
             await this.revokeKnown(metadataVeto.supplementalGroups,
               'PR hold or approval invalidated queue authority; re-evaluation required');
           } catch (error) {
-            receiptRevocationError ??= error;
+            supplementalError = error;
           }
         }
         if (metadataVeto.incompleteMembership) {
-          receiptRevocationError ??= new Error('Supplemental approval-gate membership incomplete');
+          supplementalError ??= new Error('Supplemental approval-gate membership incomplete');
         }
         const baseline = (members) => changedHead && members?.some((member) => member.number === number);
         const listed = (members) => members?.some((member) => metadataVeto.numbers.has(member.number));
@@ -325,17 +333,18 @@ export class ApprovalGate {
           await withGitHubPriority('presentation', async () => {
             const { deferred, error } = await this.revokeReceiptGroups(number, head,
               (members) => !baseline(members) && listed(members));
-            receiptRevocationError ??= error;
+            supplementalError ??= error;
             if (deferred) return;
             const shared = await this.revokeReceiptGroups(number, head, (members) => !baseline(members) && shaOnly(members));
-            receiptRevocationError ??= shared.error;
+            supplementalError ??= shared.error;
           });
         } catch (error) {
-          receiptRevocationError ??= error;
+          supplementalError ??= error;
         }
       }
     }
     if (receiptRevocationError) throw receiptRevocationError;
+    if (supplementalError) throw new SupplementalRevocationError(supplementalError);
   }
 
   async confirmReceiptPull(reviewedPull, number, head, observeDrift) {
