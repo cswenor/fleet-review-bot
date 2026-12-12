@@ -551,9 +551,9 @@ export class ApprovalGate {
         try {
           await this.drainRevocations(id, { onlyHeads: savedNormal, attempted, acknowledged, liveFailures: savedNormalLiveFailures });
         } catch (error) {
-          if (revocationDeferred(error) || !changedHead || sealBeforeDrain) throw error;
-          // A target-specific write error can delay exact debt, but replay
-          // cannot pay a live-only drift. Finish the existing selection first.
+          if (revocationDeferred(error) || sealBeforeDrain || !(changedHead || confirmListed)) throw error;
+          // A target-specific write error can delay exact debt, but replay cannot
+          // discover drift or pay a live-only target. Finish existing selection.
           savedNormalError = error;
         }
       }
@@ -575,7 +575,7 @@ export class ApprovalGate {
             shared: blockedMember !== undefined && unapprovedPull === undefined,
             sealDrift: changedHead && !confirmationDeferred && !sealBeforeDrain });
           if (changedHead && !attempted.has(changedHead)
-            && (!savedNormalError || (!directDriftHeads.has(changedHead) && !savedNormal.has(changedHead)
+            && (!savedNormalError || (!directDriftHeads.has(changedHead) && !saved.has(changedHead)
               && (!confirmationDeferred || localConfirmationRefusal)))
             && await publish(changedHead, 'failure', HEAD_CHANGED) === false) {
             throw new Error('Changed PR head revocation deferred');

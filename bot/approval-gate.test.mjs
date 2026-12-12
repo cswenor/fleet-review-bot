@@ -1582,6 +1582,8 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
       list: 'terminal', saved: true, confirm: 'peer', main: 'b' },
     { name: 'saved normal hard failure delays C selected by existing receipt lookup',
       queue: 'complete', saved: true, confirm: 'primary', main: 'c', debt: 'c' },
+    { name: 'saved normal hard failure permits existing receipt lookup to discover first C',
+      saved: true, confirm: 'primary', main: 'c', debt: 'c' },
     { name: 'saved hard failure and local presentation refusal still deny live-only B',
       list: 'terminal', saved: true, confirm: 'peer', confirmRefusal: 'local', main: 'b' },
     { name: 'saved hard failure and shared throttle do not dispatch B',
@@ -1745,6 +1747,62 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
     }
   });
 });
+
+for (const tier of ['listed', 'shared']) {
+  test(`saved ${tier} synthetic receipt is not live-only when LIST rediscovers it`, async (t) => {
+    const f = queuedFixture();
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    const target = f.pulls[tier === 'listed' ? 0 : 2];
+    const a = f.pulls[0].head.sha;
+    const c = sha('e');
+    target.head.sha = a;
+    f.reviews.set(target.number, approved(a));
+    await gate.reconcile();
+    assert.equal(result(f, c).conclusion, 'success');
+    f.queue.length = 0;
+    const payload = { action: 'dismissed', repository: { full_name: repository }, pull_request: structuredClone(target) };
+    const id = `saved-${tier}-receipt`;
+    store.receiveDelivery(id, 'pull_request_review', payload, f.gate.now());
+    const original = f.github.request;
+    const savedError = Object.assign(new Error('Saved A rejected'), { github: { status: 422 } });
+    const aCheck = `${root}/check-runs/${result(f, a).id}`;
+    target.labels = [{ name: 'hold' }];
+    f.github.request = (method, endpoint, body) => {
+      if (method === 'PATCH' && endpoint === aCheck && body?.conclusion === 'failure') {
+        throw Object.assign(new Error('Initial review budget deferred'), { code: 'github_budget_deferred' });
+      }
+      return original(method, endpoint, body);
+    };
+    await assert.rejects(gate.delivery('pull_request_review', payload, id, 1), /Initial review budget deferred/u);
+    const receiptPriority = tier === 'listed' ? 2 : 3;
+    const owedPriority = (head) => store.get('SELECT priority FROM approval_gate_revocations WHERE delivery_id=? AND head_sha=?',
+      id, head)?.priority;
+    assert.equal(owedPriority(a), 0);
+    assert.equal(owedPriority(c), receiptPriority);
+
+    const d = sha('7');
+    target.head.sha = d;
+    target.labels = [];
+    f.reviews.set(target.number, approved(d));
+    let listReads = 0;
+    const wire = [];
+    f.github.request = (method, endpoint, body) => {
+      if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`) && ++listReads === 2) target.head.sha = c;
+      if (method !== 'GET' && body?.conclusion === 'failure') {
+        const head = body.head_sha ?? f.checks.find(({ id }) => endpoint.endsWith(`/${id}`))?.head_sha;
+        wire.push(head);
+        if (head === a) throw savedError;
+      }
+      return original(method, endpoint, body);
+    };
+    await assert.rejects(gate.delivery('pull_request_review', payload, id, 2), (error) => error === savedError);
+    assert.deepEqual(wire, [d, a], 'deny current D, attempt saved A, never send saved C as live-only');
+    assert.equal(result(f, c).conclusion, 'success');
+    assert.equal(owedPriority(c), receiptPriority);
+  });
+}
 
 test('restart pays old-green debt but cannot replay debt superseded by newer exact verification', async (t) => {
   for (const situation of ['old green', 'accepted success without local receipt', 'unaccepted success']) {
