@@ -288,18 +288,22 @@ export class ApprovalGate {
         const listedAtHead = (member) => member.number === number && member.head === head;
         const confirmListed = unapprovedPull !== undefined
           && this.dependencies.values().some((members) => members?.some(listedAtHead));
+        const failChangedHead = async (sha) => {
+          if (await this.publish(sha, 'failure', HEAD_CHANGED) === false) {
+            throw new Error('Changed PR head revocation deferred');
+          }
+        };
         try {
           if (confirmListed) {
             const current = await withGitHubPriority('presentation',
               () => this.confirmReceiptPull(unapprovedPull, number, head, (sha) => { changedHead = sha; }));
             if (current?.head.sha === head) unapprovedPull = undefined;
           }
-          if (changedHead && await this.publish(changedHead, 'failure', HEAD_CHANGED) === false) {
-            throw new Error('Changed PR head revocation deferred');
-          }
+          if (changedHead) await failChangedHead(changedHead);
         } catch (error) {
           receiptRevocationError = error;
         }
+        let lateChangedHead;
         try {
           // A live draft/Gate veto belongs to the PR, including receipts from before a push.
           const listed = (members) => members?.some(changedHead || nativeDenial
@@ -318,12 +322,15 @@ export class ApprovalGate {
             const sharedOnly = (members) => members?.some((member) => member.head === sharedHead) && !listed(members);
             if (unapprovedPull !== undefined) {
               if (confirmListed || !this.dependencies.values().some(sharedOnly)) return;
-              const current = await this.confirmReceiptPull(unapprovedPull, number, head);
+              const current = await this.confirmReceiptPull(unapprovedPull, number, head,
+                (sha) => { lateChangedHead = sha; });
               if (current?.head.sha !== head) return;
             }
             const { error } = await this.revokeReceiptGroups(number, sharedHead, sharedOnly);
             recordReceiptError(error, nativeDenial);
           });
+          // Shared-only drift invalidates the replacement PR head, not the old peer group.
+          if (lateChangedHead && lateChangedHead !== changedHead) await failChangedHead(lateChangedHead);
         } catch (error) {
           receiptRevocationError ??= error;
         }
