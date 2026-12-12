@@ -154,8 +154,10 @@ may change. The policy on protected `main` pinned at dispatch governs the entire
 review, not a finding's citation or text in the PR checkout. Policy changes apply
 from the next review: after withdrawing the opt-in, a maintainer can re-request
 review of the same head. The overall judge and publication gates still apply, and
-a claim that the defect is fixed still goes to the judge. A review that uses this
-opt-in cannot be carried forward or become the baseline for a partial review.
+a claim that the defect is fixed still goes to the judge. The advisory rating
+applies only to this review's publication. The blocker stays in the ledger, and
+each later review must account for it again. A review that uses this opt-in cannot
+be carried forward or become the baseline for a partial review.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
 Judge request failures produce a `verdict_unavailable` container log event with

@@ -345,7 +345,9 @@ export class Store {
     if (!review.result.pass || review.carried_forward_from) return { accepted, unverified };
     const { verdict, result } = review;
     const proposed = new Set(result.policyReclassifiedIds);
-    const candidates = review.findings.filter(({ id, status }) => status === 'resolved' || proposed.has(id));
+    // Fresh re-ratings govern this publication, not the next review's blocker ledger.
+    const candidates = review.findings.filter(({ id, status }) =>
+      (status === 'resolved' || proposed.has(id)) && !result.freshPolicyReclassifiedIds?.includes(id));
     if (!candidates.length) return { accepted, unverified };
     const blockers = new Set(this.findings(pr, true).map(({ id }) => id));
     const validated = new Set(verdict?.reason ? undefined : verdict?.validatedPolicyReclassifiedIds);

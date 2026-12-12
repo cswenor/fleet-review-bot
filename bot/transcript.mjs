@@ -175,8 +175,9 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     }
     if (finding?.status !== 'still_open') return false;
     if (severity !== 'blocking' || finding.severity === 'blocking') return true;
+    const headPath = `review/head/${prior.file}`;
     if (freshDowngrades.includes(finding.severity) && finding.file === prior.file && finding.category === prior.category
-      && finding.title === prior.title && finding.scenario === prior.scenario && inspected(`review/head/${prior.file}`)) {
+      && finding.title === prior.title && finding.scenario === prior.scenario && files.has(headPath) && inspected(headPath)) {
       freshPolicyReclassifiedIds.push(id);
     } else {
       const priorHash = priorPolicies[id]?.sha256;

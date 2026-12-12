@@ -198,7 +198,7 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
   assert.equal(calls, 2, 'missing trusted policy evidence never reaches the judge');
 });
 
-test('fresh advisory ratings settle only after a valid overall verdict; fixed claims still require judging', async (t) => {
+test('fresh advisory ratings require a valid verdict but only verified fixes settle durably', async (t) => {
   const store = new Store(':memory:');
   t.after(() => store.close());
   const queue = () => store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha, due: 0, reason: 'rerequested' }, 1);
@@ -237,7 +237,7 @@ test('fresh advisory ratings settle only after a valid overall verdict; fixed cl
     assert.equal(fixed.status, valid ? 'resolved' : 'still_open');
     assert.equal(store.findings(1, true).length, 2, 'before publication both blockers are still open');
     store.completePublication(current, review, valid ? 'success' : 'neutral', 2);
-    assert.equal(store.findings(1, true).length, valid ? 0 : 2);
+    assert.deepEqual(store.findings(1, true).map(({ id }) => id), valid ? [blockers[0].id] : blockers.map(({ id }) => id));
   }
 });
 

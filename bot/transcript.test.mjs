@@ -376,10 +376,12 @@ test('an opted-in fresh exact-head review can re-rate a prior blocker without a 
     title: 'Retry gap', scenario: 'An uncommon retry can lose a receipt', status: 'still_open' };
   const { inspectionTargets, exportedEntries } = inspectionFixture(['src/example.mjs']);
   const check = ({ policy = `${directive} P2, P3`, patch = 'review/diff.patch', changes = {},
-    disposition = {}, legacy = false } = {}) => classify(
+    disposition = {}, legacy = false, headDirectory = false } = {}) => classify(
     parseSession(fixture({ result: { ...report, ...changes, findings: [{ ...finding, ...disposition }] } })
-      .replace('review/diff.patch', patch)),
-    { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch'],
+      .replace('review/diff.patch', patch)
+      .replace('review/head/src/example.mjs:1-40', `review/head/src/example.mjs${headDirectory ? '' : ':1-40'}`)),
+    { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch',
+      ...(headDirectory ? ['review/head/src/example.mjs/', 'review/head/src/example.mjs/index.mjs'] : [])],
       inspectionPatch: patch, trustedFullReviewPolicy: policy,
       priorFindings: [{ ...finding, severity: 'blocking' }], reviewPolicyHash: 'c'.repeat(64),
       priorPolicies: { F10: { sha256: (legacy ? 'b' : 'c').repeat(64) } } });
@@ -395,6 +397,7 @@ test('an opted-in fresh exact-head review can re-rate a prior blocker without a 
     { policy: `\`\`\`markdown\n${directive} P2\n\`\`\`` }, { policy: `<!--\n${directive} P2\n-->` },
     { disposition: { file: 'src/neighbor.mjs' } }, { disposition: { category: 'test' } },
     { disposition: { title: 'Another retry' } }, { disposition: { scenario: 'An unrelated call needs merging' } },
+    { headDirectory: true },
     { patch: 'review/delta.patch' }, { changes: { reviewed_sha: 'f'.repeat(40) } },
     { changes: { inputs_sufficient: false } }, { changes: { prior_findings_checked: false } }]) {
     const result = check(input);
