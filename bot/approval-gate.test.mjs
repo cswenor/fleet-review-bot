@@ -845,50 +845,64 @@ test('the visible affected group gets the remaining budget before historical rec
   for (const head of [sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
 });
 
-test('a receipt listing the blocked PR gets the last write before older SHA-only matches', async (t) => {
-  const f = queuedFixture();
-  const peer = pr(4);
-  f.pulls.push(peer);
-  f.reviews.set(4, approved());
-  await f.gate.reconcile();
+for (const listedAttempt of ['last slot', 'lost response']) {
+  test(`listed receipt gets priority and a ${listedAttempt} does not hide other revocations`, async (t) => {
+    const f = queuedFixture();
+    const peer = pr(4);
+    f.pulls.push(peer);
+    f.reviews.set(4, approved());
+    await f.gate.reconcile();
 
-  const later = sha('9');
-  f.queue.splice(0, f.queue.length, {
-    position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: later },
-    pullRequest: { number: peer.number, headRefOid: sha('a') },
-  });
+    const later = sha('9');
+    f.queue.splice(0, f.queue.length, {
+      position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: later },
+      pullRequest: { number: peer.number, headRefOid: sha('a') },
+    });
     const ref = 'refs/heads/gh-readonly-queue/main/pr-4-fixture';
-  f.refs.push({ ref, object: { sha: later } });
-  await f.gate.delivery('merge_group', { ...f.payload, merge_group: {
-    ...f.payload.merge_group, head_sha: later, base_sha: sha('c'), head_ref: ref,
-  } });
-  for (const head of [sha('d'), sha('e'), later]) assert.equal(result(f, head).conclusion, 'success');
+    f.refs.push({ ref, object: { sha: later } });
+    await f.gate.delivery('merge_group', { ...f.payload, merge_group: {
+      ...f.payload.merge_group, head_sha: later, base_sha: sha('c'), head_ref: ref,
+    } });
+    for (const head of [sha('d'), sha('e'), later]) assert.equal(result(f, head).conclusion, 'success');
 
-  f.queue.length = 0;
-  peer.labels = [{ name: 'hold' }];
-  const store = new Store(':memory:');
-  t.after(() => store.close());
-  const budget = new GitHubBudget({
-    store, scope: 'approval-budget', now: f.gate.now,
-    limits: { presentation: { charge: 2 } }, // PR head PATCH and one receipt PATCH.
+    f.queue.length = 0;
+    peer.labels = [{ name: 'hold' }];
+    const request = f.github.request;
+    if (listedAttempt === 'last slot') {
+      const store = new Store(':memory:');
+      t.after(() => store.close());
+      const budget = new GitHubBudget({
+        store, scope: 'approval-budget', now: f.gate.now,
+        limits: { presentation: { charge: 2 } }, // PR head PATCH and one receipt PATCH.
+      });
+      const app = new GitHubApp({
+        appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+        privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+        fetchImpl: async (url, { method, body }) => Response.json(await request(method, new URL(url).pathname, JSON.parse(body))),
+      });
+      app.token = async () => 'fixture';
+      f.github.request = (method, endpoint, body) => method === 'PATCH'
+        ? app.request(method, endpoint, body)
+        : request(method, endpoint, body);
+    } else {
+      f.github.request = async (method, endpoint, body) => {
+        const response = await request(method, endpoint, body);
+        if (method === 'PATCH' && response.head_sha === later) throw new Error('Accepted receipt PATCH response was lost');
+        return response;
+      };
+    }
+    const before = f.writes.length;
+    const delivery = f.gate.delivery('pull_request', {
+      action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: peer,
+    });
+    if (listedAttempt === 'last slot') await delivery;
+    else await assert.rejects(delivery, /authority could not be fully revoked/u);
+
+    const writtenHeads = listedAttempt === 'last slot' ? [sha('a'), later] : [sha('a'), later, sha('d'), sha('e')];
+    assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]),
+      writtenHeads.map((head) => [head, 'failure']));
   });
-  const request = f.github.request;
-  const app = new GitHubApp({
-    appId: f.github.appId, repo: repository, budget, now: f.gate.now,
-    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
-    fetchImpl: async (url, { method, body }) => Response.json(await request(method, new URL(url).pathname, JSON.parse(body))),
-  });
-  app.token = async () => 'fixture';
-  f.github.request = (method, endpoint, body) => method === 'PATCH'
-    ? app.request(method, endpoint, body)
-    : request(method, endpoint, body);
-  await f.gate.delivery('pull_request', {
-    action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: peer,
-  });
-  assert.equal(result(f).conclusion, 'failure');
-  assert.equal(result(f, later).conclusion, 'failure');
-  for (const head of [sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
-});
+}
 
 test('a SHA-only confirmation cannot spend the last slot needed for known drift revocation', async (t) => {
   const f = queuedFixture();

@@ -267,9 +267,12 @@ export class ApprovalGate {
           const listed = (members) => members?.some(changedHead
             ? (member) => member.number === number : listedAtHead);
           await withGitHubPriority('presentation', async () => {
-            if ((changedHead || unapprovedPull === undefined)
-              && await this.revokeReceiptGroups(number, head, listed) === false) return;
-            if (!blockedPull || receiptRevocationError) return;
+            if (changedHead || unapprovedPull === undefined) {
+              const { deferred, error } = await this.revokeReceiptGroups(number, head, listed);
+              receiptRevocationError ??= error;
+              if (deferred) return;
+            }
+            if (!blockedPull) return;
 
             // Additional reads and writes must not take budget from existing revocations.
             const sharedOnly = (members) => members?.some((member) => member.head === head) && !listed(members);
@@ -278,7 +281,8 @@ export class ApprovalGate {
               const current = await this.confirmReceiptPull(unapprovedPull, number, head);
               if (current?.head.sha !== head) return;
             }
-            await this.revokeReceiptGroups(number, head, sharedOnly);
+            const { error } = await this.revokeReceiptGroups(number, head, sharedOnly);
+            receiptRevocationError ??= error;
           });
         } catch (error) {
           receiptRevocationError ??= error;
@@ -318,8 +322,10 @@ export class ApprovalGate {
         failed = true;
       }
     }
-    if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
-    return !deferred;
+    return {
+      deferred,
+      error: failed ? new Error('Known approval-gate authority could not be fully revoked') : undefined,
+    };
   }
 
   async revokeKnown(heads = this.checks.keys(), summary = 'Live approval membership unavailable; prior authority revoked') {
