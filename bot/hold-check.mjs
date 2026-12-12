@@ -244,7 +244,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       const expected = snapshot(members);
       stage = 'verify';
       reason = 'evaluation_failed';
-      await rememberGroup(target, members, group.head_ref);
+      await rememberGroup(target, members);
       const results = [];
       for (const member of members) {
         reason = 'member_unverified';
