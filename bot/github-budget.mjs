@@ -160,7 +160,8 @@ export class GitHubBudget {
         }
         if (constraints.length) {
           const [retryAt, reason] = constraints.reduce((a, b) => b[0] > a[0] ? b : a);
-          throw new GitHubBudgetDeferred(priority, Math.max(now + 1, retryAt), reason);
+          throw Object.assign(new GitHubBudgetDeferred(priority, Math.max(now + 1, retryAt), reason),
+            { serverBackoff: s.blockedUntil > now });
         }
         if (s.sequence >= Number.MAX_SAFE_INTEGER) throw new Error('Accounting sequence exhausted');
         const minute = Math.floor(now / MINUTE);

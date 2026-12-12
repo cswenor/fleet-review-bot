@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Scheduled replays of signed review dismissals and `hold` label additions preserve their retry attempts when a shared GitHub rate-limit backoff is already active. After backoff, the bot rechecks live GitHub state before revoking affected approvals.
+- Signed review dismissals and `hold` label additions preserve their retry attempts when GitHub rate-limit backoff prevents the first live PR read, including when it starts after replay admission. After backoff, the bot rechecks live GitHub state before revoking affected approvals.
 
 ## 0.2.9
 
