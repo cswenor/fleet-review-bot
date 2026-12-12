@@ -416,7 +416,7 @@ export class ApprovalGate {
         return;
       }
       const includePending = eligible ? ({ head_sha, priority: rank }) =>
-        rank < priority && matches(gate.dependencies.get(head_sha)) : undefined;
+        rank < REVOCATION_ORDER.listed && matches(gate.dependencies.get(head_sha)) : undefined;
       for (const { head_sha } of gate.orderedRevocations(id, priority, includePending)) yield head_sha;
     }
     try {

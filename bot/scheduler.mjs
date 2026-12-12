@@ -36,6 +36,13 @@ class PriorityDiscoveryUnavailable extends Error {
   }
 }
 
+class CancellationCheckRejected extends Error {
+  constructor(review, cause) {
+    super(cause.message, { cause });
+    this.review = review;
+  }
+}
+
 class SchedulerTickFailure extends Error {
   constructor(stage, cause) {
     super(cause?.message ?? 'scheduler_tick_failed', { cause });
@@ -261,6 +268,8 @@ export class Scheduler {
     catch { return false; }
   }
   processDelivery(id) {
+    // Intake is durable; review execution must wait for startup recovery.
+    if (this.startupRecoveryPending) return Promise.resolve();
     const delivery = this.store.get('SELECT * FROM deliveries WHERE id=?', id);
     const marked = [];
     const pending = [];
@@ -398,6 +407,17 @@ export class Scheduler {
     if (!this.store.hasPendingRevocations(id)) return;
     await this.approvalGate?.drainRevocations(id, options);
     if (this.store.hasPendingRevocations(id)) throw new Error('Approval-gate revocations pending');
+  }
+  async #recoverExactRevocations() {
+    if (this.mode === 'off' || !this.approvalGate) return;
+    for (const { delivery_id } of this.store.all(`SELECT DISTINCT delivery_id FROM approval_gate_revocations
+      WHERE app_id=? AND repo=? ORDER BY delivery_id`, this.github.appId, this.github.repo)) {
+      if (this.now() < this.github.retryAt) break;
+      try { await this.drainDeliveryRevocations(delivery_id, { recoveryOnly: true }); }
+      catch (error) {
+        this.log({ event: 'approval_gate_revocation_retry_failed', cause: safeErrorCause(error) });
+      }
+    }
   }
   async retryReceivedNow({ plansOnly = false } = {}) {
     if (this.mode === 'off') return;
@@ -648,7 +668,14 @@ export class Scheduler {
     }
     if (failure) {
       if (!(['github_rate_limited', 'github_budget_deferred'].includes(failure.code) && Number.isSafeInteger(failure.retryAt))
-        && failure.message !== 'github_timeout' && !(failure.github?.status >= 500 && failure.github.status <= 599)) throw failure;
+        && failure.message !== 'github_timeout' && !(failure.github?.status >= 500 && failure.github.status <= 599)) {
+        // Only a rejection of this particular check lookup/write can open the
+        // independent deny-only path. Local faults and shared limits cannot.
+        if (failure.code === undefined && [404, 409, 410, 422].includes(failure.github?.status)) {
+          throw new CancellationCheckRejected(row.id, failure);
+        }
+        throw failure;
+      }
       const result = JSON.parse(this.store.review(row.id).result_json);
       result.cancellation_terminal_pending.retry_at = Math.max(this.now() + 1000,
         Number.isSafeInteger(failure.retryAt) ? failure.retryAt : this.now() + 60000);
@@ -668,8 +695,32 @@ export class Scheduler {
       await this.finishCancellationTerminal(row);
     }
   }
+  async #resumeMaintenanceCancellationTerminals() {
+    try { await this.resumeCancellationTerminals(); }
+    catch (error) {
+      if (error instanceof CancellationCheckRejected) (this.rejectedCancellationChecks ??= new Set()).add(error.review);
+      throw error;
+    }
+    for (const id of this.rejectedCancellationChecks ?? []) {
+      const row = this.store.review(id);
+      const pending = JSON.parse(row?.result_json ?? '{}').cancellation_terminal_pending;
+      if (!pending || pending.check_done) this.rejectedCancellationChecks.delete(id);
+    }
+    return !this.rejectedCancellationChecks?.size;
+  }
   async recover({ waitForPublications = true } = {}) {
-    await this.resumeCancellationTerminals();
+    try { if (!await this.#resumeMaintenanceCancellationTerminals()) return; }
+    catch (error) {
+      if (waitForPublications || !(error instanceof CancellationCheckRejected)) throw error;
+      // Start intake and the timer, but defer the ordinary recovery pass until
+      // the native terminal fence clears. The timer can still pay exact denials.
+      this.startupRecoveryPending = true;
+      this.recordTickFailure(new SchedulerTickFailure('maintenance', error));
+      return;
+    }
+    await this.#recoverExecutions(waitForPublications);
+  }
+  async #recoverExecutions(waitForPublications) {
     if (this.mode === 'off') { await this.reconcileArmed(); return; }
     const rows = this.store.all("SELECT * FROM reviews WHERE status IN ('running','publishing')");
     // Fast CI still owns admission. No runner dispatch or in-progress check
@@ -2013,11 +2064,16 @@ export class Scheduler {
   tick() {
     // Every existing timer tick observes executions, even when the authority queue
     // is blocked. Per-row leases prevent duplicate polls and publications.
-    const pump = this.executionPump().catch((cause) => { throw new SchedulerTickFailure('execution_pump', cause); });
-    if (this.busy) return pump;
+    const pump = this.startupRecoveryPending ? undefined
+      : this.executionPump().catch((cause) => { throw new SchedulerTickFailure('execution_pump', cause); });
+    if (this.busy) return pump ?? Promise.resolve();
     this.busy = true;
     const maintenance = this.serialize(() => this.tickNow())
-      .then(async () => { this.lastTickCompletedAt = this.now(); await Promise.all(await this.refill()); })
+      .then(async () => {
+        if (this.rejectedCancellationChecks?.size) return;
+        this.lastTickCompletedAt = this.now();
+        await Promise.all(await this.refill());
+      })
       .catch((cause) => { throw new SchedulerTickFailure('maintenance', cause); })
       .finally(() => { this.busy = false; });
     return Promise.all([pump, maintenance]);
@@ -2025,7 +2081,17 @@ export class Scheduler {
   async tickNow() {
     try {
       if (this.admission) this.mode = (await this.admission.refresh()).mode;
-      await this.resumeCancellationTerminals();
+      try {
+        if (!await this.#resumeMaintenanceCancellationTerminals()) return;
+      } catch (error) {
+        if (error instanceof CancellationCheckRejected) await this.#recoverExactRevocations();
+        throw error;
+      }
+      if (this.startupRecoveryPending) {
+        await this.#recoverExecutions(false);
+        this.startupRecoveryPending = false;
+        return;
+      }
       if (this.mode === 'off') { await this.reconcileArmed(); return; }
       if (this.now() < this.github?.retryAt) return;
       try {

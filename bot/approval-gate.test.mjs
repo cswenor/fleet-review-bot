@@ -800,6 +800,66 @@ test(`promotion preserves receipt-map order with one presentation slot (retry: $
 });
 }
 
+test('a failed listed receipt does not take the remaining shared presentation slot', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const [pull, peer] = f.pulls;
+  const listed = sha('e');
+  const shared = sha('7');
+  await gate.delivery('merge_group', f.payload);
+  const ref = 'refs/heads/gh-readonly-queue/main/pr-2-later';
+  f.refs.push({ ref, object: { sha: shared } });
+  f.queue.splice(0, f.queue.length, {
+    position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: shared },
+    pullRequest: { number: peer.number, headRefOid: peer.head.sha },
+  });
+  await gate.delivery('merge_group', { ...f.payload, merge_group: {
+    ...f.payload.merge_group, head_sha: shared, base_sha: sha('c'), head_ref: ref,
+  } });
+  assert.equal(result(f, listed).conclusion, 'success');
+  assert.equal(result(f, shared).conclusion, 'success');
+  f.queue.length = 0;
+  pull.labels = [{ name: 'hold' }];
+  const listedPath = `${root}/check-runs/${result(f, listed).id}`;
+  const sharedPath = `${root}/check-runs/${result(f, shared).id}`;
+  const request = f.github.request;
+  const paginate = f.github.paginate;
+  const wire = [];
+  const app = new GitHubApp({
+    appId: f.github.appId, repo: repository, now: f.gate.now,
+    budget: new GitHubBudget({ store, scope: 'listed-shared-retry', now: f.gate.now,
+      limits: { presentation: { charge: 3 } } }),
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      const { pathname, search } = new URL(url);
+      wire.push([method, pathname]);
+      if (method === 'GET') return Response.json({ check_runs: await paginate(pathname + search) });
+      if (pathname === listedPath) return Response.json({ message: 'check-specific rejection' }, { status: 422 });
+      return Response.json(await request(method, pathname, JSON.parse(body)));
+    },
+  });
+  app.token = async () => 'fixture';
+  let retry = false;
+  f.github.request = (method, path, body) => method === 'PATCH' && (path === listedPath || path === sharedPath)
+    ? retry ? app.request(method, path, body) : Promise.reject(new Error('Listed check temporarily unwritable'))
+    : request(method, path, body);
+  f.github.paginate = async (path, key) => retry && path.includes(`/commits/${listed}/`)
+    ? (await app.request('GET', path))[key] : paginate(path, key);
+  const id = 'listed-to-shared';
+  const event = 'pull_request';
+  const payload = { action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: structuredClone(pull) };
+  store.receiveDelivery(id, event, payload, f.gate.now());
+  await assert.rejects(gate.delivery(event, payload, id), /authority could not be fully revoked/u);
+  pull.head.sha = peer.head.sha;
+  retry = true;
+  await assert.rejects(gate.delivery(event, payload, id, 2), /authority could not be fully revoked/u);
+  assert.equal(result(f, listed).conclusion, 'success', 'the failed listed check is still due');
+  assert.equal(result(f, shared).conclusion, 'failure', 'the independent shared check gets the last presentation slot');
+  assert.deepEqual(wire, [['GET', `${root}/commits/${listed}/check-runs`], ['PATCH', listedPath], ['PATCH', sharedPath]]);
+});
+
 test('normal recovery keeps visible prefix order after reverse-order receipt promotion', async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-normal-order-'));
@@ -1319,20 +1379,23 @@ test('one evaluation revokes only the last observed changed head on retry', asyn
   assert.equal(result(f, first)?.conclusion, 'success', 'the valid peer must not lose its check on replay');
 });
 
-test('restart after a durable cancellation cannot cancel a replacement review', async (t) => {
+for (const terminalFault of ['local interruption', 'hard rejection during tick', 'hard rejection during startup']) {
+test(`durable cancellation recovery with ${terminalFault}`, async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-cancel-plan-'));
   const path = join(directory, 'state.sqlite');
   let store = new Store(path);
   t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
   let interrupt = true;
+  let hardRejection = terminalFault !== 'local interruption';
   const released = [];
   const terminal = [];
   const start = () => {
     const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
     const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now,
-      mergeLaneEnabled: false, publisher: {
+      log: (event) => f.logs.push(event), mergeLaneEnabled: false, publisher: {
         terminal: async (row) => {
+          if (hardRejection) throw Object.assign(new Error('Terminal check rejected'), { github: { status: 422 } });
           if (interrupt) throw new Error('Cancel interrupted after committing local state');
           terminal.push(row.id);
         },
@@ -1365,13 +1428,62 @@ test('restart after a durable cancellation cannot cancel a replacement review', 
   const id = 'cancel-before-restart';
   store.receiveDelivery(id, 'pull_request', { action: 'edited', changes: { base: {} },
     repository: { full_name: repository }, pull_request: edited }, f.gate.now());
-  await assert.rejects(scheduler.processDelivery(id), /Cancel interrupted/u);
+  await assert.rejects(scheduler.processDelivery(id), hardRejection ? /Terminal check rejected/u : /Cancel interrupted/u);
   assert.equal(store.review(old.id).status, 'cancelled');
-  store.close();
+  assert.equal(result(f, sha('e')).conclusion, 'success');
+  if (terminalFault === 'local interruption') {
+    await assert.rejects(scheduler.recover({ waitForPublications: false }), /Cancel interrupted/u);
+    assert.equal(result(f, sha('e')).conclusion, 'success');
+  }
+  if (terminalFault !== 'hard rejection during tick') {
+    store.close();
+    store = new Store(path);
+    ({ scheduler } = start());
+  }
 
   interrupt = false;
-  store = new Store(path);
-  ({ scheduler } = start());
+  if (hardRejection) {
+    if (terminalFault === 'hard rejection during startup') {
+      await scheduler.recover({ waitForPublications: false });
+      f.github.retryAt = f.gate.now() + 1000;
+      await scheduler.tick();
+      assert.equal(result(f, sha('e')).conclusion, 'success', 'the global limit still prevents the deny-only drain');
+      f.advance();
+    }
+    await assert.rejects(scheduler.tick(), /Terminal check rejected/u);
+    const server = createWebhookServer({ store, scheduler, secret: 'fixture-secret', now: f.gate.now,
+      fetchImpl: async () => ({ ok: true }) });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const url = `http://127.0.0.1:${server.address().port}`;
+      assert.equal((await fetch(`${url}/health`)).status, 503);
+      if (terminalFault === 'hard rejection during startup') {
+        const body = '{}';
+        const signature = createHmac('sha256', 'fixture-secret').update(body).digest('hex');
+        const response = await fetch(`${url}/github`, { method: 'POST', body, headers: {
+          'x-hub-signature-256': `sha256=${signature}`, 'x-github-delivery': 'accepted-during-startup', 'x-github-event': 'ping',
+        } });
+        assert.equal(response.status, 202);
+        await scheduler.operations;
+        assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', 'accepted-during-startup').state, 'received');
+      }
+    } finally { await new Promise((resolve) => server.close(resolve)); }
+    assert.equal(result(f, sha('e')).conclusion, 'failure', 'independent exact denial drains while terminal check is unwritable');
+    assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'received');
+    assert.ok(JSON.parse(store.review(old.id).result_json).cancellation_terminal_pending);
+    assert.equal(terminal.length, 0);
+    hardRejection = false;
+    if (terminalFault === 'hard rejection during startup') {
+      f.advance();
+      await scheduler.tick();
+      await scheduler.operations;
+      assert.deepEqual(terminal, [old.id]);
+      for (const deliveryId of [id, 'accepted-during-startup']) {
+        assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', deliveryId).state, 'processed');
+      }
+      return;
+    }
+  }
   const replacement = store.enqueue({ pr: 1, head_sha: pull.head.sha, base_ref: 'main', reason: 'synchronize', due: 0 }, f.gate.now());
   store.update(replacement.id, { status: 'running', run_id: 'replacement-run' });
   f.advance();
@@ -1383,6 +1495,7 @@ test('restart after a durable cancellation cannot cancel a replacement review', 
   assert.equal(result(f, sha('e')).conclusion, 'failure');
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
 });
+}
 
 function unbuiltTailFixture() {
   const f = queuedFixture();
