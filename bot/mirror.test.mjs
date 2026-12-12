@@ -328,14 +328,15 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal(await readFile(join(root, 'work', 'missing-ref', 'repo', 'feature.txt'), 'utf8'), 'ref not yet published\n');
   assert.equal(await mirror.carry(sameHead, original, pr), null, 'trusted policy drift invalidates exact-head reuse');
   assert.equal((await prepareRereview('policy-drift')).sameHeadRereview, undefined, 'a stale proof cannot narrow a new run');
-  const rerate = async (id) => {
+  const rerate = async (id, findingPath = 'review/head/baseline.txt', afterPrepare) => {
     const row = { ...sameHead, run_id: id, head_sha: missing };
-    const prior = { id: 'F10', severity: 'blocking', file: 'feature.txt', line: 1, status: 'still_open',
+    const prior = { id: 'F10', severity: 'blocking', file: 'baseline.txt', line: 1, status: 'still_open',
       category: 'correctness', title: 'Retry gap', scenario: 'An uncommon retry fails' };
     const metadata = await mirror.prepare(row, pr, [prior], null, null);
+    await afterPrepare?.();
     const report = { reviewed_sha: missing, inputs_sufficient: true, prior_findings_checked: true, suggestions: [],
       findings: [{ ...prior, severity: 'P2' }] };
-    const reads = ['review/diff.patch', 'review/head/feature.txt'].flatMap((path, i) => [
+    const reads = ['review/diff.patch', 'review/head/feature.txt', findingPath].flatMap((path, i) => [
       { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: `${i}`, toolName: 'read', args: { path } } },
       { type: 'message', message: { role: 'toolResult', toolCallId: `${i}`, toolName: 'read', isError: false } },
     ]);
@@ -355,9 +356,16 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.ok(untrustedRating.result.reasons.includes('prior_findings_incomplete'), 'the PR policy cannot opt in');
   await writeFile(join(source, '.github/review-policy.md'), directive);
   commit('Opt in on trusted main');
-  const trusted = await rerate('main-opt-in');
+  const notInspected = await rerate('main-opt-in-uninspected', 'review/base/baseline.txt');
+  assert.ok(notInspected.result.reasons.includes('prior_findings_incomplete'), 'the diff and other files do not prove a read of the prior finding at head');
+  const trusted = await rerate('main-opt-in', undefined, async () => {
+    await writeFile(join(source, '.github/review-policy.md'), 'Withdraw advisory downgrade opt-in\n');
+    commit('Withdraw trusted main opt-in after dispatch');
+  });
   assert.deepEqual(trusted.result.freshPolicyReclassifiedIds, ['F10']);
   assert.equal(trusted.findings[0].severity, 'P2');
+  const nextReview = await rerate('main-opt-in-withdrawn');
+  assert.ok(nextReview.result.reasons.includes('prior_findings_incomplete'), 'withdrawal applies to the next review of the same head');
   git('switch', '-q', 'rebased');
   git('update-ref', 'refs/heads/main', current);
   assert.equal(await mirror.carry(sameHead, original, pr), null, 'changed base patch invalidates exact-head reuse even with identical policy');
