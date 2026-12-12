@@ -1059,50 +1059,98 @@ test('a Gate cleared before the evaluation read leaves an exact queued group gre
   assert.ok(f.writes.slice(before).every((write) => write.conclusion !== 'failure'));
 });
 
-test('signed native draft completes without replay when an omitted group write fails', async (t) => {
-  const f = queuedFixture();
-  await f.gate.reconcile();
-  const omitted = f.queue.pop().headCommit.oid;
-  const checkId = result(f, omitted).id;
-  let missed = false;
-  const request = f.github.request;
-  f.github.request = async (method, endpoint, body) => {
-    if (method === 'PATCH' && endpoint === `${root}/check-runs/${checkId}` && body.conclusion === 'failure') {
-      missed = true;
-      throw new Error('Receipt write unavailable');
-    }
-    return request(method, endpoint, body);
-  };
-  const store = new Store(':memory:');
-  const scheduler = new Scheduler({ store, github: f.github, publisher: new Publisher({ github: f.github, store }),
-    approvalGate: f.gate, mode: 'advisory', mergeLaneEnabled: false });
-  const secret = 'fixture-native-draft';
-  const server = createWebhookServer({ store, scheduler, secret, appId: f.github.appId });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    await new Promise((resolve) => server.close(resolve));
-    store.close();
-  });
-  const pull = f.pulls[0];
-  pull.draft = true;
-  const id = 'native-draft-receipt-miss';
-  const body = JSON.stringify({ action: 'converted_to_draft', repository: { full_name: repository }, pull_request: pull });
-  const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body, headers: {
-    'x-github-event': 'pull_request', 'x-github-delivery': id,
-    'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`,
-  } });
-  assert.equal(response.status, 202);
-  await scheduler.operations;
-  assert.equal(missed, true);
-  assert.equal(result(f).conclusion, 'failure');
-  assert.equal(result(f, omitted).conclusion, 'success');
-  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'group gone', 'exhausted']) {
+  test(`omitted group delivery replay: ${outcome}`, async (t) => {
+    const f = queuedFixture();
+    await f.gate.reconcile();
+    const omitted = f.queue.at(-1).headCommit.oid;
+    const endpoint = `${root}/check-runs/${result(f, omitted).id}`;
+    f.queue.length = 0;
+    const pull = f.pulls[1]; // Only the second group contains this PR.
+    const native = outcome === 'native deferral';
+    if (native) pull.body = '- [ ] Gate: owner sign-off';
+    else pull.labels = [{ name: 'hold' }];
+    const store = new Store(':memory:');
+    const scheduler = new Scheduler({ store, github: f.github, publisher: new Publisher({ github: f.github, store }),
+      approvalGate: f.gate, now: f.gate.now, mode: 'advisory', mergeLaneEnabled: false,
+      log: (event) => f.logs.push(event) });
+    const secret = 'fixture-receipt-replay';
+    const server = createWebhookServer({ store, scheduler, secret, appId: f.github.appId, now: f.gate.now });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(async () => {
+      await new Promise((resolve) => server.close(resolve));
+      store.close();
+    });
 
-  f.github.request = request;
-  f.advance();
-  await f.gate.reconcile();
-  assert.equal(result(f, omitted).conclusion, 'failure');
-});
+    const request = f.github.request;
+    let blocked = true;
+    let refReads = 0;
+    let revocations = 0;
+    let app;
+    if (native) {
+      const budget = new GitHubBudget({ store, scope: 'approval-budget', now: f.gate.now,
+        limits: { presentation: { charge: 1 } } });
+      budget.settle(budget.reserve('presentation'), { status: 200 });
+      app = new GitHubApp({ appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+        privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+        fetchImpl: async () => assert.fail('Presentation deferral must not dispatch the write') });
+      app.token = async () => 'fixture';
+    }
+    f.github.request = async (method, path, body) => {
+      if (path.includes('/git/matching-refs/')) refReads++;
+      if (method === 'PATCH' && path === endpoint && body.conclusion === 'failure') {
+        assert.equal(githubPriority(), 'presentation');
+        revocations++;
+        if (blocked) {
+          if (app) return app.request(method, path, body);
+          throw new Error('Receipt write unavailable');
+        }
+      }
+      return request(method, path, body);
+    };
+
+    const id = 'omitted-group-replay';
+    const body = JSON.stringify({ action: native ? 'edited' : 'labeled', label: pull.labels[0],
+      repository: { full_name: repository }, pull_request: pull });
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body, headers: {
+      'x-github-event': 'pull_request', 'x-github-delivery': id,
+      'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`,
+    } });
+    assert.equal(response.status, 202);
+    await scheduler.operations;
+    const receipt = () => ({ ...store.get('SELECT state,attempts FROM deliveries WHERE id=?', id) });
+    assert.deepEqual(receipt(), { state: 'received', attempts: 1 });
+    assert.equal(result(f, pull.head.sha).conclusion, 'failure');
+    assert.equal(result(f, omitted).conclusion, 'success');
+    assert.equal(refReads, 0, 'initial delivery does not read refs');
+
+    if (outcome === 'healthy again') pull.labels = [];
+    if (outcome === 'group gone') f.refs.pop();
+    blocked = outcome === 'exhausted';
+    f.advance();
+    await scheduler.tickNow(); // The due sweep sees an empty queue; delivery replay owns the revocation.
+    if (blocked) {
+      for (let i = 0; i < 2; i++) {
+        f.advance(20_000);
+        await scheduler.tickNow();
+      }
+      assert.deepEqual(receipt(), { state: 'received', attempts: 3 });
+      assert.equal(revocations, 3, 'no fourth attempt');
+      assert.equal(result(f, omitted).conclusion, 'success');
+      assert.deepEqual(f.logs.find((event) => event.exhausted), {
+        event: 'delivery_retry_failed', id, exhausted: 'approval_gate_revocation', group: omitted,
+        cause: { name: 'Error', message: 'Receipt write unavailable' },
+      });
+    } else {
+      const revoke = native || outcome === 'signed failure';
+      assert.deepEqual(receipt(), { state: 'processed', attempts: 2 });
+      assert.equal(revocations, revoke ? 2 : 1);
+      assert.equal(refReads, outcome === 'healthy again' ? 0 : 1);
+      assert.equal(result(f, omitted).conclusion, revoke ? 'failure' : 'success');
+    }
+    assert.equal(result(f, sha('d')).conclusion, 'success', 'the unrelated group stays green');
+  });
+}
 
 test('a hold on a retargeted member revokes its omitted groups', async () => {
   const f = queuedFixture();
@@ -1354,8 +1402,7 @@ for (const listedAttempt of ['last slot', 'lost response']) {
     const delivery = f.gate.delivery('pull_request', {
       action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: peer,
     });
-    if (listedAttempt === 'last slot') await delivery;
-    else await assert.rejects(delivery, /authority could not be fully revoked/u);
+    await assert.rejects(delivery, /authority could not be fully revoked/u);
 
     const writtenHeads = listedAttempt === 'last slot' ? [sha('a'), later] : [sha('a'), later, sha('d'), sha('e')];
     assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]),
@@ -1411,7 +1458,7 @@ test('a SHA-only confirmation cannot spend the last slot needed for known drift 
     ? app.request(method, endpoint, body)
     : request(method, endpoint, body);
 
-  await f.delivery('pull_request_review', 'dismissed');
+  await assert.rejects(f.delivery('pull_request_review', 'dismissed'), /authority could not be fully revoked/u);
   for (const target of [head, next, original]) assert.equal(result(f, target).conclusion, 'failure', target);
   assert.equal(result(f, extra).conclusion, 'success');
 });
@@ -1452,11 +1499,11 @@ test('a deferred historical group write preserves headroom for the next visible 
   f.github.paginate = meter(f.github.paginate);
   f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
   f.reviews.set(2, [{ ...approved(sha('b'))[0], state: 'DISMISSED' }]);
-  await f.delivery('pull_request_review', 'dismissed');
+  await assert.rejects(f.delivery('pull_request_review', 'dismissed'), /authority could not be fully revoked/u);
   assert.equal(result(f, sha('d')).conclusion, 'success');
   assert.equal(result(f, currentHead).conclusion, 'success');
   assert.ok(f.logs.some(({ event, pr }) => event === 'app_approval_receipt_revocation_deferred' && pr === 1));
-  await f.delivery('pull_request_review', 'dismissed', f.pulls[1]);
+  await assert.rejects(f.delivery('pull_request_review', 'dismissed', f.pulls[1]), /authority could not be fully revoked/u);
   assert.equal(result(f, sha('b')).conclusion, 'failure');
   assert.equal(result(f, currentHead).conclusion, 'failure');
 });

@@ -12,6 +12,12 @@ const deferredSweep = (error) => ['github_budget_deferred', 'github_rate_limited
 const isDismissal = (event, payload) => event === 'pull_request_review' && payload.action === 'dismissed';
 const isHoldAddition = (event, payload) => event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
 
+function receiptRevocationError(group, cause) {
+  return Object.assign(new Error('Known approval-gate authority could not be fully revoked', { cause }), {
+    approvalGroup: group,
+  });
+}
+
 // Only the deployed App's installation token publishes this check. Actions
 // callers retain the generic hold-only status; no PR workflow is authority.
 export class ApprovalGate {
@@ -219,7 +225,7 @@ export class ApprovalGate {
       && (isDismissal(event, payload) || isHoldAddition(event, payload));
   }
 
-  async delivery(event, payload, chargeRevocationAttempt) {
+  async delivery(event, payload, chargeRevocationAttempt, replay = false) {
     if (payload.repository?.full_name !== this.github.repo) return;
     let number;
     let head = payload.pull_request?.head?.sha;
@@ -227,15 +233,7 @@ export class ApprovalGate {
     let nativeDeniedHead;
     let unapprovedPull;
     let changedHead;
-    let receiptRevocationError;
-    const recordReceiptError = (error, supplemental) => {
-      if (!error) return;
-      if (supplemental) {
-        this.log({ event: 'app_approval_receipt_revocation_incomplete', pr: number, head });
-      } else {
-        receiptRevocationError ??= error;
-      }
-    };
+    let receiptError;
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {
         await this.evaluate('merge_group', payload);
@@ -287,18 +285,33 @@ export class ApprovalGate {
         // Visible groups and queue-error fallback retain their normal priority.
         const listedAtHead = (member) => member.number === number && member.head === head;
         const confirmListed = unapprovedPull !== undefined
-          && this.dependencies.values().some((members) => members?.some(listedAtHead));
+          && this.dependencies.entries().find(([, members]) => members?.some(listedAtHead))?.[0];
+        let liveGroups;
+        // Only replay needs to distinguish an omitted live ref from a retired group.
+        const isLive = replay ? async (sha) => {
+          if (!liveGroups) {
+            const refs = await this.github.request('GET', `${this.base}/git/matching-refs/${QUEUE_REFS.slice('refs/'.length)}`);
+            if (!Array.isArray(refs)) throw new Error('Unknown approval-gate queue refs');
+            liveGroups = new Set(refs.filter((ref) => ref.ref?.startsWith(QUEUE_REFS)).map((ref) => ref.object?.sha));
+          }
+          return liveGroups.has(sha);
+        } : undefined;
         try {
           if (confirmListed) {
             const current = await withGitHubPriority('presentation',
-              () => this.confirmReceiptPull(unapprovedPull, number, head, (sha) => { changedHead = sha; }));
+              () => this.confirmReceiptPull(unapprovedPull, number, head, confirmListed,
+                (sha) => { changedHead = sha; }));
             if (current?.head.sha === head) unapprovedPull = undefined;
           }
+        } catch (error) {
+          receiptError = error;
+        }
+        try {
           if (changedHead && await this.publish(changedHead, 'failure', HEAD_CHANGED) === false) {
             throw new Error('Changed PR head revocation deferred');
           }
         } catch (error) {
-          receiptRevocationError = error;
+          receiptError ??= error;
         }
         try {
           // A live draft/Gate veto belongs to the PR, including receipts from before a push.
@@ -306,9 +319,8 @@ export class ApprovalGate {
             ? (member) => member.number === number : listedAtHead);
           await withGitHubPriority('presentation', async () => {
             if (changedHead || unapprovedPull === undefined) {
-              const { deferred, error } = await this.revokeReceiptGroups(number, head, listed);
-              // Native receipt-only misses belong to the live sweep, not delivery replay.
-              recordReceiptError(error, nativeDenial && !changedHead);
+              const { deferred, error } = await this.revokeReceiptGroups(number, head, listed, isLive);
+              receiptError ??= error;
               if (deferred) return;
             }
             if (!blockedPull) return;
@@ -317,22 +329,24 @@ export class ApprovalGate {
             const sharedHead = nativeDeniedHead ?? head;
             const sharedOnly = (members) => members?.some((member) => member.head === sharedHead) && !listed(members);
             if (unapprovedPull !== undefined) {
-              if (confirmListed || !this.dependencies.values().some(sharedOnly)) return;
-              const current = await this.confirmReceiptPull(unapprovedPull, number, head);
+              if (confirmListed) return;
+              const match = this.dependencies.entries().find(([, members]) => sharedOnly(members));
+              if (!match) return;
+              const current = await this.confirmReceiptPull(unapprovedPull, number, head, match[0]);
               if (current?.head.sha !== head) return;
             }
-            const { error } = await this.revokeReceiptGroups(number, sharedHead, sharedOnly);
-            recordReceiptError(error, nativeDenial);
+            const { error } = await this.revokeReceiptGroups(number, sharedHead, sharedOnly, isLive);
+            receiptError ??= error;
           });
         } catch (error) {
-          receiptRevocationError ??= error;
+          receiptError ??= error;
         }
       }
     }
-    if (receiptRevocationError) throw receiptRevocationError;
+    if (receiptError) throw receiptError;
   }
 
-  async confirmReceiptPull(reviewedPull, number, head, observeDrift) {
+  async confirmReceiptPull(reviewedPull, number, head, group, observeDrift) {
     try {
       // A complete review list does not prove that the PR still shares this head.
       const current = await this.github.request('GET', `${this.base}/pulls/${reviewedPull}`);
@@ -344,28 +358,33 @@ export class ApprovalGate {
     } catch (error) {
       this.log({ event: error.code === 'github_budget_deferred'
         ? 'app_approval_receipt_revocation_deferred' : 'app_approval_receipt_review_head_unverified', pr: number, head });
+      throw receiptRevocationError(group, error);
     }
   }
 
-  async revokeReceiptGroups(number, head, matches) {
-    let failed = false;
-    let deferred = false;
+  async revokeReceiptGroups(number, head, matches, isLive) {
+    let error;
     for (const [sha, members] of this.dependencies) {
       if (!matches(members)) continue;
+      const check = this.checks.get(sha);
+      if (check?.status === 'completed' && check.conclusion === 'failure') continue;
+      if (isLive) {
+        try {
+          if (!await isLive(sha)) continue;
+        } catch (cause) {
+          return { deferred: true, error: receiptRevocationError(sha, cause) };
+        }
+      }
       try {
         if (await this.publish(sha, 'failure', 'Queue approval or hold authority blocked; re-evaluation required') === false) {
           this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });
-          deferred = true;
-          break;
+          return { deferred: true, error: receiptRevocationError(sha, new Error('Presentation budget deferred check revocation')) };
         }
-      } catch {
-        failed = true;
+      } catch (cause) {
+        error = receiptRevocationError(sha, cause);
       }
     }
-    return {
-      deferred,
-      error: failed ? new Error('Known approval-gate authority could not be fully revoked') : undefined,
-    };
+    return { error };
   }
 
   async revokeKnown(heads = this.checks.keys(), summary = 'Live approval membership unavailable; prior authority revoked') {

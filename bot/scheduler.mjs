@@ -331,7 +331,7 @@ export class Scheduler {
     }
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
     this.dirtyDelivery(delivery.event, payload);
-    if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined) === false) return;
+    if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined, replay) === false) return;
     const pr = payload.pull_request;
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
@@ -341,13 +341,16 @@ export class Scheduler {
   }
   async retryReceivedNow() {
     if (this.mode === 'off') return;
-    for (const delivery of this.store.all("SELECT id FROM deliveries WHERE state='received' AND attempts<3 AND received_at<=? AND updated_at<=? AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id)",
+    for (const delivery of this.store.all("SELECT id,attempts FROM deliveries WHERE state='received' AND attempts<3 AND received_at<=? AND updated_at<=? AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id)",
       this.now() - 15000, this.now() - 15000)) {
       try { await this.processDeliveryNow(delivery.id, true); } catch (error) {
         if (this.reconcileCounts) this.reconcileCounts.failed++;
         const clean = (value, limit) => sanitize(value, { secrets: this.publisher?.secrets ?? [], limit });
+        const exhaustedRevocation = delivery.attempts === 2 && error?.approvalGroup;
+        const cause = exhaustedRevocation ? error.cause : error;
         this.log({ event: 'delivery_retry_failed', id: delivery.id,
-          cause: { name: clean(error?.name ?? 'Error', 100), message: clean(error?.message ?? error, 1000) } });
+          ...(exhaustedRevocation ? { exhausted: 'approval_gate_revocation', group: error.approvalGroup } : {}),
+          cause: { name: clean(cause?.name ?? 'Error', 100), message: clean(cause?.message ?? cause, 1000) } });
       }
     }
   }

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Signed review dismissals and `hold` label additions preserve their retry attempts when GitHub rate-limit backoff prevents the first live PR read, including when it starts after replay admission. After backoff, the bot rechecks live GitHub state before revoking affected approvals.
+- If revoking a known merge group omitted from GitHub's queue view fails or is deferred, the delivery stays pending for the normal retry path. Retries recheck the live PR and skip retired groups. Exhaustion identifies the delivery, group and last failure in the retry log.
 
 ## 0.2.9
 
