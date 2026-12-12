@@ -177,7 +177,7 @@ export class Store {
     }
     const findingColumns = new Set(this.all('PRAGMA table_info(findings)').map((column) => column.name));
     for (const [name, type] of Object.entries({ category: 'TEXT', stock_replacement: 'TEXT', introduced_by_pr: 'INTEGER',
-      baseline_settled: 'INTEGER NOT NULL DEFAULT 0' })) {
+      baseline_settled: 'INTEGER NOT NULL DEFAULT 0', fingerprint: 'TEXT' })) {
       if (!findingColumns.has(name)) this.db.exec(`ALTER TABLE findings ADD COLUMN ${name} ${type}`);
     }
     if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'rerequest_watermark')) {
@@ -322,12 +322,19 @@ export class Store {
         const blockers = new Set(this.findings(current.pr, true).map(({ id }) => id));
         const requiresVerdict = (finding) => proposed.has(finding.id) || (blockers.has(finding.id)
           && (finding.status === 'resolved' || finding.severity !== 'blocking'));
-        const assigned = this.saveFindings(current, intent.findings.filter((finding) => !requiresVerdict(finding)));
+        const pending = [], fingerprints = [];
+        for (const [index, finding] of intent.findings.entries()) {
+          if (requiresVerdict(finding)) continue;
+          fingerprints.push(intent.findingFingerprints?.[index]);
+          pending.push(finding);
+        }
+        const assigned = this.saveFindings(current, pending, fingerprints);
         let index = 0;
         // Keep proposed closures in the report, not in authoritative blocker history.
         intent.findings = intent.findings.map((finding) => requiresVerdict(finding) ? finding : assigned[index++]);
         intent.findingsAssigned = true;
       }
+      delete intent.findingFingerprints;
       intent.publication_id = current.publication_id ?? current.id;
       intent.publication_state ??= 'pending';
       this.update(current.id, { status: 'publishing', result_json: JSON.stringify(intent) });
@@ -734,6 +741,7 @@ export class Store {
       const prior = report.priorFindings?.find((finding) => finding.id === row.finding_id);
       if (!prior || prior.status === 'resolved') break;
       if (prior.severity === 'blocking') return { ...row, ...prior, status: 'still_open', comment_id: row.comment_id,
+        fingerprint: row.fingerprint,
         blocker_policy: prior.blocker_policy ?? this.blockerPolicyReceipt(prior.last_review_id, prior.id) };
       if (!(prior.last_review_id < id)) break;
       id = prior.last_review_id;
@@ -748,19 +756,24 @@ export class Store {
     if (!first?.result_json) return null;
     const original = JSON.parse(first.result_json).findings?.find((finding) =>
       finding.id === id && finding.severity === 'blocking' && finding.status === 'new');
-    return original ? { sha: first.head_sha, file: original.file } : null;
+    return original ? { sha: first.head_sha, file: original.file, line: original.line, category: original.category,
+      title: original.title, scenario: original.scenario } : null;
   }
   findings(pr, blockersOnly = false) {
     return this.all('SELECT * FROM findings WHERE pr=? ORDER BY first_review_id,finding_id', pr)
       .map((row) => this.restoreOpenBlocker(row))
       .filter((row) => !blockersOnly || (row.severity === 'blocking' && row.status !== 'resolved'))
-      .map((row) => ({ ...row, id: row.finding_id,
-        ...(blockersOnly && { blocker_policy: row.blocker_policy
-          ?? this.blockerPolicyReceipt(row.last_review_id, row.finding_id),
-        blocker_origin: this.#blockerOrigin(pr, row.first_review_id, row.finding_id) }),
-        introduced_by_pr: row.introduced_by_pr === null ? null : Boolean(row.introduced_by_pr) }));
+      .map((row) => {
+        const origin = blockersOnly ? this.#blockerOrigin(pr, row.first_review_id, row.finding_id) : null;
+        return { ...row, id: row.finding_id,
+          ...(blockersOnly && { blocker_policy: row.blocker_policy
+            ?? this.blockerPolicyReceipt(row.last_review_id, row.finding_id),
+          blocker_origin: origin && { sha: origin.sha, file: origin.file } }),
+          ...(!row.fingerprint && origin && { fingerprint_origin: origin }),
+          introduced_by_pr: row.introduced_by_pr === null ? null : Boolean(row.introduced_by_pr) };
+      });
   }
-  saveFindings(row, findings) {
+  saveFindings(row, findings, fingerprints = []) {
     const known = new Set(this.all('SELECT finding_id FROM findings WHERE pr=?', row.pr).map(({ finding_id }) => finding_id));
     let next = 1;
     for (const id of known) next = Math.max(next, Number(id.slice(1)) + 1);
@@ -773,13 +786,14 @@ export class Store {
       return { ...finding, id };
     });
     this.transaction(() => {
-      for (const finding of assigned) this.run(`INSERT INTO findings(pr,finding_id,first_review_id,last_review_id,severity,file,line,title,scenario,status,category,stock_replacement,introduced_by_pr)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(pr,finding_id) DO UPDATE SET last_review_id=excluded.last_review_id,
+      for (const [index, finding] of assigned.entries()) this.run(`INSERT INTO findings(pr,finding_id,first_review_id,last_review_id,severity,file,line,title,scenario,status,category,stock_replacement,introduced_by_pr,fingerprint)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(pr,finding_id) DO UPDATE SET last_review_id=excluded.last_review_id,
         severity=excluded.severity,file=excluded.file,line=excluded.line,title=excluded.title,scenario=excluded.scenario,status=excluded.status,
-        category=excluded.category,stock_replacement=excluded.stock_replacement,introduced_by_pr=excluded.introduced_by_pr`,
+        category=excluded.category,stock_replacement=excluded.stock_replacement,introduced_by_pr=excluded.introduced_by_pr,
+        fingerprint=COALESCE(findings.fingerprint,excluded.fingerprint)`,
       row.pr, finding.id, row.id, row.id, finding.severity, finding.file, finding.line, finding.title, finding.scenario,
       finding.status, finding.category ?? null, finding.stock_replacement ?? null,
-      typeof finding.introduced_by_pr === 'boolean' ? Number(finding.introduced_by_pr) : null);
+      typeof finding.introduced_by_pr === 'boolean' ? Number(finding.introduced_by_pr) : null, fingerprints[index] ?? null);
     });
     return assigned;
   }

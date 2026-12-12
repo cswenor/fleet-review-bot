@@ -47,6 +47,25 @@ export function loadThresholds({ git, mainSha }) {
         || (Number.isFinite(value.baselineUnchangedMin) && value.baselineUnchangedMin > 0 && value.baselineUnchangedMin <= 1)) });
 }
 
+const sha256 = (value) => createHash('sha256').update(value).digest('hex');
+const normalizeLines = (value) => value.replaceAll('\r\n', '\n');
+
+function hashFinding(finding, lines) {
+  const { file, line, category, title, scenario } = finding;
+  const index = line - 1;
+  if (!Number.isSafeInteger(line) || index < 0 || !lines[index]?.trim()
+    || !category || !title?.trim() || !scenario?.trim()) return null;
+
+  // Include adjacent lines to distinguish identical statements in different code.
+  const start = Math.max(0, index - 1);
+  const anchor = lines.slice(start, index + 2);
+  for (let other = 0; other <= lines.length - anchor.length; other++) {
+    if (other !== start && anchor.every((text, offset) => lines[other + offset] === text)) return null;
+  }
+  return sha256(JSON.stringify([1, file, category, normalizeLines(title), normalizeLines(scenario),
+    index - start, sha256(anchor.join('\n'))]));
+}
+
 function sameReviewPolicy(current, previous) {
   return ['review_policy_sha256', 'review_config_sha256', 'review_overlay_sha256']
     .every((key) => current[key] === previous?.[key]);
@@ -222,7 +241,12 @@ export class Mirror {
       const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
         ? previous.head_sha : undefined;
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
-      const prior = { prior_head_sha: previous?.head_sha ?? null, findings };
+      const fingerprintOrigins = {};
+      const prior = { prior_head_sha: previous?.head_sha ?? null,
+        findings: findings.map(({ fingerprint, fingerprint_origin, ...finding }) => {
+          if (fingerprint_origin) fingerprintOrigins[finding.id] = fingerprint_origin;
+          return finding;
+        }) };
       const outDir = join(this.workRoot, row.run_id);
       const exported = await exportWorkspace({ gitDir: this.gitDir, mainRef: mainSha, baseSha,
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },
@@ -236,7 +260,7 @@ export class Mirror {
       await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
-        policy, review_route,
+        policy, review_route, fingerprintOrigins,
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
           .map(({ id, blocker_policy }) => [id, blocker_policy])),
         pr_context_sha256: prContextDigest(pr) };
@@ -278,6 +302,40 @@ export class Mirror {
     }
     return changes;
   }
+  async #findingFingerprints(head, findings, origins = {}) {
+    const cache = new Map();
+    const fingerprint = async (sha, finding) => {
+      const { file } = finding;
+      if (!/^[0-9a-f]{40}$/u.test(sha) || !file || file.includes('\0')) return null;
+      const key = `${sha}:${file}`;
+      if (!cache.has(key)) {
+        let lines = [];
+        try {
+          const entry = await this.git('--no-replace-objects', '--literal-pathspecs', 'ls-tree', '-l', '-z', sha, '--', file);
+          const blob = /^100(?:644|755) blob ([a-f0-9]{40}) +(\d+)\t/u.exec(entry);
+          if (blob && entry.slice(blob[0].length) === `${file}\0` && Number(blob[2]) <= 1024 * 1024) {
+            const { stdout } = await this.command([`--git-dir=${this.gitDir}`, '--no-replace-objects',
+              'cat-file', 'blob', blob[1]], { encoding: 'buffer', maxBuffer: 1024 * 1024 });
+            const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(stdout);
+            if (!text.includes('\0')) lines = normalizeLines(text).replace(/\n$/u, '').split('\n');
+          }
+        } catch { /* Missing or non-text Git objects never supply identity evidence. */ }
+        cache.set(key, lines);
+      }
+      return hashFinding(finding, cache.get(key));
+    };
+    let fingerprints;
+    for (const [index, finding] of findings.entries()) {
+      if (finding.severity !== 'blocking') continue;
+      const origin = finding.status === 'still_open' ? origins[finding.id] : undefined;
+      if (finding.status !== 'new' && origin?.file !== finding.file) continue;
+      const candidate = await fingerprint(head, finding);
+      if (candidate && (!origin || candidate === await fingerprint(origin.sha, origin))) {
+        (fingerprints ??= [])[index] = candidate;
+      }
+    }
+    return fingerprints;
+  }
   async result(row, exit) {
     const work = join(this.workRoot, row.run_id);
     const metadata = JSON.parse(await readFile(join(work, 'metadata.json'), 'utf8'));
@@ -307,11 +365,14 @@ export class Mirror {
       allowModelFallback: false,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });
     const findings = result.pass ? scopedFindings ?? session.json.findings : [];
+    const findingFingerprints = await this.#findingFingerprints(row.head_sha, findings, metadata.fingerprintOrigins);
+    delete metadata.fingerprintOrigins;
     // The judge sees only findings admitted by the delta scope. The raw report
     // remains in the transcript.
     const reportText = scopedFindings ? JSON.stringify({ findings }) : session.finalText;
     return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript,
       prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings,
+      ...(findingFingerprints && { findingFingerprints }),
       suggestions: result.pass ? session.json.suggestions : [], exit,
       diff: await readFile(join(work, 'repo', 'review', 'diff.patch'), 'utf8') };
   }
