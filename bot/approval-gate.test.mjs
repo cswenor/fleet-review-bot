@@ -641,8 +641,8 @@ for (const interruption of ['shared hold before review', 'synthetic snapshot mis
   });
 }
 
-for (const interruption of ['final live read', 'next branch queue', 'failure after first drift in final live read']) {
-test(`complete drift evidence survives interruption at the ${interruption}`, async (t) => {
+for (const interruption of ['final live read', 'next branch queue', 'failure after first drift in final live read', 'review after final live hold']) {
+test(`complete queue evidence survives interruption at the ${interruption}`, async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-visible-drift-'));
   const path = join(directory, 'state.sqlite');
@@ -661,8 +661,9 @@ test(`complete drift evidence survives interruption at the ${interruption}`, asy
   await gate.delivery('merge_group', { ...f.payload, merge_group: { ...f.payload.merge_group, base_sha: sha('c') } });
   assert.equal(result(f, group).conclusion, 'success');
   const lateDrift = interruption === 'failure after first drift in final live read';
+  const lateHold = interruption === 'review after final live hold';
   const original = pull.head.sha;
-  if (!lateDrift) f.queue.push({ position: 2, state: 'QUEUED', headCommit: null,
+  if (!lateDrift && !lateHold) f.queue.push({ position: 2, state: 'QUEUED', headCommit: null,
     pullRequest: { number: pull.number, headRefOid: sha('8') } });
   const request = f.github.request;
   const graphql = f.github.graphql;
@@ -679,9 +680,11 @@ test(`complete drift evidence survives interruption at the ${interruption}`, asy
     let snapshots = 0;
     f.github.request = (method, endpoint, body) => {
       if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`) && ++snapshots === 2) {
-        if (!lateDrift) return stopped();
-        pull.head.sha = sha('8');
+        if (lateHold) peer.labels = [{ name: 'hold' }];
+        else if (lateDrift) pull.head.sha = sha('8');
+        else return stopped();
       }
+      if (lateHold && snapshots === 2 && endpoint.startsWith(`${root}/pulls/1/reviews?`)) return stopped();
       const head = body?.head_sha ?? f.checks.find(({ id }) => endpoint.endsWith(`/${id}`))?.head_sha;
       if (lateDrift && body?.conclusion === 'failure' && head === original) return stopped();
       return request(method, endpoint, body);
@@ -689,7 +692,7 @@ test(`complete drift evidence survives interruption at the ${interruption}`, asy
   }
   const id = 'observed-built-drift';
   const event = 'pull_request_review';
-  const payload = { action: 'dismissed', repository: { full_name: repository }, pull_request: pull };
+  const payload = { action: lateHold ? 'submitted' : 'dismissed', repository: { full_name: repository }, pull_request: pull };
   store.receiveDelivery(id, event, payload, f.gate.now());
   void gate.delivery(event, payload, id).catch(() => {});
   await reached.promise;
@@ -998,13 +1001,14 @@ test('restart after a queue-error fallback dispatch retains the linked dismissal
   assert.equal(result(f, omitted).conclusion, 'failure');
 });
 
-test('a hard receipt write error stops a stale retarget before it can cancel the current review', async (t) => {
+for (const visibleBeforeDrift of [false, true]) {
+test(`a hard receipt write error stops stale retarget cancellation (initial queue visible: ${visibleBeforeDrift})`, async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
   t.after(() => store.close());
   const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
   await gate.reconcile();
-  f.queue.length = 0;
+  if (!visibleBeforeDrift) f.queue.length = 0;
   const pull = f.pulls[0];
   const old = structuredClone(pull);
   old.head.repo = { full_name: repository };
@@ -1015,8 +1019,13 @@ test('a hard receipt write error stops a stale retarget before it can cancel the
   const groupId = result(f, sha('e')).id;
   const request = f.github.request;
   let liveReads = 0;
+  let snapshots = 0;
   f.github.request = (method, endpoint, body) => {
-    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) pull.head.sha = freshHead;
+    if (!visibleBeforeDrift && method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) pull.head.sha = freshHead;
+    if (visibleBeforeDrift && method === 'GET' && endpoint.startsWith(`${root}/pulls?`) && ++snapshots === 2) {
+      pull.head.sha = freshHead;
+      f.queue.length = 0;
+    }
     if (method === 'PATCH' && endpoint.endsWith(`/${groupId}`)) throw new Error('Hard receipt write failure');
     return request(method, endpoint, body);
   };
@@ -1040,6 +1049,7 @@ test('a hard receipt write error stops a stale retarget before it can cancel the
   assert.equal(result(f, sha('e')).conclusion, 'failure');
   assert.equal(store.active(1)?.id, row.id);
 });
+}
 
 test('restart during the drift write retains a confirmed shared-only omitted group', async (t) => {
   const f = queuedFixture();

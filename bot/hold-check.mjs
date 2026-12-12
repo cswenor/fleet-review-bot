@@ -180,7 +180,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       deniedBy = result.number;
       const firstHeadVeto = result.sha === target && !pullHeadBlocked;
       pullHeadBlocked ||= result.sha === target;
-      if (group || firstHeadVeto) recordDenials?.([target], result.number, firstHeadVeto, true);
+      if (group || firstHeadVeto) recordDenials?.([target], result.number, firstHeadVeto, true, takeVisibleHeads());
     }
     if (checkLiveBase) requireData(candidate.base.ref === expected.base, 'Live PR base changed');
     return result;
@@ -212,7 +212,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (!approved) {
       if (sha === target) unapprovedPull = number;
       deniedBy = number;
-      recordDenials?.([target], number, false, true);
+      recordDenials?.([target], number, false, true, takeVisibleHeads());
     }
     requireData(approved, 'Missing configured Review App exact-head approval');
   };
@@ -279,7 +279,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let mainEntries;
   let base;
   const takeVisibleHeads = () => {
-    if (checkedVisiblePrefix || !headChanged || !mainEntries || isKnownSyntheticHead(target) || !recordDenials) return;
+    if (checkedVisiblePrefix || !mainEntries || !recordDenials
+      || (deniedBy === undefined && (!headChanged || isKnownSyntheticHead(target)))) return;
     checkedVisiblePrefix = true;
     try {
       visibleHeads = affectedHeads(mainEntries);

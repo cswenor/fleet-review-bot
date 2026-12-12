@@ -164,11 +164,21 @@ export class ApprovalGate {
       this.github.appId, this.github.repo, sha);
   }
 
-  *orderedRevocations(id, priority = null) {
+  *orderedRevocations(id, priority = null, includePending) {
     const targets = this.store.all(`SELECT head_sha,MIN(priority) AS priority FROM approval_gate_revocations
       WHERE delivery_id=? AND app_id=? AND repo=? GROUP BY head_sha
       HAVING ? IS NULL OR MIN(priority)=? ORDER BY MIN(priority),MIN(rowid)`,
-    id, this.github.appId, this.github.repo, priority, priority);
+    id, this.github.appId, this.github.repo, includePending ? null : priority, priority);
+    if (priority !== null) {
+      // A receipt already journaled for normal recovery can still be due in
+      // its legacy presentation phase if the visible/fallback write missed it.
+      const pending = new Map();
+      for (const target of targets) {
+        if (target.priority === priority || includePending?.(target)) pending.set(target.head_sha, target);
+      }
+      yield* this.receiptOrder(pending);
+      return;
+    }
     let index = 0;
     for (; index < targets.length && targets[index].priority < REVOCATION_ORDER.listed; index++) yield targets[index];
     while (index < targets.length) {
@@ -178,15 +188,19 @@ export class ApprovalGate {
         const target = targets[index++];
         pending.set(target.head_sha, target);
       } while (targets[index]?.priority === tier);
-      // Promotion changes the tier, not the receipt's legacy place in it.
-      for (const sha of this.dependencies.keys()) {
-        const target = pending.get(sha);
-        if (!target) continue;
-        pending.delete(sha);
-        yield target;
-      }
-      yield* pending.values();
+      yield* this.receiptOrder(pending);
     }
+  }
+
+  *receiptOrder(pending) {
+    // Promotion changes the tier, not the receipt's legacy place in it.
+    for (const sha of this.dependencies.keys()) {
+      const target = pending.get(sha);
+      if (!target) continue;
+      pending.delete(sha);
+      yield target;
+    }
+    yield* pending.values();
   }
 
   async drainRevocations(id, onlyHeads) {
@@ -336,9 +350,10 @@ export class ApprovalGate {
         this.store.transaction(() => {
           switch (observation.kind) {
             case 'primary': {
-              const { heads, member, confirmedHold, confirmedDenial } = observation;
+              const { heads, member, confirmedHold, confirmedDenial, visibleHeads } = observation;
               if (confirmedDenial) deniedMember = member;
               record(heads, member);
+              if (visibleHeads) record(visibleHeads, member);
               if (confirmedHold && (dismissed || held)) {
                 recordGroups(listed, member, REVOCATION_ORDER.listed);
                 recordGroups(sharedOnly, member, REVOCATION_ORDER.shared);
@@ -373,18 +388,20 @@ export class ApprovalGate {
         });
       } catch (error) { journalError = error; throw error; }
     };
-    const recordDenials = (heads, member, confirmedHold, confirmedDenial) =>
-      observeDenial({ kind: 'primary', heads, member, confirmedHold, confirmedDenial });
+    const recordDenials = (heads, member, confirmedHold, confirmedDenial, visibleHeads) =>
+      observeDenial({ kind: 'primary', heads, member, confirmedHold, confirmedDenial, visibleHeads });
     const observeDrift = (sha, heads) => observeDenial({ kind: 'drift', sha, heads });
     const beforeFallback = (heads) => {
       if (deniedMember !== undefined || changedHead) observeDenial({ kind: 'fallback', heads });
     };
-    function* presentationTargets(matches, priority) {
+    function* presentationTargets(matches, priority, eligible = true) {
       if (!durable) {
-        yield* receiptHeads(matches);
+        if (eligible) yield* receiptHeads(matches);
         return;
       }
-      for (const { head_sha } of gate.orderedRevocations(id, priority)) yield head_sha;
+      const includePending = eligible ? ({ head_sha, priority: rank }) =>
+        rank < priority && matches(gate.dependencies.get(head_sha)) : undefined;
+      for (const { head_sha } of gate.orderedRevocations(id, priority, includePending)) yield head_sha;
     }
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {
@@ -455,7 +472,7 @@ export class ApprovalGate {
           await withGitHubPriority('presentation', async () => {
             if (durable || changedHead || unapprovedPull === undefined) {
               const { deferred, error } = await this.revokeReceiptGroups(number, head,
-                presentationTargets(listed, REVOCATION_ORDER.listed));
+                presentationTargets(listed, REVOCATION_ORDER.listed, Boolean(changedHead) || unapprovedPull === undefined));
               receiptRevocationError ??= error;
               if (deferred) return;
             }
