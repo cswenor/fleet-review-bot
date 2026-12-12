@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A GitHub rate-limit backoff no longer consumes scheduled retries for signed review dismissals or `hold` label additions. After backoff, the bot rechecks live GitHub state before revoking affected approvals.
+
 ## 0.2.9
 
 - Moving a PR to draft or unticking a `Gate:` checkbox now triggers revocation attempts for `app-approval` on affected known merge groups, even if GitHub's queue view temporarily omits them. The bot uses current PR metadata, not the webhook's snapshot.
