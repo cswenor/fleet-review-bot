@@ -262,7 +262,7 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload, { noteBlockedPullHead, onPullHeadChanged, onDriftEvidence, onLiveSelectionComplete,
+  async evaluate(eventName, payload, { noteBlockedPullHead, onPullHeadChanged, onDirectHeadChanged, onLiveSelectionComplete,
     recordDenials, assertJournal, beforeFallback,
     publish = this.publish.bind(this), attempted } = {}) {
     let failed = false;
@@ -272,7 +272,7 @@ export class ApprovalGate {
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
-      noteBlockedPullHead, onPullHeadChanged, onDriftEvidence, onLiveSelectionComplete, recordDenials,
+      noteBlockedPullHead, onPullHeadChanged, onDirectHeadChanged, onLiveSelectionComplete, recordDenials,
       publishStatus: (sha, state, description, diagnostic) => {
         assertJournal?.();
         if (eventName !== 'merge_group') {
@@ -326,7 +326,7 @@ export class ApprovalGate {
     const transportRetry = new Set();
     const fallbackRetried = new Set();
     let liveSelectionComplete = false;
-    const driftEvidence = new Set();
+    const directDriftHeads = new Set();
     let dispatchFailed = false;
     let deferred;
     const deferPublication = (error) => { deferred ??= error; };
@@ -437,7 +437,7 @@ export class ApprovalGate {
     const recordDenials = (heads, member, confirmedHold, confirmedDenial, visibleHeads) =>
       observeDenial({ kind: 'primary', heads, member, confirmedHold, confirmedDenial, visibleHeads });
     const observeDrift = (sha, heads) => observeDenial({ kind: 'drift', sha, heads });
-    const observeDriftEvidence = (sha) => driftEvidence.add(sha);
+    const observeDirectDrift = (sha) => directDriftHeads.add(sha);
     const beforeFallback = (heads) => {
       if (deniedMember !== undefined || changedHead) observeDenial({ kind: 'fallback', heads });
       // Restore the evaluator's immediate same-SHA retry without changing
@@ -479,7 +479,7 @@ export class ApprovalGate {
               unapprovedPull = reviewedPull;
             } : undefined,
             onPullHeadChanged: observeDrift,
-            onDriftEvidence: observeDriftEvidence,
+            onDirectHeadChanged: observeDirectDrift,
             onLiveSelectionComplete: () => { liveSelectionComplete = true; },
             assertJournal,
             beforeFallback,
@@ -510,15 +510,15 @@ export class ApprovalGate {
             const current = await withGitHubPriority('presentation',
               () => this.confirmReceiptPull(unapprovedPull, number, head, (sha) => {
                 observeDrift(sha);
-                observeDriftEvidence(sha);
+                observeDirectDrift(sha);
               }, deferConfirmation));
             if (current?.head.sha === head) unapprovedPull = undefined;
           }
           // The conditional read above may confirm groups sharing the original
           // head. Commit that evidence before dispatching the drifted-head write.
           // A completed fallback permits the legacy live write, but only
-          // evidence for the selected SHA creates autonomous recovery debt.
-          const driftProven = !confirmationDeferred && driftEvidence.has(changedHead);
+          // a direct GET confirming the selected SHA creates recovery debt.
+          const driftProven = !confirmationDeferred && directDriftHeads.has(changedHead);
           const driftReady = Boolean(changedHead) && !confirmationDeferred && (driftProven || liveSelectionComplete);
           observeDenial({ kind: 'receipts', member: blockedMember ?? number,
             listed: Boolean(changedHead) || unapprovedPull === undefined,

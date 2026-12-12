@@ -1452,8 +1452,8 @@ test(`a synthetic head fails on fallback after three HTTP 502 responses (confirm
 });
 }
 
-for (const emptyFallback of [false, true]) {
-test(`recovery cannot fail a provisional peer head (empty fallback: ${emptyFallback})`, async (t) => {
+for (const scenario of ['both reads fail', 'empty fallback', 'invalid built prefix']) {
+test(`recovery cannot fail a provisional peer head (${scenario})`, async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
   t.after(() => store.close());
@@ -1464,12 +1464,17 @@ test(`recovery cannot fail a provisional peer head (empty fallback: ${emptyFallb
   f.reviews.set(4, approved(drift));
   await gate.reconcile();
   const driftCheck = `${root}/check-runs/${result(f, drift).id}`;
-  f.queue.length = 0;
   const request = f.github.request;
   const graphql = f.github.graphql;
   let rejectedPages = 0, driftWrites = 0;
+  if (scenario === 'invalid built prefix') {
+    f.queue[0].pullRequest.headRefOid = drift;
+    f.queue[1].position = f.queue[0].position;
+  } else f.queue.length = 0;
   f.github.graphql = async (query, { after, ...variables }) => {
-    if (emptyFallback && rejectedPages) return graphql(query, { ...variables, after });
+    if (scenario === 'invalid built prefix' || (scenario === 'empty fallback' && rejectedPages)) {
+      return graphql(query, { ...variables, after });
+    }
     if (after === 'next') {
       rejectedPages++;
       throw new Error('Second queue page unavailable');
@@ -1487,13 +1492,13 @@ test(`recovery cannot fail a provisional peer head (empty fallback: ${emptyFallb
     }
     return request(method, endpoint, body);
   };
-  const id = 'both-queue-selections-failed';
+  const id = 'queue-only-drift';
   const event = 'pull_request_review';
   const payload = { action: 'submitted', repository: { full_name: repository }, pull_request: pull };
   store.receiveDelivery(id, event, payload, f.gate.now());
   await assert.rejects(gate.delivery(event, payload, id));
-  assert.equal(rejectedPages, emptyFallback ? 1 : 2);
-  assert.equal(driftWrites, emptyFallback ? 1 : 0, 'only a completed fallback permits a live-only write');
+  assert.equal(rejectedPages, { 'both reads fail': 2, 'empty fallback': 1, 'invalid built prefix': 0 }[scenario]);
+  assert.equal(driftWrites, scenario === 'both reads fail' ? 0 : 1, 'only a complete read permits a live-only write');
   assert.equal(result(f, drift).conclusion, 'success');
   assert.equal(result(f, pull.head.sha).conclusion, 'failure', 'confirmed denial still fails the original head');
 
