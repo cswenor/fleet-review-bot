@@ -520,13 +520,14 @@ test(`restart during the ${interrupted[0]} head write retains observed drift and
     await scheduler.retryReceivedNow();
   }
   assert.equal(result(f, pull.head.sha).conclusion, 'success');
-  for (const target of [sha('a'), next, sha('d'), sha('e')]) assert.equal(result(f, target)?.conclusion, 'failure');
+  for (const target of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, target)?.conclusion, 'failure');
+  assert.equal(result(f, next)?.conclusion, interrupted === next ? 'failure' : undefined);
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
 });
 }
 
 for (const synthetic of [false, true]) {
-  test(`restart during queue pagination preserves the drift decision (synthetic: ${synthetic})`, async (t) => {
+  test(`restart during queue pagination preserves confirmed denials, not provisional drift (synthetic: ${synthetic})`, async (t) => {
     const f = queuedFixture();
     const directory = await mkdtemp(join(tmpdir(), 'approval-paginated-drift-'));
     const path = join(directory, 'state.sqlite');
@@ -580,7 +581,7 @@ for (const synthetic of [false, true]) {
       await scheduler.retryReceivedNow();
     }
     assert.equal(result(f, original).conclusion, synthetic ? 'success' : 'failure');
-    assert.equal(result(f, drift).conclusion, 'failure');
+    assert.equal(result(f, drift), undefined);
     assert.equal(result(f, pull.head.sha).conclusion, 'success');
     assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
   });
@@ -1546,6 +1547,29 @@ test('journal recovery precedes independent cancellation backoff and holds the b
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'received');
 
   terminalStatus = 200;
+  store.run(`CREATE TRIGGER reject_native_enqueue BEFORE INSERT ON reviews
+    WHEN NEW.pr=1 BEGIN SELECT RAISE(ABORT,'native enqueue temporarily unavailable'); END`);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    f.advance();
+    await scheduler.retryReceivedNow();
+  }
+  assert.equal(store.review(existing.id).status, 'cancelled');
+  assert.equal(store.active(1), undefined);
+  assert.deepEqual(queued, []);
+  const held = store.get('SELECT attempts,pending_native_json FROM deliveries WHERE id=?', id);
+  assert.ok(held.attempts > 3);
+  assert.deepEqual(JSON.parse(held.pending_native_json).map(({ type }) => type), ['enqueue']);
+  const healthEvents = [];
+  const healthServer = createWebhookServer({ store, scheduler, secret: 'fixture-secret', now: f.gate.now,
+    fetchImpl: async () => ({ ok: true }), log: (event) => healthEvents.push(event) });
+  await new Promise((resolve) => healthServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const response = await fetch(`http://127.0.0.1:${healthServer.address().port}/health`);
+    assert.equal(response.status, 503);
+    await response.body.cancel();
+    assert.ok(healthEvents.find(({ event }) => event === 'health_state').failures.includes('delivery_native_suffix_pending'));
+  } finally { await new Promise((resolve) => healthServer.close(resolve)); }
+  store.run('DROP TRIGGER reject_native_enqueue');
   f.advance();
   await scheduler.retryReceivedNow();
   assert.equal(store.review(existing.id).status, 'cancelled');
@@ -1554,11 +1578,20 @@ test('journal recovery precedes independent cancellation backoff and holds the b
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
 });
 
-test('retry does not dispatch provisional drift after journal replacement fails', async (t) => {
+for (const restart of [false, true]) {
+test(`unfinished drift cannot dispatch after a failed replacement (restart: ${restart})`, async (t) => {
   const f = queuedFixture();
-  const store = new Store(':memory:');
-  t.after(() => store.close());
-  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const directory = await mkdtemp(join(tmpdir(), 'approval-provisional-replacement-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const start = () => {
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    return new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false,
+      workRoot: directory, sessionsRoot: directory });
+  };
+  let scheduler = start();
+  const gate = scheduler.approvalGate;
   await gate.reconcile();
   const first = sha('8');
   const last = sha('9');
@@ -1569,6 +1602,7 @@ test('retry does not dispatch provisional drift after journal replacement fails'
     action: 'submitted', repository: { full_name: repository }, pull_request: peer,
   });
   const [pull] = f.pulls;
+  const original = pull.head.sha;
   const event = 'pull_request_review';
   const id = 'failed-drift-replacement';
   store.receiveDelivery(id, event, { action: 'dismissed', repository: { full_name: repository }, pull_request: pull }, f.gate.now());
@@ -1585,13 +1619,37 @@ test('retry does not dispatch provisional drift after journal replacement fails'
   f.queue.splice(0, f.queue.length, {
     position: 1, state: 'QUEUED', headCommit: null, pullRequest: { number: 1, headRefOid: last },
   });
-  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
   await assert.rejects(scheduler.processDelivery(id), /journal replacement refused/u);
   assert.equal(result(f, first)?.conclusion, 'success');
   assert.equal(result(f, last), undefined);
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'received');
   assert.equal(store.hasPendingRevocations(id), true);
+  // A checkpoint after the error cannot distinguish this candidate from one
+  // saved before a process died while still selecting. Neither can pay B.
+  pull.head.sha = original;
+  f.github.request = request;
+  f.queue.length = 0;
+  if (restart) {
+    store.close();
+    store = new Store(path);
+    scheduler = start();
+    await scheduler.recover({ waitForPublications: false });
+    await scheduler.operations;
+  } else {
+    await scheduler.tick();
+  }
+  assert.equal(result(f, first)?.conclusion, 'success');
+  assert.equal(result(f, last), undefined);
+  assert.equal(result(f, original).conclusion, 'failure');
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+  f.advance();
+  await scheduler.retryReceivedNow();
+  assert.equal(result(f, first)?.conclusion, 'success');
+  assert.equal(result(f, last), undefined);
+  assert.equal(store.hasPendingRevocations(id), false);
+  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
 });
+}
 
 function unbuiltTailFixture() {
   const f = queuedFixture();

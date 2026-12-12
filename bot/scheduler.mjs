@@ -303,15 +303,18 @@ export class Scheduler {
     const rerequest = this.store.get('SELECT * FROM rerequests WHERE delivery_id=?', id);
     const remaining = delivery.pending_native_json === null ? null : JSON.parse(delivery.pending_native_json);
     const exhausted = delivery.attempts >= 3 && !rerequest;
-    if (remaining !== null || exhausted) {
+    if (remaining !== null) {
       await this.drainDeliveryRevocations(id, pass);
-      if (exhausted && remaining?.length !== 0) throw new Error('Delivery retries exhausted');
       if (remaining.length) {
         this.store.run('UPDATE deliveries SET attempts=attempts+1,updated_at=? WHERE id=?', this.now(), id);
         await this.applyDeliveryOperations(id, remaining, true);
       }
       this.store.processedDelivery(id, this.now());
       return;
+    }
+    if (exhausted) {
+      await this.drainDeliveryRevocations(id, pass);
+      throw new Error('Delivery retries exhausted');
     }
     this.store.run('UPDATE deliveries SET attempts=attempts+1,updated_at=? WHERE id=?', this.now(), id);
     if (rerequest) {
@@ -397,7 +400,7 @@ export class Scheduler {
   async #recoverExactRevocations() {
     if (this.mode === 'off' || !this.approvalGate) return;
     const plans = this.store.all(`SELECT delivery_id FROM approval_gate_revocations
-      WHERE app_id=? AND repo=? GROUP BY delivery_id ORDER BY MIN(rowid)`, this.github.appId, this.github.repo);
+      WHERE app_id=? AND repo=? AND drift_attempt=0 GROUP BY delivery_id ORDER BY MIN(rowid)`, this.github.appId, this.github.repo);
     // Keep already handled (or deferred) deliveries out of the ordinary retry pass.
     const pass = { swept: new Set(plans.map(({ delivery_id }) => delivery_id)), attempted: new Set() };
     for (const { delivery_id } of plans) {
@@ -420,7 +423,8 @@ export class Scheduler {
     if (this.mode === 'off') return;
     for (const delivery of this.store.all(`SELECT id FROM deliveries WHERE state='received'
       AND received_at<=? AND updated_at<=?
-      AND (pending_native_json='[]' OR EXISTS (SELECT 1 FROM approval_gate_revocations WHERE delivery_id=deliveries.id) OR attempts<3)
+      AND (pending_native_json IS NOT NULL OR EXISTS (SELECT 1 FROM approval_gate_revocations
+        WHERE delivery_id=deliveries.id AND drift_attempt=0) OR attempts<3)
       AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id)`,
     this.now() - 15000, this.now() - 15000)) {
       if (pass?.swept.has(delivery.id)) continue;

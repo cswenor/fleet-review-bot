@@ -180,13 +180,13 @@ export class ApprovalGate {
   settleRevocations(sha) {
     // The scheduler serializes evaluation and drain. A confirmed failure (or
     // freshly verified success) settles only previously observed exact targets.
-    this.store?.run('DELETE FROM approval_gate_revocations WHERE app_id=? AND repo=? AND head_sha=?',
+    this.store?.run('DELETE FROM approval_gate_revocations WHERE app_id=? AND repo=? AND head_sha=? AND drift_attempt=0',
       this.github.appId, this.github.repo, sha);
   }
 
   *orderedRevocations(id, priority = null, includePending) {
     const targets = this.store.all(`SELECT head_sha,MIN(priority) AS priority FROM approval_gate_revocations
-      WHERE delivery_id=? AND app_id=? AND repo=? GROUP BY head_sha
+      WHERE delivery_id=? AND app_id=? AND repo=? AND drift_attempt=0 GROUP BY head_sha
       HAVING ? IS NULL OR MIN(priority)=?
       ORDER BY MIN(priority),CASE WHEN ? IS NULL THEN
         COALESCE(MIN(normal_order) FILTER (WHERE priority=${REVOCATION_ORDER.primary}),MIN(normal_order))
@@ -366,6 +366,8 @@ export class ApprovalGate {
     const assertJournal = () => { if (journalError) throw journalError; };
     const record = (heads, member, priority = REVOCATION_ORDER.primary) =>
       this.recordRevocations(id, heads, member, priority);
+    const clearProvisional = () => this.store.run(`DELETE FROM approval_gate_revocations
+      WHERE delivery_id=? AND app_id=? AND repo=? AND drift_attempt>0`, id, this.github.appId, this.github.repo);
     let number;
     let head = payload.pull_request?.head?.sha;
     let blockedMember;
@@ -387,8 +389,7 @@ export class ApprovalGate {
     }
     const recordGroups = (matches, member, priority) => record(receiptHeads(matches), member, priority);
     const recordDrift = (sha) => {
-      // Only a newer observation in this evaluation can replace this candidate.
-      // An earlier attempt may already have dispatched its selected head.
+      // Attempts can record candidates, but only finalized rows can dispatch.
       this.store.run(`INSERT INTO approval_gate_revocations
         (delivery_id,app_id,repo,head_sha,member_pr,priority,evidence_at,drift_attempt,normal_order) VALUES(?,?,?,?,?,?,?,?,?)
         ON CONFLICT(delivery_id,app_id,repo,drift_attempt) WHERE drift_attempt>0
@@ -438,9 +439,7 @@ export class ApprovalGate {
               if (observation.shared) recordGroups(sharedOnly, observation.member, REVOCATION_ORDER.shared);
               if (observation.freezeDrift && changedHead) {
                 record([changedHead], number, REVOCATION_ORDER.drifted);
-                this.store.run(`DELETE FROM approval_gate_revocations
-                  WHERE delivery_id=? AND app_id=? AND repo=? AND drift_attempt=?`,
-                id, this.github.appId, this.github.repo, attempt);
+                clearProvisional();
               }
               break;
           }
@@ -518,8 +517,8 @@ export class ApprovalGate {
           // head. Commit that evidence before dispatching the drifted-head write.
           observeDenial({ kind: 'receipts', member: blockedMember ?? number,
             listed: Boolean(changedHead) || unapprovedPull === undefined,
-            shared: blockedMember !== undefined && unapprovedPull === undefined, freezeDrift: true });
-          if (changedHead && !attempted.has(changedHead)) {
+            shared: blockedMember !== undefined && unapprovedPull === undefined, freezeDrift: !confirmationDeferred });
+          if (changedHead && !confirmationDeferred && !attempted.has(changedHead)) {
             if (await publish(changedHead, 'failure', HEAD_CHANGED) === false) {
               throw new Error('Changed PR head revocation deferred');
             }
@@ -562,6 +561,9 @@ export class ApprovalGate {
       }
       throw evaluationError;
     }
+    // A selected drift was finalized before dispatch. A complete evaluation
+    // without drift can discard candidates left by an interrupted attempt.
+    if (durable && !changedHead && !deferred && !confirmationDeferred) clearProvisional();
   }
 
   async confirmReceiptPull(reviewedPull, number, head, observeDrift, onDeferred) {

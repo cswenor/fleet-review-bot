@@ -138,14 +138,17 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
         }
         const budgetHealthy = githubBudget === null || githubBudget.state !== 'fault';
         const revocationsPending = Boolean(store.get('SELECT 1 FROM approval_gate_revocations LIMIT 1'));
+        const nativeSuffixPending = Boolean(store.get(`SELECT 1 FROM deliveries WHERE state='received'
+          AND pending_native_json IS NOT NULL AND pending_native_json!='[]' LIMIT 1`));
         const ok = !runtime.modeDegraded && runner === 'up' && gateway === 'up' && alive && reconciled
-          && !revocationsPending && publicationFailures.length === 0 && mergeFailures.length === 0 && budgetHealthy;
+          && !revocationsPending && !nativeSuffixPending && publicationFailures.length === 0 && mergeFailures.length === 0 && budgetHealthy;
         const failures = [
           ...(runtime.modeDegraded ? ['admission_degraded'] : []),
           ...(runner !== 'up' ? ['runner_unavailable'] : []),
           ...(gateway !== 'up' ? ['gateway_unavailable'] : []),
           ...(!alive ? ['tick_stale'] : []), ...(!reconciled ? ['reconcile_stale'] : []),
           ...(revocationsPending ? ['approval_gate_revocations_pending'] : []),
+          ...(nativeSuffixPending ? ['delivery_native_suffix_pending'] : []),
           ...(publicationFailures.length ? ['publication_pending'] : []),
           ...(mergeFailures.length ? ['merge_pending'] : []),
           ...(!budgetHealthy ? ['github_budget_accounting_unavailable'] : []),
