@@ -5,7 +5,7 @@ export function buildPrompt({ repo, pr, baseSha, headSha, commits, priorFindings
   if (typeof reviewPolicy !== 'string' || !reviewPolicy.trim()) throw new Error('policy_unavailable');
   const freshDowngrades = delta ? [] : freshDowngradeSeverities(reviewPolicy);
   const untrusted = JSON.stringify({ repo, pr, commits, priorFindings, replies }, null, 2)
-    .replace(/@/gu, '@\u200B');
+    .replace(/@/gu, freshDowngrades.length ? '\\u0040' : '@\u200B');
   const scope = delta ? `Read review/delta.patch first. Verify prior P0/P1 findings and inspect new regressions
 introduced by this delta. Code untouched by the delta is closed to new findings unless
 you discover an unambiguous P0 security, data-loss, or outage defect. Use review/diff.patch,
@@ -53,9 +53,10 @@ Report contract; a report that breaks it cannot pass review:
   This full review may also re-rate a prior blocker as ${freshDowngrades.join(' or ')}
   under the trusted policy even if the policy did not change. Read the finding's
   current file under \`review/head/\` to confirm it is the same still-open defect,
-  then repeat its exact ID, file, category, title and scenario. Update the line
-  if it moved. Do not report the defect as fixed. This opt-in does not require a
-  citation.` : ''}
+  then repeat its exact ID, file, category, title and scenario from the prior
+  JSON. Preserve JSON escapes such as \`\\u0040\` for a literal at sign. Update
+  the line if it moved. Do not report the defect as fixed. This opt-in does not
+  require a citation.` : ''}
   Set \`prior_findings_checked\` to true only after checking every supplied prior.
 - If a prior blocker is confirmed unchanged baseline and the trusted policy says it does
   not block this PR, report the same ID as \`severity: "blocking", status: "resolved",

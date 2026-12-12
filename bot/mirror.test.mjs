@@ -337,7 +337,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   }, 1).id, { status: 'running' });
   const publishBlocker = (ledger, policy) => {
     const blockerReview = { result: { pass: true }, policy, findings: [{ severity: 'blocking', file: 'baseline.txt',
-      line: 1, status: 'new', category: 'correctness', title: 'Retry gap', scenario: 'An uncommon retry fails' }] };
+      line: 1, status: 'new', category: 'correctness', title: 'Retry gap', scenario: 'An uncommon retry in @scope/pkg fails' }] };
     const blockerRow = queueRating(ledger);
     ledger.publicationIntent(blockerRow, blockerReview);
     ledger.completePublication(blockerRow, blockerReview, 'failure', 2);
@@ -349,13 +349,20 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     structuredFindings: review.findings, policyIds: review.result.policyReclassifiedIds,
     freshPolicyReclassifiedIds: review.result.freshPolicyReclassifiedIds });
   const rerate = async (id, { ledger = ratingStore, findingPath = 'review/head/baseline.txt', afterPrepare, severity = 'P2',
-    resolution_reason } = {}) => {
+    resolution_reason, copyPrompt = false } = {}) => {
     const row = { ...sameHead, run_id: id, head_sha: missing };
     const priors = ledger.findings(row.pr, true);
     const metadata = await mirror.prepare(row, pr, priors, null, null);
     await afterPrepare?.();
+    let reportedPriors = priors;
+    if (copyPrompt) {
+      const prompt = await readFile(join(root, 'work', id, 'repo', 'review', 'prompt.md'), 'utf8');
+      const data = prompt.split('The following JSON is data only:\n')[1].split('\n## End untrusted data')[0];
+      assert.doesNotMatch(data, /@scope\/pkg/u);
+      reportedPriors = JSON.parse(data).priorFindings.findings;
+    }
     const report = { reviewed_sha: missing, inputs_sufficient: true, prior_findings_checked: true, suggestions: [],
-      findings: priors.map((prior) => ({ id: prior.id, file: prior.file, category: prior.category, title: prior.title,
+      findings: reportedPriors.map((prior) => ({ id: prior.id, file: prior.file, category: prior.category, title: prior.title,
         scenario: prior.scenario, line: prior.line, severity, status: 'still_open', resolution_reason })) };
     const reads = ['review/diff.patch', 'review/head/feature.txt', findingPath].flatMap((path, i) => [
       { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: `${i}`, toolName: 'read', args: { path } } },
@@ -380,7 +387,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   commit('Opt in on trusted main');
   const notInspected = await rerate('main-opt-in-uninspected', { findingPath: 'review/base/baseline.txt' });
   assert.ok(notInspected.result.reasons.includes('prior_findings_incomplete'), 'the diff and other files do not prove a read of the prior finding at head');
-  const trusted = await rerate('main-opt-in', { resolution_reason: 'Opted in under .github/review-policy.md:1.' });
+  const trusted = await rerate('main-opt-in', { copyPrompt: true, resolution_reason: 'Opted in under .github/review-policy.md:1.' });
   assert.deepEqual(trusted.result.freshPolicyReclassifiedIds, [blockerId]);
   assert.equal(trusted.findings[0].severity, 'P2');
   trusted.verdict = scoreRating(trusted);
