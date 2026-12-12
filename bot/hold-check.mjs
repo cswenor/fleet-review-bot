@@ -102,7 +102,7 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  matchMetadataBlock, vetoedHeads, onPullHeadChanged, settleGroup = (resolve) => resolve(), rememberGroup = () => {},
+  metadataVeto, onPullHeadChanged, settleGroup = (resolve) => resolve(), rememberGroup = () => {},
   isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
@@ -165,15 +165,15 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     onPullHeadChanged(sha);
   };
   const observeMetadataVeto = (candidate) => {
-    if (!vetoedHeads || candidate?.number !== pull.number || candidate.state !== 'open'
-      || typeof candidate.base?.ref !== 'string' || vetoedHeads.has(candidate.head?.sha)) return;
+    if (!metadataVeto || candidate?.number !== pull.number || candidate.state !== 'open'
+      || typeof candidate.base?.ref !== 'string' || metadataVeto.heads.has(candidate.head?.sha)) return;
     let result;
     try {
       // Validate the observed PR on its own head before normal checks enforce
       // the expected head. A queue-only drift hint cannot establish a veto.
       result = inspectPull(candidate, { number: pull.number, base: candidate.base.ref });
     } catch { return; }
-    if (!result.pass && matchMetadataBlock(candidate, result.gate)) vetoedHeads.add(result.sha);
+    if (!result.pass && metadataVeto.matches(candidate, result.gate)) metadataVeto.heads.add(result.sha);
   };
   const observeLiveHead = (candidate) => {
     observeMetadataVeto(candidate);
@@ -360,7 +360,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     // Preserve the final live read and its normal failure path, even after queue drift.
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
-    if (vetoedHeads?.size) {
+    if (metadataVeto?.heads.size) {
       entries = mainEntries;
       throw new Error('PR draft or Gate veto observed during evaluation');
     }
@@ -398,10 +398,16 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         entries ??= await readQueue(github, repo, reviewApp ? 'main' : base, observeQueuePage);
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
         // revokes unmatched known refs when it reads a nonempty queue.
-        const affected = entries.filter((entry) => !isUnbuiltQueueEntry(entry) && (!reviewApp
-          || groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
-            .some(({ pullRequest }) => pullRequest.number === pull.number || pullRequest.headRefOid === target
-              || vetoedHeads?.has(pullRequest.headRefOid))));
+        const affected = entries.filter((entry) => {
+          if (isUnbuiltQueueEntry(entry)) return false;
+          if (!reviewApp) return true;
+          const members = groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries);
+          if (members.some(({ pullRequest }) => pullRequest.number === pull.number || pullRequest.headRefOid === target)) return true;
+          if (metadataVeto?.heads.size && members.some(({ pullRequest }) => metadataVeto.heads.has(pullRequest.headRefOid))) {
+            metadataVeto.supplementalGroups.add(entry.headCommit.oid);
+          }
+          return false;
+        });
         for (const sha of new Set(affected.map((entry) => entry?.headCommit?.oid))) {
           await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required');
         }

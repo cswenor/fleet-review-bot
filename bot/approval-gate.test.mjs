@@ -745,6 +745,45 @@ for (const action of ['converted_to_draft', 'edited']) {
   }
 }
 
+for (const limited of [true, false]) {
+  test(`new SHA targets cannot displace baseline failures with ${limited ? 'limited' : 'ample'} budget`, async () => {
+    const f = queuedFixture();
+    const [peer, pull] = f.pulls;
+    await f.delivery('pull_request_review', 'submitted', peer);
+    await f.delivery('pull_request_review', 'submitted', pull);
+    await f.gate.delivery('merge_group', f.payload);
+    const earlier = sha('d');
+    const later = sha('e');
+    assert.equal(result(f, earlier), undefined, 'the earlier queue group needs a cold check lookup');
+    assert.equal(result(f, later).conclusion, 'success');
+
+    pull.body = '- [ ] Gate: owner sign-off';
+    const before = f.writes.length;
+    let liveReads = 0;
+    let remaining = limited ? 3 : Infinity; // Evaluated head, queue read, later baseline group.
+    const reserve = () => {
+      if (remaining-- <= 0) throw new Error('Review request budget exhausted');
+    };
+    const { request, graphql, paginate } = f.github;
+    f.github.request = (method, endpoint, body) => {
+      if (method === 'GET' && endpoint === `${root}/pulls/${pull.number}` && ++liveReads === 2) {
+        pull.head = { sha: peer.head.sha };
+      }
+      if (method !== 'GET') reserve();
+      return request(method, endpoint, body);
+    };
+    f.github.graphql = (...args) => { reserve(); return graphql(...args); };
+    f.github.paginate = (...args) => { reserve(); return paginate(...args); };
+
+    const delivery = f.delivery('pull_request', 'edited', pull);
+    if (limited) await assert.rejects(delivery);
+    else await delivery;
+    assert.equal(result(f, later).conclusion, 'failure');
+    assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]),
+      (limited ? [sha('b'), later] : [sha('b'), later, sha('a'), earlier]).map((head) => [head, 'failure']));
+  });
+}
+
 test('a same-head recovery does not erase the veto already observed by this delivery', async () => {
   const f = queuedFixture();
   await f.gate.reconcile();
