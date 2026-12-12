@@ -196,9 +196,11 @@ GitHub [rebuilds temporary queue branches after membership changes](https://docs
 and uses checks on the rebuilt group. A superseded ref is not merge authority
 for its replacement. During a nonempty-queue sweep, the App revokes known refs
 still visible without a matching queue head. Their old checks can remain visible
-until that sweep. `/health` reports the last complete approval sweep and returns
-503 if a sweep fails or if the scheduler skips a due sweep because the GitHub
-client is already rate limited. This does not change `/ready`.
+until that sweep. `/health` reports `approvalGateSweep.lastReturnedAt`, when
+the sweep last returned without throwing. This tracks execution, not live
+verification: a refused or unverifiable group can still receive a red check.
+`/health` returns 503 if a sweep throws or the scheduler skips a due sweep
+because the GitHub client is already rate limited. `/ready` is unchanged.
 Only publication receipts and immutable Bot identity are cached; approval,
 hold and queue authority are always read afresh. Unchanged results are not
 republished, avoiding check-event churn and unnecessary review API consumption.

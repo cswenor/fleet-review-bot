@@ -19,7 +19,7 @@ export class ApprovalGate {
     this.now = now;
     this.intervalMs = intervalMs;
     this.nextAt = 0;
-    this.sweep = { lastCompleteAt: null, failure: null };
+    this.sweep = { lastReturnedAt: null, failure: null };
     this.reviewer = reviewer;
     this.wait = wait;
     this.log = log;
@@ -341,7 +341,7 @@ export class ApprovalGate {
   }
 
   deferSweep(reason) {
-    if (this.now() >= this.nextAt) this.sweep = { lastCompleteAt: this.sweep.lastCompleteAt, failure: 'deferred', reason };
+    if (this.now() >= this.nextAt) this.sweep = { lastReturnedAt: this.sweep.lastReturnedAt, failure: 'deferred', reason };
   }
 
   async reconcile() {
@@ -350,11 +350,11 @@ export class ApprovalGate {
     try {
       await this.#reconcileDue();
     } catch (error) {
-      this.sweep = { lastCompleteAt: this.sweep.lastCompleteAt,
+      this.sweep = { lastReturnedAt: this.sweep.lastReturnedAt,
         failure: deferredSweep(error) || this.now() < this.github.retryAt ? 'deferred' : 'error' };
       throw error;
     }
-    this.sweep = { lastCompleteAt: this.now(), failure: null };
+    this.sweep = { lastReturnedAt: this.now(), failure: null };
   }
 
   async #reconcileDue() {
@@ -420,10 +420,10 @@ export class ApprovalGate {
       if (complete) for (const sha of this.checks.keys()) {
         // An empty queue skipped ref discovery, so it cannot retire a known group.
         if (this.observed.has(sha) || (!entries.length && this.isKnownSyntheticHead(sha))) continue;
-        this.checks.delete(sha);
-        this.dependencies.delete(sha);
         this.store?.run('DELETE FROM approval_gate_heads WHERE app_id=? AND repo=? AND head_sha=?',
           this.github.appId, this.github.repo, sha);
+        this.checks.delete(sha);
+        this.dependencies.delete(sha);
       }
       this.observed = null;
     }

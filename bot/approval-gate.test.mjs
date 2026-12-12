@@ -230,8 +230,15 @@ test('restart plus unavailable queue discovery revokes durable prior success ins
   await gate.reconcile();
   assert.equal(result(f, sha('d')).conclusion, 'success');
   queue.length = 0;
+  const request = f.github.request;
+  let refReads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (endpoint.includes('/git/matching-refs/')) refReads++;
+    return request(method, endpoint, body);
+  };
   f.advance();
   await gate.reconcile();
+  assert.equal(refReads, 0);
   assert.equal(result(f, sha('d')).conclusion, 'success');
   store.close();
   store = new Store(path);
@@ -319,7 +326,7 @@ function unbuiltTailFixture() {
 test('a due approval sweep reports client backoff without GitHub I/O', async (t) => {
   const f = queuedFixture();
   await f.gate.reconcile();
-  const lastCompleteAt = f.gate.now();
+  const lastReturnedAt = f.gate.now();
   const store = new Store(':memory:');
   const scheduler = new Scheduler({ store, github: f.github, approvalGate: f.gate, now: f.gate.now,
     mode: 'advisory', mergeLaneEnabled: false });
@@ -341,7 +348,7 @@ test('a due approval sweep reports client backoff without GitHub I/O', async (t)
   const { approvalGateSweep } = await response.json();
   assert.equal(approvalGateSweep.failure, 'deferred');
   assert.equal(approvalGateSweep.reason, 'github_rate_limited');
-  assert.equal(approvalGateSweep.lastCompleteAt, lastCompleteAt);
+  assert.equal(approvalGateSweep.lastReturnedAt, lastReturnedAt);
   assert.equal((await fetch(`${base}/ready`)).status, 200);
   assert.equal(outbound, 0);
 });
@@ -351,7 +358,7 @@ test('a failed receipt cleanup keeps approval sweep health unhealthy after a lat
   const store = new Store(':memory:');
   const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
   await gate.reconcile();
-  const lastCompleteAt = f.gate.now();
+  const lastReturnedAt = f.gate.now();
   const scheduler = new Scheduler({ store, github: f.github, publisher: new Publisher({ github: f.github, store }),
     approvalGate: gate, now: f.gate.now, mode: 'advisory', mergeLaneEnabled: false });
   const server = createWebhookServer({ store, scheduler, secret: 'fixture-cleanup', now: f.gate.now, revision: sha('a'),
@@ -370,8 +377,16 @@ test('a failed receipt cleanup keeps approval sweep health unhealthy after a lat
   scheduler.lastTickCompletedAt = f.gate.now();
   const failed = await fetch(`${base}/health`);
   assert.equal(failed.status, 503);
-  assert.deepEqual((await failed.json()).approvalGateSweep, { lastCompleteAt, failure: 'error' });
+  assert.deepEqual((await failed.json()).approvalGateSweep, { lastReturnedAt, failure: 'error' });
   assert.equal((await fetch(`${base}/ready`)).status, 200);
+
+  f.advance();
+  await assert.rejects(scheduler.tickNow(), /fixture cleanup failed/u);
+  scheduler.lastTickCompletedAt = f.gate.now();
+  const stillFailed = await fetch(`${base}/health`);
+  assert.equal(stillFailed.status, 503);
+  assert.deepEqual((await stillFailed.json()).approvalGateSweep, { lastReturnedAt, failure: 'error' });
+  assert.equal(store.get('SELECT head_sha FROM approval_gate_heads').head_sha, sha('a'));
 
   store.db.exec('DROP TRIGGER reject_cleanup');
   f.advance();
@@ -379,7 +394,8 @@ test('a failed receipt cleanup keeps approval sweep health unhealthy after a lat
   scheduler.lastTickCompletedAt = f.gate.now();
   const recovered = await fetch(`${base}/health`);
   assert.equal(recovered.status, 200);
-  assert.deepEqual((await recovered.json()).approvalGateSweep, { lastCompleteAt: f.gate.now(), failure: null });
+  assert.deepEqual((await recovered.json()).approvalGateSweep, { lastReturnedAt: f.gate.now(), failure: null });
+  assert.equal(store.get('SELECT head_sha FROM approval_gate_heads'), undefined);
 });
 
 test('a due ledger-blocked sweep preserves the final signed dismissal retry', async (t) => {
