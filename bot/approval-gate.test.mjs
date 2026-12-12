@@ -760,6 +760,207 @@ for (const denial of ['dismissal', 'hold', 'draft', 'Gate', 'dismissal after hea
   });
 }
 
+for (const [action, deny] of [
+  ['converted_to_draft', (pull) => { pull.draft = true; }],
+  ['edited', (pull) => { pull.body = '- [ ] Gate: owner sign-off'; }],
+]) {
+  test(`native ${action} fails the PR and visible group before an omitted live group`, async () => {
+    const f = queuedFixture();
+    await f.gate.reconcile();
+    const [visible, omitted] = f.queue.map((entry) => entry.headCommit.oid);
+    const head = f.pulls[0].head.sha;
+    for (const sha of [head, visible, omitted]) assert.equal(result(f, sha).conclusion, 'success');
+    f.queue.pop(); // The second group's ref is still live.
+    const snapshot = structuredClone(f.pulls[0]);
+    deny(f.pulls[0]);
+
+    const failures = [];
+    const request = f.github.request;
+    f.github.request = async (method, endpoint, body) => {
+      const response = await request(method, endpoint, body);
+      if (body?.conclusion === 'failure') failures.push([response.head_sha, githubPriority() ?? 'normal']);
+      return response;
+    };
+    await f.delivery('pull_request', action, snapshot);
+    assert.deepEqual(failures, [[head, 'normal'], [visible, 'normal'], [omitted, 'presentation']]);
+    for (const sha of [head, visible, omitted]) assert.equal(result(f, sha).conclusion, 'failure');
+
+    const deniedSnapshot = structuredClone(f.pulls[0]);
+    f.pulls[0].draft = false;
+    f.pulls[0].body = '- [x] Gate: owner sign-off';
+    await f.delivery('pull_request', action === 'converted_to_draft' ? 'ready_for_review' : 'edited');
+    assert.equal(result(f, head).conclusion, 'success');
+
+    const currentHead = sha('9');
+    f.pulls[0].head.sha = currentHead;
+    f.reviews.set(1, approved(currentHead));
+    await f.delivery('pull_request', 'synchronize');
+    const rebuilt = sha('8');
+    f.queue[0].headCommit.oid = rebuilt;
+    f.queue[0].pullRequest.headRefOid = currentHead;
+    f.refs[0].object.sha = rebuilt;
+    await f.gate.delivery('merge_group', { ...f.payload, merge_group: {
+      ...f.payload.merge_group, head_sha: rebuilt, base_sha: sha('c'), head_ref: f.refs[0].ref,
+    } });
+    assert.equal(result(f, rebuilt).conclusion, 'success');
+    failures.length = 0;
+    await f.delivery('pull_request', action, deniedSnapshot);
+    assert.deepEqual(failures, []);
+    assert.equal(result(f, currentHead).conclusion, 'success');
+    assert.equal(result(f, rebuilt).conclusion, 'success');
+    assert.equal(result(f, omitted).conclusion, 'failure');
+  });
+
+  test(`native ${action} revokes an omitted group containing the denied PR's former head`, async () => {
+    const f = queuedFixture();
+    await f.gate.reconcile();
+    const [unrelated, affected] = f.queue.map((entry) => entry.headCommit.oid);
+    assert.equal(result(f, unrelated).conclusion, 'success');
+    assert.equal(result(f, affected).conclusion, 'success');
+    f.queue.length = 0; // Leave both refs live.
+    const pull = f.pulls[1];
+    const currentHead = sha('9');
+    // Simulate the denied event's snapshot arriving after a subsequent push.
+    deny(pull);
+    const snapshot = structuredClone(pull);
+    pull.head.sha = currentHead;
+    f.reviews.set(2, approved(currentHead));
+    await f.delivery('pull_request', action, snapshot);
+    assert.equal(result(f, currentHead).conclusion, 'failure');
+    assert.equal(result(f, affected).conclusion, 'failure');
+    assert.equal(result(f, unrelated).conclusion, 'success');
+  });
+
+  test(`native ${action} revokes omitted main groups after a live retarget`, async () => {
+    const f = queuedFixture();
+    await f.gate.reconcile();
+    const [unrelated, affected] = f.queue.map((entry) => entry.headCommit.oid);
+    assert.equal(result(f, affected).conclusion, 'success');
+    f.queue.pop();
+    const pull = f.pulls[1];
+    const snapshot = structuredClone(pull);
+    deny(pull);
+    pull.base.ref = 'release';
+    await f.delivery('pull_request', action, snapshot);
+    assert.equal(result(f, pull.head.sha).conclusion, 'failure');
+    assert.equal(result(f, affected).conclusion, 'failure');
+    assert.equal(result(f, unrelated).conclusion, 'success');
+  });
+}
+
+test('a live Gate veto after head drift revokes an omitted group sharing the new head', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const omitted = f.queue.pop().headCommit.oid;
+  const visible = f.queue[0].headCommit.oid;
+  assert.equal(result(f, omitted).conclusion, 'success');
+  const pull = f.pulls[2]; // Not a queue member.
+  pull.body = '- [ ] Gate: owner sign-off';
+  const snapshot = structuredClone(pull);
+  const nextHead = f.pulls[1].head.sha;
+  const request = f.github.request;
+  let reads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/3` && ++reads === 2) {
+      pull.head.sha = nextHead;
+    }
+    return request(method, endpoint, body);
+  };
+  await f.delivery('pull_request', 'edited', snapshot);
+  assert.equal(result(f, nextHead).conclusion, 'failure');
+  assert.equal(result(f, omitted).conclusion, 'failure');
+  assert.equal(result(f, visible).conclusion, 'success');
+});
+
+test('a Gate edit still observes a head move after the first native PR read', async () => {
+  const nextHead = sha('b');
+  const f = fixture({ pulls: [pr(1), pr(2, nextHead)] });
+  await f.gate.reconcile();
+  assert.equal(result(f, nextHead).conclusion, 'success');
+  const pull = f.pulls[0];
+  pull.body = '- [ ] Gate: owner sign-off';
+  const snapshot = structuredClone(pull);
+  const request = f.github.request;
+  let reads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++reads === 2) {
+      pull.head.sha = nextHead;
+    }
+    return request(method, endpoint, body);
+  };
+  await f.delivery('pull_request', 'edited', snapshot);
+  assert.equal(result(f, snapshot.head.sha).conclusion, 'failure');
+  assert.equal(result(f, nextHead).conclusion, 'failure');
+});
+
+test('a Gate cleared before the evaluation read leaves an exact queued group green', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const head = f.queue[0].headCommit.oid;
+  assert.equal(result(f, head).conclusion, 'success');
+  const pull = f.pulls[0];
+  pull.body = '- [ ] Gate: owner sign-off';
+  const snapshot = structuredClone(pull);
+  const request = f.github.request;
+  let reads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++reads === 2) {
+      pull.body = '- [x] Gate: owner sign-off';
+    }
+    return request(method, endpoint, body);
+  };
+  const before = f.writes.length;
+  await f.delivery('pull_request', 'edited', snapshot);
+  assert.equal(result(f).conclusion, 'success');
+  assert.equal(result(f, head).conclusion, 'success');
+  assert.ok(f.writes.slice(before).every((write) => write.conclusion !== 'failure'));
+});
+
+test('signed native draft completes without replay when an omitted group write fails', async (t) => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const omitted = f.queue.pop().headCommit.oid;
+  const checkId = result(f, omitted).id;
+  let missed = false;
+  const request = f.github.request;
+  f.github.request = async (method, endpoint, body) => {
+    if (method === 'PATCH' && endpoint === `${root}/check-runs/${checkId}` && body.conclusion === 'failure') {
+      missed = true;
+      throw new Error('Receipt write unavailable');
+    }
+    return request(method, endpoint, body);
+  };
+  const store = new Store(':memory:');
+  const scheduler = new Scheduler({ store, github: f.github, publisher: new Publisher({ github: f.github, store }),
+    approvalGate: f.gate, mode: 'advisory', mergeLaneEnabled: false });
+  const secret = 'fixture-native-draft';
+  const server = createWebhookServer({ store, scheduler, secret, appId: f.github.appId });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    store.close();
+  });
+  const pull = f.pulls[0];
+  pull.draft = true;
+  const id = 'native-draft-receipt-miss';
+  const body = JSON.stringify({ action: 'converted_to_draft', repository: { full_name: repository }, pull_request: pull });
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body, headers: {
+    'x-github-event': 'pull_request', 'x-github-delivery': id,
+    'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`,
+  } });
+  assert.equal(response.status, 202);
+  await scheduler.operations;
+  assert.equal(missed, true);
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal(result(f, omitted).conclusion, 'success');
+  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+
+  f.github.request = request;
+  f.advance();
+  await f.gate.reconcile();
+  assert.equal(result(f, omitted).conclusion, 'failure');
+});
+
 test('a hold on a retargeted member revokes its omitted groups', async () => {
   const f = queuedFixture();
   await f.gate.reconcile();

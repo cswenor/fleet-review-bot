@@ -170,7 +170,7 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload, { noteBlockedPullHead, onPullHeadChanged } = {}) {
+  async evaluate(eventName, payload, { noteBlockedPullHead, nativeBlock, onPullHeadChanged } = {}) {
     let failed = false;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
@@ -178,7 +178,7 @@ export class ApprovalGate {
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
-      noteBlockedPullHead, onPullHeadChanged,
+      noteBlockedPullHead, nativeBlock, onPullHeadChanged,
       publishStatus: (sha, state, description, diagnostic) => {
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
@@ -217,9 +217,18 @@ export class ApprovalGate {
     let number;
     let head = payload.pull_request?.head?.sha;
     let blockedPull = false;
+    let nativeDeniedHead;
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
+    const recordReceiptError = (error, supplemental) => {
+      if (!error) return;
+      if (supplemental) {
+        this.log({ event: 'app_approval_receipt_revocation_incomplete', pr: number, head });
+      } else {
+        receiptRevocationError ??= error;
+      }
+    };
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {
         await this.evaluate('merge_group', payload);
@@ -231,7 +240,9 @@ export class ApprovalGate {
         if (!Number.isSafeInteger(number) || number < 1) throw new Error('Missing approval-gate PR identity');
         const dismissed = event === 'pull_request_review' && payload.action === 'dismissed';
         const held = event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
+        const nativeAction = event === 'pull_request' && ['converted_to_draft', 'edited'].includes(payload.action);
         const pr = await this.github.request('GET', `${this.base}/pulls/${number}`);
+        if (nativeAction && pr?.number !== number) throw new Error('Mismatched approval-gate PR identity');
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
@@ -239,6 +250,10 @@ export class ApprovalGate {
               blockedPull = true;
               unapprovedPull = reviewedPull;
             } : undefined,
+            nativeBlock: nativeAction ? { action: payload.action, notify: (sha) => {
+              nativeDeniedHead = sha;
+              blockedPull = true;
+            } } : undefined,
             onPullHeadChanged: (sha) => { changedHead = sha; },
           });
         }
@@ -250,6 +265,7 @@ export class ApprovalGate {
       throw error;
     } finally {
       if (blockedPull || changedHead) {
+        const nativeDenial = nativeDeniedHead !== undefined;
         // Visible groups and queue-error fallback retain their normal priority.
         const listedAtHead = (member) => member.number === number && member.head === head;
         const confirmListed = unapprovedPull !== undefined
@@ -267,25 +283,28 @@ export class ApprovalGate {
           receiptRevocationError = error;
         }
         try {
-          const listed = (members) => members?.some(changedHead
+          // A live draft/Gate veto belongs to the PR, including receipts from before a push.
+          const listed = (members) => members?.some(changedHead || nativeDenial
             ? (member) => member.number === number : listedAtHead);
           await withGitHubPriority('presentation', async () => {
             if (changedHead || unapprovedPull === undefined) {
               const { deferred, error } = await this.revokeReceiptGroups(number, head, listed);
-              receiptRevocationError ??= error;
+              // Native receipt-only misses belong to the live sweep, not delivery replay.
+              recordReceiptError(error, nativeDenial && !changedHead);
               if (deferred) return;
             }
             if (!blockedPull) return;
 
             // Additional reads and writes must not take budget from existing revocations.
-            const sharedOnly = (members) => members?.some((member) => member.head === head) && !listed(members);
+            const sharedHead = nativeDeniedHead ?? head;
+            const sharedOnly = (members) => members?.some((member) => member.head === sharedHead) && !listed(members);
             if (unapprovedPull !== undefined) {
               if (confirmListed || !this.dependencies.values().some(sharedOnly)) return;
               const current = await this.confirmReceiptPull(unapprovedPull, number, head);
               if (current?.head.sha !== head) return;
             }
-            const { error } = await this.revokeReceiptGroups(number, head, sharedOnly);
-            receiptRevocationError ??= error;
+            const { error } = await this.revokeReceiptGroups(number, sharedHead, sharedOnly);
+            recordReceiptError(error, nativeDenial);
           });
         } catch (error) {
           receiptRevocationError ??= error;
