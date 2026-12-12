@@ -330,6 +330,23 @@ test('a later unbuilt queue entry does not block the earlier group or acquire au
   assert.equal(result(f, sha('d')).conclusion, 'failure');
 });
 
+test('an enqueue behind the evaluated group does not invalidate its approval', async () => {
+  const f = queuedFixture();
+  const tail = f.queue.pop();
+  f.refs.pop();
+  Object.assign(f.payload.merge_group, {
+    head_sha: sha('d'), base_sha: sha('c'), head_ref: f.refs[0].ref,
+  });
+  const graphql = f.github.graphql;
+  let reads = 0;
+  f.github.graphql = async (...args) => {
+    if (++reads === 2) f.queue.push({ ...tail, state: 'QUEUED', headCommit: null, baseCommit: null });
+    return graphql(...args);
+  };
+  await f.gate.delivery('merge_group', f.payload);
+  assert.equal(result(f, sha('d')).conclusion, 'success', JSON.stringify(f.logs));
+});
+
 test('a known synthetic ref that outlives its queue head loses approval during reconciliation', async () => {
   const f = queuedFixture();
   await f.gate.reconcile();
@@ -376,6 +393,14 @@ for (const [stage, reason, arrange, member] of [
     let reads = 0;
     f.github.graphql = async (...args) => {
       if (++reads === 2) f.queue.pop();
+      return graphql(...args);
+    };
+  }],
+  ['recheck', 'queue_changed', (f) => {
+    const graphql = f.github.graphql;
+    let reads = 0;
+    f.github.graphql = async (...args) => {
+      if (++reads === 2) f.queue[0] = { ...f.queue[0], baseCommit: { oid: sha('8') } };
       return graphql(...args);
     };
   }],
