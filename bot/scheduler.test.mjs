@@ -333,6 +333,23 @@ for (const state of ['open', 'closed']) {
   }
 }
 
+test('an ordinary exhausted delivery ages out and accepts a fresh redelivery', async (t) => {
+  const f = await fixture(t);
+  const id = 'old-exhausted';
+  const event = 'push';
+  const payload = { ref: 'refs/heads/main', repository: { full_name: f.github.repo } };
+  f.store.receiveDelivery(id, event, payload, f.scheduler.now());
+  const approvalGate = f.scheduler.approvalGate;
+  f.scheduler.approvalGate = { delivery: async () => { throw new Error('Temporary intake failure'); } };
+  for (let i = 0; i < 3; i++) await assert.rejects(f.scheduler.processDelivery(id), /Temporary intake failure/u);
+  f.setNow(f.scheduler.now() + 8 * 86400000);
+  await f.scheduler.prune();
+  f.scheduler.approvalGate = approvalGate;
+  f.store.receiveDelivery(id, event, payload, f.scheduler.now());
+  await f.scheduler.processDelivery(id);
+  assert.equal(f.store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+});
+
 for (const deliveryPruned of [false, true]) {
   test(`receipt aging never redirects an unresolved draft rerun to a sibling (already pruned: ${deliveryPruned})`, async t => {
     const f = await fastCiFixture(t, ['Fast / lint']);

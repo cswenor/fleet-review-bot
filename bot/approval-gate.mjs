@@ -314,7 +314,11 @@ export class ApprovalGate {
             if (current?.head.sha === head) unapprovedPull = undefined;
           }
           if (changedHead) {
-            plan?.([changedHead], number);
+            if (plan) this.store.transaction(() => {
+              plan([changedHead], number);
+              plan(this.dependencies.entries().filter(([, members]) =>
+                members?.some((member) => member.number === number)).map(([sha]) => sha), number, 1);
+            });
             if (await this.publish(changedHead, 'failure', HEAD_CHANGED) === false) {
               throw new Error('Changed PR head revocation deferred');
             }

@@ -460,6 +460,119 @@ test('a later retarget operation failure does not replay an already-completed ca
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
 });
 
+test('restart during the changed-head write retains the omitted groups already linked by PR number', async (t) => {
+  const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-drift-plan-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const start = () => {
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    return { gate, scheduler: new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false }) };
+  };
+  let { gate, scheduler } = start();
+  await gate.reconcile();
+  f.queue.length = 0;
+  const pull = f.pulls[0];
+  const next = sha('8');
+  const request = f.github.request;
+  let liveReads = 0;
+  const reached = Promise.withResolvers();
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) pull.head.sha = next;
+    if (method === 'POST' && body?.head_sha === next && body.conclusion === 'failure') {
+      reached.resolve();
+      return new Promise(() => {}); // The process stops while the write is unconfirmed.
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'changed-head';
+  store.receiveDelivery(id, 'pull_request_review', {
+    action: 'dismissed', repository: { full_name: repository }, pull_request: pull,
+  }, f.gate.now());
+  void scheduler.processDelivery(id).catch(() => {});
+  await reached.promise;
+  assert.equal(result(f, sha('e')).conclusion, 'success');
+  store.close();
+
+  f.github.request = request;
+  pull.head.sha = sha('9');
+  f.reviews.set(1, approved(pull.head.sha));
+  store = new Store(path);
+  ({ scheduler } = start());
+  for (let i = 0; i < 2; i++) {
+    f.advance();
+    await scheduler.retryReceivedNow();
+  }
+  assert.equal(result(f, pull.head.sha).conclusion, 'success');
+  for (const group of [sha('d'), sha('e')]) assert.equal(result(f, group).conclusion, 'failure');
+  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+});
+
+test('restart after a durable cancellation cannot cancel a replacement review', async (t) => {
+  const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-cancel-plan-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  let interrupt = true;
+  const released = [];
+  const terminal = [];
+  const start = () => {
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now,
+      mergeLaneEnabled: false, publisher: {
+        terminal: async (row) => {
+          if (interrupt) throw new Error('Cancel interrupted after committing local state');
+          terminal.push(row.id);
+        },
+        queued: async () => {},
+      } });
+    scheduler.runner = async (method, run) => {
+      if (interrupt) throw new Error('Old run could not be released');
+      released.push([method, run]);
+      return new Response(null, { status: 204 });
+    };
+    return { gate, scheduler };
+  };
+  let { gate, scheduler } = start();
+  await gate.reconcile();
+  f.queue.length = 0;
+  const pull = f.pulls[0];
+  pull.head.repo = { full_name: repository };
+  const edited = structuredClone(pull);
+  const old = store.enqueue({ pr: 1, head_sha: sha('f'), base_ref: 'main', reason: 'synchronize', due: 0 }, f.gate.now());
+  store.update(old.id, { status: 'running', run_id: 'old-run' });
+  const groupId = result(f, sha('e')).id;
+  const request = f.github.request;
+  let liveReads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) pull.head.sha = sha('9');
+    if (interrupt && method === 'PATCH' && endpoint.endsWith(`/${groupId}`)) throw new Error('Group check temporarily unwritable');
+    return request(method, endpoint, body);
+  };
+  const id = 'cancel-before-restart';
+  store.receiveDelivery(id, 'pull_request', { action: 'edited', changes: { base: {} },
+    repository: { full_name: repository }, pull_request: edited }, f.gate.now());
+  await assert.rejects(scheduler.processDelivery(id), /Cancel interrupted/u);
+  assert.equal(store.review(old.id).status, 'cancelled');
+  store.close();
+
+  interrupt = false;
+  store = new Store(path);
+  ({ scheduler } = start());
+  const replacement = store.enqueue({ pr: 1, head_sha: pull.head.sha, base_ref: 'main', reason: 'synchronize', due: 0 }, f.gate.now());
+  store.update(replacement.id, { status: 'running', run_id: 'replacement-run' });
+  f.advance();
+  await scheduler.resumeCancellationTerminals();
+  await scheduler.retryReceivedNow();
+  assert.equal(store.active(1)?.id, replacement.id);
+  assert.deepEqual(released, [['DELETE', 'old-run']]);
+  assert.deepEqual(terminal, [old.id]);
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+});
+
 function unbuiltTailFixture() {
   const f = queuedFixture();
   f.queue[0].state = 'AWAITING_CHECKS';

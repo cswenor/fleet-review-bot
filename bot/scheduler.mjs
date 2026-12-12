@@ -338,19 +338,61 @@ export class Scheduler {
       appId: this.github.appId, now: this.now(), completed,
     });
     const checkpoint = this.store.hasPendingRevocations(id);
-    if (checkpoint) this.store.run('UPDATE deliveries SET pending_native_json=? WHERE id=?', JSON.stringify(operations), id);
+    if (checkpoint) {
+      for (const operation of operations) {
+        if (['cancel', 'markDraft'].includes(operation.type)) {
+          operation.cancelReviewId = this.store.active(operation.pr)?.id ?? null;
+        } else if (['enqueue', 'reuseVerdict'].includes(operation.type) && operation.pr !== undefined) {
+          operation.latestReviewId = this.deliveryReviewBoundary(operation.pr);
+        }
+      }
+      this.checkpointDeliveryOperations(id, operations);
+    }
     await this.applyDeliveryOperations(id, operations, checkpoint);
     if (checkpoint) throw new Error('Approval-gate revocations pending');
     this.store.processedDelivery(id, this.now());
   }
+  deliveryReviewBoundary(pr) {
+    return this.store.get('SELECT MAX(id) AS id FROM reviews WHERE pr=?', pr).id;
+  }
+  checkpointDeliveryOperations(id, remaining) {
+    this.store.run('UPDATE deliveries SET pending_native_json=? WHERE id=?', JSON.stringify(remaining), id);
+  }
   async applyDeliveryOperations(id, operations, checkpoint) {
     for (let i = 0; i < operations.length; i++) {
-      const operation = operations[i];
-      await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
-      // Leave only unfinished work if a later operation or the plan fails.
-      if (checkpoint) this.store.run('UPDATE deliveries SET pending_native_json=? WHERE id=?',
-        JSON.stringify(operations.slice(i + 1)), id);
+      let operation = operations[i];
+      const rest = checkpoint ? operations.slice(i + 1) : null;
+      await withRequestPhase('deliveries', operation.pr ?? null, async () => {
+        if (operation.cancelReviewId !== undefined) {
+          const { cancelReviewId, ...native } = operation;
+          const draft = operation.type === 'markDraft';
+          if (draft) operation = { ...native, cancellationDone: true };
+          await this.cancelDeliveryReview(id, draft ? [operation, ...rest] : rest,
+            native.pr, draft ? 'draft' : native.reason, cancelReviewId);
+          if (!draft) return;
+        }
+        // A retarget's enqueue can also supersede by PR number. Never let a
+        // saved operation supersede a review created since the suffix was saved.
+        if (operation.latestReviewId === undefined
+          || this.deliveryReviewBoundary(operation.pr) === operation.latestReviewId) {
+          await this.apply(operation);
+        }
+        if (checkpoint) this.checkpointDeliveryOperations(id, rest);
+      });
     }
+  }
+  async cancelDeliveryReview(id, remaining, pr, reason, reviewId) {
+    const row = this.store.active(pr);
+    const matches = !this.frozenCarrier(pr) && (row?.id ?? null) === reviewId;
+    this.store.transaction(() => {
+      if (matches && row) this.recordCancellation(row, reason, true);
+      this.checkpointDeliveryOperations(id, remaining);
+    });
+    if (!matches) return;
+    try {
+      if (row) await this.finishCancellationTerminal(this.store.review(row.id));
+      else await this.resumeCancellationTerminals(pr);
+    } finally { await this.disarm(pr); }
   }
   async drainDeliveryRevocations(id) {
     if (!this.store.hasPendingRevocations(id)) return;
@@ -415,7 +457,7 @@ export class Scheduler {
     if (operation.type === 'enqueue') return this.enqueue(operation);
     if (operation.type === 'cancel') return this.cancel(operation.pr, operation.reason);
     if (operation.type === 'markDraft') {
-      await this.cancel(operation.pr, 'draft');
+      if (!operation.cancellationDone) await this.cancel(operation.pr, 'draft');
       try {
         return await this.publisher.draft(operation.pr, operation.head_sha, async () => {
           const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
@@ -541,11 +583,16 @@ export class Scheduler {
         .some((operation) => operation.type === 'commentRereview' && operation.pr === row.pr
           && !this.commentSeen(operation, review)));
   }
+  recordCancellation(row, reason, durableRunnerRelease = false) {
+    const terminal = { retry_at: 0 };
+    if (durableRunnerRelease && ['running', 'publishing'].includes(row.status) && row.run_id) terminal.release_runner = true;
+    this.store.update(row.id, { status: 'cancelled', reason, conclusion: 'cancelled', finished_at: this.now(),
+      result_json: JSON.stringify({ ...JSON.parse(row.result_json ?? '{}'), cancellation_terminal_pending: terminal }) });
+  }
   async cancel(pr, reason) {
     if (this.frozenCarrier(pr)) return;
     const row = this.store.active(pr);
-    if (row) this.store.update(row.id, { status: 'cancelled', reason, conclusion: 'cancelled', finished_at: this.now(),
-      result_json: JSON.stringify({ ...JSON.parse(row.result_json ?? '{}'), cancellation_terminal_pending: { retry_at: 0 } }) });
+    if (row) this.recordCancellation(row, reason);
     try {
       if (!row) { await this.resumeCancellationTerminals(pr); return; }
       if (['running', 'publishing'].includes(row.status) && row.run_id) {
@@ -560,6 +607,22 @@ export class Scheduler {
     const result = JSON.parse(row.result_json ?? '{}');
     const intent = result.cancellation_terminal_pending;
     if (row.status !== 'cancelled' || !intent) return;
+    if (intent.release_runner && this.now() >= (intent.runner_retry_at ?? 0)) {
+      await this.releaseRun(row);
+      if (this.releasedRuns.has(row.run_id)) {
+        delete intent.release_runner;
+        delete intent.runner_retry_at;
+      } else {
+        intent.runner_retry_at = this.now() + 60000;
+      }
+      this.store.update(row.id, { result_json: JSON.stringify(result) });
+    }
+    if (intent.check_done && intent.release_runner) return;
+    if (intent.check_done) {
+      delete result.cancellation_terminal_pending;
+      this.store.update(row.id, { result_json: Object.keys(result).length ? JSON.stringify(result) : null });
+      return;
+    }
     // A shared deadline belongs to this durable obligation too: the next
     // process has a fresh GitHubApp and cannot recover an in-memory window.
     if (this.now() < this.github?.retryAt && this.github.retryAt > intent.retry_at) {
@@ -594,7 +657,8 @@ export class Scheduler {
       return;
     }
     const completed = JSON.parse(this.store.review(row.id).result_json);
-    delete completed.cancellation_terminal_pending;
+    if (completed.cancellation_terminal_pending.release_runner) completed.cancellation_terminal_pending.check_done = true;
+    else delete completed.cancellation_terminal_pending;
     this.store.update(row.id, { result_json: Object.keys(completed).length ? JSON.stringify(completed) : null });
   }
   async resumeCancellationTerminals(pr) {
@@ -1865,7 +1929,7 @@ export class Scheduler {
     // Keep approval-fencing comments and unresolved check identities needed for
     // correlation. Once a rerun is bound, the durable PR number suffices.
     this.store.run(`DELETE FROM deliveries WHERE received_at<?
-      AND NOT (state='received' AND (event='issue_comment' OR pending_native_json='[]'))
+      AND NOT (state='received' AND (event='issue_comment' OR pending_native_json IS '[]'))
       AND NOT EXISTS (SELECT 1 FROM approval_gate_revocations WHERE delivery_id=deliveries.id)
       AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id
         AND pr IS NULL AND parked=0 AND satisfied_by_review_id IS NULL AND moot_at IS NULL)`, this.now() - 7 * 86400000);
