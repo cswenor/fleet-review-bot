@@ -85,7 +85,7 @@ test('protected-main exemption applies to one existing blocker on one exact PR h
       .then(() => commit(subject));
   };
   const run = async (sha, { severity = 'blocking', verdict = true, findingScenario = initial.scenario,
-    beforeIntent, ledgerScenario = initial.scenario, resolution_reason, publish = true } = {}) => {
+    beforeIntent, ledgerScenario = initial.scenario, resolution_reason, publish = true, withdrawn = false } = {}) => {
     git('update-ref', 'refs/pull/7/head', sha);
     const row = store.update(enqueue(sha).id, { status: 'running', run_id: `run-${tick}` });
     await mirror.prepare(row, { base: { ref: 'main' }, title: 'Input processing' }, store.findings(7, true), null, null);
@@ -107,6 +107,17 @@ test('protected-main exemption applies to one existing blocker on one exact PR h
     await mkdir(session, { recursive: true });
     await writeFile(join(session, 'session.jsonl'), events.map((event) => JSON.stringify(event)).join('\n'));
     const report = await mirror.result(row, { stdoutTail: '', stderrTail: '', exitCode: 0, signal: null, durationMs: 1 });
+    if (withdrawn) {
+      assert.equal(report.result.pass, false);
+      assert.deepEqual(report.result.reasons, ['prior_findings_incomplete']);
+      store.publicationIntent(row, report);
+      store.recordVerdict(row, report, { native: true });
+      const stored = JSON.parse(store.review(row.id).result_json);
+      assert.deepEqual(stored.result.reasons, ['prior_findings_incomplete', 'operator_exemption_withdrawn']);
+      store.completePublication(row, report, 'failure', tick);
+      assert.deepEqual(store.findings(7, true).map(({ id }) => id), ['F10']);
+      return;
+    }
     if (!verdict) { store.update(row.id, { status: 'cancelled' }); return report; }
     assert.equal(report.result.pass, true, report.result.reasons.join(', '));
     beforeIntent?.(row);
@@ -138,6 +149,9 @@ test('protected-main exemption applies to one existing blocker on one exact PR h
   await updatePolicy([rule], 'Target operator approves the exact blocker and head');
   expect(await run(head), 'approve', 'P2');
   expect(await run(head, { severity: 'P2' }), 'approve', 'P2');
+  await updatePolicy([], 'Withdraw the grant while the original blocker remains open');
+  await run(head, { severity: 'P2', withdrawn: true });
+  await updatePolicy([rule], 'Restore the grant before checking legacy behavior');
   mirror.mergeLaneEnabled = true;
   const legacy = await run(head);
   expect(legacy, 'block', 'blocking');

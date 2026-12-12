@@ -366,7 +366,8 @@ export class Store {
     return { accepted, unverified };
   }
   #lostExemption(row, review, accepted) {
-    const current = exactHeadExemptions(review);
+    // Rejected reports never bound their rules to both the fresh report and the live ledger.
+    const current = review.result.pass ? exactHeadExemptions(review) : undefined;
     const settled = new Set(accepted.map(({ id }) => id));
     const unresolved = this.findings(row.pr, true).filter(({ id }) => !settled.has(id) && !current?.has(id));
     if (!unresolved.length) return false;
@@ -384,12 +385,15 @@ export class Store {
       const { accepted, unverified } = this.#priorSettlements(review, row.pr);
       if (unverified.length) review.unverifiedResolvedIds = unverified;
       else delete review.unverifiedResolvedIds;
-      // A neutral check and COMMENT would leave old exact-head approval usable.
-      if (native && review.result.pass && review.review_route?.scope !== 'delta'
-        && review.verdict?.decision === 'ambiguous' && this.#lostExemption(row, review, accepted)) {
-        review.verdict.decision = 'block';
-        review.result.reasons.push(OPERATOR_EXEMPTION_WITHDRAWN);
-        review.waitingForHuman = false;
+      // At the terminal checkpoint, a neutral result cannot leave a previous
+      // exemption-backed approval usable if this full report cannot affirm it.
+      const neutral = !review.result.pass || !['approve', 'block'].includes(review.verdict?.decision);
+      if (native && neutral && review.review_route?.scope !== 'delta') {
+        const { reasons } = review.result;
+        if (!reasons.includes(OPERATOR_EXEMPTION_WITHDRAWN) && this.#lostExemption(row, review, accepted)) {
+          reasons.push(OPERATOR_EXEMPTION_WITHDRAWN);
+        }
+        if (reasons.includes(OPERATOR_EXEMPTION_WITHDRAWN)) review.waitingForHuman = false;
       }
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });

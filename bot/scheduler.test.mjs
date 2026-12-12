@@ -4723,7 +4723,7 @@ function nativeExemptionIntent(f, row, { judged = false } = {}) {
   return review;
 }
 
-for (const scenario of ['withdrawn', 'valid', 'fixed']) {
+for (const scenario of ['withdrawn', 'rejected', 'valid', 'fixed']) {
   test(`a same-head native rereview after an exemption-backed approval: ${scenario}`, async (t) => {
     const f = await fixture(t, { mergeLaneEnabled: false });
     const { reviews, calls } = nativeApprovalFixture(f);
@@ -4761,7 +4761,7 @@ for (const scenario of ['withdrawn', 'valid', 'fixed']) {
     assert.equal(reviews.at(-1).state, 'APPROVED');
     const originalApproval = reviews.at(-1).id;
 
-    const publish = async ({ grants, fixed }) => {
+    const publish = async ({ grants, fixed, rejected = false }) => {
       const row = publicationRow(f);
       const report = verdictReport(f);
       report.review_route.scope = 'full';
@@ -4772,9 +4772,16 @@ for (const scenario of ['withdrawn', 'valid', 'fixed']) {
         resolution_reason: fixed ? 'input.mjs:1 now loads fresh input' : '',
       }];
       if (grants) report.policy.operator_exemptions = structuredClone(granted.policy.operator_exemptions);
-      f.scheduler.verdict.evaluate = async () => fixed
-        ? { decision: 'approve', validatedCodeFixIds: [prior.id] }
-        : { decision: 'ambiguous', reason: 'verdict_unavailable' };
+      if (rejected) {
+        report.result.pass = false;
+        report.result.reasons = ['prior_findings_incomplete'];
+        report.findings = [];
+      }
+      f.scheduler.verdict.evaluate = async () => {
+        assert.equal(rejected, false, 'a rejected transcript must not reach the judge');
+        return fixed ? { decision: 'approve', validatedCodeFixIds: [prior.id] }
+          : { decision: 'ambiguous', reason: 'verdict_unavailable' };
+      };
       f.store.publicationIntent(row, report);
       if (scenario === 'withdrawn' && !fixed) {
         await assert.rejects(f.scheduler.publishNow(row, report), /Check write interrupted/u);
@@ -4785,11 +4792,11 @@ for (const scenario of ['withdrawn', 'valid', 'fixed']) {
       return f.store.review(row.id);
     };
 
-    const replacement = await publish({ grants: scenario === 'valid', fixed: scenario === 'fixed' });
+    const replacement = await publish({ grants: scenario === 'valid', fixed: scenario === 'fixed', rejected: scenario === 'rejected' });
     const check = () => calls.findLast(({ method, body }) => method === 'PATCH' && body.status === 'completed');
-    assert.equal(check().body.conclusion, { withdrawn: 'failure', valid: 'neutral', fixed: 'success' }[scenario]);
+    assert.equal(check().body.conclusion, { withdrawn: 'failure', rejected: 'failure', valid: 'neutral', fixed: 'success' }[scenario]);
     assert.equal(replacement.conclusion, check().body.conclusion);
-    if (scenario === 'withdrawn') {
+    if (scenario === 'withdrawn' || scenario === 'rejected') {
       const requests = reviews.filter(({ state }) => state === 'CHANGES_REQUESTED');
       assert.deepEqual(requests.map(({ commit_id }) => commit_id), [initial.head_sha]);
       assert.equal(reviews.at(-1).id, requests[0].id);

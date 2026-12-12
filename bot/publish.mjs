@@ -131,16 +131,16 @@ export class Publisher {
     }
   }
   async postReview(review, diff, row, guard = async () => {}) {
-    if (!review.result.pass || review.carried_forward_from) return;
     const withdrawal = review.result.reasons.includes(OPERATOR_EXEMPTION_WITHDRAWN);
+    if ((!review.result.pass && !withdrawal) || review.carried_forward_from) return;
     const event = withdrawal ? 'REQUEST_CHANGES' : 'COMMENT';
     const state = withdrawal ? 'CHANGES_REQUESTED' : undefined;
     if (!withdrawal && !review.findings.length && !review.priorFindingIds.length
       && !(review.sameHeadRereview && review.suggestions?.length)) return;
     const clean = (text, limit) => sanitize(text, { secrets: this.secrets, limit });
     const prose = (text, limit) => clean(text.replaceAll('<!-- codex-review divergence', '< !- codex-review divergence'), limit);
-    const eligible = rightSideLines(diff);
-    const comments = review.findings.filter((finding) => finding.status === 'new' && eligible.get(finding.file)?.has(finding.line)
+    const eligible = review.result.pass ? rightSideLines(diff) : undefined;
+    const comments = review.findings.filter((finding) => finding.status === 'new' && eligible?.get(finding.file)?.has(finding.line)
       && clean(finding.file) === finding.file)
       .map((finding) => ({ path: finding.file, line: finding.line, side: 'RIGHT',
         body: prose(`<!-- codex-review finding ${finding.id} -->\n${finding.severity}: ${finding.title}\n\n${finding.scenario}`) }));
@@ -190,8 +190,9 @@ export class Publisher {
     }
   }
   async completed(row, review, diff, guard = async () => {}) {
-    const conclusion = !review.result.pass ? 'neutral'
-      : review.verdict?.decision === 'approve' ? 'success' : review.verdict?.decision === 'block' ? 'failure' : 'neutral';
+    const conclusion = review.result.reasons.includes(OPERATOR_EXEMPTION_WITHDRAWN) ? 'failure'
+      : !review.result.pass ? 'neutral'
+        : review.verdict?.decision === 'approve' ? 'success' : review.verdict?.decision === 'block' ? 'failure' : 'neutral';
     review.outcome = conclusion;
     await this.guarded(guard, () => this.postReview(review, diff, row, guard));
     const output = buildCheckOutput(review, { secrets: this.secrets });

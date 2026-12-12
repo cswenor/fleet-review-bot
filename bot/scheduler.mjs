@@ -1310,7 +1310,8 @@ export class Scheduler {
         if (error.message !== 'publication_cancelled') this.recordPollFailure(completed, error, 'approval_reconcile_pending');
       }
       this.reconcileSoon(0);
-      if (review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews < 1) {
+      if (completed.conclusion === 'neutral' && review.verdict?.decision === 'ambiguous'
+        && !review.verdict.reason && row.ambiguous_rereviews < 1) {
         await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(), reason: 'ambiguous_rereview',
           attempt: 1, ambiguousRereviews: row.ambiguous_rereviews + 1, allowDraft: Boolean(row.allow_draft) });
       }
@@ -1341,8 +1342,8 @@ export class Scheduler {
         review.verdict = await this.verdict.carry(review);
         review.carry.verdict_rescored = true;
       } else if (!review.verdict) review.verdict = await this.verdict.evaluate(review);
-      if (review.verdict?.decision === 'ambiguous' && review.verdict.reason === 'verdict_unavailable') {
-        review.result.reasons = ['verdict_unavailable'];
+      if (review.verdict?.reason === 'verdict_unavailable' && !review.result.reasons.includes('verdict_unavailable')) {
+        review.result.reasons.push('verdict_unavailable');
       }
       review.waitingForHuman = review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews >= 1;
     }
