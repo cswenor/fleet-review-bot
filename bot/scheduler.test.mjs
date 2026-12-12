@@ -2081,7 +2081,7 @@ for (const phase of ['approval', 'evidence', 'budget']) {
 
     tailAvailable = true;
     await f.scheduler.recover();
-    await f.scheduler.reconcileReview({ number: 1, head: { sha: row.head_sha } });
+    await f.scheduler.reconcileReview({ number: 1, head: { sha: row.head_sha }, base: { ref: row.base_ref } });
     assert.equal(f.store.latest(1).id, row.id);
     assert.equal(JSON.parse(f.store.latest(1).result_json).approval.outcome, 'approved');
     assert.equal(publications, 1);

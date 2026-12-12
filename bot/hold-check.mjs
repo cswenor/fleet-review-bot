@@ -104,7 +104,7 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  onPullHeadChanged, recordDenials, settleGroup = (resolve) => resolve(), rememberGroup = () => {},
+  onPullHeadChanged, recordDenials, onSelectionComplete, settleGroup = (resolve) => resolve(), rememberGroup = () => {},
   isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
@@ -417,11 +417,15 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
     // A missing built entry does not prove that the known queue ref is gone.
     // Leave its existing check alone; only a group evaluation can grant success.
-    if (!group && isKnownSyntheticHead(target)) return false;
+    if (!group && isKnownSyntheticHead(target)) {
+      onSelectionComplete?.();
+      return false;
+    }
     if (headChanged) {
       useDriftSnapshot = true;
       throw new Error('PR head changed during evaluation');
     }
+    onSelectionComplete?.();
     stage = 'publish';
     reason = 'evaluation_failed';
     await status(target, 'success', 'Live hold, draft, and Gate checks passed');
@@ -454,6 +458,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         const heads = savedHeads ?? affectedHeads((useDriftSnapshot && mainEntries)
           || await readQueue(github, repo, reviewApp ? 'main' : base, observeQueuePage));
         if (!savedHeads && (deniedBy !== undefined || headChanged)) recordDenials?.(heads, deniedBy ?? pull.number);
+        onSelectionComplete?.();
         for (const sha of heads) {
           await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required');
         }

@@ -1726,6 +1726,18 @@ export class Scheduler {
       if (this.pendingRestart(pr.number, pr.head.sha)) return;
       const active = this.store.active(pr.number);
       if (active?.base_ref === 'main' && active.head_sha === pr.head.sha) return;
+      // The delivery retains ownership of this replacement through denial
+      // settlement and its exact terminal marker, not of unrelated reviews.
+      if (this.store.get(`SELECT 1 FROM deliveries AS d, json_each(d.pending_native_json) AS op
+        WHERE d.state='received' AND d.pending_native_json IS NOT NULL
+          AND json_extract(op.value,'$.type') IN ('enqueue','reuseVerdict')
+          AND json_extract(op.value,'$.pr')=? AND json_extract(op.value,'$.head_sha')=?
+          AND json_extract(op.value,'$.base_ref')=? AND json_type(op.value,'$.latestReviewId') IS NOT NULL
+          AND json_extract(op.value,'$.latestReviewId') IS (SELECT MAX(id) FROM reviews WHERE pr=?)
+        LIMIT 1`, pr.number, pr.head.sha, pr.base.ref, pr.number)) {
+        if (this.reconcileCounts) this.reconcileCounts.skipped++;
+        return;
+      }
       if (active) await this.cancel(pr.number, 'superseded');
       step = 'inspection';
       const stored = this.store.get(`SELECT * FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'

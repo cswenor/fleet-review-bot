@@ -262,7 +262,7 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload, { noteBlockedPullHead, onPullHeadChanged, recordDenials, assertJournal, beforeFallback,
+  async evaluate(eventName, payload, { noteBlockedPullHead, onPullHeadChanged, recordDenials, onSelectionComplete, assertJournal, beforeFallback,
     publish = this.publish.bind(this), attempted } = {}) {
     let failed = false;
     const incomplete = [];
@@ -271,7 +271,7 @@ export class ApprovalGate {
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
-      noteBlockedPullHead, onPullHeadChanged, recordDenials,
+      noteBlockedPullHead, onPullHeadChanged, recordDenials, onSelectionComplete,
       publishStatus: (sha, state, description, diagnostic) => {
         assertJournal?.();
         if (eventName !== 'merge_group') {
@@ -322,7 +322,9 @@ export class ApprovalGate {
       }
     }
     const attempted = new Set();
-    const uncertainTransport = new Set();
+    const transportRetry = new Set();
+    const fallbackRetried = new Set();
+    let selectionComplete = false;
     let dispatchFailed = false;
     let deferred;
     const deferPublication = (error) => { deferred ??= error; };
@@ -341,9 +343,10 @@ export class ApprovalGate {
       } catch (error) {
         dispatchFailed = true;
         if (revocationDeferred(error)) deferPublication(error);
-        else if (state === 'failure' && (error instanceof TypeError || error.message === 'github_timeout'
-          || (error.github?.status >= 500 && error.github.status < 600))) {
-          uncertainTransport.add(sha);
+        else if (state === 'failure' && !fallbackRetried.has(sha)
+          && (error instanceof TypeError || error.message === 'github_timeout'
+            || (error.github?.status >= 500 && error.github.status < 600))) {
+          transportRetry.add(sha);
         }
         throw error;
       }
@@ -436,12 +439,12 @@ export class ApprovalGate {
     const observeDrift = (sha, heads) => observeDenial({ kind: 'drift', sha, heads });
     const beforeFallback = (heads) => {
       if (deniedMember !== undefined || changedHead) observeDenial({ kind: 'fallback', heads });
+      // Restore the evaluator's immediate same-SHA retry without changing
+      // either the durable debt or the maintenance pass's deduplication.
       for (const sha of heads) {
-        if (!uncertainTransport.delete(sha)) continue;
-        if (!durable || !this.store.get(`SELECT 1 FROM approval_gate_revocations WHERE delivery_id=? AND app_id=?
-          AND repo=? AND head_sha=? AND drift_attempt=0`, id, this.github.appId, this.github.repo, sha)) {
-          attempted.delete(sha);
-        }
+        if (!transportRetry.delete(sha)) continue;
+        fallbackRetried.add(sha);
+        attempted.delete(sha);
       }
     };
     function* presentationTargets(matches, priority, eligible = true) {
@@ -475,11 +478,12 @@ export class ApprovalGate {
               unapprovedPull = reviewedPull;
             } : undefined,
             onPullHeadChanged: observeDrift,
+            onSelectionComplete: () => { selectionComplete = true; },
             assertJournal,
             beforeFallback,
             recordDenials: durable ? recordDenials : undefined, publish, attempted,
           });
-        }
+        } else if (pr.state === 'closed') selectionComplete = true;
       }
     } catch (error) {
       assertJournal();
@@ -507,10 +511,13 @@ export class ApprovalGate {
           }
           // The conditional read above may confirm groups sharing the original
           // head. Commit that evidence before dispatching the drifted-head write.
+          // Queue pages can report drift before the complete prefix is known.
+          // An incomplete selection is not authority for autonomous replay.
+          const driftSelected = selectionComplete && !confirmationDeferred;
           observeDenial({ kind: 'receipts', member: blockedMember ?? number,
             listed: Boolean(changedHead) || unapprovedPull === undefined,
-            shared: blockedMember !== undefined && unapprovedPull === undefined, freezeDrift: !confirmationDeferred });
-          if (changedHead && !confirmationDeferred && !attempted.has(changedHead)) {
+            shared: blockedMember !== undefined && unapprovedPull === undefined, freezeDrift: driftSelected });
+          if (changedHead && driftSelected && !attempted.has(changedHead)) {
             if (await publish(changedHead, 'failure', HEAD_CHANGED) === false) {
               throw new Error('Changed PR head revocation deferred');
             }
@@ -562,7 +569,7 @@ export class ApprovalGate {
     }
     // A selected drift was finalized before dispatch. A complete evaluation
     // without drift can discard candidates left by an interrupted attempt.
-    if (durable && !changedHead && !deferred && !confirmationDeferred) clearProvisional();
+    if (durable && selectionComplete && !changedHead && !selectionDeferred) clearProvisional();
   }
 
   async confirmReceiptPull(reviewedPull, number, head, observeDrift, onDeferred) {
