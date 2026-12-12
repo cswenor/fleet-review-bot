@@ -414,7 +414,7 @@ test('dismissing a human review leaves groups green when App approval still pass
   for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
 });
 
-test('a same-head hold blocks groups listing the member PR on its dismissal delivery', async () => {
+test('a same-page peer hold revokes member groups despite an earlier review lookup failure', async () => {
   const f = queuedFixture();
   const peer = pr(4);
   f.pulls.push(peer);
@@ -423,6 +423,14 @@ test('a same-head hold blocks groups listing the member PR on its dismissal deli
   assert.equal(result(f, sha('e')).conclusion, 'success');
   peer.labels = [{ name: 'hold' }];
   f.queue.length = 0;
+  const request = f.github.request;
+  let reads = 0;
+  f.github.request = async (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls/1/reviews?`) && ++reads === 3) {
+      throw new Error('Review lookup temporarily unavailable');
+    }
+    return request(method, endpoint, body);
+  };
   await f.delivery('pull_request_review', 'dismissed');
   for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
 });

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Revoke approval checks for known merge groups when a review dismissal or hold label leaves a member PR blocked, even when GitHub's queue view no longer lists the group.
+- Revoke approval checks for known merge groups when a review dismissal or hold label uncovers a confirmed block on a member PR's evaluated head, even when GitHub's queue view omits the group. Retries evaluate the PR again.
 - Preserve receipts for verified merge groups when GitHub reports an empty queue. PR events cannot grant new approval to those synthetic heads when their built queue entries are missing.
 - Keep approvals for unchanged merge-queue prefixes when another PR joins behind them.
 - Require regular Git files for trusted review policy, reviewer configuration, and verdict thresholds. Symlinks, submodules, and directories are rejected.

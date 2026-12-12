@@ -200,6 +200,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     for (let page = 1; page <= MAX_PAGES; page++) {
       const { data } = await github.rest.pulls.list({ ...repo, state: 'open', per_page: 100, page });
       requireData(Array.isArray(data) && data.length <= 100, 'Unknown open PR page');
+      const first = results.length;
       for (const candidate of data) {
         requireData(Number.isSafeInteger(candidate?.number) && !numbers.has(candidate.number)
           && SHA.test(candidate.head?.sha) && typeof candidate.base?.ref === 'string', 'Unknown open PR membership');
@@ -207,12 +208,12 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         bases.add(candidate.base.ref);
         if (candidate.head.sha === sharedHead) {
           if (reviewer) requireData(candidate.base.ref === 'main', 'Shared head includes an unsupported App base branch');
-          const result = inspectAuthorityPull(candidate,
-            { number: candidate.number, head: sharedHead, base: candidate.base.ref });
-          await requireApproval(candidate.number, sharedHead);
-          results.push(result);
+          results.push(inspectAuthorityPull(candidate,
+            { number: candidate.number, head: sharedHead, base: candidate.base.ref }));
         }
       }
+      // A review outage must not hide a hold already returned on this page.
+      for (let i = first; i < results.length; i++) await requireApproval(results[i].number, sharedHead);
       if (data.length < 100) return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };
     }
     throw new Error('Open PR pagination limit exceeded');
