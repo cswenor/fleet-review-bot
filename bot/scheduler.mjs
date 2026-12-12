@@ -412,7 +412,7 @@ export class Scheduler {
     if (this.mode === 'off' || !this.approvalGate) return;
     for (const { delivery_id } of this.store.all(`SELECT DISTINCT delivery_id FROM approval_gate_revocations
       WHERE app_id=? AND repo=? ORDER BY delivery_id`, this.github.appId, this.github.repo)) {
-      if (this.now() < this.github.retryAt) break;
+      if (this.now() < this.github.retryAt || this.github.budgetFailure) break;
       try { await this.drainDeliveryRevocations(delivery_id, { recoveryOnly: true }); }
       catch (error) {
         this.log({ event: 'approval_gate_revocation_retry_failed', cause: safeErrorCause(error) });
@@ -671,7 +671,7 @@ export class Scheduler {
         && failure.message !== 'github_timeout' && !(failure.github?.status >= 500 && failure.github.status <= 599)) {
         // Only a rejection of this particular check lookup/write can open the
         // independent deny-only path. Local faults and shared limits cannot.
-        if (failure.code === undefined && [404, 409, 410, 422].includes(failure.github?.status)) {
+        if (this.publisher.isCancellationCheckRejection?.(row, failure)) {
           throw new CancellationCheckRejected(row.id, failure);
         }
         throw failure;
@@ -2081,11 +2081,19 @@ export class Scheduler {
   async tickNow() {
     try {
       if (this.admission) this.mode = (await this.admission.refresh()).mode;
+      let terminalRejection;
       try {
-        if (!await this.#resumeMaintenanceCancellationTerminals()) return;
+        await this.#resumeMaintenanceCancellationTerminals();
       } catch (error) {
-        if (error instanceof CancellationCheckRejected) await this.#recoverExactRevocations();
-        throw error;
+        if (!(error instanceof CancellationCheckRejected)) throw error;
+        terminalRejection = error;
+      }
+      if (this.rejectedCancellationChecks?.size) {
+        // A per-check retry deadline fences native work, not the independent
+        // exact denials. Shared GitHub admission still governs every write.
+        await this.#recoverExactRevocations();
+        if (terminalRejection) throw terminalRejection;
+        return;
       }
       if (this.startupRecoveryPending) {
         await this.#recoverExecutions(false);

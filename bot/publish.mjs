@@ -2,8 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
-import { githubRequestNotDispatched } from './github-app.mjs';
+import { githubHTTPFailureMatches, githubRequestNotDispatched } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
+
+const checkPath = (github, id) => `/repos/${github.repo}/check-runs/${id}`;
+const checkLookupPath = (github, sha) =>
+  `/repos/${github.repo}/commits/${sha}/check-runs?check_name=codex-review&app_id=${github.appId ?? REVIEW_APP_ID}`;
 
 export function rightSideLines(diff) {
   const lines = new Map();
@@ -39,7 +43,7 @@ export class Publisher {
   }
   async findCheck(row, guard = async () => {}) {
     if (!row.check_external_id) return undefined;
-    const checks = await this.guarded(guard, () => this.github.paginate(`/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?check_name=codex-review&app_id=${this.github.appId ?? REVIEW_APP_ID}`, 'check_runs', guard));
+    const checks = await this.guarded(guard, () => this.github.paginate(checkLookupPath(this.github, row.head_sha), 'check_runs', guard));
     return checks.find((check) => check.app?.id === Number(this.github.appId ?? REVIEW_APP_ID)
       && check.head_sha === row.head_sha && check.external_id === row.check_external_id);
   }
@@ -105,6 +109,11 @@ export class Publisher {
     await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'in_progress', started_at: new Date(this.now()).toISOString() }, guard);
   }
+  isCancellationCheckRejection(row, error) {
+    if (error.code !== undefined || ![404, 409, 410, 422].includes(error.github?.status)) return false;
+    return row.check_run_id ? githubHTTPFailureMatches(error, 'PATCH', checkPath(this.github, row.check_run_id))
+      : githubHTTPFailureMatches(error, 'GET', checkLookupPath(this.github, row.head_sha), { paginated: true });
+  }
   async terminal(row, conclusion, summary) {
     if (!row.check_run_id) return;
     // An uncertain terminal PATCH must not leave an older output receipt reusable.
@@ -112,7 +121,7 @@ export class Publisher {
     if (summary === 'head_ref_stale') {
       summary = 'head_ref_stale: GitHub’s pull-request ref was missing or did not match the expected head, and the bot could not verify that commit by fetching its SHA. Re-run the check on the current head.';
     }
-    await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
+    await this.github.request('PATCH', checkPath(this.github, row.check_run_id), {
       status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(),
       output: { title: `codex-review ${conclusion} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } });
   }

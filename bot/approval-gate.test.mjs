@@ -1379,7 +1379,8 @@ test('one evaluation revokes only the last observed changed head on retry', asyn
   assert.equal(result(f, first)?.conclusion, 'success', 'the valid peer must not lose its check on replay');
 });
 
-for (const terminalFault of ['local interruption', 'hard rejection during tick', 'hard rejection during startup']) {
+for (const terminalFault of ['local interruption', 'hard rejection during tick', 'hard rejection during startup',
+  'hard lookup during startup', 'hard then retryable rejection', 'cold installation missing']) {
 test(`durable cancellation recovery with ${terminalFault}`, async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-cancel-plan-'));
@@ -1387,20 +1388,46 @@ test(`durable cancellation recovery with ${terminalFault}`, async (t) => {
   let store = new Store(path);
   t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
   let interrupt = true;
-  let hardRejection = terminalFault !== 'local interruption';
+  let status = terminalFault === 'local interruption' ? 200 : 422;
+  let installationMissing = false;
+  const startup = ['hard rejection during startup', 'hard lookup during startup'].includes(terminalFault);
+  const lookup = terminalFault === 'hard lookup during startup';
   const released = [];
   const terminal = [];
+  const nativeRequests = [];
+  const checkId = 9001;
+  const externalId = 'review:1:cancelled-fixture';
+  const privateKey = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' });
   const start = () => {
     const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
-    const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now,
-      log: (event) => f.logs.push(event), mergeLaneEnabled: false, publisher: {
-        terminal: async (row) => {
-          if (hardRejection) throw Object.assign(new Error('Terminal check rejected'), { github: { status: 422 } });
-          if (interrupt) throw new Error('Cancel interrupted after committing local state');
-          terminal.push(row.id);
-        },
-        queued: async () => {},
+    const nativeGitHub = new GitHubApp({ appId: f.github.appId, repo: repository, privateKey,
+      now: f.gate.now, sleep: async () => {}, fetchImpl: async (url, { method, body }) => {
+        const { pathname, searchParams } = new URL(url);
+        nativeRequests.push([method, pathname]);
+        if (pathname === `${root}/installation`) {
+          return installationMissing ? Response.json({ message: 'installation missing' }, { status: 404 }) : Response.json({ id: 8 });
+        }
+        if (pathname === '/app/installations/8/access_tokens') {
+          return Response.json({ token: 'fixture', expires_at: new Date(f.gate.now() + 3600000).toISOString() });
+        }
+        if (method === 'GET') {
+          assert.equal(pathname, `${root}/commits/${sha('f')}/check-runs`);
+          assert.equal(searchParams.get('check_name'), 'codex-review');
+          if (status !== 200) return Response.json({ message: 'lookup rejected' }, { status });
+          return Response.json({ check_runs: [{ id: checkId, head_sha: sha('f'), external_id: externalId, app: { id: f.github.appId } }] });
+        }
+        assert.equal(method, 'PATCH');
+        assert.equal(pathname, `${root}/check-runs/${checkId}`);
+        if (status !== 200) return Response.json({ message: 'terminal check rejected' }, { status });
+        if (interrupt) throw new Error('Cancel interrupted after committing local state');
+        assert.equal(JSON.parse(body).conclusion, 'cancelled');
+        terminal.push(checkId);
+        return new Response(null, { status: 204 });
       } });
+    const publisher = new Publisher({ github: nativeGitHub, store, now: f.gate.now });
+    publisher.queued = async () => {};
+    const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now,
+      log: (event) => f.logs.push(event), mergeLaneEnabled: false, publisher });
     scheduler.runner = async (method, run) => {
       if (interrupt) throw new Error('Old run could not be released');
       released.push([method, run]);
@@ -1415,7 +1442,7 @@ test(`durable cancellation recovery with ${terminalFault}`, async (t) => {
   pull.head.repo = { full_name: repository };
   const edited = structuredClone(pull);
   const old = store.enqueue({ pr: 1, head_sha: sha('f'), base_ref: 'main', reason: 'synchronize', due: 0 }, f.gate.now());
-  store.update(old.id, { status: 'running', run_id: 'old-run' });
+  store.update(old.id, { status: 'running', run_id: 'old-run', check_run_id: lookup ? null : checkId, check_external_id: externalId });
   const groupId = result(f, sha('e')).id;
   const request = f.github.request;
   const app = exhaustedPresentationApp(f, store);
@@ -1428,36 +1455,50 @@ test(`durable cancellation recovery with ${terminalFault}`, async (t) => {
   const id = 'cancel-before-restart';
   store.receiveDelivery(id, 'pull_request', { action: 'edited', changes: { base: {} },
     repository: { full_name: repository }, pull_request: edited }, f.gate.now());
-  await assert.rejects(scheduler.processDelivery(id), hardRejection ? /Terminal check rejected/u : /Cancel interrupted/u);
+  await assert.rejects(scheduler.processDelivery(id), status === 422 ? /HTTP 422/u : /Cancel interrupted/u);
   assert.equal(store.review(old.id).status, 'cancelled');
   assert.equal(result(f, sha('e')).conclusion, 'success');
   if (terminalFault === 'local interruption') {
     await assert.rejects(scheduler.recover({ waitForPublications: false }), /Cancel interrupted/u);
     assert.equal(result(f, sha('e')).conclusion, 'success');
   }
-  if (terminalFault !== 'hard rejection during tick') {
+  if (startup || terminalFault === 'local interruption' || terminalFault === 'cold installation missing') {
     store.close();
     store = new Store(path);
     ({ scheduler } = start());
   }
 
+  if (terminalFault === 'cold installation missing') {
+    installationMissing = true;
+    const before = nativeRequests.length;
+    await assert.rejects(scheduler.recover({ waitForPublications: false }), /installation HTTP 404/u);
+    assert.deepEqual(nativeRequests.slice(before), [['GET', `${root}/installation`]]);
+    assert.equal(result(f, sha('e')).conclusion, 'success');
+    return;
+  }
+  if (terminalFault === 'hard then retryable rejection') {
+    await assert.rejects(scheduler.tick(), /HTTP 422/u);
+    assert.equal(result(f, sha('e')).conclusion, 'success', 'the App denial still cannot dispatch');
+    status = 503;
+  }
   interrupt = false;
-  if (hardRejection) {
-    if (terminalFault === 'hard rejection during startup') {
+  if (status !== 200) {
+    if (startup) {
       await scheduler.recover({ waitForPublications: false });
       f.github.retryAt = f.gate.now() + 1000;
       await scheduler.tick();
       assert.equal(result(f, sha('e')).conclusion, 'success', 'the global limit still prevents the deny-only drain');
       f.advance();
     }
-    await assert.rejects(scheduler.tick(), /Terminal check rejected/u);
+    if (status === 503) await scheduler.tick();
+    else await assert.rejects(scheduler.tick(), /HTTP 422/u);
     const server = createWebhookServer({ store, scheduler, secret: 'fixture-secret', now: f.gate.now,
       fetchImpl: async () => ({ ok: true }) });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     try {
       const url = `http://127.0.0.1:${server.address().port}`;
       assert.equal((await fetch(`${url}/health`)).status, 503);
-      if (terminalFault === 'hard rejection during startup') {
+      if (startup) {
         const body = '{}';
         const signature = createHmac('sha256', 'fixture-secret').update(body).digest('hex');
         const response = await fetch(`${url}/github`, { method: 'POST', body, headers: {
@@ -1472,12 +1513,12 @@ test(`durable cancellation recovery with ${terminalFault}`, async (t) => {
     assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'received');
     assert.ok(JSON.parse(store.review(old.id).result_json).cancellation_terminal_pending);
     assert.equal(terminal.length, 0);
-    hardRejection = false;
-    if (terminalFault === 'hard rejection during startup') {
+    status = 200;
+    if (startup) {
       f.advance();
       await scheduler.tick();
       await scheduler.operations;
-      assert.deepEqual(terminal, [old.id]);
+      assert.deepEqual(terminal, [checkId]);
       for (const deliveryId of [id, 'accepted-during-startup']) {
         assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', deliveryId).state, 'processed');
       }
@@ -1491,7 +1532,7 @@ test(`durable cancellation recovery with ${terminalFault}`, async (t) => {
   await scheduler.retryReceivedNow();
   assert.equal(store.active(1)?.id, replacement.id);
   assert.deepEqual(released, [['DELETE', 'old-run']]);
-  assert.deepEqual(terminal, [old.id]);
+  assert.deepEqual(terminal, [checkId]);
   assert.equal(result(f, sha('e')).conclusion, 'failure');
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
 });
