@@ -283,7 +283,16 @@ export class ApprovalGate {
               unapprovedPull = reviewedPull;
             } : undefined,
             onPullHeadChanged: (sha) => { changedHead = sha; },
-            recordDenials: plan,
+            recordDenials: plan && ((heads, member, confirmedHold) => {
+              plan(heads, member);
+              if (confirmedHold && (dismissed || held)) {
+                // Metadata already proves this shared head is blocked. Save
+                // known groups even if the earlier head write fails and the
+                // legacy receipt stage never runs. No extra GitHub reads.
+                plan(this.dependencies.entries().filter(([, members]) =>
+                  members?.some((entry) => entry.head === head)).map(([sha]) => sha), member, 1);
+              }
+            }),
           });
         }
       }

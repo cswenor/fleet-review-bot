@@ -264,7 +264,7 @@ export class Scheduler {
     const delivery = this.store.get('SELECT * FROM deliveries WHERE id=?', id);
     const marked = [];
     const pending = [];
-    if (delivery?.state === 'received' && delivery.payload_json && !delivery.revocations_only) {
+    if (delivery?.state === 'received' && delivery.payload_json && delivery.pending_native_json === null) {
       const payload = JSON.parse(delivery.payload_json);
       this.dirtyDelivery(delivery.event, payload);
       const head = payload.workflow_run?.head_sha ?? payload.check_run?.head_sha ?? payload.check_suite?.head_sha
@@ -301,13 +301,17 @@ export class Scheduler {
     const delivery = this.store.get('SELECT * FROM deliveries WHERE id=?', id);
     if (!delivery || delivery.state === 'processed') return;
     const rerequest = this.store.get('SELECT * FROM rerequests WHERE delivery_id=?', id);
-    const hasPlan = () => this.store.get('SELECT 1 FROM approval_gate_revocations WHERE delivery_id=? LIMIT 1', id);
+    const remaining = delivery.pending_native_json === null ? null : JSON.parse(delivery.pending_native_json);
     const exhausted = delivery.attempts >= 3 && !rerequest;
-    if (exhausted && !delivery.revocations_only && !hasPlan()) throw new Error('Delivery retries exhausted');
+    if (exhausted && remaining?.length !== 0 && !this.store.hasPendingRevocations(id)) throw new Error('Delivery retries exhausted');
     this.store.run('UPDATE deliveries SET attempts=attempts+1,updated_at=? WHERE id=?', this.now(), id);
-    if (delivery.revocations_only || exhausted) {
-      await this.drainDeliveryRevocations(id, hasPlan);
-      if (exhausted && !delivery.revocations_only) throw new Error('Delivery retries exhausted');
+    if (remaining !== null || exhausted) {
+      try {
+        if (!exhausted && remaining.length) await this.applyDeliveryOperations(id, remaining, true);
+      } finally {
+        await this.drainDeliveryRevocations(id);
+      }
+      if (exhausted && remaining?.length !== 0) throw new Error('Delivery retries exhausted');
       this.store.processedDelivery(id, this.now());
       return;
     }
@@ -319,38 +323,45 @@ export class Scheduler {
     const payload = JSON.parse(delivery.payload_json);
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
     this.dirtyDelivery(delivery.event, payload);
-    const retryPlan = delivery.attempts > 0 && hasPlan();
+    const retryPlan = delivery.attempts > 0 && this.store.hasPendingRevocations(id);
     try {
       await this.approvalGate?.delivery(delivery.event, payload, id);
     } catch (error) {
       // Preserve legacy fail-before-operation behavior. A later discovery
       // failure cannot prevent an earlier exact target from being revoked.
-      if (retryPlan) await this.drainDeliveryRevocations(id, hasPlan);
+      if (retryPlan) await this.drainDeliveryRevocations(id);
       throw error;
     }
     const pr = payload.pull_request;
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
-    if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
+    const operations = this.mode === 'off' ? [] : this.deliveryOperations(delivery.event, payload, {
       appId: this.github.appId, now: this.now(), completed,
-    })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
-    if (hasPlan()) {
-      // All native operations finished. A plan-only retry must neither
-      // rediscover authority nor set cancellation/enqueue hints for old work.
-      this.store.run('UPDATE deliveries SET revocations_only=1 WHERE id=?', id);
-      throw new Error('Approval-gate revocations pending');
-    }
+    });
+    const checkpoint = this.store.hasPendingRevocations(id);
+    if (checkpoint) this.store.run('UPDATE deliveries SET pending_native_json=? WHERE id=?', JSON.stringify(operations), id);
+    await this.applyDeliveryOperations(id, operations, checkpoint);
+    if (checkpoint) throw new Error('Approval-gate revocations pending');
     this.store.processedDelivery(id, this.now());
   }
-  async drainDeliveryRevocations(id, hasPlan) {
-    if (!hasPlan()) return;
+  async applyDeliveryOperations(id, operations, checkpoint) {
+    for (let i = 0; i < operations.length; i++) {
+      const operation = operations[i];
+      await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+      // Leave only unfinished work if a later operation or the plan fails.
+      if (checkpoint) this.store.run('UPDATE deliveries SET pending_native_json=? WHERE id=?',
+        JSON.stringify(operations.slice(i + 1)), id);
+    }
+  }
+  async drainDeliveryRevocations(id) {
+    if (!this.store.hasPendingRevocations(id)) return;
     await this.approvalGate?.drainRevocations(id);
-    if (hasPlan()) throw new Error('Approval-gate revocations pending');
+    if (this.store.hasPendingRevocations(id)) throw new Error('Approval-gate revocations pending');
   }
   async retryReceivedNow({ plansOnly = false } = {}) {
     if (this.mode === 'off') return;
     for (const delivery of this.store.all(`SELECT id FROM deliveries WHERE state='received'
       AND received_at<=? AND updated_at<=?
-      AND (revocations_only=1 OR EXISTS (SELECT 1 FROM approval_gate_revocations WHERE delivery_id=deliveries.id)
+      AND (pending_native_json='[]' OR EXISTS (SELECT 1 FROM approval_gate_revocations WHERE delivery_id=deliveries.id)
         OR (?=0 AND attempts<3))
       AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id)`,
     this.now() - 15000, this.now() - 15000, Number(plansOnly))) {
@@ -1854,7 +1865,7 @@ export class Scheduler {
     // Keep approval-fencing comments and unresolved check identities needed for
     // correlation. Once a rerun is bound, the durable PR number suffices.
     this.store.run(`DELETE FROM deliveries WHERE received_at<?
-      AND NOT (state='received' AND (event='issue_comment' OR revocations_only=1))
+      AND NOT (state='received' AND (event='issue_comment' OR pending_native_json='[]'))
       AND NOT EXISTS (SELECT 1 FROM approval_gate_revocations WHERE delivery_id=deliveries.id)
       AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id
         AND pr IS NULL AND parked=0 AND satisfied_by_review_id IS NULL AND moot_at IS NULL)`, this.now() - 7 * 86400000);

@@ -372,7 +372,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage, reason, group_head: target,
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
-    if (deniedBy !== undefined) recordDenials?.([target], deniedBy);
+    if (deniedBy !== undefined) recordDenials?.([target], deniedBy, pullHeadBlocked);
     await status(target, 'failure', 'Hold gate blocked or live membership could not be verified', diagnostic);
     if (!group && (base || reviewApp)) {
       // Hold-only callers retain conservative base-wide revocation. When App

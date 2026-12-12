@@ -297,7 +297,8 @@ const queuedFixture = () => {
   return { ...f, queue, refs, payload };
 };
 
-for (const interruption of ['budget deferral', 'write failure', 'restart mid-plan', 'newer exact approval']) {
+for (const interruption of ['budget deferral', 'write failure', 'restart mid-plan', 'newer exact approval',
+  'off-mode redelivery', 'PR-head write failure']) {
   test(`delivery retains denied groups across ${interruption}`, async (t) => {
     const f = queuedFixture();
     const peer = pr(4);
@@ -322,7 +323,7 @@ for (const interruption of ['budget deferral', 'write failure', 'restart mid-pla
     const first = sha('d');
     const last = sha('e');
     f.queue.length = 0;
-    const hold = interruption === 'restart mid-plan';
+    const hold = ['restart mid-plan', 'PR-head write failure'].includes(interruption);
     if (hold) peer.labels = [{ name: 'hold' }];
     else f.reviews.set(4, [{ ...approved()[0], state: 'DISMISSED' }]);
     const request = f.github.request;
@@ -339,6 +340,7 @@ for (const interruption of ['budget deferral', 'write failure', 'restart mid-pla
     app.token = async () => 'fixture';
     f.github.request = (method, endpoint, body) => {
       assert.ok(receiveReads || method !== 'GET', 'saved plans must not rediscover PR or review authority');
+      if (interrupt && method === 'PATCH' && interruption === 'PR-head write failure') throw new Error('Checks unavailable');
       if (interrupt && method === 'PATCH' && (endpoint.endsWith(`/${firstId}`) || endpoint.endsWith(`/${lastId}`))) {
         if (interruption === 'budget deferral') return app.request(method, endpoint, body);
         if (endpoint.endsWith(`/${lastId}`)) throw new Error('Group check temporarily unwritable');
@@ -347,16 +349,32 @@ for (const interruption of ['budget deferral', 'write failure', 'restart mid-pla
     };
     const id = 'dismiss-peer';
     if (hold) peer.head.repo = { full_name: repository };
-    store.receiveDelivery(id, hold ? 'pull_request' : 'pull_request_review', {
-      action: hold ? 'labeled' : 'dismissed', holdApplied: hold,
-      repository: { full_name: repository }, pull_request: peer,
-    }, f.gate.now());
+    const event = hold ? 'pull_request' : 'pull_request_review';
+    const payload = { action: hold ? 'labeled' : 'dismissed', holdApplied: hold,
+      repository: { full_name: repository }, pull_request: peer };
+    store.receiveDelivery(id, event, payload, f.gate.now());
     await scheduler.processDelivery(id).catch(() => {});
-    assert.equal(result(f, first).conclusion, 'failure');
+    assert.equal(result(f, first).conclusion, interruption === 'PR-head write failure' ? 'success' : 'failure');
     assert.equal(result(f, last).conclusion, 'success');
     assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'received');
     const originalOperations = applied;
-    if (hold) assert.equal(originalOperations, 1, 'native hold operation runs before a receipt retry');
+    if (interruption === 'restart mid-plan') assert.equal(originalOperations, 1, 'native hold operation runs before a receipt retry');
+
+    if (interruption === 'off-mode redelivery') {
+      const secret = 'fixture';
+      const server = createWebhookServer({ store, scheduler, secret, mode: 'off', appId: f.github.appId });
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const body = JSON.stringify(payload);
+        const headers = { 'x-github-event': event, 'x-github-delivery': id,
+          'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}` };
+        assert.equal((await fetch(`http://127.0.0.1:${server.address().port}/github`,
+          { method: 'POST', headers, body })).status, 202);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+      assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'received');
+    }
 
     if (interruption === 'restart mid-plan') {
       store.close();
@@ -381,17 +399,66 @@ for (const interruption of ['budget deferral', 'write failure', 'restart mid-pla
       );
       await gate.delivery('merge_group', f.payload);
     }
+    if (interruption === 'PR-head write failure') {
+      await gate.delivery('pull_request_review', {
+        action: 'submitted', repository: { full_name: repository }, pull_request: f.pulls[0],
+      });
+      f.advance();
+      await scheduler.retryReceivedNow();
+      assert.equal(result(f, last).conclusion, 'success', 'the original write stage does not replay presentation work');
+    }
     receiveReads = false;
     const before = f.writes.length;
     f.advance();
     await scheduler.retryReceivedNow();
     assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
-    assert.equal(applied, originalOperations, 'prior delivery operations must not replay');
+    assert.equal(applied, originalOperations + Number(interruption === 'PR-head write failure'),
+      'prior delivery operations must not replay');
+    const writtenHeads = interruption === 'newer exact approval' ? []
+      : interruption === 'PR-head write failure' ? [first, last] : [last];
     assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]),
-      interruption === 'newer exact approval' ? [] : [[last, 'failure']]);
+      writtenHeads.map((head) => [head, 'failure']));
     assert.equal(result(f, last).conclusion, interruption === 'newer exact approval' ? 'success' : 'failure');
   });
 }
+
+test('a later retarget operation failure does not replay an already-completed cancel', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await gate.reconcile();
+  f.queue.length = 0;
+  const pull = f.pulls[0];
+  const old = structuredClone(pull);
+  old.head.repo = { full_name: repository };
+  const id = 'retarget-with-group-plan';
+  const keepGreen = result(f, sha('e')).id;
+  const request = f.github.request;
+  let liveReads = 0;
+  let interrupt = true;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) pull.head.sha = sha('9');
+    if (interrupt && method === 'PATCH' && endpoint.endsWith(`/${keepGreen}`)) throw new Error('Group check temporarily unwritable');
+    return request(method, endpoint, body);
+  };
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now,
+    mergeLaneEnabled: false, publisher: {
+      queued: async () => { throw new Error('Queued check temporarily unwritable'); },
+      terminal: async () => {},
+    } });
+  store.receiveDelivery(id, 'pull_request', { action: 'edited', changes: { base: {} },
+    repository: { full_name: repository }, pull_request: old }, f.gate.now());
+  await assert.rejects(scheduler.processDelivery(id), /Queued check temporarily unwritable/u);
+  const replacement = store.active(1);
+  assert.ok(replacement);
+  interrupt = false;
+  f.advance();
+  await scheduler.retryReceivedNow();
+  assert.equal(store.active(1)?.id, replacement.id, 'retry must not cancel the replacement');
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+});
 
 function unbuiltTailFixture() {
   const f = queuedFixture();

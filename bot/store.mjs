@@ -167,7 +167,7 @@ export class Store {
     for (const [name, definition] of Object.entries({
       state: "TEXT NOT NULL DEFAULT 'received'", payload_json: 'TEXT', attempts: 'INTEGER NOT NULL DEFAULT 0',
       updated_at: 'INTEGER NOT NULL DEFAULT 0',
-      revocations_only: 'INTEGER NOT NULL DEFAULT 0',
+      pending_native_json: 'TEXT',
     })) if (!columns.has(name)) this.db.exec(`ALTER TABLE deliveries ADD COLUMN ${name} ${definition}`);
     if (columns.has('review_floor_id')) this.db.exec('ALTER TABLE deliveries DROP COLUMN review_floor_id');
     if (!this.all('PRAGMA table_info(rerequests)').some((column) => column.name === 'parked')) {
@@ -279,6 +279,9 @@ export class Store {
     for (const row of this.all("SELECT * FROM reviews WHERE pr=? AND head_sha=? AND status='completed' ORDER BY id",
       request.pr, request.head_sha)) this.satisfyRerequests(row);
     return this.get('SELECT * FROM rerequests WHERE id=?', id);
+  }
+  hasPendingRevocations(id) {
+    return Boolean(this.get('SELECT 1 FROM approval_gate_revocations WHERE delivery_id=? LIMIT 1', id));
   }
   processedDelivery(id, now) { this.run("UPDATE deliveries SET state='processed',updated_at=? WHERE id=?", now, id); }
   transaction(callback) {

@@ -179,8 +179,9 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
       const delivery = store.receiveDelivery(id, event, minimalPayload(payload), now(), appId);
       if (delivery.state === 'processed') return send(res, 200, { duplicate: true });
       lastWebhookAt = now();
-      if (mode === 'off') store.processedDelivery(id, now());
-      else void (async () => scheduler.processDelivery(id))().catch(reportFailure);
+      if (mode === 'off') {
+        if (delivery.pending_native_json === null && !store.hasPendingRevocations(id)) store.processedDelivery(id, now());
+      } else void (async () => scheduler.processDelivery(id))().catch(reportFailure);
       log({ event: 'webhook_accepted' });
       return send(res, 202, { accepted: true });
     } catch (error) {
