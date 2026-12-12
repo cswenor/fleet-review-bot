@@ -427,6 +427,18 @@ test('a held peer on another base revokes groups on the evaluated member head', 
   for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
 });
 
+test('a hold on a retargeted member revokes its omitted groups', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.pulls[0].base = { ref: 'release' };
+  f.pulls[0].labels = [{ name: 'hold' }];
+  f.queue.length = 0;
+  await f.gate.delivery('pull_request', {
+    action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: f.pulls[0],
+  });
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
+});
+
 test('a live hold revokes stored groups when reviewer identity is unavailable after restart', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'approval-held-restart-'));
   const path = join(directory, 'state.sqlite');

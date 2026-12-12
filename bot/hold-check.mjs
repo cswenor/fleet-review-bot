@@ -237,7 +237,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (noteBlockedPullHead && !group) {
       // The App delivery passes its live PR read, not the webhook snapshot.
       // A confirmed denial needs neither a reviewer lookup nor another PR read.
-      requireData(inspectAuthorityPull(pull, { number: pull.number, head: target, base: 'main' }).pass,
+      requireData(context.eventName === 'pull_request_target' && Number.isSafeInteger(pull?.number)
+        && typeof pull.base?.ref === 'string', 'Unsupported or incomplete PR event');
+      requireData(inspectAuthorityPull(pull, { number: pull.number, head: target, base: pull.base.ref }).pass,
         'PR is held, draft, or has an unticked Gate');
     }
     await resolveReviewer();
