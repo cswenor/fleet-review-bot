@@ -165,15 +165,19 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     onPullHeadChanged(sha);
   };
   const recordMetadataVeto = (candidate, result) => {
-    if (metadataVeto && !result.pass && metadataVeto.matches(candidate, result.gate)) {
-      metadataVeto.heads.add(result.sha);
-      metadataVeto.numbers.add(result.number);
-    }
+    if (!metadataVeto || result.pass) return;
+    const untickedGate = result.gate.gates.some(({ ticked }) => !ticked);
+    if (!candidate.draft && !untickedGate) return;
+    // An edit needs a validated Gate denial to qualify. Keep earlier draft
+    // observations in case a later live read supplies that evidence.
+    metadataVeto.eligible ||= untickedGate;
+    metadataVeto.heads.add(result.sha);
+    metadataVeto.numbers.add(result.number);
   };
   const observeMetadataVeto = (candidate) => {
     if (!metadataVeto || candidate?.number !== pull.number || candidate.state !== 'open'
       || typeof candidate.base?.ref !== 'string'
-      || (metadataVeto.numbers.has(candidate.number) && metadataVeto.heads.has(candidate.head?.sha))) return;
+      || (metadataVeto.eligible && metadataVeto.numbers.has(candidate.number) && metadataVeto.heads.has(candidate.head?.sha))) return;
     let result;
     try {
       // Validate the observed PR on its own head before normal checks enforce
@@ -277,7 +281,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const matchesMetadataVeto = ({ pullRequest }) =>
     metadataVeto?.numbers.has(pullRequest.number) || metadataVeto?.heads.has(pullRequest.headRefOid);
   const stageVetoAfterBaseline = (entries) => {
-    if (!metadataVeto?.heads.size) return;
+    if (!metadataVeto?.eligible || !metadataVeto.heads.size) return;
     metadataVeto.supplementalGroups.add(target);
     try {
       for (const entry of entries ?? []) {
@@ -396,7 +400,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       entries = mainEntries;
       throw new Error('PR head changed during evaluation');
     }
-    if (metadataVeto?.heads.size) {
+    if (metadataVeto?.eligible && metadataVeto.heads.size) {
       stageVetoAfterBaseline(mainEntries);
       return false;
     }

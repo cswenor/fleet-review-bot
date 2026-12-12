@@ -234,16 +234,15 @@ export class ApprovalGate {
         if (!Number.isSafeInteger(number) || number < 1) throw new Error('Missing approval-gate PR identity');
         const dismissed = event === 'pull_request_review' && payload.action === 'dismissed';
         const held = event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
-        let matchMetadataBlock;
-        if (event === 'pull_request') {
-          if (payload.action === 'converted_to_draft') matchMetadataBlock = (pr) => pr.draft;
-          if (payload.action === 'edited') matchMetadataBlock = (_pr, gate) => gate.gates.some(({ ticked }) => !ticked);
-        }
+        const nativeVeto = event === 'pull_request' && ['converted_to_draft', 'edited'].includes(payload.action);
         const pr = await this.github.request('GET', `${this.base}/pulls/${number}`);
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
-          if (matchMetadataBlock) {
-            metadataVeto = { matches: matchMetadataBlock, heads: new Set(), numbers: new Set(), supplementalGroups: new Set() };
+          if (nativeVeto) {
+            metadataVeto = {
+              eligible: payload.action === 'converted_to_draft',
+              heads: new Set(), numbers: new Set(), supplementalGroups: new Set(),
+            };
           }
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
             noteBlockedPullHead: dismissed || held ? (reviewedPull) => {
@@ -304,7 +303,7 @@ export class ApprovalGate {
         }
       }
 
-      if (metadataVeto?.heads.size) {
+      if (metadataVeto?.eligible && metadataVeto.heads.size) {
         // Normal and presentation priorities share a budget. Keep all
         // supplemental work behind the original receipts, not just the head write.
         if (metadataVeto.supplementalGroups.size) {
