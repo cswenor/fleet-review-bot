@@ -1,6 +1,5 @@
 import { REVIEW_BOT } from './identity.mjs';
 import { isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
-import { HOLD_LABEL } from './merge-gate.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const APPROVAL_GATE = 'app-approval';
@@ -204,8 +203,7 @@ export class ApprovalGate {
         number = payload.pull_request?.number ?? payload.number;
         if (!Number.isSafeInteger(number) || number < 1) throw new Error('Missing approval-gate PR identity');
         const dismissed = event === 'pull_request_review' && payload.action === 'dismissed';
-        const held = event === 'pull_request' && payload.action === 'labeled'
-          && payload.label?.name?.toLowerCase() === HOLD_LABEL;
+        const held = event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
         if (dismissed || held) {
           // A queue read can omit a still-live group. Revoke known member authority before live discovery.
           const groups = [];

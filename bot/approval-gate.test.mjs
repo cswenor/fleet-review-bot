@@ -367,12 +367,33 @@ for (const [trigger, observation] of [
     const label = { name: 'Hold' };
     if (trigger === 'hold') pull.labels = [label];
     else f.reviews.set(pull.number, [{ ...approved()[0], state: 'DISMISSED' }]);
-    const delivery = gate.delivery(trigger === 'hold' ? 'pull_request' : 'pull_request_review', {
+    const event = trigger === 'hold' ? 'pull_request' : 'pull_request_review';
+    const payload = {
       action: trigger === 'hold' ? 'labeled' : 'dismissed',
       label, repository: { full_name: repository }, pull_request: pull,
-    });
-    if (observation === 'unavailable') await assert.rejects(delivery, /revocation incomplete/u);
-    else await delivery;
+    };
+    if (trigger === 'hold') {
+      const publisher = new Publisher({ github: f.github, store });
+      const scheduler = new Scheduler({ store, github: f.github, publisher, approvalGate: gate,
+        mode: 'advisory', mergeLaneEnabled: false });
+      const secret = 'synthetic-webhook-secret';
+      const server = createWebhookServer({ store, scheduler, secret, appId: f.github.appId });
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const body = JSON.stringify(payload);
+        const headers = { 'x-github-event': event, 'x-github-delivery': 'hold-fixture',
+          'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}` };
+        const url = `http://127.0.0.1:${server.address().port}/github`;
+        assert.equal((await fetch(url, { method: 'POST', headers, body })).status, 202);
+        await scheduler.operations;
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    } else {
+      const delivery = gate.delivery(event, payload);
+      if (observation === 'unavailable') await assert.rejects(delivery, /revocation incomplete/u);
+      else await delivery;
+    }
 
     const affected = trigger === 'hold' ? [sha('e')] : groups;
     for (const head of groups) assert.equal(result(f, head).conclusion, affected.includes(head) ? 'failure' : 'success', head);
