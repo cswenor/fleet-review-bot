@@ -658,6 +658,7 @@ export class Scheduler {
         continue;
       }
       try {
+        if (row.conclusion === 'failure') await this.approvalGate?.refreshTemporaryApproval(row);
         await this.publisher.terminal(row, row.conclusion, 'restart');
         const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
         const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
@@ -943,11 +944,18 @@ export class Scheduler {
     if ((current.result_json || current.execution_exit_json) && ['github_timeout', 'mirror_timeout'].includes(reason)) {
       // An unavailable publisher does not erase its durable identity or rerun the reviewer.
       this.store.update(row.id, { reason, conclusion });
-      try { await this.publisher.terminal(row, conclusion, reason); }
+      try {
+        if (conclusion === 'failure') await this.approvalGate?.refreshTemporaryApproval(row);
+        await this.publisher.terminal(row, conclusion, reason);
+      }
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
       return;
     }
     this.store.update(row.id, { status: 'failed', reason, conclusion, finished_at: this.now() });
+    if (conclusion === 'failure') {
+      try { await this.approvalGate?.refreshTemporaryApproval(row); }
+      catch (error) { this.recordPollFailure(row, error, 'approval_reconcile_pending'); }
+    }
     await this.publisher.terminal(row, conclusion, reason);
     if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),
       reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) });
@@ -1299,7 +1307,12 @@ export class Scheduler {
       this.releasedRuns.delete(row.run_id);
       // Only completed-row reconciliation retries approval and evidence. A
       // tail error must never reenter publication or review-start recovery.
-      try { await this.approveCompleted(completed, review); }
+      try {
+        await this.approveCompleted(completed, review);
+        if (completed.conclusion === 'success' && this.store.inconclusiveReviewConclusion(completed) === 'failure') {
+          await this.approvalGate?.refreshTemporaryApproval(completed);
+        }
+      }
       catch (error) {
         if (this.deferBudget(error, row.pr, 'approval')) return;
         if (error.message !== 'publication_cancelled') this.recordPollFailure(completed, error, 'approval_reconcile_pending');
@@ -1339,6 +1352,11 @@ export class Scheduler {
     }
     await guard();
     this.store.recordVerdict(row, review);
+    if ((!review.result.pass || review.verdict?.decision !== 'approve')
+      && this.store.inconclusiveReviewConclusion(row) === 'failure') {
+      await this.approvalGate?.refreshTemporaryApproval(row);
+      await guard();
+    }
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
     await guard();
     if (this.pendingCancels.has(row.id)) {

@@ -417,11 +417,14 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal(scoreRating(blocking).decision, 'block');
   await writeFile(join(source, '.github/review-policy.md'), `${directive}Uncommon retries are advisory.\n`);
   commit('Change both the opt-in and substantive trusted criteria');
+  const switchCitation = await rerate('mixed-edit-switch-citation', { resolution_reason: 'Opted in under .github/review-policy.md:1-1.' });
+  assert.deepEqual(switchCitation.result.freshPolicyReclassifiedIds, [blockerId], 'a citation of the switch alone is fresh');
   const criteriaChange = await rerate('main-changed-criteria', { resolution_reason: 'Criterion changed at .github/review-policy.md:2.' });
   assert.deepEqual(criteriaChange.result.policyReclassifiedIds, [blockerId]);
   assert.equal(criteriaChange.result.freshPolicyReclassifiedIds, undefined, 'a substantive change retains legacy precedence');
   const [change] = Object.values(await mirror.policyChanges(criteriaChange, [blockerId]));
-  assert.match(JSON.stringify(change), /Uncommon retries are advisory/u, 'judge still gets the verified policy diff');
+  assert.match(change, /^\+Uncommon retries are advisory\.$/mu, 'judge still gets the verified policy diff');
+  assert.doesNotMatch(change, /Fresh full-review prior blocker downgrades/u, 'judge cannot use the switch as a criterion');
   git('switch', '-q', 'rebased');
   git('update-ref', 'refs/heads/main', current);
   assert.equal(await mirror.carry(sameHead, original, pr), null, 'changed base patch invalidates exact-head reuse even with identical policy');

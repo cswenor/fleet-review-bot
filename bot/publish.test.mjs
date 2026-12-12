@@ -200,6 +200,8 @@ test('an inconclusive re-review fails the required check while same-head tempora
   assert.equal(rerequest().satisfied_by_review_id, null, 'a judge outage must not consume the re-request');
   assert.equal(rerequest().parked, 0, 'a judge outage remains retryable');
   assert.equal(await publish({ pass: true, verdict: { decision: 'ambiguous' }, waitingForHuman: true }), 'failure');
+  assert.match(bodies.at(-1).body.output.summary, /A fresh passing review is required/u);
+  assert.doesNotMatch(bodies.at(-1).body.output.summary, /override:/u);
   assert.equal(rerequest().satisfied_by_review_id, null, 'a human decision is not a verdict');
   assert.equal(rerequest().parked, 1, 'human parking is independent of check color');
   assert.equal(await publish({ pass: false, headSha: 'c'.repeat(40) }), 'neutral');

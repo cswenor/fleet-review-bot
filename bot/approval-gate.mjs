@@ -181,6 +181,7 @@ export class ApprovalGate {
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
       noteBlockedPullHead, nativeBlock, onPullHeadChanged,
+      temporaryApprovalVeto: this.store && ((number, sha) => this.store.temporaryApprovalVeto(number, sha)),
       publishStatus: (sha, state, description, diagnostic) => {
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
@@ -382,6 +383,20 @@ export class ApprovalGate {
       catch { failed = true; }
     }
     if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
+  }
+
+  async refreshTemporaryApproval({ pr, head_sha }) {
+    this.nextAt = 0; // Repair interrupted or deferred writes using the normal live sweep.
+    if (this.store.temporaryApprovalVeto(pr, head_sha)) {
+      const heads = [...this.dependencies].filter(([, members]) =>
+        members?.some(({ number, head }) => number === pr || head === head_sha)).map(([sha]) => sha);
+      await this.revokeKnown([head_sha, ...heads], 'Temporary review approval no longer applies; a fresh passing review is required');
+      return;
+    }
+    const pull_request = await this.github.request('GET', `${this.base}/pulls/${pr}`);
+    if (pull_request.state === 'open' && pull_request.head?.sha === head_sha) {
+      await this.evaluate('pull_request_target', { action: 'edited', pull_request });
+    }
   }
 
   deferSweep(reason) {

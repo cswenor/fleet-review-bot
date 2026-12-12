@@ -400,9 +400,15 @@ export class Store {
     // A neutral required check can leave an earlier same-head advisory approval usable.
     // Keep failing until a later review actually succeeds, even across intervening failures.
     const prior = this.get(`SELECT result_json FROM reviews WHERE pr=? AND head_sha=? AND id<?
-      AND status='completed' AND conclusion='success' ORDER BY id DESC LIMIT 1`, pr, head_sha, id);
+      AND base_ref='main' AND status='completed' AND conclusion='success' ORDER BY id DESC LIMIT 1`, pr, head_sha, id);
     return prior?.result_json && JSON.parse(prior.result_json).result?.freshPolicyReclassifiedIds?.length
       ? 'failure' : 'neutral';
+  }
+  temporaryApprovalVeto(pr, head_sha) {
+    const attempt = this.get(`SELECT id,pr,head_sha,status,conclusion FROM reviews WHERE pr=? AND head_sha=?
+      AND base_ref='main' AND status IN ('publishing','completed','failed') ORDER BY id DESC LIMIT 1`, pr, head_sha);
+    return Boolean(attempt && !(attempt.status === 'completed' && attempt.conclusion === 'success')
+      && this.inconclusiveReviewConclusion(attempt) === 'failure');
   }
   exhaustedFailure(pr, head) {
     return this.get(`SELECT id, reason FROM reviews WHERE pr=? AND head_sha=? AND status='failed'

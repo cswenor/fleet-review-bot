@@ -157,9 +157,11 @@ review of the same head. The overall judge and publication gates still apply, an
 a claim that the defect is fixed still goes to the judge. The advisory rating
 applies only to this review's publication. The blocker stays in the ledger, and
 each later review must account for it again. An inconclusive re-review of the
-same head after an opted-in success fails the required check, rather than leaving
-the earlier approval usable. An eligible cited downgrade under a changed trusted
-policy still goes to the judge and can settle the blocker durably. Adding or removing
+same head after an opted-in success fails the required review check and prevents
+the App approval gate from accepting that PR's prior approval. This remains true
+when another PR shares the same head. An eligible citation of a changed trusted
+criterion still goes to the judge and can settle the blocker durably; the judge
+does not receive the opt-in directive as evidence of a change. Adding or removing
 only the opt-in bullet does not change the review criteria when both receipts
 have a criteria fingerprint. Older blocker receipts track only the full policy
 hash, so a switch-only edit can still send a cited downgrade to the legacy judge.

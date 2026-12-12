@@ -48,7 +48,8 @@ Report contract; a report that breaks it cannot pass review:
   \`still_open\` or \`resolved\`. Use \`id: null\` for new findings. Do not relabel an unresolved
   blocker to avoid fixing it. If the trusted policy changed the applicable criterion,
   report the reclassified advisory as \`still_open\` and explain the change in
-  \`resolution_reason\`, citing \`.github/review-policy.md:line\` in the trusted policy above.${freshDowngrades.length ? `
+  \`resolution_reason\`, citing the substantive criterion at \`.github/review-policy.md:line\`
+  in the trusted policy above. The opt-in directive is not a criterion.${freshDowngrades.length ? `
   This full review may also re-rate a prior blocker as ${freshDowngrades.join(' or ')}
   under the trusted policy even if the policy did not change. Read the finding's
   current file under \`review/head/\` to confirm it is the same still-open defect,

@@ -7,6 +7,29 @@ export function freshDowngradeSeverities(policy) {
   return freshDowngradeDirective.exec(policy ?? '')?.[2].split(', ') ?? [];
 }
 
+export function freshDowngradeDirectiveLine(policy) {
+  const match = freshDowngradeDirective.exec(policy ?? '');
+  return match && match[1].split('\n').length;
+}
+
+export function omitDirectiveFromPolicyDiff(diff, oldDirective, newDirective) {
+  if (!oldDirective && !newDirective) return diff;
+  let oldLine = 0, newLine = 0;
+  return diff.split('\n').map((line) => {
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/u.exec(line);
+    if (hunk) {
+      [, oldLine, newLine] = hunk.map(Number);
+      return line.replace(/ @@.*$/u, ' @@'); // Do not leak Git's context heading.
+    }
+    const prefix = line[0];
+    if (!oldLine && !newLine) return line;
+    const omit = (prefix !== '+' && oldLine === oldDirective) || (prefix !== '-' && newLine === newDirective);
+    if (prefix === ' ' || prefix === '-') oldLine++;
+    if (prefix === ' ' || prefix === '+') newLine++;
+    return omit && [' ', '-', '+'].includes(prefix) ? prefix : line;
+  }).join('\n');
+}
+
 export function reviewCriteriaHash(policy, bytes, fullHash) {
   const match = freshDowngradeDirective.exec(policy);
   if (!match) return fullHash;
