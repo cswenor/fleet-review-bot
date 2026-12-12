@@ -338,6 +338,7 @@ export class Scheduler {
           operation.cancelReviewId = this.store.active(operation.pr)?.id ?? null;
         } else if (['enqueue', 'reuseVerdict'].includes(operation.type) && operation.pr !== undefined) {
           operation.latestReviewId = this.deliveryReviewBoundary(operation.pr);
+          operation.activePredecessorId = this.store.active(operation.pr)?.id ?? null;
         }
       }
       // The deny journal holds this suffix before its first native attempt.
@@ -374,9 +375,8 @@ export class Scheduler {
           await this.finishBoundCancellation(operation.reviewId);
         } else if (operation.latestReviewId === undefined
           || this.deliveryReviewBoundary(operation.pr) === operation.latestReviewId) {
-          const predecessor = operation.latestReviewId;
-          if (predecessor != null) await this.finishBoundCancellation(predecessor);
-          const cancelActive = predecessor === undefined ? undefined
+          if (operation.activePredecessorId != null) await this.finishBoundCancellation(operation.activePredecessorId);
+          const cancelActive = operation.latestReviewId === undefined ? undefined
             : (active, reason) => this.cancelDeliveryReview(id, [operation, ...rest], operation.pr, reason, active.id);
           await this.apply(operation, cancelActive);
         }

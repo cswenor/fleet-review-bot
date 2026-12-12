@@ -1414,6 +1414,157 @@ test('unknown synthetic authority retries the same failed transport write withou
   assert.equal(store.hasPendingRevocations(id), false);
 });
 
+test('an unknown synthetic head fails on fallback after three HTTP 502 responses', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now, wait: async () => {} });
+  await gate.reconcile();
+  f.queue.length = 0;
+  const target = sha('e');
+  const path = `${root}/check-runs/${result(f, target).id}`;
+  const request = f.github.request;
+  let attempts = 0;
+  const retryDelays = [];
+  const app = new GitHubApp({
+    appId: f.github.appId, repo: repository, now: f.gate.now,
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    sleep: async (ms) => retryDelays.push(ms),
+    fetchImpl: async (url, { method, body }) => {
+      assert.equal(new URL(url).pathname, path);
+      assert.equal(method, 'PATCH');
+      if (++attempts <= 3) return new Response('Bad Gateway', { status: 502 });
+      return Response.json(await request(method, path, JSON.parse(body)));
+    },
+  });
+  app.cachedToken = { token: 'fixture-token', expiresAt: f.gate.now() + 600000 };
+  f.github.request = (method, endpoint, body) => method === 'PATCH' && endpoint === path
+    ? app.request(method, endpoint, body) : request(method, endpoint, body);
+  const id = 'incomplete-group-http';
+  store.receiveDelivery(id, 'merge_group', f.payload, f.gate.now());
+  await assert.rejects(gate.delivery('merge_group', f.payload, id), /HTTP 502/u);
+  assert.deepEqual(retryDelays, [1000, 3000]);
+  assert.equal(attempts, 4);
+  assert.equal(result(f, target).conclusion, 'failure');
+  assert.equal(store.hasPendingRevocations(id), false);
+});
+
+test('a deferred receipt write cannot bind native work to unfinished drift from prior intake', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await gate.reconcile();
+  f.queue.length = 0;
+  const pull = f.pulls[0];
+  const head = pull.head.sha;
+  const drift = sha('8');
+  const target = sha('e');
+  const originalCheck = `${root}/check-runs/${result(f, head).id}`;
+  const receiptCheck = `${root}/check-runs/${result(f, target).id}`;
+  const app = exhaustedPresentationApp(f, store);
+  const request = f.github.request;
+  let readCount = 0, receiptDeferrals = 0;
+  let stage = 'interrupted';
+  f.github.request = (method, endpoint, body) => {
+    if (stage === 'interrupted') {
+      if (method === 'GET' && endpoint === `${root}/pulls/1` && ++readCount === 2) pull.head.sha = drift;
+      if (method === 'PATCH' && endpoint === originalCheck && body.conclusion === 'failure') {
+        throw Object.assign(new Error('Original denial budget deferred'), { code: 'github_budget_deferred' });
+      }
+    }
+    if (stage === 'presentation-blocked' && method === 'PATCH' && endpoint === receiptCheck
+      && body.conclusion === 'failure' && githubPriority() === 'presentation') {
+      receiptDeferrals++;
+      return app.request(method, endpoint, body);
+    }
+    return request(method, endpoint, body);
+  };
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
+  const mergeEvents = [];
+  const apply = scheduler.apply.bind(scheduler);
+  scheduler.apply = async (operation, ...args) => {
+    if (operation.type === 'mergeChanged') mergeEvents.push(operation.type);
+    return apply(operation, ...args);
+  };
+  const id = 'receipt-write-with-abandoned-drift';
+  pull.head.repo = { full_name: repository };
+  store.receiveDelivery(id, 'pull_request', { action: 'labeled', holdApplied: true,
+    repository: { full_name: repository }, pull_request: pull }, f.gate.now());
+  await assert.rejects(scheduler.processDelivery(id), /Original denial budget deferred/u);
+  assert.equal(store.get('SELECT head_sha FROM approval_gate_revocations WHERE delivery_id=? AND drift_attempt>0', id)?.head_sha, drift);
+  assert.equal(result(f, drift), undefined);
+
+  pull.head.sha = head;
+  pull.labels = [{ name: 'hold' }];
+  stage = 'presentation-blocked';
+  await assert.rejects(scheduler.processDelivery(id), { code: 'github_budget_deferred' });
+  assert.equal(receiptDeferrals, 1);
+  assert.equal(result(f, target).conclusion, 'success');
+  assert.deepEqual(mergeEvents, []);
+
+  // Exact recovery can pay the receipt but cannot finish a provisional observation.
+  stage = 'recovered';
+  await gate.drainRevocations(id, { recoveryOnly: true });
+  assert.equal(result(f, target).conclusion, 'failure');
+  await scheduler.processDelivery(id);
+  assert.equal(result(f, drift), undefined);
+  assert.deepEqual(mergeEvents, ['mergeChanged']);
+  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+});
+
+test('a held enqueue with no active predecessor ignores an unrelated historical 422', async (t) => {
+  const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-historical-terminal-'));
+  const store = new Store(':memory:');
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const terminal = [], queued = [];
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false,
+    workRoot: directory, sessionsRoot: directory, publisher: {
+      queued: async (row) => queued.push(row.head_sha),
+      terminal: async (row) => {
+        terminal.push(row.id);
+        throw Object.assign(new Error('Historical terminal HTTP 422'), { github: { status: 422 } });
+      },
+    } });
+  scheduler.runner = async () => new Response(null, { status: 204 });
+  await gate.reconcile();
+  const historical = store.enqueue({ pr: 1, head_sha: sha('6'), base_ref: 'main', reason: 'synchronize',
+    due: f.gate.now() + 3600000 }, f.gate.now());
+  await assert.rejects(scheduler.cancel(1, 'stale_head'), /Historical terminal HTTP 422/u);
+  assert.equal(store.active(1), undefined);
+
+  f.queue.length = 0;
+  const pull = f.pulls[0];
+  const next = sha('9');
+  const payloadPull = structuredClone(pull);
+  payloadPull.head = { sha: next, repo: { full_name: repository } };
+  const target = sha('e');
+  const path = `${root}/check-runs/${result(f, target).id}`;
+  const app = exhaustedPresentationApp(f, store);
+  const request = f.github.request;
+  let liveReads = 0, writable = false;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) pull.head.sha = next;
+    if (!writable && method === 'PATCH' && endpoint === path && body.conclusion === 'failure') {
+      return app.request(method, endpoint, body);
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'new-enqueue-no-active-predecessor';
+  store.receiveDelivery(id, 'pull_request', { action: 'synchronize',
+    repository: { full_name: repository }, pull_request: payloadPull }, f.gate.now());
+  await assert.rejects(scheduler.processDelivery(id), /revocations pending/u);
+  assert.equal(store.active(1), undefined);
+  writable = true;
+  await scheduler.processDelivery(id);
+  assert.equal(result(f, target).conclusion, 'failure');
+  assert.equal(store.active(1)?.head_sha, next);
+  assert.deepEqual(terminal, [historical.id]);
+  assert.deepEqual(queued, [next]);
+});
+
 for (const startup of [false, true]) {
 test(`presentation refusal does not block already-paid native work (startup: ${startup})`, async (t) => {
   const f = queuedFixture();
@@ -1440,7 +1591,7 @@ test(`presentation refusal does not block already-paid native work (startup: ${s
   gate.recordRevocations(paidId, [paid], 4, 0);
   store.run('UPDATE deliveries SET pending_native_json=? WHERE id=?', JSON.stringify([{
     type: 'enqueue', pr: 4, head_sha: sha('8'), base_ref: 'main', reason: 'synchronize',
-    due: f.gate.now() + 3600000, latestReviewId: null,
+    due: f.gate.now() + 3600000, latestReviewId: null, activePredecessorId: null,
   }]), paidId);
   await gate.drainRevocations(paidId);
   assert.equal(store.hasPendingRevocations(paidId), false);

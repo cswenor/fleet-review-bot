@@ -324,24 +324,25 @@ export class ApprovalGate {
     const attempted = new Set();
     const uncertainTransport = new Set();
     let dispatchFailed = false;
-    let deferred = false;
+    let deferred;
+    const deferPublication = (error) => { deferred ??= error; };
     let confirmationDeferred;
     const deferConfirmation = (error) => { confirmationDeferred ??= error; };
     let evaluationError;
-    const publish = async (sha, state, ...payload) => {
+    const publish = async (sha, state, description, diagnostic) => {
       if (state === 'failure') {
         if (attempted.has(sha)) return;
         attempted.add(sha);
       }
       try {
-        const result = await this.publish(sha, state, ...payload);
-        if (result === false) deferred = true;
-        else if (state === 'success') attempted.delete(sha);
+        const result = await this.publish(sha, state, description, diagnostic, deferPublication);
+        if (result !== false && state === 'success') attempted.delete(sha);
         return result;
       } catch (error) {
         dispatchFailed = true;
-        if (revocationDeferred(error)) deferred = true;
-        else if (state === 'failure' && (error instanceof TypeError || error.message === 'github_timeout')) {
+        if (revocationDeferred(error)) deferPublication(error);
+        else if (state === 'failure' && (error instanceof TypeError || error.message === 'github_timeout'
+          || (error.github?.status >= 500 && error.github.status < 600))) {
           uncertainTransport.add(sha);
         }
         throw error;
@@ -482,7 +483,7 @@ export class ApprovalGate {
       }
     } catch (error) {
       assertJournal();
-      if (revocationDeferred(error)) deferred = true;
+      if (revocationDeferred(error)) deferPublication(error);
       if (!deferred) {
         const heads = event === 'merge_group' ? [payload.merge_group?.head_sha].filter((sha) => SHA.test(sha))
           : this.affectedPull(number, head);
@@ -515,7 +516,7 @@ export class ApprovalGate {
             }
           }
         } catch (error) {
-          if (revocationDeferred(error)) deferred = true;
+          if (revocationDeferred(error)) deferPublication(error);
           receiptRevocationError = error;
         }
         try {
@@ -546,9 +547,12 @@ export class ApprovalGate {
     }
     assertJournal();
     if (receiptRevocationError) throw receiptRevocationError;
-    if (durable && confirmationDeferred && (changedHead || this.store.get(`SELECT 1 FROM approval_gate_revocations
-      WHERE delivery_id=? AND app_id=? AND repo=? AND drift_attempt>0 LIMIT 1`, id, this.github.appId, this.github.repo))) {
-      throw confirmationDeferred;
+    // Exact replay cannot resolve a provisional observation. Leave the delivery
+    // on the intake path until a later selection finalizes or discards it.
+    const selectionDeferred = confirmationDeferred ?? deferred;
+    if (durable && selectionDeferred && this.store.get(`SELECT 1 FROM approval_gate_revocations
+      WHERE delivery_id=? AND app_id=? AND repo=? AND drift_attempt>0 LIMIT 1`, id, this.github.appId, this.github.repo)) {
+      throw selectionDeferred;
     }
     if (evaluationError) {
       if (!dispatchFailed && !deferred && !confirmationDeferred && saved.size) {
