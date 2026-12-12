@@ -2369,6 +2369,10 @@ test('an unadmitted green review cannot replace temporary approval after a newer
   await f.scheduler.approveCompleted(initial.row, initial.report);
   assert.equal(reviews.length, 1);
 
+  const adopted = completedApprovalRow(f);
+  await f.scheduler.approveCompleted(adopted.row, adopted.report);
+  assert.equal(reviews.length, 1, 'an intervening success can adopt the existing native approval');
+  assert.equal(f.store.approvalForReview(adopted.row.id).github_review_id, reviews[0].id);
   const advisory = completedApprovalRow(f);
   const later = f.store.enqueue({ pr: initial.row.pr, head_sha: initial.row.head_sha, base_ref: 'main',
     due: 0, reason: 'rerequested' }, 1000000);

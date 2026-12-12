@@ -104,6 +104,7 @@ test('a later report for one PR cannot clear a sibling temporary-approval veto o
   admit(publish(a, true, true), 1);
   await f.delivery('pull_request_review', 'submitted');
   assert.equal(result(f).conclusion, 'success');
+  admit(publish(a, true), 1); // A later green publication adopted the same native receipt.
   const failed = publish(a, false);
   await f.gate.refreshTemporaryApproval(failed);
   assert.equal(result(f).conclusion, 'failure');

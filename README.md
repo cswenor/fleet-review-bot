@@ -166,7 +166,8 @@ not, an independently eligible temporary rating can still apply. The judge does
 not receive the opt-in directive as trusted criteria. Adding or removing
 only the opt-in bullet does not change the review criteria when both receipts
 have a criteria fingerprint. Older blocker receipts track only the full policy
-hash, so a switch-only edit can still send a cited downgrade to the legacy judge.
+hash, so a switch-only edit can still qualify as a legacy proposal. The judge
+does not receive a per-finding question without a substantive criteria diff.
 A review that uses this opt-in cannot be carried forward or become the baseline
 for a partial review.
 Independent review, CI, hold and exact-head App approval requirements still apply.

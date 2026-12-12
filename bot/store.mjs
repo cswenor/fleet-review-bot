@@ -407,11 +407,16 @@ export class Store {
     return this.#temporaryApprovalRemains(pr, head_sha, id) ? 'failure' : 'neutral';
   }
   #latestAdmittedApproval(pr, head_sha, before) {
-    return this.get(`SELECT a.review_id FROM approvals a JOIN reviews r ON r.id=a.review_id
+    // Several local publications may adopt the same native approval. Reuse
+    // does not move the boundary past a temporary rating on that receipt.
+    return this.get(`WITH receipts AS (
+      SELECT a.review_id, a.github_review_id FROM approvals a JOIN reviews r ON r.id=a.review_id
       WHERE a.pr=? AND a.head_sha=? AND a.review_id<? AND r.base_ref='main'
       AND r.status='completed' AND r.conclusion='success'
       AND a.outcome IN ('approved','merged_direct') AND a.github_review_id IS NOT NULL
-      ORDER BY a.review_id DESC LIMIT 1`, pr, head_sha, before);
+    ) SELECT MIN(review_id) AS review_id FROM receipts
+      WHERE github_review_id=(SELECT github_review_id FROM receipts ORDER BY review_id DESC LIMIT 1)`,
+    pr, head_sha, before);
   }
   #temporaryApprovalRemains(pr, head_sha, before) {
     const approval = this.#latestAdmittedApproval(pr, head_sha, before);
