@@ -854,7 +854,8 @@ test('normal recovery keeps visible prefix order after reverse-order receipt pro
   assert.equal(result(f, second).conclusion, 'success', 'the second normal write is still deferred');
 });
 
-for (const observedAt of ['direct GET', 'shared list', 'absent list member', 'malformed list member']) {
+for (const observedAt of ['direct GET', 'shared list', 'absent list member', 'malformed list member',
+  'queue recheck', 'queue invalid prefix', 'queue base change', 'queue member reorder', 'queue member replaced']) {
 test(`merge-group member drift recovery from ${observedAt}`, async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-group-member-drift-'));
@@ -870,10 +871,32 @@ test(`merge-group member drift recovery from ${observedAt}`, async (t) => {
   const target = f.payload.merge_group.head_sha;
   const checkId = result(f, target).id;
   const drift = sha('8');
+  const queueObservation = observedAt.startsWith('queue ');
   if (observedAt === 'direct GET') f.pulls[0].head.sha = drift;
+  const graphql = f.github.graphql;
+  if (queueObservation) {
+    let queueReads = 0;
+    f.github.graphql = async (...args) => {
+      const response = await graphql(...args);
+      if (++queueReads % 2 !== 0) return response;
+      const fresh = structuredClone(response);
+      const [first, second] = fresh.repository.mergeQueue.entries.nodes;
+      switch (observedAt) {
+        case 'queue recheck': first.pullRequest.headRefOid = drift; break;
+        case 'queue invalid prefix':
+          first.pullRequest.headRefOid = drift;
+          first.position = second.position;
+          break;
+        case 'queue base change': first.baseCommit.oid = sha('9'); break;
+        case 'queue member reorder': [first.pullRequest, second.pullRequest] = [second.pullRequest, first.pullRequest]; break;
+        case 'queue member replaced': first.pullRequest = { number: 3, headRefOid: sha('f') }; break;
+      }
+      return fresh;
+    };
+  }
   const request = f.github.request;
   f.github.request = (method, endpoint, body) => {
-    if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`) && observedAt !== 'direct GET') {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`) && !queueObservation && observedAt !== 'direct GET') {
       const [member, ...peers] = f.pulls;
       if (observedAt === 'absent list member') return peers;
       return [{ ...member, head: { sha: drift }, ...(observedAt === 'malformed list member' && { draft: undefined }) },
@@ -895,11 +918,12 @@ test(`merge-group member drift recovery from ${observedAt}`, async (t) => {
   store.close();
 
   f.github.request = request;
+  f.github.graphql = graphql;
   f.queue.length = 0;
   store = new Store(path);
   scheduler = start();
   await scheduler.retryReceivedNow();
-  const confirmed = observedAt === 'direct GET' || observedAt === 'shared list';
+  const confirmed = ['direct GET', 'shared list', 'queue recheck'].includes(observedAt);
   assert.equal(result(f, target).conclusion, confirmed ? 'failure' : 'success');
   assert.equal(result(f, drift), undefined, 'only the synthetic check can be denied');
 });

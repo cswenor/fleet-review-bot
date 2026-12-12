@@ -175,18 +175,18 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const observeQueuePage = onPullHeadChanged && ((entries) => {
     for (const { pullRequest } of entries) noteHeadChange(pullRequest?.number, pullRequest?.headRefOid);
   });
-  const recordMemberDrift = (number) => recordDenials?.([target], number, false, true);
+  const matchesMemberHead = (number, expected, actual) => {
+    if (expected === actual) return true;
+    // A validated mismatch denies the synthetic check, never the member SHA.
+    recordDenials?.([target], number, false, true);
+    return false;
+  };
   const inspectAuthorityPull = (candidate, expected) => {
     const checkLiveBase = noteBlockedPullHead && expected.head === target && typeof candidate?.base?.ref === 'string';
     const driftedMember = group && expected.head && candidate?.head?.sha !== expected.head;
     const result = inspectPull(candidate, driftedMember ? { ...expected, head: undefined }
       : checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
-    if (driftedMember) {
-      // The identity and metadata match the live member, not the queue SHA.
-      // Deny the synthetic check; do not infer a failure for the member's SHA.
-      recordMemberDrift(result.number);
-      requireData(false, 'Stale event head');
-    }
+    if (driftedMember) requireData(matchesMemberHead(result.number, expected.head, result.sha), 'Stale event head');
     if (!result.pass) {
       deniedBy = result.number;
       const firstHeadVeto = result.sha === target && !pullHeadBlocked;
@@ -267,7 +267,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         } else if (member && isLivePull(candidate, member)) {
           // Correlate drift before the SHA filter discards the member. Keep
           // listing, review, and membership validation unchanged.
-          recordMemberDrift(member.number);
+          matchesMemberHead(member.number, sharedHead, candidate.head.sha);
         }
       }
       // Check the page's hold metadata before rejecting its base or reading reviews.
@@ -365,7 +365,16 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       reason = 'queue_unavailable';
       const freshEntries = await readQueue(github, repo, base);
       reason = 'queue_changed';
-      requireData(expected === snapshot(groupMembers(group, freshEntries)), 'Queue changed during evaluation');
+      const freshMembers = groupMembers(group, freshEntries);
+      const unchanged = expected === snapshot(freshMembers);
+      if (!unchanged && recordDenials) {
+        const previousHeads = new Map(results.map(({ number, sha }) => [number, sha]));
+        for (const { pullRequest: { number, headRefOid } } of freshMembers) {
+          const previous = previousHeads.get(number);
+          if (previous !== undefined && !matchesMemberHead(number, previous, headRefOid)) break;
+        }
+      }
+      requireData(unchanged, 'Queue changed during evaluation');
       // Read each member again after resolving the queue; no cached webhook body is authority.
       for (const result of results) {
         reason = 'member_unverified';
