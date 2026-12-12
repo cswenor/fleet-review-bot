@@ -1569,6 +1569,8 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
     { name: 'later partial queue observes C after LIST B', queue: 'later', list: 'terminal', main: 'c' },
     { name: 'queue C cannot inherit direct proof of B', queue: 'override', direct: 'match', main: 'c' },
     { name: 'saved normal hard failure delays directly confirmed C', direct: 'match', saved: true, main: 'c', debt: 'c' },
+    { name: 'renewed live failure of saved A delays directly confirmed C',
+      direct: 'match', saved: true, repeatSaved: true, main: 'c', debt: 'c' },
     { name: 'saved normal hard failure does not suppress LIST-only B', list: 'terminal', saved: true, main: 'b' },
     { name: 'saved normal hard failure does not suppress queue-only B', queue: 'empty fallback', saved: true, main: 'b' },
     { name: 'saved normal budget refusal still blocks LIST-only B', list: 'terminal', saved: true, budget: true, main: 'b' },
@@ -1605,7 +1607,7 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
     let attempt = 1, prReads = 0, listReads = 0, queueReads = 0;
     const attempts = [], wire = [];
     const savedError = Object.assign(new Error('Saved normal write unavailable'),
-      row.budget ? { code: 'github_budget_deferred' } : {});
+      row.budget ? { code: 'github_budget_deferred' } : { github: { status: 422 } });
     const presentation = row.confirmRefusal === 'local' ? exhaustedPresentationApp(f, store) : undefined;
     let blocked = true;
     const code = (head) => head === b ? 'b' : 'c';
@@ -1638,6 +1640,7 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
         if (head === b || head === c) {
           attempts.push(code(head));
           wire.push(code(head));
+          if (row.repeatSaved) return request(method, endpoint, body);
           throw new Error('Changed-head write unavailable');
         }
         if (row.saved && head === original) {
@@ -1671,7 +1674,7 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
     if (row.saved) {
       pull.labels = [{ name: 'hold' }];
       await assert.rejects(gate.delivery(event, payload, id, attempt), /Saved normal write unavailable/u);
-      pull.head.sha = sha('7');
+      if (!row.repeatSaved) pull.head.sha = sha('7');
       pull.labels = [];
       f.reviews.set(pull.number, approved(pull.head.sha));
       if (row.confirm) {

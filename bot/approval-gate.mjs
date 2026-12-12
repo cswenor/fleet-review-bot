@@ -213,13 +213,23 @@ export class ApprovalGate {
     yield* pending.values();
   }
 
-  async drainRevocations(id, { onlyHeads, attempted, acknowledged, recoveryOnly = false } = {}) {
+  async drainRevocations(id, { onlyHeads, attempted, acknowledged, liveFailures, recoveryOnly = false } = {}) {
     let failure;
     let normalFailed = false;
     for (const target of this.orderedRevocations(id)) {
-      if ((onlyHeads && !onlyHeads.has(target.head_sha)) || attempted?.has(target.head_sha)) continue;
+      if (onlyHeads && !onlyHeads.has(target.head_sha)) continue;
       const normal = target.priority < REVOCATION_ORDER.listed;
       if (!normal && normalFailed && !recoveryOnly) break;
+      if (attempted?.has(target.head_sha)) {
+        // A live attempt avoids duplicate I/O, but only settlement removed the
+        // row. Carry forward the earlier error for debt that is still owed.
+        const earlier = liveFailures?.get(target.head_sha);
+        if (earlier) {
+          failure ??= earlier;
+          normalFailed ||= normal;
+        }
+        continue;
+      }
       attempted?.add(target.head_sha);
       try {
         const completed = await withGitHubPriority(normal ? 'review' : 'presentation',
@@ -344,6 +354,7 @@ export class ApprovalGate {
         && githubRequestNotDispatched(error, 'GET', path);
     };
     let evaluationError;
+    let savedNormalLiveFailures;
     const publish = async (sha, state, description, diagnostic) => {
       if (state === 'failure') {
         if (attempted.has(sha)) return;
@@ -362,10 +373,12 @@ export class ApprovalGate {
       } catch (error) {
         dispatchFailed = true;
         if (revocationDeferred(error)) deferPublication(error);
-        else if (state === 'failure' && !fallbackRetried.has(sha)
-          && (error instanceof TypeError || error.message === 'github_timeout'
+        else if (state === 'failure') {
+          if (savedNormal.has(sha)) (savedNormalLiveFailures ??= new Map()).set(sha, error);
+          if (!fallbackRetried.has(sha) && (error instanceof TypeError || error.message === 'github_timeout'
             || (error.github?.status >= 500 && error.github.status < 600))) {
-          transportRetry.add(sha);
+            transportRetry.add(sha);
+          }
         }
         throw error;
       }
@@ -534,7 +547,7 @@ export class ApprovalGate {
       if (!journalError && !deferred && savedNormal.size) {
         if (sealBeforeDrain) observeDenial({ kind: 'selectedDrift' });
         try {
-          await this.drainRevocations(id, { onlyHeads: savedNormal, attempted, acknowledged });
+          await this.drainRevocations(id, { onlyHeads: savedNormal, attempted, acknowledged, liveFailures: savedNormalLiveFailures });
         } catch (error) {
           if (revocationDeferred(error) || !changedHead || sealBeforeDrain) throw error;
           // A target-specific write error can delay exact debt, but replay
