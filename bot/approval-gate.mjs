@@ -219,7 +219,7 @@ export class ApprovalGate {
       && (isDismissal(event, payload) || isHoldAddition(event, payload));
   }
 
-  async delivery(event, payload, chargeRevocationAttempt) {
+  async delivery(event, payload, chargeRevocationAttempt, onCurrentPull) {
     if (payload.repository?.full_name !== this.github.repo) return;
     let number;
     let head = payload.pull_request?.head?.sha;
@@ -261,6 +261,7 @@ export class ApprovalGate {
         chargeRevocationAttempt?.();
         if (nativeAction && pr?.number !== number) throw new Error('Mismatched approval-gate PR identity');
         head = pr?.head?.sha ?? head;
+        onCurrentPull?.(pr);
         if (pr.state === 'open') {
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
             noteBlockedPullHead: dismissed || held ? (reviewedPull) => {
