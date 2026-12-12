@@ -219,7 +219,9 @@ export class ApprovalGate {
     for (const target of this.orderedRevocations(id)) {
       if (onlyHeads && !onlyHeads.has(target.head_sha)) continue;
       const normal = target.priority < REVOCATION_ORDER.listed;
-      if (!normal && normalFailed && !recoveryOnly) break;
+      // The live path must pay earlier normal denials before sending saved
+      // drift or receipt targets. Exact recovery can still pay them independently.
+      if (target.priority >= REVOCATION_ORDER.drifted && normalFailed && !recoveryOnly) break;
       if (attempted?.has(target.head_sha)) {
         // A live attempt avoids duplicate I/O, but only settlement removed the
         // row. Carry forward the earlier error for debt that is still owed.
@@ -573,7 +575,8 @@ export class ApprovalGate {
             shared: blockedMember !== undefined && unapprovedPull === undefined,
             sealDrift: changedHead && !confirmationDeferred && !sealBeforeDrain });
           if (changedHead && !attempted.has(changedHead)
-            && (!savedNormalError || (!directDriftHeads.has(changedHead) && (!confirmationDeferred || localConfirmationRefusal)))
+            && (!savedNormalError || (!directDriftHeads.has(changedHead) && !savedNormal.has(changedHead)
+              && (!confirmationDeferred || localConfirmationRefusal)))
             && await publish(changedHead, 'failure', HEAD_CHANGED) === false) {
             throw new Error('Changed PR head revocation deferred');
           }

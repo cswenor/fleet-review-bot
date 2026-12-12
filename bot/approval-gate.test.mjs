@@ -1571,6 +1571,10 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
     { name: 'saved normal hard failure delays directly confirmed C', direct: 'match', saved: true, main: 'c', debt: 'c' },
     { name: 'renewed live failure of saved A delays directly confirmed C',
       direct: 'match', saved: true, repeatSaved: true, main: 'c', debt: 'c' },
+    { name: 'renewed live failure of saved A delays already-journaled C',
+      direct: 'match', saved: true, repeatSaved: true, alreadySavedDrift: true, main: 'c', debt: 'c' },
+    { name: 'LIST-only observation cannot publish a previously saved C past failed A',
+      direct: 'match', list: 'terminal', saved: true, repeatSaved: true, alreadySavedDrift: true, listOnRetry: true, main: 'c', debt: 'c' },
     { name: 'saved normal hard failure does not suppress LIST-only B', list: 'terminal', saved: true, main: 'b' },
     { name: 'saved normal hard failure does not suppress queue-only B', queue: 'empty fallback', saved: true, main: 'b' },
     { name: 'saved normal budget refusal still blocks LIST-only B', list: 'terminal', saved: true, budget: true, main: 'b' },
@@ -1619,7 +1623,8 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
         if (presentation) return presentation.request(method, endpoint, body);
         if (row.confirmRefusal === 'shared') throw Object.assign(new Error('Shared GitHub throttle'), { code: 'github_rate_limited' });
       }
-      if (method === 'GET' && endpoint === `${root}/pulls/1` && ++prReads === 2 && row.direct && (!row.saved || attempt > 1)) {
+      if (method === 'GET' && endpoint === `${root}/pulls/1` && ++prReads === 2 && row.direct
+        && (!row.saved || (attempt > 1 ? !row.listOnRetry : row.alreadySavedDrift))) {
         if (row.direct === 'fail') throw new Error('Direct PR lookup unavailable');
         if (row.direct === 'mismatch') return pr(45, b);
         pull.head.sha = selected;
@@ -1629,7 +1634,7 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
         if (page === '2') throw new Error('Next PR list page unavailable');
         if (++listReads === 2 && row.list) {
           if (row.list === 'fail') throw new Error('Final PR list unavailable');
-          pull.head.sha = b;
+          pull.head.sha = row.listOnRetry ? c : b;
           if (row.rejectReview || row.confirm === 'peer') f.reviews.set(peer.number, []);
           if (row.list === 'partial') return [...f.pulls,
             ...Array.from({ length: 100 - f.pulls.length }, (_, i) => pr(i + 100, sha('6')))];
@@ -1640,7 +1645,7 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
         if (head === b || head === c) {
           attempts.push(code(head));
           wire.push(code(head));
-          if (row.repeatSaved) return request(method, endpoint, body);
+          if (row.repeatSaved && attempt > 1) return request(method, endpoint, body);
           throw new Error('Changed-head write unavailable');
         }
         if (row.saved && head === original) {
@@ -1672,9 +1677,18 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
       throw new Error('Queue unavailable');
     };
     if (row.saved) {
-      pull.labels = [{ name: 'hold' }];
-      await assert.rejects(gate.delivery(event, payload, id, attempt), /Saved normal write unavailable/u);
-      if (!row.repeatSaved) pull.head.sha = sha('7');
+      if (row.alreadySavedDrift) {
+        f.github.graphql = graphqlUnderTest;
+        await assert.rejects(gate.delivery(event, payload, id, attempt), /Changed-head write unavailable/u);
+        assert.deepEqual(wire, ['saved', 'c']);
+        assert.deepEqual(store.all('SELECT head_sha FROM approval_gate_revocations WHERE delivery_id=? AND drift_attempt=0 ORDER BY priority', id)
+          .map(({ head_sha }) => head_sha), [original, c]);
+        attempts.length = 0;
+      } else {
+        pull.labels = [{ name: 'hold' }];
+        await assert.rejects(gate.delivery(event, payload, id, attempt), /Saved normal write unavailable/u);
+      }
+      pull.head.sha = row.repeatSaved ? original : sha('7');
       pull.labels = [];
       f.reviews.set(pull.number, approved(pull.head.sha));
       if (row.confirm) {
@@ -1711,11 +1725,19 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
     assert.deepEqual(debt, row.debt ? [row.debt] : [], 'only direct exact evidence can become recovery debt');
 
     pull.head.sha = sha('2');
+    if (row.alreadySavedDrift) {
+      // The independent exact recovery path retains its existing policy even
+      // when the same A is still failing; only the live retry is tier-fenced.
+      await assert.rejects(gate.drainRevocations(id, { recoveryOnly: true }), (error) => error === savedError);
+      assert.equal(result(f, c).conclusion, 'failure');
+      assert.equal(result(f, original).conclusion, 'success');
+    }
     blocked = false;
     const writesBefore = f.writes.length;
     await gate.drainRevocations(id, { recoveryOnly: true });
     const recovered = f.writes.slice(writesBefore).filter(({ conclusion }) => conclusion === 'failure').map(({ head_sha }) => head_sha);
-    if (row.saved) assert.deepEqual(recovered.filter((head) => head !== sha('3')), row.debt ? [original, c] : [original],
+    if (row.saved) assert.deepEqual(recovered.filter((head) => head !== sha('3')),
+      row.debt && !row.alreadySavedDrift ? [original, c] : [original],
       'saved normal debt replays before exact drift; live-only drift does not replay');
     if (row.confirm) assert.equal(result(f, sha('3'))?.conclusion, 'failure', 'the listed exact target is not lost');
     for (const [label, head] of [['b', b], ['c', c]]) {
