@@ -388,15 +388,6 @@ export class ApprovalGate {
 
   async reconcile() {
     if (this.now() < this.nextAt) return;
-    try {
-      if (this.github.budget?.hasServerBackoff()) {
-        this.deferSweep('github_server_backoff');
-        return;
-      }
-    } catch (error) {
-      this.sweep = { lastCompleteAt: this.sweep.lastCompleteAt, failure: 'error' };
-      throw error;
-    }
     this.nextAt = this.now() + this.intervalMs;
     this.observed = new Set();
     let complete = false;

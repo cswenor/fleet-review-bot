@@ -200,8 +200,8 @@ until that sweep. After an empty-queue sweep, separate presentation-priority
 reads report live synthetic refs with green App checks in `/health` and logs.
 They are observations, not revocations or proof that the queue is still empty.
 Discovery defers if it cannot use an already-valid installation token.
-`/health` reports the last complete approval sweep and distinguishes GitHub
-client rate limits from a shared rate backoff recorded in the request ledger.
+`/health` reports the last complete approval sweep. If the scheduler skips a
+due sweep because the GitHub client is already rate limited, it records a deferral.
 Only publication receipts and immutable Bot identity are cached; approval,
 hold and queue authority are always read afresh. Unchanged results are not
 republished, avoiding check-event churn and unnecessary review API consumption.

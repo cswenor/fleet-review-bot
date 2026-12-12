@@ -464,7 +464,7 @@ test('diagnostic discovery cannot initiate low-priority auth that a signed dismi
   assert.equal(gate.emptyQueueDiscovery.reason, 'no_valid_token');
 });
 
-for (const source of ['client', 'ledger']) test(`a due approval sweep reports ${source} backoff without GitHub I/O`, async (t) => {
+test('a due approval sweep reports client backoff without GitHub I/O', async (t) => {
   const f = queuedFixture();
   await f.gate.reconcile();
   const lastCompleteAt = f.gate.now();
@@ -478,16 +478,7 @@ for (const source of ['client', 'ledger']) test(`a due approval sweep reports ${
   const base = `http://127.0.0.1:${server.address().port}`;
   let outbound = 0;
   f.github.request = f.github.graphql = async () => { outbound++; throw new Error('Pending GitHub throttle'); };
-  const retryAt = f.gate.now() + 600000;
-  if (source === 'client') f.github.retryAt = retryAt;
-  else {
-    const budget = new GitHubBudget({ store, scope: 'ledger-backoff', now: f.gate.now });
-    budget.settle(budget.reserve(), { status: 200, headers: {
-      'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '0',
-      'x-ratelimit-reset': String(retryAt / 1000),
-    } });
-    f.github.budget = budget;
-  }
+  f.github.retryAt = f.gate.now() + 600000;
   await scheduler.tickNow();
   assert.equal((await fetch(`${base}/health`)).status, 200);
   f.advance();
@@ -497,10 +488,67 @@ for (const source of ['client', 'ledger']) test(`a due approval sweep reports ${
   assert.equal(response.status, 503);
   const { approvalGateSweep } = await response.json();
   assert.equal(approvalGateSweep.failure, 'deferred');
-  assert.equal(approvalGateSweep.reason, source === 'ledger' ? 'github_server_backoff' : 'github_rate_limited');
+  assert.equal(approvalGateSweep.reason, 'github_rate_limited');
   assert.equal(approvalGateSweep.lastCompleteAt, lastCompleteAt);
   assert.equal((await fetch(`${base}/ready`)).status, 200);
   assert.equal(outbound, 0);
+});
+
+test('a due ledger-blocked sweep preserves the final signed dismissal retry', async (t) => {
+  const f = queuedFixture();
+  const head = sha('e');
+  await f.gate.reconcile();
+  assert.equal(result(f, head).conclusion, 'success');
+  f.queue.length = 0;
+  f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+  const store = new Store(':memory:');
+  const budget = new GitHubBudget({ store, scope: 'ledger-backoff', now: f.gate.now });
+  budget.settle(budget.reserve(), { status: 200, headers: {
+    'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '800',
+  } });
+  f.github.budget = budget;
+  for (const key of ['request', 'paginate', 'graphql']) {
+    const call = f.github[key];
+    f.github[key] = async (...args) => {
+      const receipt = budget.reserve();
+      try { return await call(...args); }
+      finally { budget.settle(receipt, { status: 200 }); }
+    };
+  }
+  const scheduler = new Scheduler({ store, github: f.github, publisher: new Publisher({ github: f.github, store }),
+    approvalGate: f.gate, now: f.gate.now, mode: 'advisory', mergeLaneEnabled: false });
+  const secret = 'fixture-ledger-webhook';
+  const server = createWebhookServer({ store, scheduler, secret, appId: f.github.appId, now: f.gate.now });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await scheduler.operations;
+    await new Promise((resolve) => server.close(resolve));
+    store.close();
+  });
+  const id = 'dismiss-ledger-final-attempt';
+  const body = JSON.stringify({ action: 'dismissed', repository: { full_name: repository }, pull_request: f.pulls[0] });
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body, headers: {
+    'x-github-event': 'pull_request_review', 'x-github-delivery': id,
+    'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`,
+  } });
+  assert.equal(response.status, 202);
+  await scheduler.operations;
+  f.advance();
+  await scheduler.retryReceivedNow();
+  const receipt = () => ({ ...store.get('SELECT state,attempts FROM deliveries WHERE id=?', id) });
+  assert.deepEqual(receipt(), { state: 'received', attempts: 2 });
+
+  f.advance();
+  const blocked = await scheduler.tickNow().catch((error) => error);
+  assert.deepEqual(receipt(), { state: 'received', attempts: 2 });
+  assert.ok(blocked instanceof Error, 'the blocked sweep must exit the tick before replay');
+  assert.equal(result(f, head).conclusion, 'success');
+
+  f.advance();
+  await scheduler.tickNow();
+  assert.deepEqual(receipt(), { state: 'processed', attempts: 3 });
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal(result(f, head).conclusion, 'failure');
 });
 
 for (const [trigger, observation] of [
