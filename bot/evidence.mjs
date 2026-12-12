@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { APPROVER_NAMES } from './identity.mjs';
 import { findingsForPublication } from './verdict.mjs';
-import { OPERATOR_EXEMPTIONS_PATH } from './operator-exemptions.mjs';
 
 export function prContextDigest(pr) {
   return createHash('sha256').update(JSON.stringify([pr.title, pr.body ?? ''])).digest('hex');
@@ -21,14 +20,6 @@ export function sanitize(text, { secrets = [], limit = 65000, neutralizeMentions
   const suffix = '\n…[truncated]';
   return result.length > limit ? result.slice(0, Math.max(0, limit - suffix.length)) + suffix : result;
 }
-function copyableBlocker(fields, secrets) {
-  if (!fields) return '';
-  if (Object.values(fields).some((value) => typeof value === 'string'
-    && sanitize(value, { secrets, limit: Infinity, neutralizeMentions: false }) !== value)) return '';
-  // Escape mentions and Markdown fence characters without modifying the JSON values.
-  const json = JSON.stringify(fields).replace(/[@`]/gu, (char) => char === '@' ? '\\u0040' : '\\u0060');
-  return `\nOverride blocker JSON:\n\`\`\`json\n${json}\n\`\`\``;
-}
 
 export function buildCheckOutput(review, { secrets = [] } = {}) {
   const evidence = review.result?.evidence ?? {};
@@ -42,12 +33,6 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
     ['commit_set', review.commits ?? []], ['ci_run', review.ci ?? 'none'], ['policy.revision', policy.revision],
     ['policy.review_policy_path', policy.review_policy_path], ['policy.review_policy_sha256', policy.review_policy_sha256],
     ['policy.review_policy_source', policy.review_policy_source],
-    ...(policy.operator_exemptions ? [
-      ['policy.operator_exemptions_path', OPERATOR_EXEMPTIONS_PATH],
-      ['policy.operator_exemptions_sha256', policy.operator_exemptions.sha256],
-      ['policy.operator_exemptions_valid', policy.operator_exemptions.invalid !== true],
-      ...(policy.operator_exemptions.unsupported ? [['policy.operator_exemptions_supported', false]] : []),
-    ] : []),
     ['policy.review_role', policy.review_role],
     ['policy.source', policy.source],
     ['reviewer.provider/model/effort', `${evidence.servedModel ?? 'unavailable'} ${evidence.thinkingLevel ?? 'unavailable'}`],
@@ -85,9 +70,7 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
         ? '\nP2/P3 are advisory; no fix, deferral, or reply is required.' : '')
       + '\n\n' + table.join('\n'), { secrets }),
     text: sanitize(findings.map((finding) => `${finding.id} ${finding.severity} ${finding.status}: ${finding.file}:${finding.line}\n${finding.title}\nCategory: ${finding.category ?? 'unavailable'}\nScenario: ${finding.scenario}\nResolution: ${finding.resolution_reason ?? ''}`
-      + (finding.category === 'simplicity' ? `\nStock replacement: ${finding.stock_replacement}\nIntroduced by PR: ${finding.introduced_by_pr}` : '')
-      + (finding.severity === 'blocking' && review.policy?.operator_exemptions
-        ? copyableBlocker(review.overrideBlockers?.[finding.id], secrets) : '')).join('\n\n')
+      + (finding.category === 'simplicity' ? `\nStock replacement: ${finding.stock_replacement}\nIntroduced by PR: ${finding.introduced_by_pr}` : '')).join('\n\n')
       + '\n\nSuggestions:\n' + (review.suggestions ?? []).map((suggestion) => `${suggestion.file}:${suggestion.line} ${suggestion.text}`).join('\n'),
       { secrets, limit: 65_000 - suffix.length }) + suffix,
   };

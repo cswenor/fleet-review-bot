@@ -191,8 +191,8 @@ export class Mirror {
       if (!proven) return null;
       const policy = await this.policyReceipt(mainSha);
       if (!sameReviewPolicy(policy, prior.policy)) return null;
-      // Carry can rescore an ordinary verdict, but cannot apply a head-local grant.
-      if (policy.operator_exemptions) delete policy.operator_exemptions.overrides;
+      // Carry can rescore an ordinary verdict, but does not publish or apply exemption receipts.
+      delete policy.operator_exemptions;
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       if (settledBaseline && baseSha !== previous.base_sha) return null;
       const commits = (await this.git('log', '--reverse', '--format=%H%x00%s', `${baseSha}..${row.head_sha}`)).trimEnd()

@@ -140,10 +140,11 @@ Independent review, CI, hold and exact-head App approval requirements still appl
 
 **Exact-head exemptions (native mode).** With `MERGE_LANE_ENABLED=false`, merge
 `.github/review-finding-overrides.json` as a regular file on the target
-repository's protected `main`. A maintainer verifies the published blocker on
-the exact PR head and copies its **Override blocker JSON** from the check
-details. If the repository is not opted in yet, merge an empty array and
-request a rereview to see the JSON. For example:
+repository's protected `main`. A maintainer verifies the existing published
+blocker on the exact PR head, then writes an entry with its original path,
+line, category, title and scenario. Use the actual blocker report, not a
+later rejected closure proposal. For example, to rate PR #42's F10 advisory
+on the listed head:
 
 ```json
 {
@@ -168,9 +169,9 @@ request a rereview to see the JSON. For example:
 
 Use a repository-local PR number, an existing blocker ID, the full lowercase
 head SHA and `P2` or `P3`. The path, line, category, title and scenario must match
-the open blocker exactly; an ID alone is not authority. No wildcards or
-duplicate PR/head/ID entries. An empty array opts in without granting exemptions;
-an invalid file grants none. With the legacy merge lane enabled, this file
+both the open blocker and the fresh review exactly; a reworded report won't
+match, and an ID alone is not authority. No wildcards or duplicate PR/head/ID
+entries. An empty array or invalid file grants no exemptions. With the legacy merge lane enabled, this file
 grants no exemptions. Without a matching grant, the normal review and judge
 path still applies, including trusted-policy downgrades.
 After merging an entry, request a rereview of the target PR. An exemption

@@ -11,7 +11,7 @@ const validBlocker = (blocker) => blocker && Object.keys(blocker).length === 5
   && text(blocker.path) && Number.isSafeInteger(blocker.line) && blocker.line > 0
   && text(blocker.category) && text(blocker.title) && text(blocker.scenario);
 
-export function blockerFields({ file: path, line, category, title, scenario }) {
+function blockerFields({ file: path, line, category, title, scenario }) {
   return { path, line, category, title, scenario };
 }
 
@@ -104,12 +104,12 @@ export function assessOperatorFindings(review) {
     const prior = finding.status === 'still_open' && priors.get(finding.id);
     if (!prior) return finding;
     const rule = exemptions?.get(finding.id);
-    const severity = matchesOperatorRule(rule, prior, finding) ? rule.severity : undefined;
-    if (!severity && !operatorOnly?.includes(finding.id)) return finding;
+    // A grant changes effective severity, not the reviewer's rationale for
+    // an independent trusted-policy downgrade.
+    if (matchesOperatorRule(rule, prior, finding)) return { ...finding, severity: rule.severity };
+    if (!operatorOnly?.includes(finding.id)) return finding;
     const { file, line, title, scenario, category, stock_replacement, introduced_by_pr } = prior;
     return { ...finding, file, line, title, scenario, category, stock_replacement, introduced_by_pr,
-      severity: severity ?? 'blocking',
-      resolution_reason: severity ? `Target maintainer exemption for this exact head (${severity}); the blocker remains open for other heads.`
-        : 'The prior blocker remains open: no matching protected-main exemption.' };
+      severity: 'blocking', resolution_reason: 'The prior blocker remains open: no matching protected-main exemption.' };
   });
 }
