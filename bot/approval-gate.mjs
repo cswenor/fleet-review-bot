@@ -283,7 +283,8 @@ export class ApprovalGate {
           receiptRevocationError = error;
         }
         try {
-          const listed = (members) => members?.some(changedHead
+          // A live draft/Gate veto belongs to the PR, including receipts from before a push.
+          const listed = (members) => members?.some(changedHead || nativeDenial
             ? (member) => member.number === number : listedAtHead);
           await withGitHubPriority('presentation', async () => {
             if (changedHead || unapprovedPull === undefined) {

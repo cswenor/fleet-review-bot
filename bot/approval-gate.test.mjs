@@ -810,6 +810,26 @@ for (const [action, deny] of [
     assert.equal(result(f, rebuilt).conclusion, 'success');
     assert.equal(result(f, omitted).conclusion, 'failure');
   });
+
+  test(`native ${action} revokes an omitted group containing the denied PR's former head`, async () => {
+    const f = queuedFixture();
+    await f.gate.reconcile();
+    const [unrelated, affected] = f.queue.map((entry) => entry.headCommit.oid);
+    assert.equal(result(f, unrelated).conclusion, 'success');
+    assert.equal(result(f, affected).conclusion, 'success');
+    f.queue.length = 0; // Leave both refs live.
+    const pull = f.pulls[1];
+    const currentHead = sha('9');
+    // Simulate the denied event's snapshot arriving after a subsequent push.
+    deny(pull);
+    const snapshot = structuredClone(pull);
+    pull.head.sha = currentHead;
+    f.reviews.set(2, approved(currentHead));
+    await f.delivery('pull_request', action, snapshot);
+    assert.equal(result(f, currentHead).conclusion, 'failure');
+    assert.equal(result(f, affected).conclusion, 'failure');
+    assert.equal(result(f, unrelated).conclusion, 'success');
+  });
 }
 
 test('signed native draft completes without replay when an omitted group write fails', async (t) => {
