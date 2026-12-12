@@ -890,6 +890,57 @@ test('a receipt listing the blocked PR gets the last write before older SHA-only
   for (const head of [sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
 });
 
+test('a SHA-only confirmation cannot spend the last slot needed for known drift revocation', async (t) => {
+  const f = queuedFixture();
+  const head = sha('b');
+  const next = sha('9');
+  await f.gate.delivery('merge_group', f.payload);
+  const original = sha('e');
+  const extra = sha('8');
+  const extraRef = 'refs/heads/gh-readonly-queue/main/pr-2-extra';
+  f.queue.splice(0, f.queue.length, {
+    position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: extra },
+    pullRequest: { number: 2, headRefOid: head },
+  });
+  f.refs.push({ ref: extraRef, object: { sha: extra } });
+  await f.gate.delivery('merge_group', { ...f.payload, merge_group: {
+    ...f.payload.merge_group, head_sha: extra, base_sha: sha('c'), head_ref: extraRef,
+  } });
+  for (const group of [original, extra]) assert.equal(result(f, group).conclusion, 'success');
+
+  f.pulls[0].head = { sha: head };
+  f.reviews.set(1, [{ ...approved(head)[0], state: 'DISMISSED' }]);
+  const graphql = f.github.graphql;
+  f.github.graphql = (...args) => {
+    f.pulls[0].head = { sha: next };
+    f.queue.splice(0, f.queue.length, {
+      position: 1, state: 'QUEUED', headCommit: null, pullRequest: { number: 1, headRefOid: next },
+    });
+    return graphql(...args);
+  };
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const budget = new GitHubBudget({
+    store, scope: 'approval-budget', now: f.gate.now,
+    limits: { presentation: { charge: 3 } }, // Two PR head writes and one receipt PATCH.
+  });
+  const request = f.github.request;
+  const app = new GitHubApp({
+    appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => Response.json(await request(method, new URL(url).pathname,
+      body === undefined ? undefined : JSON.parse(body))),
+  });
+  app.token = async () => 'fixture';
+  f.github.request = (method, endpoint, body) => method !== 'GET' || githubPriority() === 'presentation'
+    ? app.request(method, endpoint, body)
+    : request(method, endpoint, body);
+
+  await f.delivery('pull_request_review', 'dismissed');
+  for (const target of [head, next, original]) assert.equal(result(f, target).conclusion, 'failure', target);
+  assert.equal(result(f, extra).conclusion, 'success');
+});
+
 test('a deferred historical group write preserves headroom for the next visible group', async (t) => {
   const f = queuedFixture();
   await f.gate.reconcile();

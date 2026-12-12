@@ -248,9 +248,11 @@ export class ApprovalGate {
     } finally {
       if (blockedPull || changedHead) {
         // Visible groups and queue-error fallback retain their normal priority.
+        const listedAtHead = (member) => member.number === number && member.head === head;
+        const confirmListed = unapprovedPull !== undefined
+          && this.dependencies.values().some((members) => members?.some(listedAtHead));
         try {
-          if (unapprovedPull !== undefined && this.dependencies.values().some((members) =>
-            members?.some((member) => member.head === head))) {
+          if (confirmListed) {
             const current = await withGitHubPriority('presentation',
               () => this.confirmReceiptPull(unapprovedPull, number, head, (sha) => { changedHead = sha; }));
             if (current?.head.sha === head) unapprovedPull = undefined;
@@ -262,10 +264,22 @@ export class ApprovalGate {
           receiptRevocationError = error;
         }
         try {
-          const deniedHead = blockedPull && unapprovedPull === undefined ? head : undefined;
-          if (changedHead || deniedHead) {
-            await withGitHubPriority('presentation', () => this.revokeReceiptGroups(number, head, deniedHead, changedHead));
-          }
+          const listed = (members) => members?.some(changedHead
+            ? (member) => member.number === number : listedAtHead);
+          await withGitHubPriority('presentation', async () => {
+            if ((changedHead || unapprovedPull === undefined)
+              && await this.revokeReceiptGroups(number, head, listed) === false) return;
+            if (!blockedPull || receiptRevocationError) return;
+
+            // Additional reads and writes must not take budget from existing revocations.
+            const sharedOnly = (members) => members?.some((member) => member.head === head) && !listed(members);
+            if (unapprovedPull !== undefined) {
+              if (confirmListed || !this.dependencies.values().some(sharedOnly)) return;
+              const current = await this.confirmReceiptPull(unapprovedPull, number, head);
+              if (current?.head.sha !== head) return;
+            }
+            await this.revokeReceiptGroups(number, head, sharedOnly);
+          });
         } catch (error) {
           receiptRevocationError ??= error;
         }
@@ -280,7 +294,7 @@ export class ApprovalGate {
       const current = await this.github.request('GET', `${this.base}/pulls/${reviewedPull}`);
       if (current?.number === reviewedPull && SHA.test(current.head?.sha)) {
         if (reviewedPull === number && current.head.sha !== head
-          && (current.state === 'open' || current.state === 'closed')) observeDrift(current.head.sha);
+          && (current.state === 'open' || current.state === 'closed')) observeDrift?.(current.head.sha);
         if (current.state === 'open') return current;
       }
     } catch (error) {
@@ -289,27 +303,23 @@ export class ApprovalGate {
     }
   }
 
-  async revokeReceiptGroups(number, head, deniedHead, changedHead) {
+  async revokeReceiptGroups(number, head, matches) {
     let failed = false;
-    // Keep the existing member revocations ahead of newly covered SHA-only
-    // receipts so the latter cannot spend their presentation budget.
-    revocation: for (const listed of [true, false]) {
-      if (!listed && !deniedHead) break;
-      for (const [sha, members] of this.dependencies) {
-        const listedMatch = Boolean(members?.some((member) =>
-          member.number === number && (changedHead || member.head === deniedHead)));
-        if (listedMatch !== listed || (!listed && !members?.some((member) => member.head === deniedHead))) continue;
-        try {
-          if (await this.publish(sha, 'failure', 'Queue approval or hold authority blocked; re-evaluation required') === false) {
-            this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });
-            break revocation;
-          }
-        } catch {
-          failed = true;
+    let deferred = false;
+    for (const [sha, members] of this.dependencies) {
+      if (!matches(members)) continue;
+      try {
+        if (await this.publish(sha, 'failure', 'Queue approval or hold authority blocked; re-evaluation required') === false) {
+          this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });
+          deferred = true;
+          break;
         }
+      } catch {
+        failed = true;
       }
     }
     if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
+    return !deferred;
   }
 
   async revokeKnown(heads = this.checks.keys(), summary = 'Live approval membership unavailable; prior authority revoked') {
