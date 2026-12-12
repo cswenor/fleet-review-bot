@@ -1452,7 +1452,8 @@ test(`a synthetic head fails on fallback after three HTTP 502 responses (confirm
 });
 }
 
-test('recovery cannot fail a provisional peer head after both queue selections reject', async (t) => {
+for (const emptyFallback of [false, true]) {
+test(`recovery cannot fail a provisional peer head (empty fallback: ${emptyFallback})`, async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
   t.after(() => store.close());
@@ -1463,10 +1464,12 @@ test('recovery cannot fail a provisional peer head after both queue selections r
   f.reviews.set(4, approved(drift));
   await gate.reconcile();
   const driftCheck = `${root}/check-runs/${result(f, drift).id}`;
+  f.queue.length = 0;
   const request = f.github.request;
   const graphql = f.github.graphql;
-  let rejectedPages = 0;
-  f.github.graphql = async (_query, { after }) => {
+  let rejectedPages = 0, driftWrites = 0;
+  f.github.graphql = async (query, { after, ...variables }) => {
+    if (emptyFallback && rejectedPages) return graphql(query, { ...variables, after });
     if (after === 'next') {
       rejectedPages++;
       throw new Error('Second queue page unavailable');
@@ -1479,6 +1482,7 @@ test('recovery cannot fail a provisional peer head after both queue selections r
   };
   f.github.request = (method, endpoint, body) => {
     if (method === 'PATCH' && endpoint === driftCheck && body.conclusion === 'failure') {
+      driftWrites++;
       throw new Error('Drift PATCH unavailable before recovery');
     }
     return request(method, endpoint, body);
@@ -1488,7 +1492,8 @@ test('recovery cannot fail a provisional peer head after both queue selections r
   const payload = { action: 'submitted', repository: { full_name: repository }, pull_request: pull };
   store.receiveDelivery(id, event, payload, f.gate.now());
   await assert.rejects(gate.delivery(event, payload, id));
-  assert.equal(rejectedPages, 2);
+  assert.equal(rejectedPages, emptyFallback ? 1 : 2);
+  assert.equal(driftWrites, emptyFallback ? 1 : 0, 'only a completed fallback permits a live-only write');
   assert.equal(result(f, drift).conclusion, 'success');
   assert.equal(result(f, pull.head.sha).conclusion, 'failure', 'confirmed denial still fails the original head');
 
@@ -1497,6 +1502,45 @@ test('recovery cannot fail a provisional peer head after both queue selections r
   f.github.graphql = graphql;
   await gate.drainRevocations(id, { recoveryOnly: true });
   assert.equal(result(f, drift).conclusion, 'success');
+});
+}
+
+test('direct GET drift survives queue failure and a failed live revocation', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const drift = sha('8');
+  f.pulls.push(pr(4, drift));
+  f.reviews.set(4, approved(drift));
+  await gate.reconcile();
+  const pull = f.pulls[0];
+  const original = pull.head.sha;
+  const driftCheck = `${root}/check-runs/${result(f, drift).id}`;
+  const request = f.github.request;
+  let reads = 0, driftWrites = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++reads === 2) pull.head.sha = drift;
+    if (method === 'PATCH' && endpoint === driftCheck && body.conclusion === 'failure') {
+      driftWrites++;
+      throw new Error('Drift PATCH unavailable before recovery');
+    }
+    return request(method, endpoint, body);
+  };
+  f.github.graphql = async () => { throw new Error('Queue unavailable'); };
+  const id = 'direct-head-confirmed-before-queue-failure';
+  const event = 'pull_request_review';
+  const payload = { action: 'submitted', repository: { full_name: repository }, pull_request: structuredClone(pull) };
+  store.receiveDelivery(id, event, payload, f.gate.now());
+  await assert.rejects(gate.delivery(event, payload, id));
+  assert.equal(result(f, original).conclusion, 'failure');
+  assert.equal(driftWrites, 1, 'direct evidence still attempts the legacy write');
+  assert.equal(result(f, drift).conclusion, 'success');
+
+  pull.head.sha = sha('9');
+  f.github.request = request;
+  await gate.drainRevocations(id, { recoveryOnly: true });
+  assert.equal(result(f, drift).conclusion, 'failure');
 });
 
 test('a deferred receipt write cannot bind native work to unfinished drift from prior intake', async (t) => {

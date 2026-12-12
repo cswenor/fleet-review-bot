@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- If an approval event observes that its PR moved during evaluation, revoke affected known merge groups and fail `app-approval` on the last changed head once selected. After an interrupted selection, re-evaluate unfinished head observations rather than revoking an unconfirmed head. An incomplete queue scan cannot grant approval.
+- If a PR moves during approval evaluation, revoke affected known merge groups and fail `app-approval` on the last selected head. Only evidence confirming that exact head can make its failure retryable; an incomplete page or an empty fallback read cannot confirm it. An incomplete queue scan cannot grant approval.
 - When a review dismissal or hold label uncovers a confirmed block, fail the evaluated PR head and affected visible merge groups. Also revoke known groups omitted from GitHub's queue view if a member shares the blocked commit, even if the blocked PR is not queued. Receipt-only revocation uses the low-priority request budget.
 - Retry confirmed App approval revocations after write failures, budget deferrals, and restarts. A retry retains the exact heads it must fail even if PRs have since moved, unless a newer live evaluation verified approval for that head. Pending revocations and bound review operations keep health degraded. Recovery waits for the previous review's exact cancellation check before resuming a held replacement and does not repeat completed operations.
 - Preserve receipts for verified merge groups when GitHub reports an empty queue. PR events cannot grant new approval to those synthetic heads when their built queue entries are missing.

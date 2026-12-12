@@ -104,7 +104,8 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  onPullHeadChanged, recordDenials, onSelectionComplete, settleGroup = (resolve) => resolve(), rememberGroup = () => {},
+  onPullHeadChanged, onDriftEvidence, onLiveSelectionComplete, recordDenials,
+  settleGroup = (resolve) => resolve(), rememberGroup = () => {},
   isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
@@ -166,6 +167,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (!onPullHeadChanged || number !== pull.number || !SHA.test(sha) || sha === target) return;
     headChanged = true;
     onPullHeadChanged(sha, takeVisibleHeads());
+  };
+  const confirmDrift = (number, sha) => {
+    if (onDriftEvidence && number === pull.number && SHA.test(sha) && sha !== target) onDriftEvidence(sha);
   };
   const observeLiveHead = (candidate) => {
     if (candidate?.state === 'open' || candidate?.state === 'closed') {
@@ -232,7 +236,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let memberHead;
   const livePull = async (number, head, base) => {
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
-    if (onPullHeadChanged && data?.number === number) observeLiveHead(data);
+    if (onPullHeadChanged && data?.number === number) {
+      observeLiveHead(data);
+      if (data.state === 'open' || data.state === 'closed') confirmDrift(number, data.head?.sha);
+    }
     const result = inspectAuthorityPull(data, { number, head, base });
     await requireApproval(number, result.sha);
     if (reviewer && group) {
@@ -248,6 +255,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     const results = [];
     const numbers = new Set();
     const bases = new Set();
+    let listedDrift;
     for (let page = 1; page <= MAX_PAGES; page++) {
       const { data } = await github.rest.pulls.list({ ...repo, state: 'open', per_page: 100, page });
       requireData(Array.isArray(data) && data.length <= 100, 'Unknown open PR page');
@@ -260,6 +268,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
           && SHA.test(candidate.head?.sha) && typeof candidate.base?.ref === 'string', 'Unknown open PR membership');
         numbers.add(candidate.number);
         bases.add(candidate.base.ref);
+        if (onDriftEvidence && candidate.number === pull.number && candidate.state === 'open') listedDrift = candidate.head.sha;
         if (candidate.head.sha === sharedHead) {
           unsupportedBase ||= Boolean(reviewer) && candidate.base.ref !== 'main';
           results.push(inspectAuthorityPull(candidate,
@@ -273,9 +282,22 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // Check the page's hold metadata before rejecting its base or reading reviews.
       requireData(!unsupportedBase, 'Shared head includes an unsupported App base branch');
       for (let i = first; i < results.length; i++) await requireApproval(results[i].number, sharedHead);
-      if (data.length < 100) return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };
+      if (data.length < 100) {
+        if (listedDrift !== undefined) confirmDrift(pull.number, listedDrift);
+        return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };
+      }
     }
     throw new Error('Open PR pagination limit exceeded');
+  };
+  const confirmQueuedDrift = (entries) => {
+    if (!onDriftEvidence) return;
+    let matched;
+    for (const { pullRequest } of entries) {
+      if (pullRequest?.number !== pull.number) continue;
+      if (matched) return;
+      matched = pullRequest;
+    }
+    if (matched) confirmDrift(matched.number, matched.headRefOid);
   };
   const affectedHeads = (entries) => {
     const heads = new Set();
@@ -405,6 +427,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // event cannot grant that SHA authority without checking group members.
       for (const branch of shared.bases) {
         const queued = await readQueue(github, repo, branch, observeQueuePage);
+        confirmQueuedDrift(queued);
         if (branch === 'main') mainEntries = queued;
         requireData(!queued.some((entry) => entry.headCommit?.oid === target), 'PR head aliases a synthetic queue head');
         // The snapshot or the drift can arrive first. Commit the intersection
@@ -418,14 +441,14 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     // A missing built entry does not prove that the known queue ref is gone.
     // Leave its existing check alone; only a group evaluation can grant success.
     if (!group && isKnownSyntheticHead(target)) {
-      onSelectionComplete?.();
+      onLiveSelectionComplete?.();
       return false;
     }
     if (headChanged) {
       useDriftSnapshot = true;
       throw new Error('PR head changed during evaluation');
     }
-    onSelectionComplete?.();
+    onLiveSelectionComplete?.();
     stage = 'publish';
     reason = 'evaluation_failed';
     await status(target, 'success', 'Live hold, draft, and Gate checks passed');
@@ -454,11 +477,15 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         }
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
         // revokes unmatched known refs when it reads a nonempty queue.
-        const savedHeads = useDriftSnapshot ? visibleHeads : undefined;
-        const heads = savedHeads ?? affectedHeads((useDriftSnapshot && mainEntries)
-          || await readQueue(github, repo, reviewApp ? 'main' : base, observeQueuePage));
-        if (!savedHeads && (deniedBy !== undefined || headChanged)) recordDenials?.(heads, deniedBy ?? pull.number);
-        onSelectionComplete?.();
+        let heads = useDriftSnapshot ? visibleHeads : undefined;
+        if (!heads) {
+          const entries = (useDriftSnapshot && mainEntries)
+            || await readQueue(github, repo, reviewApp ? 'main' : base, observeQueuePage);
+          heads = affectedHeads(entries);
+          if (deniedBy !== undefined || headChanged) recordDenials?.(heads, deniedBy ?? pull.number);
+          confirmQueuedDrift(entries);
+        }
+        onLiveSelectionComplete?.();
         for (const sha of heads) {
           await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required');
         }
