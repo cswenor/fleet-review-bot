@@ -784,6 +784,75 @@ for (const limited of [true, false]) {
   });
 }
 
+test('a synthetic head veto cannot starve the existing queue-observed changed-head failure', async () => {
+  const f = queuedFixture();
+  const synthetic = sha('e');
+  const pull = f.pulls[2];
+  const next = pull.head.sha;
+  await f.gate.reconcile();
+  f.queue.pop();
+  f.refs.pop();
+  f.queue.push({ position: 2, state: 'QUEUED', headCommit: null, pullRequest: { number: pull.number, headRefOid: next } });
+  assert.equal(result(f, synthetic).conclusion, 'success');
+  assert.equal(result(f, next).conclusion, 'success');
+  pull.head = { sha: synthetic };
+  pull.body = '- [ ] Gate: owner sign-off';
+  f.reviews.set(3, approved(synthetic));
+
+  let reads = 0;
+  let remaining = 1;
+  const { request } = f.github;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/3` && ++reads === 2) {
+      pull.body = '- [x] Gate: owner sign-off';
+    }
+    if (method === 'PATCH' && remaining-- <= 0) throw new Error('Review request budget exhausted');
+    return request(method, endpoint, body);
+  };
+  await assert.rejects(f.delivery('pull_request', 'edited', pull));
+  assert.equal(result(f, next).conclusion, 'failure');
+  assert.equal(result(f, synthetic).conclusion, 'success', 'the supplemental failure had no remaining budget');
+
+  remaining = Infinity;
+  reads = 0;
+  pull.body = '- [ ] Gate: owner sign-off';
+  await f.delivery('pull_request', 'edited', pull);
+  assert.equal(result(f, synthetic).conclusion, 'failure');
+});
+
+test('native edit revokes omitted groups listing a vetoed same-head peer by number or SHA', async () => {
+  const f = queuedFixture();
+  const [eventPull, peer, unrelated] = f.pulls;
+  await f.delivery('pull_request_review', 'submitted', unrelated);
+  assert.equal(result(f, unrelated.head.sha).conclusion, 'success');
+  f.queue.shift();
+  Object.assign(f.queue[0], { position: 1, baseCommit: { oid: sha('c') } });
+  await f.gate.delivery('merge_group', {
+    ...f.payload, merge_group: { ...f.payload.merge_group, base_sha: sha('c') },
+  });
+  assert.equal(result(f, sha('e')).conclusion, 'success'); // Only the peer at its original SHA.
+
+  Object.assign(f.queue[0], {
+    position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: sha('8') },
+    pullRequest: { number: eventPull.number, headRefOid: eventPull.head.sha },
+  });
+  const shaOnlyRef = f.refs[0].ref;
+  f.refs[0].object.sha = sha('8');
+  await f.gate.delivery('merge_group', {
+    ...f.payload, merge_group: { ...f.payload.merge_group, head_sha: sha('8'), base_sha: sha('c'), head_ref: shaOnlyRef },
+  });
+  assert.equal(result(f, sha('8')).conclusion, 'success');
+
+  f.queue.length = 0;
+  peer.head = { sha: eventPull.head.sha };
+  f.reviews.set(peer.number, approved(peer.head.sha));
+  peer.body = '- [ ] Gate: owner sign-off';
+  unrelated.body = '- [ ] Gate: owner sign-off';
+  await f.delivery('pull_request', 'edited', eventPull);
+  for (const head of [eventPull.head.sha, sha('8'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure', head);
+  assert.equal(result(f, unrelated.head.sha).conclusion, 'success');
+});
+
 test('a same-head recovery does not erase the veto already observed by this delivery', async () => {
   const f = queuedFixture();
   await f.gate.reconcile();

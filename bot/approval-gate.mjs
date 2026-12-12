@@ -164,7 +164,8 @@ export class ApprovalGate {
     return new Set([...this.checks.keys()].filter((sha) => {
       const members = this.dependencies.get(sha);
       if (sha === head || !members || members.some((member) => member.number === number || member.head === head)) return true;
-      if (metadataVeto?.heads.size && members.some((member) => metadataVeto.heads.has(member.head))) {
+      if (metadataVeto && members.some((member) =>
+        metadataVeto.numbers.has(member.number) || metadataVeto.heads.has(member.head))) {
         metadataVeto.supplementalGroups.add(sha);
       }
       return false;
@@ -242,7 +243,7 @@ export class ApprovalGate {
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
           if (matchMetadataBlock) {
-            metadataVeto = { matches: matchMetadataBlock, heads: new Set(), supplementalGroups: new Set() };
+            metadataVeto = { matches: matchMetadataBlock, heads: new Set(), numbers: new Set(), supplementalGroups: new Set() };
           }
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
             noteBlockedPullHead: dismissed || held ? (reviewedPull) => {
@@ -288,11 +289,14 @@ export class ApprovalGate {
             receiptRevocationError ??= error;
           }
         }
+        if (metadataVeto?.incompleteMembership) {
+          receiptRevocationError ??= new Error('Supplemental approval-gate membership incomplete');
+        }
         try {
-          // The queue invalidation also matches a confirmed draft/Gate veto by
-          // PR number, even if a known group still lists its previous head.
-          const listed = (members) => members?.some(changedHead || metadataVeto?.heads.size
-            ? (member) => member.number === number : listedAtHead);
+          // Match a confirmed draft/Gate veto by PR number even at an older head.
+          const listed = (members) => members?.some((member) => (
+            metadataVeto?.numbers.has(member.number) || (changedHead ? member.number === number : listedAtHead(member))
+          ));
           await withGitHubPriority('presentation', async () => {
             if (changedHead || unapprovedPull === undefined) {
               const { deferred, error } = await this.revokeReceiptGroups(number, head, listed);

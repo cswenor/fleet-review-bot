@@ -164,16 +164,23 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     headChanged = true;
     onPullHeadChanged(sha);
   };
+  const recordMetadataVeto = (candidate, result) => {
+    if (metadataVeto && !result.pass && metadataVeto.matches(candidate, result.gate)) {
+      metadataVeto.heads.add(result.sha);
+      metadataVeto.numbers.add(result.number);
+    }
+  };
   const observeMetadataVeto = (candidate) => {
     if (!metadataVeto || candidate?.number !== pull.number || candidate.state !== 'open'
-      || typeof candidate.base?.ref !== 'string' || metadataVeto.heads.has(candidate.head?.sha)) return;
+      || typeof candidate.base?.ref !== 'string'
+      || (metadataVeto.numbers.has(candidate.number) && metadataVeto.heads.has(candidate.head?.sha))) return;
     let result;
     try {
       // Validate the observed PR on its own head before normal checks enforce
       // the expected head. A queue-only drift hint cannot establish a veto.
       result = inspectPull(candidate, { number: pull.number, base: candidate.base.ref });
     } catch { return; }
-    if (!result.pass && metadataVeto.matches(candidate, result.gate)) metadataVeto.heads.add(result.sha);
+    recordMetadataVeto(candidate, result);
   };
   const observeLiveHead = (candidate) => {
     observeMetadataVeto(candidate);
@@ -253,8 +260,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         bases.add(candidate.base.ref);
         if (candidate.head.sha === sharedHead) {
           unsupportedBase ||= Boolean(reviewer) && candidate.base.ref !== 'main';
-          results.push(inspectAuthorityPull(candidate,
-            { number: candidate.number, head: sharedHead, base: candidate.base.ref }));
+          const result = inspectAuthorityPull(candidate, { number: candidate.number, head: sharedHead, base: candidate.base.ref });
+          recordMetadataVeto(candidate, result);
+          results.push(result);
         }
       }
       // Check the page's hold metadata before rejecting its base or reading reviews.
@@ -263,6 +271,23 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       if (data.length < 100) return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };
     }
     throw new Error('Open PR pagination limit exceeded');
+  };
+  const queueMembership = (entry, entries) =>
+    groupMembers({ head_sha: entry.headCommit?.oid, base_sha: entry.baseCommit?.oid }, entries);
+  const matchesMetadataVeto = ({ pullRequest }) =>
+    metadataVeto?.numbers.has(pullRequest.number) || metadataVeto?.heads.has(pullRequest.headRefOid);
+  const stageVetoAfterBaseline = (entries) => {
+    if (!metadataVeto?.heads.size) return;
+    metadataVeto.supplementalGroups.add(target);
+    try {
+      for (const entry of entries ?? []) {
+        if (!isUnbuiltQueueEntry(entry) && queueMembership(entry, entries).some(matchesMetadataVeto)) {
+          metadataVeto.supplementalGroups.add(entry.headCommit.oid);
+        }
+      }
+    } catch {
+      metadataVeto.incompleteMembership = true;
+    }
   };
   let entries;
   let mainEntries;
@@ -360,17 +385,20 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     // Preserve the final live read and its normal failure path, even after queue drift.
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
-    if (metadataVeto?.heads.size) {
-      entries = mainEntries;
-      throw new Error('PR draft or Gate veto observed during evaluation');
-    }
     // A missing built entry does not prove that the known queue ref is gone.
     // Leave its existing check alone; only a group evaluation can grant success.
-    if (!group && isKnownSyntheticHead(target)) return false;
+    if (!group && isKnownSyntheticHead(target)) {
+      stageVetoAfterBaseline(mainEntries);
+      return false;
+    }
     if (headChanged) {
       // A drift-only denial reuses the already validated queue read.
       entries = mainEntries;
       throw new Error('PR head changed during evaluation');
+    }
+    if (metadataVeto?.heads.size) {
+      stageVetoAfterBaseline(mainEntries);
+      return false;
     }
     stage = 'publish';
     reason = 'evaluation_failed';
@@ -401,9 +429,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         const affected = entries.filter((entry) => {
           if (isUnbuiltQueueEntry(entry)) return false;
           if (!reviewApp) return true;
-          const members = groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries);
+          const members = queueMembership(entry, entries);
           if (members.some(({ pullRequest }) => pullRequest.number === pull.number || pullRequest.headRefOid === target)) return true;
-          if (metadataVeto?.heads.size && members.some(({ pullRequest }) => metadataVeto.heads.has(pullRequest.headRefOid))) {
+          if (metadataVeto?.heads.size && members.some(matchesMetadataVeto)) {
             metadataVeto.supplementalGroups.add(entry.headCommit.oid);
           }
           return false;
