@@ -214,6 +214,7 @@ export class ApprovalGate {
     let number;
     let head = payload.pull_request?.head?.sha;
     let blockedPull = false;
+    let matchMetadataBlock;
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
@@ -228,7 +229,6 @@ export class ApprovalGate {
         if (!Number.isSafeInteger(number) || number < 1) throw new Error('Missing approval-gate PR identity');
         const dismissed = event === 'pull_request_review' && payload.action === 'dismissed';
         const held = event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
-        let matchMetadataBlock;
         if (event === 'pull_request') {
           if (payload.action === 'converted_to_draft') matchMetadataBlock = (pr) => pr.draft;
           if (payload.action === 'edited') matchMetadataBlock = (_pr, gate) => gate.gates.some(({ ticked }) => !ticked);
@@ -270,7 +270,9 @@ export class ApprovalGate {
           receiptRevocationError = error;
         }
         try {
-          const listed = (members) => members?.some(changedHead
+          // The queue invalidation also matches a confirmed draft/Gate veto by
+          // PR number, even if a known group still lists its previous head.
+          const listed = (members) => members?.some(changedHead || (blockedPull && matchMetadataBlock)
             ? (member) => member.number === number : listedAtHead);
           await withGitHubPriority('presentation', async () => {
             if (changedHead || unapprovedPull === undefined) {

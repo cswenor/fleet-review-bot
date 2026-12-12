@@ -421,7 +421,8 @@ for (const [trigger, observation] of [
     if (nativeVeto) {
       assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]),
         [pull.head.sha, ...groups].map((head) => [head, 'failure']));
-      assert.deepEqual(reads, [`${root}/pulls/${pull.number}`, 'queue']);
+      assert.deepEqual(reads, [`${root}/pulls/${pull.number}`, `/users/${encodeURIComponent(bot.login)}`,
+        `${root}/pulls/${pull.number}`, `${root}/pulls/${pull.number}/reviews?per_page=100&page=1`, 'queue']);
       assert.deepEqual(priorities, ['default', 'default', 'presentation']);
     }
     assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]).sort(),
@@ -669,6 +670,35 @@ for (const denial of ['dismissal', 'hold', 'draft', 'Gate', 'dismissal after hea
     assert.equal(receiptReads, reviewDenied ? 1 : 0);
     assert.ok(f.writes.slice(before).every((write) => write.conclusion === 'failure'));
   });
+}
+
+for (const action of ['converted_to_draft', 'edited']) {
+  for (const moveOnRead of [1, 2]) {
+    test(`${action} revokes omitted groups when the PR moves on live read ${moveOnRead}`, async () => {
+      const f = queuedFixture();
+      await f.gate.reconcile();
+      f.queue.length = 0;
+      const [pull, , peer] = f.pulls;
+      const next = peer.head.sha;
+      const eventPull = structuredClone(pull);
+      if (action === 'converted_to_draft') pull.draft = true;
+      else pull.body = '- [ ] Gate: owner sign-off';
+      const request = f.github.request;
+      let liveReads = 0;
+      f.github.request = (method, endpoint, body) => {
+        if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === moveOnRead) {
+          pull.head = { sha: next };
+        }
+        return request(method, endpoint, body);
+      };
+      f.reviews.set(1, approved(next));
+
+      await f.delivery('pull_request', action, eventPull);
+      for (const head of [next, sha('d'), sha('e')]) {
+        assert.equal(result(f, head).conclusion, 'failure', head);
+      }
+    });
+  }
 }
 
 test('an edit with a ticked Gate does not revoke omitted groups on missing review authority alone', async () => {
