@@ -130,11 +130,28 @@ trusted policy, not the raw PR diff or source excerpts. Missing or redaction-alt
 trusted policy prevents baseline settlement but does not stop evaluation of proposed fixes.
 A repair to the review-policy artifact can fix a defect in that artifact.
 Changing whether the same defect counts as blocking is instead a downgrade,
-which requires a trusted policy citation and separate judge validation against
+which normally requires a trusted policy citation and separate judge validation against
 the trusted diff. The source reviewer and judge distinguish fixes from downgrades;
 the bot does not verify the cited artifact's line contents. A PR's own policy
 edits are not trusted evidence for a downgrade. P2/P3 are visible in reviews and
 checks; they never require a fix, deferral or reply.
+
+To let a fresh full review re-rate a prior blocker as advisory without a separate
+per-finding judge question, add this exact standalone list item to
+`.github/review-policy.md` on protected `main`:
+
+```markdown
+- Fresh full-review prior blocker downgrades: P2, P3
+```
+
+Use `P2` or `P3` in place of `P2, P3` to opt in to only that severity. An absent,
+duplicate or malformed directive leaves normal downgrade handling unchanged.
+The full review must cover the exact current head, account for every prior blocker,
+and report the same finding as `still_open` with an eligible severity and a
+`.github/review-policy.md:line` citation in its rationale. The overall judge and
+publication gates still apply, and a claim that the defect is fixed still goes to
+the judge. A review that uses this opt-in cannot be carried forward or become
+the baseline for a partial review.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
 Judge request failures produce a `verdict_unavailable` container log event with

@@ -12,7 +12,8 @@ function settlementInputs(review) {
 
 function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines }) {
   return scoreVerdict({ answers: response.answers, thresholds, model: response.model, structuredFindings: review.findings,
-    fixIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines });
+    fixIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines,
+    freshPolicyReclassifiedIds: review.result.freshPolicyReclassifiedIds });
 }
 
 function redactJudgeState(value, clean) {
@@ -55,14 +56,15 @@ export class VerdictService {
       const thresholds = await this.mirror.thresholds(review.policy.revision);
       const inputs = settlementInputs(review);
       const { priors, fixIds, policyIds, baselineIds } = inputs;
-      const policyChanges = policyIds.length ? await this.mirror.policyChanges(review) : {};
+      const judgePolicyIds = policyIds.filter((id) => !review.result.freshPolicyReclassifiedIds?.includes(id));
+      const policyChanges = judgePolicyIds.length ? await this.mirror.policyChanges(review, judgePolicyIds) : {};
       const options = { secrets: [this.token, this.judgeToken, ...this.secrets], limit: Infinity };
       const evidence = authorizedEvidence({ policyChanges,
         trustedPolicy: baselineIds.length ? review.policy.review_policy_text : undefined },
       { ...options, neutralizeMentions: false });
       const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText,
         priorFindings: priors.filter(({ id }) => fixIds.includes(id)),
-        policyPriors: priors.filter(({ id }) => policyIds.includes(id)),
+        policyPriors: priors.filter(({ id }) => judgePolicyIds.includes(id)),
         baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), ...evidence,
         replies: review.replies, structuredFindings: review.findings, model: thresholds.model });
       const clean = (value) => sanitize(value, options);

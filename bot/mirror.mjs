@@ -155,6 +155,7 @@ export class Mirror {
       || previous.bot_revision !== row.bot_revision || !pr) return null;
     const prior = JSON.parse(previous.result_json);
     if (!prior.result?.pass || !['approve', 'block'].includes(prior.verdict?.decision) || prior.verdict.reason
+      || prior.result.freshPolicyReclassifiedIds?.length
       || prior.pr_context_sha256 !== prContextDigest(pr)
       || !matchesReviewRoute(prior, this.reviewModel, this.reviewThinking, this.reviewRound1Thinking)) return null;
     return prior;
@@ -254,7 +255,7 @@ export class Mirror {
   thresholds(mainSha) {
     return loadThresholds({ git: (...args) => this.git(...args), mainSha });
   }
-  async policyChanges(review) {
+  async policyChanges(review, policyIds) {
     const load = async ({ revision, sha256 }) => {
       if (!/^[0-9a-f]{40}$/u.test(revision ?? '')) throw new Error('policy_unavailable');
       const policy = await loadReviewPolicy({ git: (...args) => this.git(...args), mainSha: revision });
@@ -263,7 +264,7 @@ export class Mirror {
     const { revision, review_policy_sha256: sha256 } = review.policy;
     await load({ revision, sha256 });
     const diffs = new Map(), changes = {};
-    for (const id of review.result.policyReclassifiedIds) {
+    for (const id of policyIds) {
       const receipt = review.priorPolicies?.[id];
       if (!receipt || receipt.sha256 === sha256) throw new Error('policy_unavailable');
       const key = `${receipt.revision}:${receipt.sha256}`;
@@ -303,6 +304,7 @@ export class Mirror {
     const { scopedFindings, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
       reviewPolicyHash: metadata.policy.review_policy_sha256, priorPolicies: metadata.priorPolicies,
+      trustedFullReviewPolicy: metadata.review_route.scope === 'full' ? metadata.policy.review_policy_text : undefined,
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
       allowModelFallback: false,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });

@@ -100,7 +100,7 @@ export async function callJev({ gatewayUrl, token, body, fetchImpl = fetch }) {
 }
 
 export function scoreVerdict({ model, answers, thresholds, structuredFindings, fixIds = [], eligibleFixIds = fixIds,
-  policyIds = [], policyEvidenceIds = [], baselineIds = [], baselineEvidenceIds = [] }) {
+  policyIds = [], policyEvidenceIds = [], freshPolicyReclassifiedIds = [], baselineIds = [], baselineEvidenceIds = [] }) {
   // The requested pin must still match the provider's returned calibration ID.
   // Provider misrouting never grants approval authority.
   const ambiguous = { decision: 'ambiguous' };
@@ -118,7 +118,7 @@ export function scoreVerdict({ model, answers, thresholds, structuredFindings, f
   const evidence = {
     validatedCodeFixIds: fixIds.filter((id) => eligibleFixIds.includes(id) && validates(fixQuestion(id))),
     ...(policyIds.length && { validatedPolicyReclassifiedIds: policyIds.filter((id) =>
-      policyEvidenceIds.includes(id) && validates(policyQuestion(id))) }),
+      freshPolicyReclassifiedIds.includes(id) || (policyEvidenceIds.includes(id) && validates(policyQuestion(id)))) }),
     ...(baselineIds.length && { validatedBaselineIds: baselineIds.filter((id) =>
       baselineEvidenceIds.includes(id) && validates(baselineQuestion(id), thresholds.baselineUnchangedMin ?? thresholds.priorResolvedMin)) }),
   };
@@ -145,7 +145,8 @@ export function findingsForPublication(review) {
   if (!unsettled.size && !unverified.length && !unsettledBaseline.size) return findings;
   // Keep the original proposals intact for an infrastructure retry of the judge.
   return findings.map((finding) => {
-    const reason = unsettled.has(finding.id) ? 'the judge did not validate the proposed policy downgrade'
+    const reason = unsettled.has(finding.id) ? (review.result.freshPolicyReclassifiedIds?.includes(finding.id)
+      ? 'the review did not receive a valid verdict' : 'the judge did not validate the proposed policy downgrade')
       : unsettledBaseline.has(finding.id) ? 'the judge did not verify the unchanged-baseline claim'
       : unverified.includes(finding.id) ? 'the judge did not verify the cited fix' : null;
     return reason ? { ...finding, severity: 'blocking', status: 'still_open',

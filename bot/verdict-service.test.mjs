@@ -198,6 +198,50 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
   assert.equal(calls, 2, 'missing trusted policy evidence never reaches the judge');
 });
 
+test('fresh cited ratings settle only after a valid overall verdict; fixed claims still require judging', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const queue = () => store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha, due: 0, reason: 'rerequested' }, 1);
+  const first = store.update(queue().id, { status: 'running' });
+  const blockers = store.saveFindings(first, ['retry gap', 'broken guard'].map((title) => ({
+    title, severity: 'blocking', status: 'new', file: 'a.mjs', line: 4, scenario: 'Supported path fails',
+  })));
+  store.update(first.id, { status: 'completed' });
+
+  for (const model of ['jev-2.0.0', thresholds.model]) {
+    const { service, review } = fixture();
+    review.priorFindings = store.findings(1, true);
+    review.findings = [{ ...blockers[0], severity: 'P2', status: 'still_open',
+      resolution_reason: 'P2 under .github/review-policy.md:32.' },
+    { ...blockers[1], status: 'resolved', resolution_reason: 'Guarded at a.mjs:4.' }];
+    review.result.policyReclassifiedIds = review.result.freshPolicyReclassifiedIds = [blockers[0].id];
+    service.judgeImpl = async ({ body }) => {
+      assert.deepEqual(Object.keys(body.questions), ['blocking_defect', 'most_severe', 'prior_resolved_F2']);
+      return { model, answers: { ...answers, prior_resolved_F2: { noul: 0.97 } } };
+    };
+    const current = store.update(queue().id, { status: 'running' });
+    store.publicationIntent(current, review);
+    if (model === thresholds.model) {
+      const acceptedFix = service.judgeImpl;
+      service.judgeImpl = async (request) => ({ ...await acceptedFix(request),
+        answers: { ...answers, prior_resolved_F2: { noul: 0.1 } } });
+      assert.equal((await service.evaluate(review)).decision, 'ambiguous', 'fresh rating cannot clear a separate unverified fix');
+      service.judgeImpl = acceptedFix;
+    }
+    review.verdict = await service.evaluate(review);
+    store.recordVerdict(current, review);
+    const valid = model === thresholds.model;
+    assert.equal(review.verdict.decision, valid ? 'approve' : 'ambiguous');
+    const [rated, fixed] = findingsForPublication(review);
+    assert.equal(rated.severity, valid ? 'P2' : 'blocking');
+    assert.equal(rated.status, 'still_open');
+    assert.equal(fixed.status, valid ? 'resolved' : 'still_open');
+    assert.equal(store.findings(1, true).length, 2, 'before publication both blockers are still open');
+    store.completePublication(current, review, valid ? 'success' : 'neutral', 2);
+    assert.equal(store.findings(1, true).length, valid ? 0 : 2);
+  }
+});
+
 test('a blocked round settles only the verified fixes and keeps them settled on the next review', async (t) => {
   const { service, review } = fixture();
   const store = new Store(':memory:');

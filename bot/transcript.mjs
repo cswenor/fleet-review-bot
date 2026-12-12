@@ -1,4 +1,5 @@
 import { validJob } from './runner.mjs';
+import { freshDowngradeSeverities } from './review-policy.mjs';
 
 const PRIMARY_MODEL = 'openai-codex/gpt-6.2-sol';
 const FALLBACK_MODEL = 'anthropic/claude-opus-5-5';
@@ -137,7 +138,7 @@ function hasFileLineReference(text, files, allowSourceAliases = true) {
 const policyCitation = new Set(['.github/review-policy.md']);
 
 function completePriorFindings(report, priors, entries, inspected, reviewPolicyHash, priorPolicies,
-  policyReclassifiedIds, baselineIds) {
+  policyReclassifiedIds, baselineIds, freshDowngrades, freshPolicyReclassifiedIds) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
   for (const entry of entries) {
@@ -172,16 +173,22 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     }
     if (finding?.status !== 'still_open') return false;
     if (severity !== 'blocking' || finding.severity === 'blocking') return true;
-    const priorHash = priorPolicies[id]?.sha256;
-    if (!/^[0-9a-f]{64}$/u.test(priorHash ?? '') || !/^[0-9a-f]{64}$/u.test(reviewPolicyHash ?? '')
-      || priorHash === reviewPolicyHash || !hasFileLineReference(finding.resolution_reason, policyCitation, false)) return false;
+    if (!hasFileLineReference(finding.resolution_reason, policyCitation, false)) return false;
+    if (freshDowngrades.includes(finding.severity)) {
+      freshPolicyReclassifiedIds.push(id);
+    } else {
+      const priorHash = priorPolicies[id]?.sha256;
+      if (!/^[0-9a-f]{64}$/u.test(priorHash ?? '') || !/^[0-9a-f]{64}$/u.test(reviewPolicyHash ?? '')
+        || priorHash === reviewPolicyHash) return false;
+    }
     policyReclassifiedIds.push(id);
     return true;
   });
 }
 
 export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = false, exitCode, signal,
-  headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash, priorPolicies = {},
+  headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
+  trustedFullReviewPolicy, priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true }) {
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
@@ -224,14 +231,16 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     .map((read) => read.path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''));
   const inspected = (target) => entries.has(target) && reads.some((path) => path === target
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
-  const policyReclassifiedIds = [], baselineIds = [];
-  if (session.json?.prior_findings_checked === false
-      || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries, inspected,
-        reviewPolicyHash, priorPolicies, policyReclassifiedIds, baselineIds))) {
-    reasons.push('prior_findings_incomplete');
-  }
   // Workspaces staged before the scope receipt used patch presence to select it.
   const patch = inspectionPatch ?? (entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch');
+  const policyReclassifiedIds = [], baselineIds = [], freshPolicyReclassifiedIds = [];
+  if (session.json?.prior_findings_checked === false
+      || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries, inspected,
+        reviewPolicyHash, priorPolicies, policyReclassifiedIds, baselineIds,
+        freshDowngradeSeverities(inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined),
+        freshPolicyReclassifiedIds))) {
+    reasons.push('prior_findings_incomplete');
+  }
   if (!inspected(patch) || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
   const allowedFallback = (change) => allowModelFallback && reviewModel === PRIMARY_MODEL && authorizedFallback(change);
   const allowedTurn = (turn) => turn.servedModel === reviewModel
@@ -257,5 +266,6 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     : undefined;
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings,
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
+    ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),
     ...(pass && baselineIds.length > 0 && { baselineIds }) };
 }

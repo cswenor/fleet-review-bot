@@ -1,6 +1,9 @@
+import { freshDowngradeSeverities } from './review-policy.mjs';
+
 export function buildPrompt({ repo, pr, baseSha, headSha, commits, priorFindings, replies, mainSha,
   reviewPolicy, delta = false, deltaContext = false }) {
   if (typeof reviewPolicy !== 'string' || !reviewPolicy.trim()) throw new Error('policy_unavailable');
+  const freshDowngrades = delta ? [] : freshDowngradeSeverities(reviewPolicy);
   const untrusted = JSON.stringify({ repo, pr, commits, priorFindings, replies }, null, 2)
     .replace(/@/gu, '@\u200B');
   const scope = delta ? `Read review/delta.patch first. Verify prior P0/P1 findings and inspect new regressions
@@ -45,7 +48,10 @@ Report contract; a report that breaks it cannot pass review:
   \`still_open\` or \`resolved\`. Use \`id: null\` for new findings. Do not relabel an unresolved
   blocker to avoid fixing it. If the trusted policy changed the applicable criterion,
   report the reclassified advisory as \`still_open\` and explain the change in
-  \`resolution_reason\`, citing \`.github/review-policy.md:line\` in the trusted policy above.
+  \`resolution_reason\`, citing \`.github/review-policy.md:line\` in the trusted policy above.${freshDowngrades.length ? `
+  This full review may also re-rate the same still-open defect as ${freshDowngrades.join(' or ')}
+  under the trusted policy even if the policy did not change. Use the same ID and
+  cite the applicable trusted policy in \`resolution_reason\`. Do not report it as fixed.` : ''}
   Set \`prior_findings_checked\` to true only after checking every supplied prior.
 - If a prior blocker is confirmed unchanged baseline and the trusted policy says it does
   not block this PR, report the same ID as \`severity: "blocking", status: "resolved",
