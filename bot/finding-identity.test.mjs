@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -35,6 +35,9 @@ test('pinned blocker fingerprints survive retry and only enroll legacy rows from
   const unrelated = commit('Edits an unrelated file');
   await writeFile(join(source, 'input.mjs'), code.replace('originalHandler', 'replacementHandler'));
   const replaced = commit('Replaces the handler but reuses the same anchor');
+  await writeFile(join(source, '.gitattributes'), 'input.mjs export-subst\n');
+  await writeFile(join(source, 'input.mjs'), `// $Format:%h%n$\n${code}`);
+  const transformed = commit('Archive expands a line before the handler');
   const mirror = new Mirror({ github: { repo: 'example-org/example-project', token: async () => 'fixture-token' },
     stateRoot: root, workRoot: join(root, 'work'), sessionsRoot: join(root, 'sessions'), reviewRound1Thinking: 'medium' });
   await mirror.command(['init', '--bare', mirror.gitDir]);
@@ -48,7 +51,9 @@ test('pinned blocker fingerprints survive retry and only enroll legacy rows from
     git('update-ref', 'refs/pull/7/head', head_sha);
     const queued = store.enqueue({ pr: 7, base_ref: 'main', head_sha, due: 0, reason: 'rerequested' }, clock);
     const row = store.update(queued.id, { status: 'running', run_id });
-    await mirror.prepare(row, { base: { ref: 'main' }, title: 'Input processing' }, store.findings(7, true), null, null);
+    const blockers = store.findings(7, true);
+    await mirror.prepare(row, { base: { ref: 'main' }, title: 'Input processing' }, blockers, null, null,
+      null, false, false, store.legacyFindingOrigins(7, blockers));
     const events = [
       { type: 'model_change', model: 'openai-codex/gpt-6.2-sol' },
       { type: 'thinking_level_change', thinkingLevel: 'medium' },
@@ -72,21 +77,28 @@ test('pinned blocker fingerprints survive retry and only enroll legacy rows from
     store.publicationIntent(row, report);
     store.completePublication(row, report, 'failure', clock);
   };
-  const stored = () => store.findings(7, true).map(({ fingerprint }) => fingerprint);
+  const stored = () => store.findings(7, true).map(({ id }) => store.findingOrigin(7, id)?.fingerprint ?? null);
   const another = { ...finding, title: 'Replacement scenario', scenario: 'Different failure via the same line' };
   const missing = { ...finding, file: 'missing.mjs' };
   const outside = { ...finding, file: 'input.mjs', line: 6 };
   const unanchored = await review(original, [missing, outside]);
-  assert.equal(unanchored.report.findingFingerprints, undefined);
+  assert.equal(unanchored.report.findingOriginReceipts, undefined);
   store.update(unanchored.row.id, { status: 'cancelled' });
+  const shifted = await review(transformed, [{ ...finding, line: 5 }]);
+  assert.equal((await readFile(join(mirror.workRoot, shifted.row.run_id, 'repo', 'input.mjs'), 'utf8'))
+    .split('\n')[4], 'process(input);');
+  assert.equal(shifted.report.findingOriginReceipts, undefined);
+  store.update(shifted.row.id, { status: 'cancelled' });
   const first = await review(original, [finding, another]);
   const [firstFinding, secondFinding] = first.report.findings;
-  const originalFingerprint = first.report.findingFingerprints?.get(firstFinding);
+  const originalReceipt = first.report.findingOriginReceipts?.get(firstFinding);
+  const originalFingerprint = originalReceipt?.fingerprint;
   assert.match(originalFingerprint ?? '', /^[0-9a-f]{64}$/u);
   assert.notEqual(originalFingerprint, finding.fingerprint);
-  assert.notEqual(originalFingerprint, first.report.findingFingerprints.get(secondFinding));
+  const secondReceipt = first.report.findingOriginReceipts.get(secondFinding);
+  assert.notEqual(originalFingerprint, secondReceipt.fingerprint);
   // Simulate a pre-upgrade F1 row.
-  first.report.findingFingerprints.delete(firstFinding);
+  first.report.findingOriginReceipts.delete(firstFinding);
   complete(first);
   assert.equal(stored()[0], null);
   const secondFingerprint = stored()[1];
@@ -97,12 +109,17 @@ test('pinned blocker fingerprints survive retry and only enroll legacy rows from
   const substituted = await review(unrelated, [current(another, 'F1'), current(finding, 'F2')]);
   complete(substituted);
   assert.deepEqual(stored(), [null, secondFingerprint], 'neither a legacy substitution nor a re-report can replace identity');
+  assert.equal(store.findings(7, true).find(({ id }) => id === 'F2').scenario, finding.scenario);
+  assert.deepEqual(store.findingOrigin(7, 'F2'), secondReceipt);
+  assert.equal(secondReceipt.scenario, another.scenario);
   const restored = await review(unrelated, [current(finding, 'F1'), current(another, 'F2')]);
   store.publicationIntent(restored.row, restored.report);
   store.close(); store = new Store(path);
   const retry = {};
   store.publicationIntent(restored.row, retry);
   assert.deepEqual(stored(), [originalFingerprint, secondFingerprint]);
+  assert.deepEqual(store.findingOrigin(7, 'F1'), originalReceipt);
+  assert.equal(originalReceipt.blob, git('rev-parse', `${original}:input.mjs`));
   assert.deepEqual(retry.findings.map(({ id }) => id), ['F1', 'F2']);
   store.completePublication(restored.row, retry, 'failure', clock);
   const superseded = await review(unrelated, [current(another, 'F1'), current(finding, 'F2')]);

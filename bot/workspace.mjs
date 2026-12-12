@@ -69,7 +69,7 @@ async function streamArchive(gitDir, headSha, repoDir, budget) {
 // Discovery sources: omp://{context-files,mcp-config,config-usage,extension-loading,
 // custom-tools,system-prompt-customization}.md. Strip at every tree depth so
 // nested context cannot become trusted policy; retain blobs as review/head data.
-function policyRoot(path) {
+export function policyRoot(path) {
   const parts = path.split('/');
   const directories = new Set(['.omp', '.claude', '.codex', '.gemini', '.agent', '.agents',
     '.cursor', '.windsurf', '.clinerules', '.vscode', '.codeium', '.opencode', '.pi']);
