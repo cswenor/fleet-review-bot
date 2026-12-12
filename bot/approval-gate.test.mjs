@@ -641,6 +641,108 @@ for (const interruption of ['shared hold before review', 'synthetic snapshot mis
   });
 }
 
+test('a cold pending check cannot outrun the journal for a fetched hold', async (t) => {
+  const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-cold-hold-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const start = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  let gate = start();
+  await gate.delivery('merge_group', f.payload);
+  const pull = f.pulls[0];
+  const group = sha('e');
+  assert.equal(result(f, group).conclusion, 'success');
+  assert.equal(result(f, pull.head.sha), undefined);
+  f.queue.length = 0;
+  pull.labels = [{ name: 'hold' }];
+  const request = f.github.request;
+  const reached = Promise.withResolvers();
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'POST' && body?.head_sha === pull.head.sha && body?.status === 'in_progress') {
+      reached.resolve();
+      return new Promise(() => {}); // The pending check never reaches GitHub.
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'hold-before-pending';
+  const payload = { action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: pull };
+  store.receiveDelivery(id, 'pull_request', payload, f.gate.now());
+  void gate.delivery('pull_request', payload, id).catch(() => {});
+  await reached.promise;
+  store.close();
+
+  f.github.request = request;
+  pull.head.sha = sha('9');
+  pull.labels = [];
+  f.reviews.set(1, approved(pull.head.sha));
+  store = new Store(path);
+  gate = start();
+  await gate.drainRevocations(id);
+  assert.equal(result(f, group).conclusion, 'failure');
+});
+
+test('a saved listed receipt takes the last presentation slot before a fresh shared receipt', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const pull = f.pulls[0];
+  const next = sha('9');
+  const peer = pr(4, next);
+  f.pulls.push(peer);
+  f.reviews.set(peer.number, approved(next));
+  pull.head.repo = { full_name: repository };
+  const listed = sha('7');
+  const shared = sha('8');
+  for (const [member, group] of [[pull, listed], [peer, shared]]) {
+    const ref = `refs/heads/gh-readonly-queue/main/pr-${member.number}-alone`;
+    f.queue.splice(0, f.queue.length, {
+      position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
+      pullRequest: { number: member.number, headRefOid: member.head.sha },
+    });
+    f.refs.push({ ref, object: { sha: group } });
+    await gate.delivery('merge_group', { ...f.payload, merge_group: {
+      ...f.payload.merge_group, head_sha: group, base_sha: sha('c'), head_ref: ref,
+    } });
+  }
+  f.queue.length = 0;
+  pull.labels = [{ name: 'hold' }];
+  const listedId = result(f, listed).id;
+  const sharedId = result(f, shared).id;
+  const request = f.github.request;
+  let hardError = true;
+  const app = new GitHubApp({
+    appId: f.github.appId, repo: repository, now: f.gate.now,
+    budget: new GitHubBudget({ store, scope: 'saved-listed-retry', now: f.gate.now,
+      limits: { presentation: { charge: 1 } } }),
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => Response.json(await request(method, new URL(url).pathname, JSON.parse(body))),
+  });
+  app.token = async () => 'fixture';
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'PATCH' && (endpoint.endsWith(`/${listedId}`) || endpoint.endsWith(`/${sharedId}`))) {
+      if (hardError) throw new Error('Listed check temporarily unwritable');
+      return app.request(method, endpoint, body);
+    }
+    return request(method, endpoint, body);
+  };
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
+  const id = 'saved-listed-beats-fresh-shared';
+  const payload = { action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: pull };
+  store.receiveDelivery(id, 'pull_request', payload, f.gate.now());
+  await assert.rejects(scheduler.processDelivery(id), /authority could not be fully revoked/u);
+  assert.equal(result(f, listed).conclusion, 'success');
+  assert.equal(result(f, shared).conclusion, 'success');
+
+  hardError = false;
+  pull.head.sha = next;
+  f.advance();
+  await scheduler.retryReceivedNow();
+  assert.equal(result(f, listed).conclusion, 'failure');
+  assert.equal(result(f, shared).conclusion, 'success');
+});
+
 test('a pre-checkpoint retry pays the saved normal phase before new presentation work', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');

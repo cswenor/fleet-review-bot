@@ -178,10 +178,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     const result = inspectPull(candidate, checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
     if (!result.pass) {
       deniedBy = result.number;
-      if (result.sha === target && !pullHeadBlocked) {
-        pullHeadBlocked = true;
-        if (noteBlockedPullHead) recordDenials?.([target], result.number, true, true);
-      }
+      const firstHeadVeto = result.sha === target && !pullHeadBlocked;
+      pullHeadBlocked ||= result.sha === target;
+      if (group || firstHeadVeto) recordDenials?.([target], result.number, firstHeadVeto, true);
     }
     if (checkLiveBase) requireData(candidate.base.ref === expected.base, 'Live PR base changed');
     return result;
@@ -213,6 +212,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (!approved) {
       if (sha === target) unapprovedPull = number;
       deniedBy = number;
+      recordDenials?.([target], number, false, true);
     }
     requireData(approved, 'Missing configured Review App exact-head approval');
   };
@@ -265,18 +265,22 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let entries;
   let mainEntries;
   let base;
+  let preflightError;
   try {
-    await status(target, 'pending', 'Inspecting live holds and complete queue membership');
     requireData(typeof reviewApp === 'string' && (!reviewApp
       || /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(reviewApp)), 'Invalid Review App slug');
     if (noteBlockedPullHead && !group) {
-      // The App delivery passes its live PR read, not the webhook snapshot.
-      // A confirmed denial needs neither a reviewer lookup nor another PR read.
+      // The App passes its live PR read. Commit an already-known veto before
+      // any pending-check I/O, but keep the pending/failure publication order.
       requireData(context.eventName === 'pull_request_target' && Number.isSafeInteger(pull?.number)
         && typeof pull.base?.ref === 'string', 'Unsupported or incomplete PR event');
       requireData(inspectAuthorityPull(pull, { number: pull.number, head: target, base: pull.base.ref }).pass,
         'PR is held, draft, or has an unticked Gate');
     }
+  } catch (error) { preflightError = error; }
+  try {
+    await status(target, 'pending', 'Inspecting live holds and complete queue membership');
+    if (preflightError) throw preflightError;
     await resolveReviewer();
     if (group) {
       requireData(context.eventName === 'merge_group' && event.action === 'checks_requested', 'Unsupported merge group event');

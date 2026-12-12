@@ -270,12 +270,6 @@ export class ApprovalGate {
     id, this.github.appId, this.github.repo, REVOCATION_ORDER.listed).map(({ head_sha }) => head_sha)) : undefined;
     let journalError;
     const assertJournal = () => { if (journalError) throw journalError; };
-    const persist = (capture) => {
-      if (!durable) return;
-      assertJournal();
-      try { this.store.transaction(capture); }
-      catch (error) { journalError = error; throw error; }
-    };
     const record = (heads, member, priority = REVOCATION_ORDER.primary) =>
       this.recordRevocations(id, heads, member, priority);
     let number;
@@ -285,15 +279,19 @@ export class ApprovalGate {
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
+    const dismissed = event === 'pull_request_review' && payload.action === 'dismissed';
+    const held = event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
     const listedAtHead = (member) => member.number === number && member.head === head;
     const listedByNumber = (member) => member.number === number;
     const listed = (members) => members?.some(changedHead ? listedByNumber : listedAtHead);
     const sharedOnly = (members) => members?.some((member) => member.head === head) && !listed(members);
-    const recordGroups = (matches, member, priority) => {
-      for (const [sha, members] of this.dependencies) {
-        if (matches(members)) record([sha], member, priority);
+    const gate = this;
+    function* receiptHeads(matches) {
+      for (const [sha, members] of gate.dependencies) {
+        if (matches(members)) yield sha;
       }
-    };
+    }
+    const recordGroups = (matches, member, priority) => record(receiptHeads(matches), member, priority);
     const recordDrift = (sha) => {
       // Only a newer observation in this evaluation can replace this candidate.
       // An earlier attempt may already have dispatched its selected head.
@@ -304,31 +302,69 @@ export class ApprovalGate {
       id, this.github.appId, this.github.repo, sha, number, REVOCATION_ORDER.drifted, this.now(), attempt);
       recordGroups(listed, number, REVOCATION_ORDER.listed);
     };
-    const observeDrift = (sha) => {
-      if (changedHead === sha) return;
-      const first = changedHead === undefined;
-      changedHead = sha;
-      persist(() => {
-        // Drift already decides the original ordinary check. A PR event at a
-        // known synthetic head cannot deny that group's check from drift alone.
-        if (first && !this.isKnownSyntheticHead(head)) record([head], number);
-        recordDrift(sha);
-      });
+    const observeDenial = (observation) => {
+      if (observation.kind === 'drift') {
+        if (changedHead === observation.sha) return;
+        observation.first = changedHead === undefined;
+        changedHead = observation.sha;
+      }
+      if (!durable) return;
+      assertJournal();
+      try {
+        this.store.transaction(() => {
+          switch (observation.kind) {
+            case 'primary': {
+              const { heads, member, confirmedHold, confirmedDenial } = observation;
+              if (confirmedDenial) deniedMember = member;
+              record(heads, member);
+              if (confirmedHold && (dismissed || held)) {
+                recordGroups(listed, member, REVOCATION_ORDER.listed);
+                recordGroups(sharedOnly, member, REVOCATION_ORDER.shared);
+              }
+              break;
+            }
+            case 'drift':
+              // Drift denies an ordinary original head, not a known synthetic
+              // check that only a group evaluation can establish as invalid.
+              if (observation.first && !this.isKnownSyntheticHead(head)) record([head], number);
+              recordDrift(observation.sha);
+              break;
+            case 'fallback':
+              for (const sha of observation.heads) {
+                const members = this.dependencies.get(sha);
+                if ((deniedMember !== undefined && members?.some((member) => member.head === head))
+                  || (changedHead && members?.some(listedByNumber))) record([sha], deniedMember ?? number);
+              }
+              break;
+            case 'receipts':
+              if (observation.listed) recordGroups(listed, observation.member, REVOCATION_ORDER.listed);
+              if (observation.shared) recordGroups(sharedOnly, observation.member, REVOCATION_ORDER.shared);
+              if (observation.freezeDrift && changedHead) {
+                record([changedHead], number, REVOCATION_ORDER.drifted);
+                this.store.run(`DELETE FROM approval_gate_revocations
+                  WHERE delivery_id=? AND app_id=? AND repo=? AND drift_attempt=?`,
+                id, this.github.appId, this.github.repo, attempt);
+              }
+              break;
+          }
+        });
+      } catch (error) { journalError = error; throw error; }
     };
+    const recordDenials = (heads, member, confirmedHold, confirmedDenial) =>
+      observeDenial({ kind: 'primary', heads, member, confirmedHold, confirmedDenial });
+    const observeDrift = (sha) => observeDenial({ kind: 'drift', sha });
     const beforeFallback = (heads) => {
-      if (deniedMember === undefined && !changedHead) return;
-      persist(() => {
-        for (const sha of heads) {
-          const members = this.dependencies.get(sha);
-          if ((deniedMember !== undefined && members?.some((member) => member.head === head))
-            || (changedHead && members?.some(listedByNumber))) record([sha], deniedMember ?? number);
-        }
-      });
+      if (deniedMember !== undefined || changedHead) observeDenial({ kind: 'fallback', heads });
     };
+    const presentationTargets = (matches, priority) => durable
+      ? this.store.all(`SELECT head_sha FROM approval_gate_revocations WHERE delivery_id=? AND app_id=? AND repo=?
+        GROUP BY head_sha HAVING MIN(priority)=? ORDER BY MIN(rowid)`,
+      id, this.github.appId, this.github.repo, priority).map(({ head_sha }) => head_sha)
+      : receiptHeads(matches);
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {
         await this.evaluate('merge_group', payload, {
-          assertJournal, recordDenials: durable ? (heads, member) => persist(() => record(heads, member)) : undefined,
+          assertJournal, recordDenials: durable ? recordDenials : undefined,
         });
       } else if ((event === 'pull_request_review' && ['submitted', 'edited', 'dismissed'].includes(payload.action))
         || (event === 'pull_request' && ['opened', 'reopened', 'synchronize', 'edited', 'labeled', 'unlabeled',
@@ -336,8 +372,6 @@ export class ApprovalGate {
         // A delayed webhook is only a PR identity hint: fetch its current head.
         number = payload.pull_request?.number ?? payload.number;
         if (!Number.isSafeInteger(number) || number < 1) throw new Error('Missing approval-gate PR identity');
-        const dismissed = event === 'pull_request_review' && payload.action === 'dismissed';
-        const held = event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
         const pr = await this.github.request('GET', `${this.base}/pulls/${number}`);
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
@@ -349,17 +383,7 @@ export class ApprovalGate {
             onPullHeadChanged: observeDrift,
             assertJournal,
             beforeFallback,
-            recordDenials: durable ? (heads, member, confirmedHold, confirmedDenial) => persist(() => {
-              if (confirmedDenial) deniedMember = member;
-              record(heads, member);
-              if (changedHead) recordDrift(changedHead);
-              if (confirmedHold && (dismissed || held)) {
-                // The verified hold denies all known groups sharing this SHA.
-                // Keep listed receipts ahead of shared-only receipts on restart.
-                recordGroups(listed, member, REVOCATION_ORDER.listed);
-                recordGroups(sharedOnly, member, REVOCATION_ORDER.shared);
-              }
-            }) : undefined,
+            recordDenials: durable ? recordDenials : undefined,
           });
         }
       }
@@ -390,18 +414,9 @@ export class ApprovalGate {
           }
           // The conditional read above may confirm groups sharing the original
           // head. Commit that evidence before dispatching the drifted-head write.
-          persist(() => {
-            const member = blockedMember ?? number;
-            if (changedHead || unapprovedPull === undefined) recordGroups(listed, member, REVOCATION_ORDER.listed);
-            if (blockedMember !== undefined && unapprovedPull === undefined) recordGroups(sharedOnly, member, REVOCATION_ORDER.shared);
-            if (changedHead) {
-              // No later read in this attempt can select another drifted head.
-              record([changedHead], number, REVOCATION_ORDER.drifted);
-              this.store.run(`DELETE FROM approval_gate_revocations
-                WHERE delivery_id=? AND app_id=? AND repo=? AND drift_attempt=?`,
-              id, this.github.appId, this.github.repo, attempt);
-            }
-          });
+          observeDenial({ kind: 'receipts', member: blockedMember ?? number,
+            listed: Boolean(changedHead) || unapprovedPull === undefined,
+            shared: blockedMember !== undefined && unapprovedPull === undefined, freezeDrift: true });
           if (changedHead) {
             if (await this.publish(changedHead, 'failure', HEAD_CHANGED) === false) {
               throw new Error('Changed PR head revocation deferred');
@@ -413,8 +428,9 @@ export class ApprovalGate {
         try {
           assertJournal();
           await withGitHubPriority('presentation', async () => {
-            if (changedHead || unapprovedPull === undefined) {
-              const { deferred, error } = await this.revokeReceiptGroups(number, head, listed);
+            if (durable || changedHead || unapprovedPull === undefined) {
+              const { deferred, error } = await this.revokeReceiptGroups(number, head,
+                presentationTargets(listed, REVOCATION_ORDER.listed));
               receiptRevocationError ??= error;
               if (deferred) return;
             }
@@ -425,9 +441,9 @@ export class ApprovalGate {
               if (confirmListed || !this.dependencies.values().some(sharedOnly)) return;
               const current = await this.confirmReceiptPull(unapprovedPull, number, head);
               if (current?.head.sha !== head) return;
-              persist(() => recordGroups(sharedOnly, unapprovedPull, REVOCATION_ORDER.shared));
+              observeDenial({ kind: 'receipts', shared: true, member: unapprovedPull });
             }
-            const { error } = await this.revokeReceiptGroups(number, head, sharedOnly);
+            const { error } = await this.revokeReceiptGroups(number, head, presentationTargets(sharedOnly, REVOCATION_ORDER.shared));
             receiptRevocationError ??= error;
           });
         } catch (error) {
@@ -455,11 +471,10 @@ export class ApprovalGate {
     if (current.state === 'open') return current;
   }
 
-  async revokeReceiptGroups(number, head, matches) {
+  async revokeReceiptGroups(number, head, heads) {
     let failed = false;
     let deferred = false;
-    for (const [sha, members] of this.dependencies) {
-      if (!matches(members)) continue;
+    for (const sha of heads) {
       try {
         if (await this.publish(sha, 'failure', 'Queue approval or hold authority blocked; re-evaluation required') === false) {
           this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });
