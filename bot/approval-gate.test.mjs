@@ -230,6 +230,10 @@ test('restart plus unavailable queue discovery revokes durable prior success ins
   let gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
   await gate.reconcile();
   assert.equal(result(f, sha('d')).conclusion, 'success');
+  queue.length = 0;
+  f.advance();
+  await gate.reconcile();
+  assert.equal(result(f, sha('d')).conclusion, 'success');
   store.close();
   store = new Store(path);
   gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
@@ -240,6 +244,8 @@ test('restart plus unavailable queue discovery revokes durable prior success ins
   assert.equal(result(f, sha('d')).conclusion, 'failure');
   f.github.graphql = graphql;
   f.reviews.set(1, approved());
+  queue.push({ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: sha('d') },
+    pullRequest: { number: 1, headRefOid: sha('a') } });
   f.advance();
   await gate.reconcile();
   assert.equal(result(f, sha('d')).conclusion, 'success');
@@ -375,7 +381,90 @@ test('a stalled empty-queue discovery does not hold a signed review dismissal', 
   await pass;
 });
 
-test('a due approval sweep skipped for shared backoff makes health fail without GitHub I/O', async (t) => {
+test('diagnostic discovery cannot initiate low-priority auth that a signed dismissal would join', async (t) => {
+  const f = fixture();
+  const store = new Store(':memory:');
+  const budget = new GitHubBudget({ store, scope: 'diagnostic-auth', now: f.gate.now,
+    limits: { presentation: { charge: 1 } } });
+  const auth = Promise.withResolvers();
+  let diagnosticAuth = 0;
+  let reviewAuth = 0;
+  let readsUntilExpiry = 0;
+  const app = new GitHubApp({
+    appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+    privateKey: generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      const endpoint = new URL(url);
+      const input = body === undefined ? undefined : JSON.parse(body);
+      if (endpoint.pathname === `${root}/installation`) {
+        if (githubPriority() === 'presentation') {
+          diagnosticAuth++;
+          await auth.promise;
+        } else reviewAuth++;
+        return Response.json({ id: 123 });
+      }
+      if (endpoint.pathname === '/app/installations/123/access_tokens') {
+        return Response.json({ token: 'fixture-renewed', expires_at: new Date(f.gate.now() + 3600000).toISOString() });
+      }
+      if (endpoint.pathname === '/graphql') {
+        // The last normal sweep read returns just as the renewal threshold passes.
+        if (readsUntilExpiry > 0 && --readsUntilExpiry === 0) app.cachedToken.expiresAt = f.gate.now() + 300000;
+        return Response.json({ data: await f.github.graphql(input.query, input.variables) });
+      }
+      if (endpoint.pathname.includes('/commits/')) {
+        return Response.json({ check_runs: await f.github.paginate(endpoint.pathname) });
+      }
+      return Response.json(await f.github.request(method, endpoint.pathname + endpoint.search, input));
+    },
+  });
+  // Use a clean presentation slot after the normal sweep by ageing its review charges
+  // out while leaving the token exactly at the renewal threshold.
+  app.cachedToken = { token: 'fixture-old', expiresAt: f.gate.now() + 3600000, installationId: 123 };
+  let budgetClock = f.gate.now();
+  budget.clock = () => budgetClock;
+  const gate = new ApprovalGate({ github: app, now: f.gate.now });
+  const scheduler = new Scheduler({ store, github: app, publisher: new Publisher({ github: app, store }),
+    approvalGate: gate, mode: 'advisory', mergeLaneEnabled: false });
+  const secret = 'fixture-auth-webhook';
+  const server = createWebhookServer({ store, scheduler, secret, appId: app.appId });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    auth.resolve();
+    await scheduler.operations;
+    await new Promise((resolve) => server.close(resolve));
+    store.close();
+  });
+  await scheduler.serialize(async () => {
+    await gate.delivery('pull_request_review', { action: 'submitted', repository: { full_name: repository }, pull_request: f.pulls[0] });
+    const readQueue = app.graphql.bind(app);
+    app.graphql = async (...args) => {
+      const age = readsUntilExpiry === 1;
+      const data = await readQueue(...args);
+      if (age) budgetClock += 3660000;
+      return data;
+    };
+    readsUntilExpiry = 2; // The open PR's shared-head scan, then the scheduler's queue snapshot.
+    await gate.reconcile();
+  });
+  await new Promise(setImmediate);
+  f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+  const body = JSON.stringify({ action: 'dismissed', repository: { full_name: repository }, pull_request: f.pulls[0] });
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body, headers: {
+    'x-github-event': 'pull_request_review', 'x-github-delivery': 'dismiss-token-boundary',
+    'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`,
+  } });
+  assert.equal(response.status, 202);
+  await new Promise(setImmediate);
+  auth.resolve();
+  await scheduler.operations;
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal(diagnosticAuth, 0, 'diagnostics must not mint a token');
+  assert.equal(reviewAuth, 1, 'signed intake renews independently at review priority');
+  assert.equal(gate.emptyQueueDiscovery.failure, 'deferred');
+  assert.equal(gate.emptyQueueDiscovery.reason, 'no_valid_token');
+});
+
+for (const source of ['client', 'ledger']) test(`a due approval sweep reports ${source} backoff without GitHub I/O`, async (t) => {
   const f = queuedFixture();
   await f.gate.reconcile();
   const lastCompleteAt = f.gate.now();
@@ -389,7 +478,16 @@ test('a due approval sweep skipped for shared backoff makes health fail without 
   const base = `http://127.0.0.1:${server.address().port}`;
   let outbound = 0;
   f.github.request = f.github.graphql = async () => { outbound++; throw new Error('Pending GitHub throttle'); };
-  f.github.retryAt = f.gate.now() + 600000;
+  const retryAt = f.gate.now() + 600000;
+  if (source === 'client') f.github.retryAt = retryAt;
+  else {
+    const budget = new GitHubBudget({ store, scope: 'ledger-backoff', now: f.gate.now });
+    budget.settle(budget.reserve(), { status: 200, headers: {
+      'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '0',
+      'x-ratelimit-reset': String(retryAt / 1000),
+    } });
+    f.github.budget = budget;
+  }
   await scheduler.tickNow();
   assert.equal((await fetch(`${base}/health`)).status, 200);
   f.advance();
@@ -399,6 +497,7 @@ test('a due approval sweep skipped for shared backoff makes health fail without 
   assert.equal(response.status, 503);
   const { approvalGateSweep } = await response.json();
   assert.equal(approvalGateSweep.failure, 'deferred');
+  assert.equal(approvalGateSweep.reason, source === 'ledger' ? 'github_server_backoff' : 'github_rate_limited');
   assert.equal(approvalGateSweep.lastCompleteAt, lastCompleteAt);
   assert.equal((await fetch(`${base}/ready`)).status, 200);
   assert.equal(outbound, 0);

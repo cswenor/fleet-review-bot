@@ -200,8 +200,12 @@ export class GitHubApp {
       await requestGuard(guard, undefined, method, path);
     }
   }
+  #validCachedToken() {
+    return this.cachedToken?.expiresAt > this.now() + 300000 ? this.cachedToken.token : undefined;
+  }
   async token() {
-    if (this.cachedToken && this.cachedToken.expiresAt > this.now() + 300000) return this.cachedToken.token;
+    const cached = this.#validCachedToken();
+    if (cached) return cached;
     if (!this.tokenPromise) this.tokenPromise = withRequestPhase('auth', null, async () => {
       const installation = await this.send('GET', `/repos/${this.repo}/installation`, undefined, this.jwt());
       const receipt = await this.send('POST', `/app/installations/${installation.id}/access_tokens`,
@@ -219,7 +223,12 @@ export class GitHubApp {
       localAdmission(() => this.available(), method, path);
       let token;
       try {
-        token = await this.token();
+        if (options.cachedTokenOnly) {
+          token = this.#validCachedToken();
+          if (!token) throw Object.assign(new Error('Diagnostic read deferred: no valid installation token'), {
+            code: 'github_no_valid_token',
+          });
+        } else token = await this.token();
       } catch (error) {
         if (error.code !== 'github_budget_deferred') throw error;
         // The shared auth failure may be reused by several outer requests.

@@ -71,9 +71,9 @@ export class ApprovalGate {
     };
   }
 
-  async #liveCheck(sha) {
+  async #liveCheck(sha, options) {
     const path = `${this.base}/commits/${sha}/check-runs?check_name=${APPROVAL_GATE}&filter=all`;
-    const checks = await this.github.paginate(path, 'check_runs');
+    const checks = await this.github.paginate(path, 'check_runs', undefined, options);
     let newest = null;
     for (const check of checks) {
       if (check.name === APPROVAL_GATE && check.head_sha === sha && check.app?.id === Number(this.github.appId)
@@ -349,8 +349,8 @@ export class ApprovalGate {
     if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
   }
 
-  deferSweep() {
-    if (this.now() >= this.nextAt) this.sweep = { ...this.sweep, failure: 'deferred' };
+  deferSweep(reason) {
+    if (this.now() >= this.nextAt) this.sweep = { lastCompleteAt: this.sweep.lastCompleteAt, failure: 'deferred', reason };
   }
 
   #observeEmptyQueue() {
@@ -358,7 +358,9 @@ export class ApprovalGate {
     // or mutate the check and dependency caches used by its writer.
     this.#discovery ??= withGitHubPriority('presentation', async () => {
       try {
-        const refs = await this.github.request('GET', `${this.base}/git/matching-refs/${QUEUE_REFS.slice('refs/'.length)}`);
+        const options = { cachedTokenOnly: true };
+        const refs = await this.github.request('GET', `${this.base}/git/matching-refs/${QUEUE_REFS.slice('refs/'.length)}`,
+          undefined, undefined, options);
         if (!Array.isArray(refs)) throw new Error('Unknown approval-gate queue refs');
         const heads = new Set();
         for (const ref of refs) {
@@ -368,21 +370,33 @@ export class ApprovalGate {
         }
         const greenHeads = [];
         for (const sha of heads) {
-          const check = await this.#liveCheck(sha);
+          const check = await this.#liveCheck(sha, options);
           if (check?.status === 'completed' && check.conclusion === 'success') greenHeads.push(sha);
         }
         this.emptyQueueDiscovery = { lastCompleteAt: this.now(), failure: null, greenHeads };
         if (greenHeads.length) this.log({ event: 'app_approval_empty_queue_green_refs', head_shas: greenHeads });
       } catch (error) {
-        const failure = deferredSweep(error) ? 'deferred' : 'error';
-        this.emptyQueueDiscovery = { ...this.emptyQueueDiscovery, failure };
-        this.log({ event: 'app_approval_empty_queue_ref_scan_failed', reason: failure });
+        const noToken = error.code === 'github_no_valid_token';
+        const failure = noToken || deferredSweep(error) ? 'deferred' : 'error';
+        const reason = noToken ? 'no_valid_token' : failure;
+        const { lastCompleteAt, greenHeads } = this.emptyQueueDiscovery;
+        this.emptyQueueDiscovery = { lastCompleteAt, greenHeads, failure, reason };
+        this.log({ event: 'app_approval_empty_queue_ref_scan_failed', reason });
       }
     }).finally(() => { this.#discovery = undefined; });
   }
 
   async reconcile() {
     if (this.now() < this.nextAt) return;
+    try {
+      if (this.github.budget?.hasServerBackoff()) {
+        this.deferSweep('github_server_backoff');
+        return;
+      }
+    } catch (error) {
+      this.sweep = { lastCompleteAt: this.sweep.lastCompleteAt, failure: 'error' };
+      throw error;
+    }
     this.nextAt = this.now() + this.intervalMs;
     this.observed = new Set();
     let complete = false;
@@ -443,7 +457,8 @@ export class ApprovalGate {
       complete = failures.length === 0;
       if (failures.length) throw new AggregateError(failures, 'Approval-gate reconciliation incomplete');
     } catch (error) {
-      this.sweep = { ...this.sweep, failure: deferredSweep(error) || this.now() < this.github.retryAt ? 'deferred' : 'error' };
+      this.sweep = { lastCompleteAt: this.sweep.lastCompleteAt,
+        failure: deferredSweep(error) || this.now() < this.github.retryAt ? 'deferred' : 'error' };
       throw error;
     } finally {
       if (complete) for (const sha of this.checks.keys()) {

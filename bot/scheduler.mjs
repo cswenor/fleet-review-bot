@@ -1921,7 +1921,7 @@ export class Scheduler {
       await this.resumeCancellationTerminals();
       if (this.mode === 'off') { await this.reconcileArmed(); return; }
       if (this.now() < this.github?.retryAt) {
-        this.approvalGate?.deferSweep();
+        this.approvalGate?.deferSweep('github_rate_limited');
         return;
       }
       await this.approvalGate?.reconcile();
