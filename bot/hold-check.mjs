@@ -201,7 +201,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (checkLiveBase) requireData(candidate.base.ref === expected.base, 'Live PR base changed');
     return result;
   };
-  const requireApproval = async (number, sha) => {
+  const requireApproval = async (number, sha, confirmedMember = false) => {
     if (!reviewer) return;
     let latest;
     let complete = false;
@@ -228,7 +228,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (!approved) {
       if (sha === target) unapprovedPull = number;
       deniedBy = number;
-      recordDenials?.([target], number, false, false, takeVisibleHeads());
+      // A LIST-only peer can veto live evaluation, but its SHA relationship
+      // has not been confirmed by the direct queue-member read.
+      if (!group || confirmedMember) recordDenials?.([target], number, false, false, takeVisibleHeads());
     }
     requireData(approved, 'Missing configured Review App exact-head approval');
   };
@@ -239,7 +241,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
     if (onPullHeadChanged && data?.number === number) observeLiveHead(data, true);
     const result = inspectAuthorityPull(data, { number, head, base }, true);
-    await requireApproval(number, result.sha);
+    await requireApproval(number, result.sha, true);
     if (reviewer && group) {
       const shared = await sharedHeadPulls(head, { number, base });
       const present = shared.pulls.some((candidate) => candidate.number === number);
@@ -277,7 +279,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       }
       // Check the page's hold metadata before rejecting its base or reading reviews.
       requireData(!unsupportedBase, 'Shared head includes an unsupported App base branch');
-      for (let i = first; i < results.length; i++) await requireApproval(results[i].number, sharedHead);
+      for (let i = first; i < results.length; i++) {
+        const { number } = results[i];
+        await requireApproval(number, sharedHead, number === member?.number);
+      }
       if (data.length < 100) return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };
     }
     throw new Error('Open PR pagination limit exceeded');
@@ -441,7 +446,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage, reason, group_head: target,
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
-    if (deniedBy !== undefined || (headChanged && !isKnownSyntheticHead(target))) {
+    // Group debt is recorded where member evidence is checked, not on this
+    // generic failure path (which also handles unconfirmed review denials).
+    if (!group && (deniedBy !== undefined || (headChanged && !isKnownSyntheticHead(target)))) {
       recordDenials?.([target], deniedBy ?? pull.number, pullHeadBlocked);
     }
     await status(target, 'failure', 'Hold gate blocked or live membership could not be verified', diagnostic);

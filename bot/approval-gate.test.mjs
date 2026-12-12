@@ -1668,6 +1668,44 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
   });
 });
 
+test('group review denial from a stale shared-head listing is live-only', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const peer = pr(4);
+  f.pulls.push(peer);
+  f.reviews.set(4, approved());
+  await gate.reconcile();
+  const memberHead = peer.head.sha;
+  peer.head.sha = sha('9');
+  f.reviews.set(4, approved(peer.head.sha));
+  const group = f.payload.merge_group.head_sha;
+  const path = `${root}/check-runs/${result(f, group).id}`;
+  const request = f.github.request;
+  let liveFailures = 0;
+  let blockWrite = true;
+  f.github.request = async (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`)) {
+      return (await request(method, endpoint, body)).map((listed) =>
+        listed.number === peer.number ? pr(peer.number, memberHead) : listed);
+    }
+    if (method === 'PATCH' && endpoint === path && body.conclusion === 'failure') {
+      liveFailures++;
+      if (blockWrite) throw new Error('Group check temporarily unwritable');
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'group-stale-peer-review';
+  store.receiveDelivery(id, 'merge_group', f.payload, f.gate.now());
+  await assert.rejects(gate.delivery('merge_group', f.payload, id), /Group check temporarily unwritable/u);
+  assert.equal(liveFailures, 1, 'keep the conservative live denial');
+  blockWrite = false;
+  await gate.drainRevocations(id, { recoveryOnly: true });
+  assert.equal(liveFailures, 1, 'a stale listing plus a review cannot authorize autonomous replay');
+  assert.equal(result(f, group).conclusion, 'success');
+});
+
 test('visible group acknowledgement is not re-journaled as a receipt before native work', async (t) => {
   for (const acknowledges of [true, false]) await t.test(acknowledges ? 'acknowledged failure' : 'failed write', async (t) => {
     const f = queuedFixture();
