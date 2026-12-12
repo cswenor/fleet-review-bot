@@ -539,16 +539,13 @@ export class ApprovalGate {
               }, deferConfirmation));
             if (current?.head.sha === head) unapprovedPull = undefined;
           }
-          // The conditional read above may confirm groups sharing the original
-          // head. Commit that evidence before dispatching the drifted-head write.
-          // A deferred peer lookup cannot replace the primary PR's live target.
-          // Keep the unresolved intake boundary even when that live write runs.
-          const liveDrift = changedHead && (!confirmationDeferred || unapprovedPull !== number);
+          // Keep the legacy live target on optional-read refusal, without
+          // sealing provisional drift or allowing intake to bind native work.
           observeDenial({ kind: 'receipts', member: blockedMember ?? number,
             listed: Boolean(changedHead) || unapprovedPull === undefined,
             shared: blockedMember !== undefined && unapprovedPull === undefined,
-            sealDrift: liveDrift && !confirmationDeferred && !sealBeforeDrain });
-          if (liveDrift && !attempted.has(changedHead) && await publish(changedHead, 'failure', HEAD_CHANGED) === false) {
+            sealDrift: changedHead && !confirmationDeferred && !sealBeforeDrain });
+          if (changedHead && !attempted.has(changedHead) && await publish(changedHead, 'failure', HEAD_CHANGED) === false) {
             throw new Error('Changed PR head revocation deferred');
           }
         } catch (error) {

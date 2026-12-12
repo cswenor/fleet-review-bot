@@ -2083,8 +2083,9 @@ test('a later live hold revokes a same-pass verified success after journal repla
   assert.equal(result(f, head).conclusion, 'failure');
 });
 
+for (const confirmation of ['primary', 'peer']) {
 for (const exhausted of [false, true]) {
-test(`deferred peer confirmation never binds unfinished drift (exhausted: ${exhausted})`, async (t) => {
+test(`deferred ${confirmation} confirmation preserves live denial without binding unfinished drift (exhausted: ${exhausted})`, async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-provisional-exhaustion-'));
   const store = new Store(':memory:');
@@ -2092,34 +2093,49 @@ test(`deferred peer confirmation never binds unfinished drift (exhausted: ${exha
   const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
   const pull = f.pulls[0];
   const peer = pr(4);
-  f.pulls.push(peer);
-  f.reviews.set(peer.number, approved());
-  await gate.reconcile();
-  f.reviews.set(peer.number, []);
-  f.queue.length = 0;
   const next = sha('8');
+  f.pulls.push(peer, pr(5, next));
+  f.reviews.set(peer.number, approved());
+  f.reviews.set(5, approved(next));
+  await gate.reconcile();
+  assert.equal(result(f, next).conclusion, 'success');
+  const reviewee = confirmation === 'primary' ? pull.number : peer.number;
+  f.reviews.set(reviewee, []);
+  f.queue.length = 0;
   const request = f.github.request;
+  const graphql = f.github.graphql;
+  if (confirmation === 'primary') {
+    // Primary review denial short-circuits the LIST; the queue supplies B.
+    f.github.graphql = (...args) => {
+      pull.head.sha = next;
+      f.queue[0] = { position: 1, state: 'QUEUED', headCommit: null,
+        pullRequest: { number: pull.number, headRefOid: next } };
+      return graphql(...args);
+    };
+  }
   let deferrals = 0;
   f.github.request = (method, endpoint, body) => {
-    if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`)) pull.head.sha = next;
-    if (method === 'GET' && endpoint === `${root}/pulls/4` && githubPriority() === 'presentation') {
+    if (confirmation === 'peer' && method === 'GET' && endpoint.startsWith(`${root}/pulls?`)) pull.head.sha = next;
+    if (method === 'GET' && endpoint === `${root}/pulls/${reviewee}` && githubPriority() === 'presentation') {
       deferrals++;
-      throw Object.assign(new Error('Peer confirmation deferred'), { code: 'github_budget_deferred' });
+      throw Object.assign(new Error('Receipt confirmation deferred'), { code: 'github_budget_deferred' });
     }
     return request(method, endpoint, body);
   };
   const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false,
     workRoot: directory, sessionsRoot: directory });
-  const id = 'deferred-peer-confirmation';
+  const id = `deferred-${confirmation}-confirmation`;
   store.receiveDelivery(id, 'pull_request_review', {
     action: 'dismissed', repository: { full_name: repository }, pull_request: pull,
   }, f.gate.now());
   if (exhausted) store.run('UPDATE deliveries SET attempts=2 WHERE id=?', id);
-  await assert.rejects(scheduler.processDelivery(id), /Peer confirmation deferred/u);
+  await assert.rejects(scheduler.processDelivery(id), /Receipt confirmation deferred/u);
   assert.equal(deferrals, 1);
-  assert.equal(result(f, next)?.conclusion, 'failure', 'peer-budget refusal does not suppress the legacy live denial');
+  assert.equal(result(f, next)?.conclusion, 'failure', 'presentation refusal does not suppress the legacy live denial');
   assert.equal(store.get('SELECT pending_native_json FROM deliveries WHERE id=?', id).pending_native_json, null);
   f.github.request = request;
+  f.github.graphql = graphql;
+  f.queue.length = 0;
   pull.head.sha = sha('9');
   f.reviews.set(pull.number, approved(pull.head.sha));
   const liveWrites = f.writes.filter(({ head_sha }) => head_sha === next).length;
@@ -2138,6 +2154,7 @@ test(`deferred peer confirmation never binds unfinished drift (exhausted: ${exha
     assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
   }
 });
+}
 }
 
 for (const action of ['edited', 'synchronize']) {
