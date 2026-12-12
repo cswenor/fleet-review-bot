@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { REPOSITORY, REPOSITORY_OWNER, REVIEW_APP_ID } from './identity.mjs';
 import { builderUser } from './approval.mjs';
+import { HOLD_LABEL } from './merge-gate.mjs';
 
 export function isRereviewCommand(body) {
   return typeof body === 'string' && body.split(/\r?\n/u).some((line) => line.trim() === '/rereview');
@@ -14,6 +15,8 @@ export function minimalPayload(payload) {
     head: { sha: payload.pull_request.head?.sha, ref: payload.pull_request.head?.ref,
       repo: { full_name: payload.pull_request.head?.repo?.full_name } },
     base: { ref: payload.pull_request.base?.ref } };
+  if (payload.action === 'labeled' && typeof payload.label?.name === 'string'
+    && payload.label.name.toLowerCase() === HOLD_LABEL) result.holdApplied = true;
   if (payload.changes?.base) result.changes = { base: true };
   if (payload.merge_group) result.merge_group = Object.fromEntries(
     ['head_sha', 'base_sha', 'base_ref', 'head_ref'].map((key) => [key, payload.merge_group[key]]));

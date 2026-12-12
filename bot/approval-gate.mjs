@@ -1,4 +1,6 @@
 import { REVIEW_BOT } from './identity.mjs';
+import { githubPriority, withGitHubPriority } from './github-budget.mjs';
+import { githubRequestNotDispatched } from './github-app.mjs';
 import { isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -75,7 +77,13 @@ export class ApprovalGate {
       this.store?.run('INSERT OR IGNORE INTO approval_gate_heads(app_id,repo,head_sha) VALUES(?,?,?)',
         this.github.appId, this.github.repo, sha);
       const path = `${this.base}/commits/${sha}/check-runs?check_name=${APPROVAL_GATE}&filter=all`;
-      const checks = await this.github.paginate(path, 'check_runs');
+      let checks;
+      try {
+        checks = await this.github.paginate(path, 'check_runs');
+      } catch (error) {
+        if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation') return false;
+        throw error;
+      }
       const own = checks.filter((check) => check.name === APPROVAL_GATE && check.head_sha === sha
         && check.app?.id === Number(this.github.appId) && Number.isSafeInteger(check.id));
       existing = own.sort((a, b) => b.id - a.id)[0] ?? null;
@@ -102,13 +110,14 @@ export class ApprovalGate {
       body.conclusion = conclusion;
       body.completed_at = new Date(this.now()).toISOString();
     }
+    const method = existing ? 'PATCH' : 'POST';
+    const path = existing ? `${this.base}/check-runs/${existing.id}` : `${this.base}/check-runs`;
     try {
       // The remote write may succeed without a response, or outlive this process.
       // A restart must read GitHub, never trust the previous local conclusion.
       this.store?.run('UPDATE approval_gate_heads SET check_run_id=NULL,conclusion=NULL WHERE app_id=? AND repo=? AND head_sha=?',
         this.github.appId, this.github.repo, sha);
-      const receipt = await this.github.request(existing ? 'PATCH' : 'POST',
-        existing ? `${this.base}/check-runs/${existing.id}` : `${this.base}/check-runs`, body);
+      const receipt = await this.github.request(method, path, body);
       if (!Number.isSafeInteger(receipt?.id) || receipt.head_sha !== sha
         || receipt.app?.id !== Number(this.github.appId) || receipt.name !== APPROVAL_GATE
         || receipt.status !== body.status || (!pending && receipt.conclusion !== conclusion)) {
@@ -118,7 +127,16 @@ export class ApprovalGate {
       this.store?.run('UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
         receipt.id, pending ? null : conclusion, this.github.appId, this.github.repo, sha);
     } catch (error) {
-      this.checks.set(sha, undefined); // Keep the head known; reconcile an ambiguous write by reading.
+      if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation'
+        && githubRequestNotDispatched(error, method, path)) {
+        // An unsent receipt-only write must not force a higher-priority read later.
+        if (existing) this.store?.run(
+          'UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
+          existing.id, ['success', 'failure'].includes(existing.conclusion) ? existing.conclusion : null,
+          this.github.appId, this.github.repo, sha);
+        return false;
+      }
+      this.checks.set(sha, undefined); // Reconcile an ambiguous write by reading.
       throw error;
     }
   }
@@ -148,7 +166,7 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload) {
+  async evaluate(eventName, payload, noteBlockedPullHead) {
     let failed = false;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
@@ -156,6 +174,7 @@ export class ApprovalGate {
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
+      noteBlockedPullHead,
       publishStatus: (sha, state, description, diagnostic) => {
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
@@ -193,6 +212,9 @@ export class ApprovalGate {
     if (payload.repository?.full_name !== this.github.repo) return;
     let number;
     let head = payload.pull_request?.head?.sha;
+    let blockedPull = false;
+    let unapprovedPull;
+    let receiptRevocationError;
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {
         await this.evaluate('merge_group', payload);
@@ -202,22 +224,68 @@ export class ApprovalGate {
         // A delayed webhook is only a PR identity hint: fetch its current head.
         number = payload.pull_request?.number ?? payload.number;
         if (!Number.isSafeInteger(number) || number < 1) throw new Error('Missing approval-gate PR identity');
+        const dismissed = event === 'pull_request_review' && payload.action === 'dismissed';
+        const held = event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
         const pr = await this.github.request('GET', `${this.base}/pulls/${number}`);
         head = pr?.head?.sha ?? head;
-        if (pr.state === 'open') await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr });
+        if (pr.state === 'open') {
+          await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr },
+            dismissed || held ? (reviewedPull) => {
+              blockedPull = true;
+              unapprovedPull = reviewedPull;
+            } : undefined);
+        }
       }
     } catch (error) {
       await this.revokeKnown(event === 'merge_group'
         ? [payload.merge_group?.head_sha].filter((sha) => SHA.test(sha))
         : this.affectedPull(number, head));
       throw error;
+    } finally {
+      if (blockedPull) {
+        // Visible groups and queue-error fallback retain their normal priority.
+        try {
+          await withGitHubPriority('presentation', () => this.revokeReceiptGroups(number, head, unapprovedPull));
+        } catch (error) {
+          receiptRevocationError = error;
+        }
+      }
     }
+    if (receiptRevocationError) throw receiptRevocationError;
   }
 
-  async revokeKnown(heads = this.checks.keys()) {
+  async revokeReceiptGroups(number, head, unapprovedPull) {
+    let failed = false;
+    for (const [sha, members] of this.dependencies) {
+      if (!members?.some((member) => member.number === number && member.head === head)) continue;
+      if (unapprovedPull !== undefined) {
+        try {
+          // A complete review list does not prove that the PR still shares this head.
+          const current = await this.github.request('GET', `${this.base}/pulls/${unapprovedPull}`);
+          if (current?.number !== unapprovedPull || current.state !== 'open' || current.head?.sha !== head) return;
+        } catch (error) {
+          this.log({ event: error.code === 'github_budget_deferred'
+            ? 'app_approval_receipt_revocation_deferred' : 'app_approval_receipt_review_head_unverified', pr: number, head });
+          return;
+        }
+        unapprovedPull = undefined;
+      }
+      try {
+        if (await this.publish(sha, 'failure', 'Member approval or hold blocked; re-evaluation required') === false) {
+          this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });
+          break;
+        }
+      } catch {
+        failed = true;
+      }
+    }
+    if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
+  }
+
+  async revokeKnown(heads = this.checks.keys(), summary = 'Live approval membership unavailable; prior authority revoked') {
     let failed = false;
     for (const sha of [...heads]) {
-      try { await this.publish(sha, 'failure', 'Live approval membership unavailable; prior authority revoked'); }
+      try { await this.publish(sha, 'failure', summary); }
       catch { failed = true; }
     }
     if (failed) throw new Error('Known approval-gate authority could not be fully revoked');

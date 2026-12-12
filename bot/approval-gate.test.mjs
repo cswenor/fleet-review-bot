@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApprovalGate, APPROVAL_GATE } from './approval-gate.mjs';
 import { REVIEW_BOT } from './identity.mjs';
-import { createHmac } from 'node:crypto';
+import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from './store.mjs';
+import { GitHubBudget, githubPriority } from './github-budget.mjs';
+import { GitHubApp } from './github-app.mjs';
 import { Publisher } from './publish.mjs';
 import { Scheduler } from './scheduler.mjs';
 import { createWebhookServer } from './server.mjs';
@@ -336,6 +338,411 @@ test('an empty queue preserves known synthetic receipts through a restart withou
   f.github.graphql = async () => { throw new Error('Queue discovery unavailable'); };
   await assert.rejects(gate.reconcile());
   assert.equal(result(f, sha('e')).conclusion, 'failure');
+});
+
+for (const [trigger, observation] of [
+  ['dismissal', 'empty'],
+  ['hold', 'changed'],
+  ['dismissal', 'unavailable'],
+]) {
+  test(`member ${trigger} revokes stored groups when the queue is ${observation}`, async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'approval-member-revocation-'));
+    const path = join(directory, 'state.sqlite');
+    let store = new Store(path);
+    t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+    const f = queuedFixture();
+    let gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    await gate.reconcile();
+    const groups = [sha('d'), sha('e')];
+    for (const head of groups) assert.equal(result(f, head).conclusion, 'success');
+
+    store.close();
+    store = new Store(path);
+    gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    if (observation === 'unavailable') {
+      f.github.graphql = async () => { throw new Error('Queue unavailable'); };
+    } else {
+      f.queue.length = observation === 'changed' ? 1 : 0;
+    }
+    const before = f.writes.length;
+    const pull = f.pulls[trigger === 'hold' ? 1 : 0];
+    const label = { name: 'Hold' };
+    if (trigger === 'hold') pull.labels = [label];
+    else f.reviews.set(pull.number, [{ ...approved()[0], state: 'DISMISSED' }]);
+    const event = trigger === 'hold' ? 'pull_request' : 'pull_request_review';
+    const payload = {
+      action: trigger === 'hold' ? 'labeled' : 'dismissed',
+      label, repository: { full_name: repository }, pull_request: pull,
+    };
+    if (trigger === 'hold') {
+      const publisher = new Publisher({ github: f.github, store });
+      const scheduler = new Scheduler({ store, github: f.github, publisher, approvalGate: gate,
+        mode: 'advisory', mergeLaneEnabled: false });
+      const secret = 'synthetic-webhook-secret';
+      const server = createWebhookServer({ store, scheduler, secret, appId: f.github.appId });
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const body = JSON.stringify(payload);
+        const headers = { 'x-github-event': event, 'x-github-delivery': 'hold-fixture',
+          'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}` };
+        const url = `http://127.0.0.1:${server.address().port}/github`;
+        assert.equal((await fetch(url, { method: 'POST', headers, body })).status, 202);
+        await scheduler.operations;
+        assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', 'hold-fixture').state, 'processed');
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    } else {
+      const delivery = gate.delivery(event, payload);
+      if (observation === 'unavailable') await assert.rejects(delivery, /revocation incomplete/u);
+      else await delivery;
+    }
+
+    const affected = trigger === 'hold' ? [sha('e')] : groups;
+    for (const head of groups) assert.equal(result(f, head).conclusion, affected.includes(head) ? 'failure' : 'success', head);
+    assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]).sort(),
+      [pull.head.sha, ...affected].map((head) => [head, 'failure']).sort());
+    assert.equal(result(f, f.pulls[2].head.sha).conclusion, 'success');
+  });
+}
+
+test('dismissing a human review leaves groups green when App approval still passes', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  f.reviews.get(1).push({ id: 2, state: 'DISMISSED', user: { id: bot.id + 1, login: 'maintainer' },
+    commit_id: sha('a'), submitted_at: '2026-11-12T13:00:00Z' });
+  await f.delivery('pull_request_review', 'dismissed');
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
+});
+
+test('a held peer on another base revokes groups on the evaluated member head', async () => {
+  const f = queuedFixture();
+  const peer = pr(4);
+  f.pulls.push(peer);
+  f.reviews.set(4, approved());
+  await f.gate.reconcile();
+  peer.base = { ref: 'release' };
+  peer.labels = [{ name: 'hold' }];
+  f.queue.length = 0;
+  await f.delivery('pull_request_review', 'dismissed');
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
+});
+
+test('a hold on a retargeted member revokes its omitted groups', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.pulls[0].base = { ref: 'release' };
+  f.pulls[0].labels = [{ name: 'hold' }];
+  f.queue.length = 0;
+  await f.gate.delivery('pull_request', {
+    action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: f.pulls[0],
+  });
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
+});
+
+test('a same-head hold observed during a base change revokes omitted groups', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  const request = f.github.request;
+  let liveReads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) {
+      f.pulls[0].base = { ref: 'release' };
+      f.pulls[0].labels = [{ name: 'hold' }];
+    }
+    return request(method, endpoint, body);
+  };
+  await f.delivery('pull_request_review', 'dismissed');
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
+});
+
+test('a live hold revokes stored groups when reviewer identity is unavailable after restart', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'approval-held-restart-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const f = queuedFixture();
+  await new ApprovalGate({ github: f.github, store, now: f.gate.now }).reconcile();
+  store.close();
+  store = new Store(path);
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  f.queue.length = 0;
+  f.pulls[0].labels = [{ name: 'hold' }];
+  const request = f.github.request;
+  f.github.request = async (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith('/users/')) throw new Error('Review App identity unavailable');
+    return request(method, endpoint, body);
+  };
+  await gate.delivery('pull_request', {
+    action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: f.pulls[0],
+  });
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
+});
+
+test('a cold held delivery revokes the visible group within the remaining request budget', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 1;
+  f.pulls[0].labels = [{ name: 'hold' }];
+  const gate = new ApprovalGate({ github: f.github, now: f.gate.now });
+  await gate.publish(sha('a'), 'success', 'Prior live approval');
+  await gate.publish(sha('d'), 'success', 'Prior live approval');
+  const request = f.github.request;
+  const graphql = f.github.graphql;
+  let remaining = 5;
+  const reserve = () => {
+    if (remaining-- <= 0) throw new Error('Review request budget exhausted');
+  };
+  f.github.request = (method, endpoint, body) => {
+    reserve();
+    if (method === 'GET' && endpoint.startsWith('/users/')) throw new Error('Review App identity unavailable');
+    return request(method, endpoint, body);
+  };
+  f.github.graphql = (...args) => {
+    reserve();
+    return graphql(...args);
+  };
+  await gate.delivery('pull_request', {
+    action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: f.pulls[0],
+  });
+  assert.equal(result(f, sha('a')).conclusion, 'failure');
+  assert.equal(result(f, sha('d')).conclusion, 'failure');
+});
+
+test('a peer that leaves the evaluated SHA cannot revoke the member’s omitted groups', async () => {
+  const f = queuedFixture();
+  const peer = pr(4);
+  f.pulls.push(peer);
+  f.reviews.set(4, approved());
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  const request = f.github.request;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls/4/reviews?`)) {
+      peer.head.sha = sha('9');
+      f.reviews.set(4, []);
+    }
+    return request(method, endpoint, body);
+  };
+  await f.delivery('pull_request_review', 'dismissed');
+  for (const head of [sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
+});
+
+test('a same-page peer hold revokes member groups despite an earlier review lookup failure', async () => {
+  const f = queuedFixture();
+  const peer = pr(4);
+  f.pulls.push(peer);
+  f.reviews.set(4, approved());
+  await f.gate.reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'success');
+  peer.labels = [{ name: 'hold' }];
+  f.queue.length = 0;
+  const request = f.github.request;
+  let reads = 0;
+  f.github.request = async (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls/1/reviews?`) && ++reads === 3) {
+      throw new Error('Review lookup temporarily unavailable');
+    }
+    return request(method, endpoint, body);
+  };
+  await f.delivery('pull_request_review', 'dismissed');
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
+});
+
+test('a failed shared-head review read alone does not revoke stored group authority', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  const request = f.github.request;
+  let reads = 0;
+  f.github.request = async (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls/1/reviews?`) && ++reads === 3) {
+      throw new Error('Review lookup temporarily unavailable');
+    }
+    return request(method, endpoint, body);
+  };
+  await f.delivery('pull_request_review', 'dismissed');
+  assert.equal(result(f).conclusion, 'failure');
+  for (const head of [sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
+});
+
+test('dismissal observed on the final approval read still revokes a known group', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  const graphql = f.github.graphql;
+  f.github.graphql = async (...args) => {
+    f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+    return graphql(...args);
+  };
+  await f.delivery('pull_request_review', 'dismissed');
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
+});
+
+test('a confirmed hold revokes member groups even if the review lookup fails', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  f.pulls[0].labels = [{ name: 'hold' }];
+  const request = f.github.request;
+  f.github.request = async (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls/1/reviews?`)) throw new Error('Review lookup unavailable');
+    return request(method, endpoint, body);
+  };
+  await f.gate.delivery('pull_request', {
+    action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: f.pulls[0],
+  });
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
+});
+
+test('the visible affected group gets the remaining budget before historical receipts', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const currentHead = sha('9');
+  f.queue.length = 1;
+  f.queue[0].headCommit = { oid: currentHead };
+  f.refs[0].object = { sha: currentHead };
+  await f.gate.delivery('merge_group', { ...f.payload, merge_group: {
+    ...f.payload.merge_group, head_sha: currentHead, base_sha: sha('c'), head_ref: f.refs[0].ref,
+  } });
+  assert.equal(result(f, currentHead).conclusion, 'success');
+  f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+  const request = f.github.request;
+  const graphql = f.github.graphql;
+  let remaining = 3; // Evaluated PR head invalidation, one queue read, one group invalidation.
+  const reserve = () => {
+    if (remaining-- <= 0) throw new Error('Review request budget exhausted');
+  };
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'PATCH') reserve();
+    return request(method, endpoint, body);
+  };
+  f.github.graphql = (...args) => {
+    reserve();
+    return graphql(...args);
+  };
+  await assert.rejects(f.delivery('pull_request_review', 'dismissed'));
+  assert.equal(result(f, sha('a')).conclusion, 'failure');
+  assert.equal(result(f, currentHead).conclusion, 'failure');
+  for (const head of [sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
+});
+
+test('a deferred historical group write preserves headroom for the next visible group', async (t) => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const currentHead = sha('9');
+  f.queue.shift();
+  Object.assign(f.queue[0], { position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: currentHead } });
+  f.refs[1].object = { sha: currentHead };
+  await f.gate.delivery('merge_group', { ...f.payload, merge_group: {
+    ...f.payload.merge_group, head_sha: currentHead, base_sha: sha('c'),
+  } });
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const budget = new GitHubBudget({
+    store, scope: 'approval-budget', now: f.gate.now,
+    limits: { presentation: { charge: 6 }, review: { charge: 12 } },
+  });
+  const meter = (operation) => (...args) => {
+    const receipt = budget.reserve(githubPriority() ?? 'review');
+    budget.settle(receipt, { status: 200 });
+    return operation(...args);
+  };
+  const request = f.github.request;
+  const app = new GitHubApp({
+    appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => Response.json(await request(method, new URL(url).pathname, JSON.parse(body))),
+  });
+  app.token = async () => 'fixture';
+  const get = meter(request);
+  f.github.request = (method, endpoint, body) => method === 'PATCH'
+    ? app.request(method, endpoint, body)
+    : get(method, endpoint, body);
+  f.github.graphql = meter(f.github.graphql);
+  f.github.paginate = meter(f.github.paginate);
+  f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+  f.reviews.set(2, [{ ...approved(sha('b'))[0], state: 'DISMISSED' }]);
+  await f.delivery('pull_request_review', 'dismissed');
+  assert.equal(result(f, sha('d')).conclusion, 'success');
+  assert.equal(result(f, currentHead).conclusion, 'success');
+  assert.ok(f.logs.some(({ event, pr }) => event === 'app_approval_receipt_revocation_deferred' && pr === 1));
+  await f.delivery('pull_request_review', 'dismissed', f.pulls[1]);
+  assert.equal(result(f, sha('b')).conclusion, 'failure');
+  assert.equal(result(f, currentHead).conclusion, 'failure');
+});
+
+test('a dispatched historical write whose retry is deferred surfaces the failed revocation', async (t) => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const budget = new GitHubBudget({
+    store, scope: 'approval-budget', now: f.gate.now,
+    limits: { presentation: { charge: 2 } },
+  });
+  const request = f.github.request;
+  const blockedId = result(f, sha('d')).id;
+  const app = new GitHubApp({
+    appId: f.github.appId, repo: repository, budget, now: f.gate.now, sleep: async () => {},
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      const endpoint = new URL(url).pathname;
+      if (endpoint === `${root}/check-runs/${blockedId}`) return new Response('Temporary failure', { status: 500 });
+      return Response.json(await request(method, endpoint, JSON.parse(body)));
+    },
+  });
+  app.token = async () => 'fixture';
+  f.github.request = (method, endpoint, body) => method === 'PATCH'
+    ? app.request(method, endpoint, body)
+    : request(method, endpoint, body);
+  f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+  await assert.rejects(f.delivery('pull_request_review', 'dismissed'), /could not be fully revoked/);
+  assert.equal(result(f, sha('a')).conclusion, 'failure');
+  assert.equal(result(f, sha('d')).conclusion, 'success');
+});
+
+test('denial of a different SHA does not revoke a stored member head', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  const evaluated = sha('9');
+  f.pulls[0].head.sha = evaluated;
+  await f.delivery('pull_request_review', 'dismissed');
+  assert.equal(result(f, evaluated).conclusion, 'failure');
+  for (const head of [sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
+});
+
+test('a failed group write follows the held PR head failure without revoking an unrelated legacy group', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const old = structuredClone(f.pulls[1]);
+  const currentHead = f.pulls[1].head.sha;
+  old.head.sha = f.pulls[2].head.sha;
+  f.pulls[1].labels = [{ name: 'hold' }];
+  f.queue.pop();
+  f.gate.dependencies.set(sha('d'), null);
+  assert.equal(result(f, currentHead).conclusion, 'success');
+  const before = f.writes.length;
+  const request = f.github.request;
+  let lostResponse = false;
+  f.github.request = async (method, endpoint, body) => {
+    const response = await request(method, endpoint, body);
+    if (!lostResponse && method === 'PATCH' && response.head_sha === sha('e') && body.conclusion === 'failure') {
+      lostResponse = true;
+      throw new Error('Group check write accepted but response lost');
+    }
+    return response;
+  };
+  await assert.rejects(f.gate.delivery('pull_request', {
+    action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: old,
+  }));
+  assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]),
+    [currentHead, sha('e')].map((head) => [head, 'failure']));
+  assert.equal(result(f, sha('d')).conclusion, 'success');
 });
 
 test('an open PR keeps its synthetic receipt observed even when publication is deferred', async () => {

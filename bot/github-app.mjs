@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { performance } from 'node:perf_hooks';
 import { beginRequestAttempt, recordLogicalRequest, withRequestPhase } from './request-metrics.mjs';
 import { informationalRead } from './informational-cache.mjs';
-import { githubPriority, withGitHubPriority } from './github-budget.mjs';
+import { GitHubBudgetDeferred, githubPriority, withGitHubPriority } from './github-budget.mjs';
 
 const ACCEPT = 'application/vnd.github+json';
 const API_VERSION = '2026-03-10';
@@ -217,7 +217,18 @@ export class GitHubApp {
       recordLogicalRequest({ appId: this.appId, method });
       await requestGuard(guard, undefined, method, path);
       localAdmission(() => this.available(), method, path);
-      const token = await this.token();
+      let token;
+      try {
+        token = await this.token();
+      } catch (error) {
+        if (error.code !== 'github_budget_deferred') throw error;
+        // The shared auth failure may be reused by several outer requests.
+        // Mark this request as unsent without changing the auth error's provenance.
+        const deferred = new GitHubBudgetDeferred(priority, error.retryAt, error.reason);
+        deferred.cause = error;
+        requestDispatch.set(deferred, { method, path, notDispatched: true });
+        throw deferred;
+      }
       await requestGuard(guard, undefined, method, path);
       const informational = options.informational === true && method === 'GET' && body === undefined
         && this.cachedToken?.token === token
