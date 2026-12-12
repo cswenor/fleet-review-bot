@@ -262,7 +262,19 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     throw new Error('Open PR pagination limit exceeded');
   };
-  let entries;
+  const affectedHeads = (entries) => {
+    const heads = new Set();
+    for (const entry of entries) {
+      if (!isUnbuiltQueueEntry(entry) && (!reviewApp
+        || groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
+          .some((member) => member.pullRequest.number === pull.number || member.pullRequest.headRefOid === target))) {
+        heads.add(entry?.headCommit?.oid);
+      }
+    }
+    return heads;
+  };
+  let visibleHeads;
+  let useDriftSnapshot = false;
   let mainEntries;
   let base;
   let preflightError;
@@ -359,14 +371,19 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         requireData(!queued.some((entry) => entry.headCommit?.oid === target), 'PR head aliases a synthetic queue head');
       }
     }
+    if (headChanged && mainEntries && !isKnownSyntheticHead(target) && recordDenials) {
+      // The completed snapshot already proves which built groups the drift
+      // affects. Do not lose that evidence while awaiting the final live read.
+      visibleHeads = affectedHeads(mainEntries);
+      recordDenials(visibleHeads, pull.number);
+    }
     // Preserve the final live read and its normal failure path, even after queue drift.
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
     // A missing built entry does not prove that the known queue ref is gone.
     // Leave its existing check alone; only a group evaluation can grant success.
     if (!group && isKnownSyntheticHead(target)) return false;
     if (headChanged) {
-      // A drift-only denial reuses the already validated queue read.
-      entries = mainEntries;
+      useDriftSnapshot = true;
       throw new Error('PR head changed during evaluation');
     }
     stage = 'publish';
@@ -395,14 +412,12 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         if (pullHeadBlocked || unapprovedPull !== undefined) {
           noteBlockedPullHead?.(pullHeadBlocked ? undefined : unapprovedPull, deniedBy);
         }
-        entries ??= await readQueue(github, repo, reviewApp ? 'main' : base, observeQueuePage);
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
         // revokes unmatched known refs when it reads a nonempty queue.
-        const affected = entries.filter((entry) => !isUnbuiltQueueEntry(entry) && (!reviewApp
-          || groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
-            .some((member) => member.pullRequest.number === pull.number || member.pullRequest.headRefOid === target)));
-        const heads = new Set(affected.map((entry) => entry?.headCommit?.oid));
-        if (deniedBy !== undefined || headChanged) recordDenials?.(heads, deniedBy ?? pull.number);
+        const savedHeads = useDriftSnapshot ? visibleHeads : undefined;
+        const heads = savedHeads ?? affectedHeads((useDriftSnapshot && mainEntries)
+          || await readQueue(github, repo, reviewApp ? 'main' : base, observeQueuePage));
+        if (!savedHeads && (deniedBy !== undefined || headChanged)) recordDenials?.(heads, deniedBy ?? pull.number);
         for (const sha of heads) {
           await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required');
         }

@@ -356,11 +356,20 @@ export class ApprovalGate {
     const beforeFallback = (heads) => {
       if (deniedMember !== undefined || changedHead) observeDenial({ kind: 'fallback', heads });
     };
-    const presentationTargets = (matches, priority) => durable
-      ? this.store.all(`SELECT head_sha FROM approval_gate_revocations WHERE delivery_id=? AND app_id=? AND repo=?
-        GROUP BY head_sha HAVING MIN(priority)=? ORDER BY MIN(rowid)`,
-      id, this.github.appId, this.github.repo, priority).map(({ head_sha }) => head_sha)
-      : receiptHeads(matches);
+    function* presentationTargets(matches, priority) {
+      if (!durable) {
+        yield* receiptHeads(matches);
+        return;
+      }
+      const pending = new Set(gate.store.all(`SELECT head_sha FROM approval_gate_revocations
+        WHERE delivery_id=? AND app_id=? AND repo=? GROUP BY head_sha HAVING MIN(priority)=? ORDER BY MIN(rowid)`,
+      id, gate.github.appId, gate.github.repo, priority).map(({ head_sha }) => head_sha));
+      // Promotion changes the tier, not the receipt's legacy place in it.
+      for (const sha of gate.dependencies.keys()) {
+        if (pending.delete(sha)) yield sha;
+      }
+      yield* pending;
+    }
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {
         await this.evaluate('merge_group', payload, {

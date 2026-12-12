@@ -641,6 +641,100 @@ for (const interruption of ['shared hold before review', 'synthetic snapshot mis
   });
 }
 
+test('a complete drift snapshot journals its SHA-shared built group before the final live read', async (t) => {
+  const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-visible-drift-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const start = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  let gate = start();
+  const [pull, peer] = f.pulls;
+  peer.head.sha = pull.head.sha;
+  f.reviews.set(2, approved(pull.head.sha));
+  const group = sha('e');
+  f.queue.splice(0, f.queue.length, {
+    position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
+    pullRequest: { number: peer.number, headRefOid: pull.head.sha },
+  });
+  await gate.delivery('merge_group', { ...f.payload, merge_group: { ...f.payload.merge_group, base_sha: sha('c') } });
+  assert.equal(result(f, group).conclusion, 'success');
+  f.queue.push({ position: 2, state: 'QUEUED', headCommit: null,
+    pullRequest: { number: pull.number, headRefOid: sha('8') } });
+  const request = f.github.request;
+  const reached = Promise.withResolvers();
+  let snapshots = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`) && ++snapshots === 2) {
+      reached.resolve();
+      return new Promise(() => {}); // The process stops while reading the final snapshot.
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'observed-built-drift';
+  const event = 'pull_request_review';
+  const payload = { action: 'dismissed', repository: { full_name: repository }, pull_request: pull };
+  store.receiveDelivery(id, event, payload, f.gate.now());
+  void gate.delivery(event, payload, id).catch(() => {});
+  await reached.promise;
+  assert.equal(result(f, group).conclusion, 'success', 'the journal must not advance failure writes');
+  store.close();
+
+  f.github.request = request;
+  pull.head.sha = sha('9');
+  f.queue.length = 0;
+  store = new Store(path);
+  gate = start();
+  await gate.drainRevocations(id);
+  assert.equal(result(f, group).conclusion, 'failure');
+});
+
+test('promotion preserves the receipt map order under a one-write presentation budget', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const [pull, peer] = f.pulls;
+  const early = sha('e');
+  const late = sha('7');
+  await gate.delivery('merge_group', f.payload);
+  pull.head.sha = peer.head.sha;
+  f.reviews.set(1, approved(pull.head.sha));
+  const ref = 'refs/heads/gh-readonly-queue/main/pr-1-later';
+  f.refs.push({ ref, object: { sha: late } });
+  f.queue.splice(0, f.queue.length, {
+    position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: late },
+    pullRequest: { number: pull.number, headRefOid: pull.head.sha },
+  });
+  await gate.delivery('merge_group', { ...f.payload, merge_group: {
+    ...f.payload.merge_group, head_sha: late, base_sha: sha('c'), head_ref: ref,
+  } });
+  assert.equal(result(f, early).conclusion, 'success');
+  assert.equal(result(f, late).conclusion, 'success');
+  f.queue.splice(0, f.queue.length, { position: 1, state: 'QUEUED', headCommit: null,
+    pullRequest: { number: pull.number, headRefOid: sha('8') } });
+  pull.labels = [{ name: 'hold' }];
+  const ids = new Set([result(f, early).id, result(f, late).id]);
+  const request = f.github.request;
+  const app = new GitHubApp({
+    appId: f.github.appId, repo: repository, now: f.gate.now,
+    budget: new GitHubBudget({ store, scope: 'promoted-receipt', now: f.gate.now,
+      limits: { presentation: { charge: 1 } } }),
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => Response.json(await request(method, new URL(url).pathname, JSON.parse(body))),
+  });
+  app.token = async () => 'fixture';
+  f.github.request = (method, endpoint, body) => method === 'PATCH' && ids.has(Number(endpoint.split('/').at(-1)))
+    ? app.request(method, endpoint, body) : request(method, endpoint, body);
+  const event = 'pull_request';
+  const payload = { action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: pull };
+  const id = 'promoted-receipt-order';
+  store.receiveDelivery(id, event, payload, f.gate.now());
+  await gate.delivery(event, payload, id);
+  assert.equal(result(f, early).conclusion, 'failure');
+  assert.equal(result(f, late).conclusion, 'success');
+});
+
 test('a cold pending check cannot outrun the journal for a fetched hold', async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-cold-hold-'));
