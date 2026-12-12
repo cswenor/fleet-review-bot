@@ -6,6 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 export const APPROVAL_GATE = 'app-approval';
 const SHA = /^[0-9a-f]{40}$/u;
+const HEAD_CHANGED = 'PR head changed during evaluation; re-evaluating';
 
 // Only the deployed App's installation token publishes this check. Actions
 // callers retain the generic hold-only status; no PR workflow is authority.
@@ -166,7 +167,7 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload, noteBlockedPullHead) {
+  async evaluate(eventName, payload, { noteBlockedPullHead, onPullHeadChanged } = {}) {
     let failed = false;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
@@ -174,7 +175,7 @@ export class ApprovalGate {
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
-      noteBlockedPullHead,
+      noteBlockedPullHead, onPullHeadChanged,
       publishStatus: (sha, state, description, diagnostic) => {
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
@@ -214,6 +215,7 @@ export class ApprovalGate {
     let head = payload.pull_request?.head?.sha;
     let blockedPull = false;
     let unapprovedPull;
+    let changedHead;
     let receiptRevocationError;
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {
@@ -229,11 +231,16 @@ export class ApprovalGate {
         const pr = await this.github.request('GET', `${this.base}/pulls/${number}`);
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
-          await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr },
-            dismissed || held ? (reviewedPull) => {
+          await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
+            noteBlockedPullHead: dismissed || held ? (reviewedPull) => {
               blockedPull = true;
               unapprovedPull = reviewedPull;
-            } : undefined);
+            } : undefined,
+            onPullHeadChanged: (sha) => {
+              changedHead = sha;
+              return this.publish(sha, 'failure', HEAD_CHANGED);
+            },
+          });
         }
       }
     } catch (error) {
@@ -242,34 +249,49 @@ export class ApprovalGate {
         : this.affectedPull(number, head));
       throw error;
     } finally {
-      if (blockedPull) {
+      if (blockedPull || changedHead) {
         // Visible groups and queue-error fallback retain their normal priority.
         try {
-          await withGitHubPriority('presentation', () => this.revokeReceiptGroups(number, head, unapprovedPull));
+          if (!changedHead && unapprovedPull !== undefined && this.dependencies.values().some((members) =>
+            members?.some((member) => member.number === number && member.head === head))) {
+            const current = await withGitHubPriority('presentation',
+              () => this.confirmReceiptPull(unapprovedPull, number, head));
+            if (current?.head.sha === head) unapprovedPull = undefined;
+            else if (current?.number === number) {
+              changedHead = current.head.sha;
+              await this.publish(changedHead, 'failure', HEAD_CHANGED);
+            }
+          }
         } catch (error) {
           receiptRevocationError = error;
+        }
+        try {
+          if (changedHead || unapprovedPull === undefined) {
+            await withGitHubPriority('presentation', () => this.revokeReceiptGroups(number, head, changedHead));
+          }
+        } catch (error) {
+          receiptRevocationError ??= error;
         }
       }
     }
     if (receiptRevocationError) throw receiptRevocationError;
   }
 
-  async revokeReceiptGroups(number, head, unapprovedPull) {
+  async confirmReceiptPull(reviewedPull, number, head) {
+    try {
+      // A complete review list does not prove that the PR still shares this head.
+      const current = await this.github.request('GET', `${this.base}/pulls/${reviewedPull}`);
+      if (current?.number === reviewedPull && current.state === 'open' && SHA.test(current.head?.sha)) return current;
+    } catch (error) {
+      this.log({ event: error.code === 'github_budget_deferred'
+        ? 'app_approval_receipt_revocation_deferred' : 'app_approval_receipt_review_head_unverified', pr: number, head });
+    }
+  }
+
+  async revokeReceiptGroups(number, head, changedHead) {
     let failed = false;
     for (const [sha, members] of this.dependencies) {
-      if (!members?.some((member) => member.number === number && member.head === head)) continue;
-      if (unapprovedPull !== undefined) {
-        try {
-          // A complete review list does not prove that the PR still shares this head.
-          const current = await this.github.request('GET', `${this.base}/pulls/${unapprovedPull}`);
-          if (current?.number !== unapprovedPull || current.state !== 'open' || current.head?.sha !== head) return;
-        } catch (error) {
-          this.log({ event: error.code === 'github_budget_deferred'
-            ? 'app_approval_receipt_revocation_deferred' : 'app_approval_receipt_review_head_unverified', pr: number, head });
-          return;
-        }
-        unapprovedPull = undefined;
-      }
+      if (!members?.some((member) => member.number === number && (changedHead || member.head === head))) continue;
       try {
         if (await this.publish(sha, 'failure', 'Member approval or hold blocked; re-evaluation required') === false) {
           this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- If an approval event observes that its PR moved to another head during evaluation, fail `app-approval` on the newly observed head and revoke known merge groups containing that PR. A later evaluation can restore approval.
 - When a review dismissal or hold label uncovers a confirmed block, fail the evaluated PR head and affected visible merge groups. Also revoke known groups omitted from GitHub's queue view when the low-priority request budget permits. Retries evaluate the PR again.
 - Preserve receipts for verified merge groups when GitHub reports an empty queue. PR events cannot grant new approval to those synthetic heads when their built queue entries are missing.
 - Keep approvals for unchanged merge-queue prefixes when another PR joins behind them.

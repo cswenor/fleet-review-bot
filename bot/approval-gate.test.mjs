@@ -406,6 +406,61 @@ for (const [trigger, observation] of [
   });
 }
 
+for (const observation of ['final PR list', 'hold live PR read', 'dismissal receipt confirmation']) {
+  test(`head drift observed in ${observation} fails the new head and stored groups`, async () => {
+    const f = queuedFixture();
+    const pull = f.pulls[0];
+    const next = sha('9');
+    pull.head = { sha: next };
+    f.reviews.set(1, approved(next));
+    await f.delivery('pull_request_review', 'submitted');
+    assert.equal(result(f, next).conclusion, 'success');
+
+    pull.head = { sha: sha('a') };
+    f.reviews.set(1, approved());
+    await f.gate.reconcile();
+    f.queue.length = 0;
+    for (const group of [sha('d'), sha('e')]) assert.equal(result(f, group).conclusion, 'success');
+
+    const before = f.writes.length;
+    const move = () => {
+      pull.head = { sha: next };
+      if (observation === 'hold live PR read') pull.labels = [{ name: 'hold' }];
+    };
+    if (observation === 'final PR list') {
+      const graphql = f.github.graphql;
+      f.github.graphql = (...args) => { move(); return graphql(...args); };
+    } else {
+      if (observation === 'dismissal receipt confirmation') f.reviews.set(1, []);
+      const request = f.github.request;
+      let liveReads = 0;
+      f.github.request = (method, endpoint, body) => {
+        if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) move();
+        return request(method, endpoint, body);
+      };
+    }
+
+    if (observation === 'hold live PR read') {
+      await f.gate.delivery('pull_request', {
+        action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: pull,
+      });
+    } else {
+      await f.delivery('pull_request_review', 'dismissed');
+    }
+    assert.equal(result(f, next).conclusion, 'failure');
+    assert.match(result(f, next).output.summary, /head changed during evaluation; re-evaluating/u);
+    assert.deepEqual(f.writes.slice(before).filter((check) => check.head_sha === next)
+      .map((check) => check.conclusion), ['failure']);
+    for (const group of [sha('d'), sha('e')]) assert.equal(result(f, group).conclusion, 'failure');
+    assert.equal(result(f, sha('f')).conclusion, 'success');
+
+    pull.labels = [];
+    f.reviews.set(1, approved(next));
+    await f.delivery('pull_request_review', 'submitted');
+    assert.equal(result(f, next).conclusion, 'success');
+  });
+}
+
 test('dismissing a human review leaves groups green when App approval still passes', async () => {
   const f = queuedFixture();
   await f.gate.reconcile();

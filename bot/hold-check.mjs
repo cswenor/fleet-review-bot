@@ -99,7 +99,7 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  settleGroup = (resolve) => resolve(), rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
+  onPullHeadChanged, settleGroup = (resolve) => resolve(), rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -154,6 +154,14 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   };
   let pullHeadBlocked = false;
   let unapprovedPull;
+  let changedHead;
+  const checkEventHead = (candidate) => {
+    if (onPullHeadChanged && candidate?.number === pull.number && candidate.state === 'open'
+      && SHA.test(candidate.head?.sha) && candidate.head.sha !== target) {
+      changedHead = candidate.head.sha;
+      throw new Error('PR head changed during evaluation');
+    }
+  };
   const inspectAuthorityPull = (candidate, expected) => {
     const checkLiveBase = noteBlockedPullHead && expected.head === target && typeof candidate?.base?.ref === 'string';
     const result = inspectPull(candidate, checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
@@ -193,6 +201,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let memberHead;
   const livePull = async (number, head, base) => {
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
+    checkEventHead(data);
     const result = inspectAuthorityPull(data, { number, head, base });
     await requireApproval(number, result.sha);
     if (reviewer && group) {
@@ -214,6 +223,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       const first = results.length;
       let unsupportedBase = false;
       for (const candidate of data) {
+        checkEventHead(candidate);
         requireData(Number.isSafeInteger(candidate?.number) && !numbers.has(candidate.number)
           && SHA.test(candidate.head?.sha) && typeof candidate.base?.ref === 'string', 'Unknown open PR membership');
         numbers.add(candidate.number);
@@ -336,6 +346,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage, reason, group_head: target,
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
+    if (changedHead) await onPullHeadChanged(changedHead);
     await status(target, 'failure', 'Hold gate blocked or live membership could not be verified', diagnostic);
     if (!group && (base || reviewApp)) {
       // Hold-only callers retain conservative base-wide revocation. When App
