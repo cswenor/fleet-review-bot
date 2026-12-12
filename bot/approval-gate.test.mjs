@@ -457,22 +457,39 @@ test('dismissal observed on the final approval read still revokes a known group'
   for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
 });
 
-test('a failed group check write cannot skip revoking the held PR’s current head', async () => {
+test('a confirmed hold revokes member groups even if the review lookup fails', async () => {
   const f = queuedFixture();
   await f.gate.reconcile();
-  const old = structuredClone(f.pulls[0]);
-  const currentHead = f.pulls[2].head.sha;
-  f.pulls[0].head.sha = currentHead;
-  f.reviews.set(1, approved(currentHead));
-  f.pulls[0].labels = [{ name: 'hold' }];
   f.queue.length = 0;
+  f.pulls[0].labels = [{ name: 'hold' }];
+  const request = f.github.request;
+  f.github.request = async (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls/1/reviews?`)) throw new Error('Review lookup unavailable');
+    return request(method, endpoint, body);
+  };
+  await f.gate.delivery('pull_request', {
+    action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: f.pulls[0],
+  });
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
+});
+
+test('a failed group write follows the held PR head failure without revoking an unrelated legacy group', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const old = structuredClone(f.pulls[1]);
+  const currentHead = f.pulls[2].head.sha;
+  f.pulls[1].head.sha = currentHead;
+  f.reviews.set(2, approved(currentHead));
+  f.pulls[1].labels = [{ name: 'hold' }];
+  f.queue.pop();
+  f.gate.dependencies.set(sha('d'), null);
   assert.equal(result(f, currentHead).conclusion, 'success');
   const before = f.writes.length;
   const request = f.github.request;
   let lostResponse = false;
   f.github.request = async (method, endpoint, body) => {
     const response = await request(method, endpoint, body);
-    if (!lostResponse && method === 'PATCH' && response.head_sha === sha('d') && body.conclusion === 'failure') {
+    if (!lostResponse && method === 'PATCH' && response.head_sha === sha('e') && body.conclusion === 'failure') {
       lostResponse = true;
       throw new Error('Group check write accepted but response lost');
     }
@@ -482,7 +499,8 @@ test('a failed group check write cannot skip revoking the held PR’s current he
     action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: old,
   }));
   assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]),
-    [currentHead, sha('d'), sha('e')].map((head) => [head, 'failure']));
+    [currentHead, sha('e')].map((head) => [head, 'failure']));
+  assert.equal(result(f, sha('d')).conclusion, 'success');
 });
 
 test('an open PR keeps its synthetic receipt observed even when publication is deferred', async () => {

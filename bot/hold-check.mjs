@@ -182,7 +182,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let memberHead;
   const livePull = async (number, head, base) => {
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
-    await requireApproval(number, data?.head?.sha);
+    const result = inspectAuthorityPull(data, { number, head, base });
+    await requireApproval(number, result.sha);
     if (reviewer && group) {
       const shared = await sharedHeadPulls(head);
       const present = shared.pulls.some((candidate) => candidate.number === number);
@@ -190,7 +191,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       if (present && !pass) reason = 'member_blocked';
       requireData(pass, 'A PR sharing a queue member head lacks authority');
     }
-    return inspectAuthorityPull(data, { number, head, base });
+    return result;
   };
   const sharedHeadPulls = async (sharedHead = target) => {
     const results = [];
@@ -206,9 +207,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         bases.add(candidate.base.ref);
         if (candidate.head.sha === sharedHead) {
           if (reviewer) requireData(candidate.base.ref === 'main', 'Shared head includes an unsupported App base branch');
+          const result = inspectAuthorityPull(candidate,
+            { number: candidate.number, head: sharedHead, base: candidate.base.ref });
           await requireApproval(candidate.number, sharedHead);
-          results.push(inspectAuthorityPull(candidate,
-            { number: candidate.number, head: sharedHead, base: candidate.base.ref }));
+          results.push(result);
         }
       }
       if (data.length < 100) return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };

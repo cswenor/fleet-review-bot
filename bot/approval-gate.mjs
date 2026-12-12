@@ -194,6 +194,7 @@ export class ApprovalGate {
     if (payload.repository?.full_name !== this.github.repo) return;
     let number;
     let head = payload.pull_request?.head?.sha;
+    let receiptRevocationError;
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {
         await this.evaluate('merge_group', payload);
@@ -214,7 +215,10 @@ export class ApprovalGate {
               for (const [sha, members] of this.dependencies) {
                 if (members?.some((member) => member.number === number)) groups.push(sha);
               }
-              return this.revokeKnown(groups, 'Member approval or hold blocked; re-evaluation required');
+              return this.revokeKnown(groups, 'Member approval or hold blocked; re-evaluation required').catch((error) => {
+                // Receipt-only failures are retryable, but do not imply unknown queue membership.
+                receiptRevocationError = error;
+              });
             } : undefined);
         }
       }
@@ -224,6 +228,7 @@ export class ApprovalGate {
         : this.affectedPull(number, head));
       throw error;
     }
+    if (receiptRevocationError) throw receiptRevocationError;
   }
 
   async revokeKnown(heads = this.checks.keys(), summary = 'Live approval membership unavailable; prior authority revoked') {
