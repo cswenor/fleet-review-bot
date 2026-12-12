@@ -261,7 +261,6 @@ export class ApprovalGate {
         : this.affectedPull(number, head, metadataVeto));
       throw error;
     } finally {
-      blockedPull ||= Boolean(metadataVeto?.heads.size);
       if (blockedPull || changedHead) {
         // Visible groups and queue-error fallback retain their normal priority.
         const listedAtHead = (member) => member.number === number && member.head === head;
@@ -279,24 +278,9 @@ export class ApprovalGate {
         } catch (error) {
           receiptRevocationError = error;
         }
-        // Supplemental visible/fallback groups cannot spend the original
-        // revocations' budget, including the changed-head failure above.
-        if (metadataVeto?.supplementalGroups.size) {
-          try {
-            await this.revokeKnown(metadataVeto.supplementalGroups,
-              'PR hold or approval invalidated queue authority; re-evaluation required');
-          } catch (error) {
-            receiptRevocationError ??= error;
-          }
-        }
-        if (metadataVeto?.incompleteMembership) {
-          receiptRevocationError ??= new Error('Supplemental approval-gate membership incomplete');
-        }
         try {
-          // Match a confirmed draft/Gate veto by PR number even at an older head.
-          const listed = (members) => members?.some((member) => (
-            metadataVeto?.numbers.has(member.number) || (changedHead ? member.number === number : listedAtHead(member))
-          ));
+          const listed = (members) => members?.some(changedHead
+            ? (member) => member.number === number : listedAtHead);
           await withGitHubPriority('presentation', async () => {
             if (changedHead || unapprovedPull === undefined) {
               const { deferred, error } = await this.revokeReceiptGroups(number, head, listed);
@@ -306,9 +290,7 @@ export class ApprovalGate {
             if (!blockedPull) return;
 
             // Additional reads and writes must not take budget from existing revocations.
-            const sharedOnly = (members) => members?.some((member) => (
-              metadataVeto ? metadataVeto.heads.has(member.head) : member.head === head
-            )) && !listed(members);
+            const sharedOnly = (members) => members?.some((member) => member.head === head) && !listed(members);
             if (unapprovedPull !== undefined) {
               if (confirmListed || !this.dependencies.values().some(sharedOnly)) return;
               const current = await this.confirmReceiptPull(unapprovedPull, number, head);
@@ -316,6 +298,38 @@ export class ApprovalGate {
             }
             const { error } = await this.revokeReceiptGroups(number, head, sharedOnly);
             receiptRevocationError ??= error;
+          });
+        } catch (error) {
+          receiptRevocationError ??= error;
+        }
+      }
+
+      if (metadataVeto?.heads.size) {
+        // Normal and presentation priorities share a budget. Keep all
+        // supplemental work behind the original receipts, not just the head write.
+        if (metadataVeto.supplementalGroups.size) {
+          try {
+            await this.revokeKnown(metadataVeto.supplementalGroups,
+              'PR hold or approval invalidated queue authority; re-evaluation required');
+          } catch (error) {
+            receiptRevocationError ??= error;
+          }
+        }
+        if (metadataVeto.incompleteMembership) {
+          receiptRevocationError ??= new Error('Supplemental approval-gate membership incomplete');
+        }
+        const baseline = (members) => changedHead && members?.some((member) => member.number === number);
+        const listed = (members) => members?.some((member) => metadataVeto.numbers.has(member.number));
+        const shaOnly = (members) => members?.some((member) => metadataVeto.heads.has(member.head))
+          && !listed(members);
+        try {
+          await withGitHubPriority('presentation', async () => {
+            const { deferred, error } = await this.revokeReceiptGroups(number, head,
+              (members) => !baseline(members) && listed(members));
+            receiptRevocationError ??= error;
+            if (deferred) return;
+            const shared = await this.revokeReceiptGroups(number, head, (members) => !baseline(members) && shaOnly(members));
+            receiptRevocationError ??= shared.error;
           });
         } catch (error) {
           receiptRevocationError ??= error;
