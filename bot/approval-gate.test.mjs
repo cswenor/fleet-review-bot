@@ -310,7 +310,7 @@ function unbuiltTailFixture() {
   return f;
 }
 
-test('an empty queue preserves known synthetic receipts through a restart without reading refs', async (t) => {
+test('an empty queue fails live synthetic checks and preserves their group receipts', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'approval-empty-queue-'));
   const path = join(directory, 'state.sqlite');
   let store = new Store(path);
@@ -329,16 +329,93 @@ test('an empty queue preserves known synthetic receipts through a restart withou
   };
   f.advance();
   await gate.reconcile();
-  assert.equal(refReads, 0);
-  assert.equal(result(f, sha('e')).conclusion, 'success');
+  assert.equal(refReads, 1);
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
 
   store.close();
   store = new Store(path);
   gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
-  f.github.graphql = async () => { throw new Error('Queue discovery unavailable'); };
-  await assert.rejects(gate.reconcile());
-  assert.equal(result(f, sha('e')).conclusion, 'failure');
+  assert.equal(gate.isKnownSyntheticHead(sha('e')), true);
 });
+
+test('restart denies only the current exact App check on unmatched live refs', async (t) => {
+  const f = queuedFixture();
+  const [, orphan] = f.queue;
+  const orphanHead = orphan.headCommit.oid;
+  await f.gate.reconcile();
+  f.queue.pop();
+  const check = result(f, orphanHead);
+  f.checks.push({ ...check, id: 100 }, { ...check, id: 200, app: { id: f.github.appId + 1 } });
+  // A formerly green check on another live ref is no longer canonical.
+  const neutral = sha('8');
+  f.refs.push({ ref: `${f.refs[1].ref}-neutral`, object: { sha: neutral } },
+    { ref: `${f.refs[1].ref}-foreign`, object: { sha: sha('9') } },
+    { ref: `${f.refs[1].ref}-missing`, object: { sha: sha('7') } });
+  f.checks.push({ ...check, id: 101, head_sha: neutral },
+    { ...check, id: 102, head_sha: neutral, conclusion: 'neutral' },
+    { ...check, id: 103, head_sha: sha('9'), app: { id: f.github.appId + 1 } });
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const before = f.writes.length;
+  await gate.reconcile();
+  assert.deepEqual(f.writes.slice(before).map(({ id, head_sha, conclusion }) => [id, head_sha, conclusion]),
+    [[100, orphanHead, 'failure']]);
+  assert.equal(result(f, sha('d')).conclusion, 'success', 'the valid built prefix must stay green');
+});
+
+for (const fault of ['lost before write', 'lost after write', 'presentation budget']) {
+  test(`unmatched ref recovery after ${fault} leaves ordinary work and other eligible refs alone`, async (t) => {
+    const f = queuedFixture();
+    await f.gate.reconcile();
+    f.queue.length = 0;
+    f.pulls[0].labels = [{ name: 'hold' }];
+    const first = sha('d');
+    const second = sha('e');
+    const path = `${root}/check-runs/${result(f, first).id}`;
+    const request = f.github.request;
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const budget = new GitHubBudget({
+      store, scope: 'ref-sweep-budget', now: f.gate.now,
+      limits: { presentation: { charge: 1 } },
+    });
+    const app = new GitHubApp({
+      appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+      privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      fetchImpl: async (url, { method, body }) => Response.json(await request(method, new URL(url).pathname, JSON.parse(body))),
+    });
+    app.token = async () => 'fixture';
+    let faultActive = true;
+    f.github.request = async (method, endpoint, body) => {
+      if (method !== 'PATCH' || ![path, `${root}/check-runs/${result(f, second).id}`].includes(endpoint)) {
+        return request(method, endpoint, body);
+      }
+      assert.equal(githubPriority(), 'presentation');
+      if (!faultActive) return request(method, endpoint, body);
+      if (fault === 'presentation budget') return app.request(method, endpoint, body);
+      if (endpoint !== path) return request(method, endpoint, body);
+      if (fault === 'lost after write') await request(method, endpoint, body);
+      throw new Error('Lost PATCH response');
+    };
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    await gate.reconcile();
+    assert.equal(result(f, sha('a')).conclusion, 'failure', 'normal work precedes supplemental refs');
+    assert.equal(result(f, first).conclusion, fault === 'lost before write' ? 'success' : 'failure');
+    assert.equal(result(f, second).conclusion, fault === 'presentation budget' ? 'success' : 'failure');
+    assert.deepEqual(gate.sweep, { lastCompleteAt: null, failure: fault === 'presentation budget' ? 'deferred' : 'error' });
+
+    faultActive = false;
+    const before = f.writes.length;
+    f.advance();
+    await gate.reconcile();
+    assert.deepEqual(f.writes.slice(before).map(({ head_sha }) => head_sha),
+      fault === 'lost before write' ? [first] : fault === 'presentation budget' ? [second] : []);
+    assert.deepEqual(gate.sweep, { lastCompleteAt: f.gate.now(), failure: null });
+    assert.equal(result(f, first).conclusion, 'failure');
+    assert.equal(result(f, second).conclusion, 'failure');
+  });
+}
 
 for (const [trigger, observation] of [
   ['dismissal', 'empty'],
