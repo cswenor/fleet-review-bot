@@ -907,6 +907,8 @@ test('a SHA-only confirmation cannot spend the last slot needed for known drift 
     ...f.payload.merge_group, head_sha: extra, base_sha: sha('c'), head_ref: extraRef,
   } });
   for (const group of [original, extra]) assert.equal(result(f, group).conclusion, 'success');
+  await f.delivery('pull_request_review', 'submitted', f.pulls[1]);
+  assert.equal(result(f, head).conclusion, 'success');
 
   f.pulls[0].head = { sha: head };
   f.reviews.set(1, [{ ...approved(head)[0], state: 'DISMISSED' }]);
