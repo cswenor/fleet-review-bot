@@ -460,7 +460,8 @@ test('a later retarget operation failure does not replay an already-completed ca
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
 });
 
-test('restart during the changed-head write retains the omitted groups already linked by PR number', async (t) => {
+for (const interrupted of [sha('a'), sha('8')]) {
+test(`restart during the ${interrupted[0]} head write retains observed drift and omitted groups`, async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-drift-plan-'));
   const path = join(directory, 'state.sqlite');
@@ -480,7 +481,8 @@ test('restart during the changed-head write retains the omitted groups already l
   const reached = Promise.withResolvers();
   f.github.request = (method, endpoint, body) => {
     if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) pull.head.sha = next;
-    if (method === 'POST' && body?.head_sha === next && body.conclusion === 'failure') {
+    if (method !== 'GET' && (body?.head_sha ?? f.checks.find(({ id }) => endpoint.endsWith(`/${id}`))?.head_sha)
+      === interrupted && body?.conclusion === 'failure') {
       reached.resolve();
       return new Promise(() => {}); // The process stops while the write is unconfirmed.
     }
@@ -505,9 +507,10 @@ test('restart during the changed-head write retains the omitted groups already l
     await scheduler.retryReceivedNow();
   }
   assert.equal(result(f, pull.head.sha).conclusion, 'success');
-  for (const group of [sha('d'), sha('e')]) assert.equal(result(f, group).conclusion, 'failure');
+  for (const target of [sha('a'), next, sha('d'), sha('e')]) assert.equal(result(f, target)?.conclusion, 'failure');
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
 });
+}
 
 test('restart after a durable cancellation cannot cancel a replacement review', async (t) => {
   const f = queuedFixture();
@@ -1119,6 +1122,64 @@ test('the visible affected group gets the remaining budget before historical rec
   assert.equal(result(f, currentHead).conclusion, 'failure');
   for (const head of [sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
 });
+
+for (const interruption of ['journal abort', 'one presentation request on retry']) {
+  test(`held head and omitted groups recover together after ${interruption}`, async (t) => {
+    const f = queuedFixture();
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    const peer = pr(4);
+    f.pulls.push(peer);
+    f.reviews.set(4, approved());
+    await gate.reconcile();
+    const listed = sha('9');
+    const ref = 'refs/heads/gh-readonly-queue/main/pr-4-fixture';
+    f.queue.splice(0, f.queue.length, {
+      position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: listed },
+      pullRequest: { number: 4, headRefOid: sha('a') },
+    });
+    f.refs.push({ ref, object: { sha: listed } });
+    await gate.delivery('merge_group', { ...f.payload, merge_group: {
+      ...f.payload.merge_group, head_sha: listed, base_sha: sha('c'), head_ref: ref,
+    } });
+    f.queue.length = 0;
+    peer.labels = [{ name: 'hold' }];
+    const payload = { action: 'labeled', holdApplied: true,
+      repository: { full_name: repository }, pull_request: peer };
+    const id = 'hold-omitted-groups';
+    store.receiveDelivery(id, 'pull_request', payload, f.gate.now());
+    const request = f.github.request;
+    let groupWrites = 0;
+    let attemptedDenials = 0;
+    const listedId = result(f, listed).id;
+    const groupIds = [listedId, result(f, sha('d')).id, result(f, sha('e')).id];
+    f.github.request = (method, endpoint, body) => {
+      if (interruption === 'journal abort' && body?.conclusion === 'failure') {
+        attemptedDenials++;
+        throw new Error('Failure writes unavailable');
+      }
+      if (method === 'PATCH' && groupIds.some((check) => endpoint.endsWith(`/${check}`)) && groupWrites-- <= 0) {
+        throw Object.assign(new Error('Presentation budget exhausted'), { code: 'github_budget_deferred' });
+      }
+      return request(method, endpoint, body);
+    };
+
+    if (interruption === 'journal abort') {
+      store.run(`CREATE TRIGGER fail_hold_journal BEFORE INSERT ON approval_gate_revocations
+        WHEN NEW.head_sha='${listed}' BEGIN SELECT RAISE(ABORT, 'hold journal interrupted'); END`);
+      await assert.rejects(gate.delivery('pull_request', payload, id), /hold journal interrupted/u);
+      assert.equal(store.hasPendingRevocations(id), false, 'there must be no partial committed deny set');
+      assert.equal(attemptedDenials, 0, 'no denial may use a journal that failed to commit');
+    } else {
+      await gate.delivery('pull_request', payload, id);
+      groupWrites = 1;
+      await assert.rejects(gate.drainRevocations(id), { code: 'github_budget_deferred' });
+      assert.equal(result(f, listed).conclusion, 'failure', 'the directly listed group gets the last write');
+      assert.equal(result(f, sha('d')).conclusion, 'success');
+    }
+  });
+}
 
 for (const listedAttempt of ['last slot', 'lost response']) {
   test(`listed receipt gets priority and a ${listedAttempt} does not hide other revocations`, async (t) => {

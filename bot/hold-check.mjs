@@ -372,7 +372,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage, reason, group_head: target,
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
-    if (deniedBy !== undefined) recordDenials?.([target], deniedBy, pullHeadBlocked);
+    if (deniedBy !== undefined || headChanged) recordDenials?.([target], deniedBy ?? pull.number, pullHeadBlocked);
     await status(target, 'failure', 'Hold gate blocked or live membership could not be verified', diagnostic);
     if (!group && (base || reviewApp)) {
       // Hold-only callers retain conservative base-wide revocation. When App
@@ -393,7 +393,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
           || groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
             .some((member) => member.pullRequest.number === pull.number || member.pullRequest.headRefOid === target)));
         const heads = new Set(affected.map((entry) => entry?.headCommit?.oid));
-        if (deniedBy !== undefined) recordDenials?.(heads, deniedBy);
+        if (deniedBy !== undefined || headChanged) recordDenials?.(heads, deniedBy ?? pull.number);
         for (const sha of heads) {
           await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required');
         }

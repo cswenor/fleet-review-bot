@@ -124,7 +124,7 @@ export class Store {
         head_sha TEXT NOT NULL,check_run_id INTEGER,conclusion TEXT,PRIMARY KEY(app_id,repo,head_sha));
       CREATE TABLE IF NOT EXISTS approval_gate_revocations(
         delivery_id TEXT NOT NULL REFERENCES deliveries(id),app_id INTEGER NOT NULL,repo TEXT NOT NULL,
-        head_sha TEXT NOT NULL,member_pr INTEGER NOT NULL,priority INTEGER NOT NULL CHECK(priority IN (0,1)),
+        head_sha TEXT NOT NULL,member_pr INTEGER NOT NULL,priority INTEGER NOT NULL CHECK(priority BETWEEN 0 AND 3),
         evidence_at INTEGER NOT NULL,PRIMARY KEY(delivery_id,app_id,repo,head_sha));
       CREATE INDEX IF NOT EXISTS approval_gate_revocations_by_head
         ON approval_gate_revocations(app_id,repo,head_sha);
