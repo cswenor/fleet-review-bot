@@ -249,6 +249,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     throw new Error('Open PR pagination limit exceeded');
   };
   let entries;
+  let mainEntries;
   let base;
   try {
     await status(target, 'pending', 'Inspecting live holds and complete queue membership');
@@ -334,19 +335,19 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (!group) {
       // A PR branch may point directly at a synthetic queue commit. Its PR
       // event cannot grant that SHA authority without checking group members.
-      let mainEntries;
       for (const branch of shared.bases) {
         const queued = await readQueue(github, repo, branch, observeQueuePage);
         if (branch === 'main') mainEntries = queued;
-        if (headChanged && mainEntries) {
-          // Reuse the read that exposed drift for visible-group invalidation.
-          entries = mainEntries;
-          throw new Error('PR head changed during evaluation');
-        }
         requireData(!queued.some((entry) => entry.headCommit?.oid === target), 'PR head aliases a synthetic queue head');
       }
     }
+    // Preserve the final live read and its normal failure path, even after queue drift.
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
+    if (headChanged) {
+      // Only a denial from the queue observation itself reuses that read.
+      entries = mainEntries;
+      throw new Error('PR head changed during evaluation');
+    }
     // A missing built entry does not prove that the known queue ref is gone.
     // Leave its existing check alone; only a group evaluation can grant success.
     if (!group && isKnownSyntheticHead(target)) return false;

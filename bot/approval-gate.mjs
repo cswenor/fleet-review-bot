@@ -249,7 +249,7 @@ export class ApprovalGate {
       if (blockedPull || changedHead) {
         // Visible groups and queue-error fallback retain their normal priority.
         try {
-          if (!changedHead && unapprovedPull !== undefined && this.dependencies.values().some((members) =>
+          if (unapprovedPull !== undefined && this.dependencies.values().some((members) =>
             members?.some((member) => member.number === number && member.head === head))) {
             const current = await withGitHubPriority('presentation',
               () => this.confirmReceiptPull(unapprovedPull, number, head));

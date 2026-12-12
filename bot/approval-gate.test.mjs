@@ -409,6 +409,7 @@ for (const [trigger, observation] of [
 for (const observation of [
   'final PR list', 'hold live PR read', 'dismissal receipt confirmation', 'hold failure queue read',
   'healthy-path queue read', 'later queue head', 'partial queue read',
+  'receipt confirmation after queue drift', 'final PR list after queue drift',
 ]) {
   test(`head drift observed in ${observation} fails the new head and stored groups`, async () => {
     const f = queuedFixture();
@@ -429,6 +430,7 @@ for (const observation of [
 
     const before = f.writes.length;
     const graphql = f.github.graphql;
+    const laterRestDrift = observation.endsWith('after queue drift');
     let queueReads = 0;
     const move = () => {
       pull.head = { sha: next };
@@ -446,18 +448,23 @@ for (const observation of [
           totalCount: 2, pageInfo: { hasNextPage: true, endCursor: 'second' },
         } } } };
       };
-    } else if (observation.endsWith('queue read') || observation === 'later queue head') {
+    } else if (observation.endsWith('queue read') || observation === 'later queue head' || laterRestDrift) {
       // A hold on H1 skips further live PR reads; only the queue reports H2.
       if (observation.startsWith('hold')) pull.labels = [{ name: 'hold' }];
       f.github.graphql = (...args) => {
         queueReads++;
-        move();
-        f.queue.splice(0, f.queue.length, {
-          position: 1, state: 'QUEUED', headCommit: null, pullRequest: { number: 1, headRefOid: next },
-        });
+        if (observation === 'final PR list after queue drift' && queueReads === 2) f.queue.length = 0;
+        else {
+          if (observation !== 'healthy-path queue read') move();
+          f.queue.splice(0, f.queue.length, {
+            position: 1, state: 'QUEUED', headCommit: null,
+            pullRequest: { number: 1, headRefOid: laterRestDrift ? sha('8') : next },
+          });
+        }
         return graphql(...args);
       };
     }
+    if (observation === 'receipt confirmation after queue drift') f.reviews.set(1, []);
     if (['dismissal receipt confirmation', 'hold live PR read', 'later queue head'].includes(observation)) {
       if (observation === 'dismissal receipt confirmation') f.reviews.set(1, []);
       const request = f.github.request;
@@ -484,11 +491,17 @@ for (const observation of [
       .map((check) => check.conclusion), ['failure']);
     for (const group of [sha('d'), sha('e')]) assert.equal(result(f, group).conclusion, 'failure');
     assert.equal(result(f, sha('f')).conclusion, 'success');
-    if (observation === 'later queue head') assert.equal(result(f, sha('8')), undefined, 'only fail the last changed head');
-    if (observation === 'partial queue read') assert.equal(queueReads, 2, 'existing queue fallback ran');
+    if (observation === 'later queue head' || laterRestDrift) {
+      assert.equal(result(f, sha('8')), undefined, 'only fail the last changed head');
+    }
+    if (observation === 'partial queue read' || observation === 'final PR list after queue drift') {
+      assert.equal(queueReads, 2, 'existing queue fallback ran');
+    }
     else if (observation.endsWith('queue read')) assert.equal(queueReads, 1, 'reuse the queue read for invalidation');
 
     f.github.graphql = graphql;
+    f.queue.length = 0;
+    pull.head = { sha: next };
     pull.labels = [];
     f.reviews.set(1, approved(next));
     await f.delivery('pull_request_review', 'submitted');
