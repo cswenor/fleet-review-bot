@@ -1,4 +1,5 @@
 import { validJob } from './runner.mjs';
+import { matchesOperatorRule } from './operator-exemptions.mjs';
 
 const PRIMARY_MODEL = 'openai-codex/gpt-6.2-sol';
 const FALLBACK_MODEL = 'anthropic/claude-opus-5-5';
@@ -137,7 +138,7 @@ function hasFileLineReference(text, files, allowSourceAliases = true) {
 const policyCitation = new Set(['.github/review-policy.md']);
 
 function completePriorFindings(report, priors, entries, inspected, reviewPolicyHash, priorPolicies,
-  policyReclassifiedIds, baselineIds, operatorExemptions) {
+  policyReclassifiedIds, baselineIds, operatorRules, operatorOnlyIds) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
   for (const entry of entries) {
@@ -152,7 +153,8 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     if (byId.has(finding.id)) return false;
     byId.set(finding.id, finding);
   }
-  return priors.every(({ id, severity }) => {
+  return priors.every((prior) => {
+    const { id, severity } = prior;
     const finding = byId.get(id);
     if (finding?.baseline_base_line !== undefined) {
       if (severity !== 'blocking' || !files.has(`review/base/${finding.file}`)
@@ -171,10 +173,14 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
       return false;
     }
     if (finding?.status !== 'still_open') return false;
-    if (severity !== 'blocking' || finding.severity === 'blocking' || operatorExemptions) return true;
+    if (severity !== 'blocking' || finding.severity === 'blocking') return true;
     const priorHash = priorPolicies[id]?.sha256;
     if (!/^[0-9a-f]{64}$/u.test(priorHash ?? '') || !/^[0-9a-f]{64}$/u.test(reviewPolicyHash ?? '')
-      || priorHash === reviewPolicyHash || !hasFileLineReference(finding.resolution_reason, policyCitation, false)) return false;
+      || priorHash === reviewPolicyHash || !hasFileLineReference(finding.resolution_reason, policyCitation, false)) {
+      if (!matchesOperatorRule(operatorRules?.get(id), prior, finding)) return false;
+      operatorOnlyIds.push(id);
+      return true;
+    }
     policyReclassifiedIds.push(id);
     return true;
   });
@@ -182,7 +188,7 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
 
 export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = false, exitCode, signal,
   headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash, priorPolicies = {},
-  reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true, operatorExemptions = false }) {
+  reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true, operatorRules }) {
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
   if (signal) reasons.push('killed');
@@ -224,10 +230,10 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     .map((read) => read.path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''));
   const inspected = (target) => entries.has(target) && reads.some((path) => path === target
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
-  const policyReclassifiedIds = [], baselineIds = [];
+  const policyReclassifiedIds = [], baselineIds = [], operatorOnlyIds = [];
   if (session.json?.prior_findings_checked === false
       || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries, inspected,
-        reviewPolicyHash, priorPolicies, policyReclassifiedIds, baselineIds, operatorExemptions))) {
+        reviewPolicyHash, priorPolicies, policyReclassifiedIds, baselineIds, operatorRules, operatorOnlyIds))) {
     reasons.push('prior_findings_incomplete');
   }
   // Workspaces staged before the scope receipt used patch presence to select it.
@@ -257,5 +263,6 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     : undefined;
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings,
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
+    ...(pass && operatorOnlyIds.length > 0 && { operatorOnlyIds }),
     ...(pass && baselineIds.length > 0 && { baselineIds }) };
 }

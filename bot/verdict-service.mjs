@@ -1,6 +1,6 @@
 import { buildVerdictRequest, callJev, scoreVerdict } from './verdict.mjs';
 import { sanitize } from './evidence.mjs';
-import { assessOperatorFindings } from './operator-exemptions.mjs';
+import { assessOperatorFindings, exactHeadExemptions } from './operator-exemptions.mjs';
 
 function settlementInputs(review) {
   const policyIds = review.result.policyReclassifiedIds ?? [], baselineIds = review.result.baselineIds ?? [];
@@ -11,9 +11,9 @@ function settlementInputs(review) {
   return { priors, fixIds, policyIds, baselineIds };
 }
 
-function score(structuredFindings, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines }) {
+function score(structuredFindings, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines, exemptions }) {
   return scoreVerdict({ answers: response.answers, thresholds, model: response.model, structuredFindings,
-    fixIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines });
+    fixIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines, exemptions });
 }
 
 function redactJudgeState(value, clean) {
@@ -77,6 +77,7 @@ export class VerdictService {
       return { ...response, request_ids: [response.requestId], thresholds,
         ...score(findings, response, thresholds, inputs, {
           policy: Object.keys(evidence.policyChanges),
+          exemptions: exactHeadExemptions(review),
           baselines: evidence.trustedPolicy ? baselineIds : [],
         }) };
     } catch (error) {

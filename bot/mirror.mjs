@@ -8,7 +8,7 @@ import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs'
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
 import { validJob } from './runner.mjs';
-import { loadOperatorExemptions } from './operator-exemptions.mjs';
+import { exactHeadExemptions, loadOperatorExemptions } from './operator-exemptions.mjs';
 
 async function loadTrustedSource({ git, mainSha, path, reason }) {
   try {
@@ -50,9 +50,7 @@ export function loadThresholds({ git, mainSha }) {
 
 function sameReviewPolicy(current, previous) {
   return ['review_policy_sha256', 'review_config_sha256', 'review_overlay_sha256']
-    .every((key) => current[key] === previous?.[key])
-    && current.operator_exemptions?.sha256 === previous?.operator_exemptions?.sha256
-    && Boolean(current.operator_exemptions) === Boolean(previous?.operator_exemptions);
+    .every((key) => current[key] === previous?.[key]);
 }
 
 export class Mirror {
@@ -171,7 +169,7 @@ export class Mirror {
   carry(row, previous, pr, settledBaseline = false) {
     const work = this.chain.then(async () => {
       const prior = this.#matchingPrior(row, previous, pr);
-      if (!prior?.reportText || prior.policy?.operator_exemptions) return null;
+      if (!prior?.reportText || prior.policy?.operator_exemptions?.overrides?.length) return null;
       // The normalized PR patch cannot prove the baseline source stayed the same.
       if (prior.result.baselineIds?.length) return null;
       const validated = prior.verdict.validatedPolicyReclassifiedIds;
@@ -317,7 +315,7 @@ export class Mirror {
     const { scopedFindings, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
       reviewPolicyHash: metadata.policy.review_policy_sha256, priorPolicies: metadata.priorPolicies,
-      operatorExemptions: Boolean(metadata.policy.operator_exemptions),
+      operatorRules: exactHeadExemptions({ pr: row.pr, head_sha: row.head_sha, policy: metadata.policy }),
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
       allowModelFallback: false,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });

@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
-import { bindLiveBlockers, exactHeadExemptions } from './operator-exemptions.mjs';
+import { bindLiveBlockers } from './operator-exemptions.mjs';
 
 const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals(publication_id INTEGER PRIMARY KEY,
   pr INTEGER NOT NULL,head_sha TEXT NOT NULL,review_id INTEGER NOT NULL,pull_request_id TEXT NOT NULL,
@@ -322,10 +322,9 @@ export class Store {
         const proposed = new Set(intent.result.policyReclassifiedIds);
         const openBlockers = this.findings(current.pr, true);
         const blockers = new Set(openBlockers.map(({ id }) => id));
-        const exempted = exactHeadExemptions(intent);
-        bindLiveBlockers(intent, openBlockers, exempted);
+        const retained = bindLiveBlockers(intent, openBlockers);
         const requiresVerdict = (finding) => proposed.has(finding.id) || (blockers.has(finding.id)
-          && (finding.status === 'resolved' || finding.severity !== 'blocking' || exempted?.has(finding.id)));
+          && (finding.status === 'resolved' || finding.severity !== 'blocking' || retained?.has(finding.id)));
         const assigned = this.saveFindings(current, intent.findings.filter((finding) => !requiresVerdict(finding)));
         let index = 0;
         // Keep proposed closures in the report, not in authoritative blocker history.

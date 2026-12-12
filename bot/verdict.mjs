@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { assessOperatorFindings } from './operator-exemptions.mjs';
+import { assessOperatorFindings, exactHeadExemptions } from './operator-exemptions.mjs';
 
 // Wire contract: https://docs.typesafe.ai/api.md; gateway route: omp://auth-broker-gateway.md.
 // Choice options are criteria keys; Noul answers use `noul`, not a probabilities map.
@@ -101,7 +101,7 @@ export async function callJev({ gatewayUrl, token, body, fetchImpl = fetch }) {
 }
 
 export function scoreVerdict({ model, answers, thresholds, structuredFindings, fixIds = [], eligibleFixIds = fixIds,
-  policyIds = [], policyEvidenceIds = [], baselineIds = [], baselineEvidenceIds = [] }) {
+  policyIds = [], policyEvidenceIds = [], baselineIds = [], baselineEvidenceIds = [], exemptions }) {
   // The requested pin must still match the provider's returned calibration ID.
   // Provider misrouting never grants approval authority.
   const ambiguous = { decision: 'ambiguous' };
@@ -123,7 +123,7 @@ export function scoreVerdict({ model, answers, thresholds, structuredFindings, f
     ...(baselineIds.length && { validatedBaselineIds: baselineIds.filter((id) =>
       baselineEvidenceIds.includes(id) && validates(baselineQuestion(id), thresholds.baselineUnchangedMin ?? thresholds.priorResolvedMin)) }),
   };
-  if ((policyIds.length && evidence.validatedPolicyReclassifiedIds.length !== policyIds.length)
+  if (policyIds.some((id) => !exemptions?.has(id) && !evidence.validatedPolicyReclassifiedIds.includes(id))
     || (baselineIds.length && evidence.validatedBaselineIds.length !== baselineIds.length)
     || structuredFindings.some((finding) => finding.severity === 'blocking' && finding.status !== 'resolved')) {
     // A neutral result can leave an earlier exact-head approval in force.
@@ -141,7 +141,8 @@ export function findingsForPublication(review) {
   const baseline = review.result?.baselineIds ?? [];
   if (!proposed.length && !unverified.length && !baseline.length) return findings;
   const validated = review.verdict?.validatedPolicyReclassifiedIds ?? [];
-  const unsettled = new Set(proposed.filter((id) => !validated.includes(id)));
+  const exemptions = exactHeadExemptions(review);
+  const unsettled = new Set(proposed.filter((id) => !validated.includes(id) && !exemptions?.has(id)));
   const unsettledBaseline = new Set(baseline.filter((id) => !review.verdict?.validatedBaselineIds?.includes(id)));
   if (!unsettled.size && !unverified.length && !unsettledBaseline.size) return findings;
   // Keep the original proposals intact for an infrastructure retry of the judge.

@@ -130,18 +130,20 @@ trusted policy, not the raw PR diff or source excerpts. Missing or redaction-alt
 trusted policy prevents baseline settlement but does not stop evaluation of proposed fixes.
 A repair to the review-policy artifact can fix a defect in that artifact.
 Changing whether the same defect counts as blocking is instead a downgrade.
-Unless the repository opts into exact-head exemptions, a downgrade requires a
-trusted policy citation and separate judge validation against the trusted diff.
+A downgrade without a matching exact-head exemption requires a trusted policy
+citation and separate judge validation against the trusted diff.
 The source reviewer and judge distinguish fixes from downgrades; the bot does
 not verify the cited artifact's line contents. A PR's own policy edits are not
 trusted evidence for a downgrade. P2/P3 are visible in reviews and checks; they
 never require a fix, deferral or reply.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
-**Exact-head exemptions (native GitHub merge queue only).** To opt in, merge
+**Exact-head exemptions (native mode).** With `MERGE_LANE_ENABLED=false`, merge
 `.github/review-finding-overrides.json` as a regular file on the target
 repository's protected `main`. A maintainer verifies the published blocker on
-the exact PR head and copies its fields verbatim. For example:
+the exact PR head and copies its **Override blocker JSON** from the check
+details. If the repository is not opted in yet, merge an empty array and
+request a rereview to see the JSON. For example:
 
 ```json
 {
@@ -169,7 +171,8 @@ head SHA and `P2` or `P3`. The path, line, category, title and scenario must mat
 the open blocker exactly; an ID alone is not authority. No wildcards or
 duplicate PR/head/ID entries. An empty array opts in without granting exemptions;
 an invalid file grants none. With the legacy merge lane enabled, this file
-grants no exemptions: updating the PR branch would invalidate the head grant.
+grants no exemptions. Without a matching grant, the normal review and judge
+path still applies, including trusted-policy downgrades.
 After merging an entry, request a rereview of the target PR. An exemption
 applies only to that review head and doesn't close the blocker. A different
 head needs its own entry or normal verified closure. Code fixes,

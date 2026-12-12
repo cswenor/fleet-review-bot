@@ -11,11 +11,21 @@ const validBlocker = (blocker) => blocker && Object.keys(blocker).length === 5
   && text(blocker.path) && Number.isSafeInteger(blocker.line) && blocker.line > 0
   && text(blocker.category) && text(blocker.title) && text(blocker.scenario);
 
-const matchesBlocker = (rule, finding) => rule.blocker && rule.blocker.path === finding.file
-  && rule.blocker.line === finding.line && rule.blocker.category === finding.category
-  && rule.blocker.title === finding.title && rule.blocker.scenario === finding.scenario;
+export function blockerFields({ file: path, line, category, title, scenario }) {
+  return { path, line, category, title, scenario };
+}
 
-// Undefined means absent (legacy behavior). Present-but-invalid never opts out.
+const matchesBlocker = (blocker, finding) => blocker && blocker.path === finding.file
+  && blocker.line === finding.line && blocker.category === finding.category
+  && blocker.title === finding.title && blocker.scenario === finding.scenario;
+
+export function matchesOperatorRule(rule, prior, finding) {
+  return rule && prior.severity === 'blocking' && finding.status === 'still_open'
+    && finding.baseline_base_line === undefined
+    && matchesBlocker(rule.blocker, prior) && matchesBlocker(rule.blocker, finding);
+}
+
+// Keep invalid-file evidence, but only a valid file can supply grants.
 export async function loadOperatorExemptions(mainSha, git) {
   const entry = await git('--no-replace-objects', '--literal-pathspecs', 'ls-tree', '-l', '-z', mainSha, '--', OPERATOR_EXEMPTIONS_PATH);
   if (!entry) return undefined;
@@ -56,18 +66,37 @@ export function exactHeadExemptions(review) {
 
 // An earlier intent can rewrite the ledger after this review took its snapshot.
 // Narrow authority inside publicationIntent's transaction, before the judge.
-export function bindLiveBlockers(review, openBlockers, exemptions) {
-  if (exemptions?.size) {
-    review.policy.operator_exemptions.overrides = openBlockers.flatMap((blocker) => {
-      const rule = exemptions.get(blocker.id);
-      return rule && matchesBlocker(rule, blocker) ? [rule] : [];
-    });
+export function bindLiveBlockers(review, openBlockers) {
+  const rules = exactHeadExemptions(review);
+  if (!rules?.size) return;
+  const priors = new Map(review.priorFindings.map((finding) => [finding.id, finding]));
+  const reports = new Map(review.findings.filter(({ status }) => status === 'still_open')
+    .map((finding) => [finding.id, finding]));
+  const keep = new Set();
+  const bound = [];
+  for (const blocker of openBlockers) {
+    const rule = rules.get(blocker.id);
+    const prior = priors.get(blocker.id);
+    const report = reports.get(blocker.id);
+    if (!rule || !prior || !report) continue;
+    if (!matchesBlocker(blockerFields(prior), blocker)) {
+      // The report was prepared from a stale blocker. Do not overwrite the
+      // intervening write (or apply a grant to it) in this publication intent.
+      keep.add(blocker.id);
+    } else if (matchesOperatorRule(rule, blocker, report)) {
+      keep.add(blocker.id);
+      bound.push(rule);
+    }
+    // A non-exempt report on a current prior can update the blocking evidence.
   }
+  review.policy.operator_exemptions.overrides = bound;
+  return keep;
 }
 
 export function assessOperatorFindings(review) {
-  if (!review.policy?.operator_exemptions || !review.priorFindings?.length) return review.findings;
   const exemptions = exactHeadExemptions(review);
+  const operatorOnly = review.result?.operatorOnlyIds;
+  if (!exemptions?.size && !operatorOnly?.length) return review.findings;
   const priors = new Map(review.priorFindings
     .filter(({ severity, status }) => severity === 'blocking' && status !== 'resolved')
     .map((finding) => [finding.id, finding]));
@@ -75,8 +104,8 @@ export function assessOperatorFindings(review) {
     const prior = finding.status === 'still_open' && priors.get(finding.id);
     if (!prior) return finding;
     const rule = exemptions?.get(finding.id);
-    const severity = rule && matchesBlocker(rule, prior) && matchesBlocker(rule, finding) ? rule.severity : undefined;
-    if (!severity && finding.severity === 'blocking') return finding;
+    const severity = matchesOperatorRule(rule, prior, finding) ? rule.severity : undefined;
+    if (!severity && !operatorOnly?.includes(finding.id)) return finding;
     const { file, line, title, scenario, category, stock_replacement, introduced_by_pr } = prior;
     return { ...finding, file, line, title, scenario, category, stock_replacement, introduced_by_pr,
       severity: severity ?? 'blocking',
