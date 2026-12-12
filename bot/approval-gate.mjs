@@ -1,5 +1,6 @@
 import { REVIEW_BOT } from './identity.mjs';
 import { isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
+import { HOLD_LABEL } from './merge-gate.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const APPROVAL_GATE = 'app-approval';
@@ -202,6 +203,17 @@ export class ApprovalGate {
         // A delayed webhook is only a PR identity hint: fetch its current head.
         number = payload.pull_request?.number ?? payload.number;
         if (!Number.isSafeInteger(number) || number < 1) throw new Error('Missing approval-gate PR identity');
+        const dismissed = event === 'pull_request_review' && payload.action === 'dismissed';
+        const held = event === 'pull_request' && payload.action === 'labeled'
+          && payload.label?.name?.toLowerCase() === HOLD_LABEL;
+        if (dismissed || held) {
+          // A queue read can omit a still-live group. Revoke known member authority before live discovery.
+          const groups = [];
+          for (const [sha, members] of this.dependencies) {
+            if (members?.some((member) => member.number === number)) groups.push(sha);
+          }
+          await this.revokeKnown(groups, 'Member review dismissed or hold applied; re-evaluation required');
+        }
         const pr = await this.github.request('GET', `${this.base}/pulls/${number}`);
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr });
@@ -214,10 +226,10 @@ export class ApprovalGate {
     }
   }
 
-  async revokeKnown(heads = this.checks.keys()) {
+  async revokeKnown(heads = this.checks.keys(), summary = 'Live approval membership unavailable; prior authority revoked') {
     let failed = false;
     for (const sha of [...heads]) {
-      try { await this.publish(sha, 'failure', 'Live approval membership unavailable; prior authority revoked'); }
+      try { await this.publish(sha, 'failure', summary); }
       catch { failed = true; }
     }
     if (failed) throw new Error('Known approval-gate authority could not be fully revoked');

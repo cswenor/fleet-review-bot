@@ -338,6 +338,50 @@ test('an empty queue preserves known synthetic receipts through a restart withou
   assert.equal(result(f, sha('e')).conclusion, 'failure');
 });
 
+for (const [trigger, observation] of [
+  ['dismissal', 'empty'],
+  ['hold', 'changed'],
+  ['dismissal', 'unavailable'],
+]) {
+  test(`member ${trigger} revokes stored groups when the queue is ${observation}`, async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'approval-member-revocation-'));
+    const path = join(directory, 'state.sqlite');
+    let store = new Store(path);
+    t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+    const f = queuedFixture();
+    let gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    await gate.reconcile();
+    const groups = [sha('d'), sha('e')];
+    for (const head of groups) assert.equal(result(f, head).conclusion, 'success');
+
+    store.close();
+    store = new Store(path);
+    gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    if (observation === 'unavailable') {
+      f.github.graphql = async () => { throw new Error('Queue unavailable'); };
+    } else {
+      f.queue.length = observation === 'changed' ? 1 : 0;
+    }
+    const before = f.writes.length;
+    const pull = f.pulls[trigger === 'hold' ? 1 : 0];
+    const label = { name: 'Hold' };
+    if (trigger === 'hold') pull.labels = [label];
+    else f.reviews.set(pull.number, [{ ...approved()[0], state: 'DISMISSED' }]);
+    const delivery = gate.delivery(trigger === 'hold' ? 'pull_request' : 'pull_request_review', {
+      action: trigger === 'hold' ? 'labeled' : 'dismissed',
+      label, repository: { full_name: repository }, pull_request: pull,
+    });
+    if (observation === 'unavailable') await assert.rejects(delivery, /revocation incomplete/u);
+    else await delivery;
+
+    const affected = trigger === 'hold' ? [sha('e')] : groups;
+    for (const head of groups) assert.equal(result(f, head).conclusion, affected.includes(head) ? 'failure' : 'success', head);
+    assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]).sort(),
+      [pull.head.sha, ...affected].map((head) => [head, 'failure']).sort());
+    assert.equal(result(f, f.pulls[2].head.sha).conclusion, 'success');
+  });
+}
+
 test('an open PR keeps its synthetic receipt observed even when publication is deferred', async () => {
   const f = queuedFixture();
   const syntheticHead = sha('e');

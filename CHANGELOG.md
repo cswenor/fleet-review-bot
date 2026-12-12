@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Revoke approval checks for known merge groups when a member review is dismissed or a hold label is applied, even when GitHub's queue view no longer lists the group.
 - Preserve receipts for verified merge groups when GitHub reports an empty queue. PR events cannot grant new approval to those synthetic heads when their built queue entries are missing.
 - Keep approvals for unchanged merge-queue prefixes when another PR joins behind them.
 - Require regular Git files for trusted review policy, reviewer configuration, and verdict thresholds. Symlinks, submodules, and directories are rejected.
