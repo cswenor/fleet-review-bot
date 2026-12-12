@@ -253,14 +253,15 @@ export class Store {
     const review = JSON.parse(row.result_json);
     // Delta evidence cannot fulfill an explicit request for a full review.
     if (review.review_route?.scope === 'delta') return;
-    // A human decision gate keeps the fence but terminates automatic recovery.
-    if (row.conclusion === 'neutral' && review.waitingForHuman === true) {
+    // A failing check can fence stale same-head approval without deciding the review.
+    const decision = review.verdict?.decision;
+    if (decision === 'ambiguous' && review.waitingForHuman === true) {
       if (gated) return;
       this.run(`UPDATE rerequests SET parked=1 WHERE pr=? AND head_sha=? AND id<=?
         AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.pr, row.head_sha, row.rerequest_watermark);
       return;
     }
-    if (!['success', 'failure'].includes(row.conclusion) || review.result?.pass !== true) return;
+    if ((decision !== 'approve' && decision !== 'block') || review.result?.pass !== true || review.verdict.reason) return;
     this.run(`UPDATE rerequests SET satisfied_by_review_id=? WHERE pr=? AND head_sha=? AND id<=?
       AND (?=0 OR parked=1) AND satisfied_by_review_id IS NULL AND moot_at IS NULL`,
     row.id, row.pr, row.head_sha, row.rerequest_watermark, gated);

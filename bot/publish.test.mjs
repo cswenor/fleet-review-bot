@@ -177,24 +177,34 @@ test('an inconclusive re-review fails the required check while same-head tempora
   store.publicationIntent(initialRow, initial);
   store.completePublication(initialRow, initial, 'failure', 2);
   const blockerId = initial.findings[0].id;
-  const publish = async ({ headSha = head, pass, fresh = false }) => {
+  const publish = async ({ headSha = head, pass, fresh = false, verdict, waitingForHuman = false }) => {
     const row = queue(headSha);
     const freshIds = fresh ? [blockerId] : [];
     const result = { ...review, head_sha: headSha,
       findings: fresh ? [{ ...finding, id: blockerId, status: 'still_open' }] : [],
       result: { ...review.result, pass, reasons: pass ? [] : ['prior_findings_incomplete'],
         policyReclassifiedIds: freshIds, freshPolicyReclassifiedIds: freshIds },
-      verdict: pass ? { ...review.verdict, validatedPolicyReclassifiedIds: freshIds } : undefined };
+      verdict: pass ? verdict ?? { ...review.verdict, validatedPolicyReclassifiedIds: freshIds } : undefined,
+      waitingForHuman };
     store.publicationIntent(row, result);
     const conclusion = await publisher.completed(row, result, diff);
     store.completePublication(row, result, conclusion, 2);
     return bodies.at(-1).body.conclusion;
   };
   assert.equal(await publish({ pass: true, fresh: true }), 'success');
+  const request = store.recordRerequest('same-head-rerequest', head, 3);
+  const rerequest = () => store.bindRerequest(request.id, review.pr, { verified: true });
+  rerequest();
   assert.equal(await publish({ pass: false }), 'failure');
-  assert.equal(await publish({ pass: false }), 'failure', 'an unsuccessful retry does not acquire authority');
+  assert.equal(await publish({ pass: true, verdict: { decision: 'ambiguous', reason: 'verdict_unavailable' } }), 'failure');
+  assert.equal(rerequest().satisfied_by_review_id, null, 'a judge outage must not consume the re-request');
+  assert.equal(rerequest().parked, 0, 'a judge outage remains retryable');
+  assert.equal(await publish({ pass: true, verdict: { decision: 'ambiguous' }, waitingForHuman: true }), 'failure');
+  assert.equal(rerequest().satisfied_by_review_id, null, 'a human decision is not a verdict');
+  assert.equal(rerequest().parked, 1, 'human parking is independent of check color');
   assert.equal(await publish({ pass: false, headSha: 'c'.repeat(40) }), 'neutral');
   assert.equal(await publish({ pass: true }), 'success', 'the head can independently regain authority');
+  assert.equal(rerequest().satisfied_by_review_id, store.latest(review.pr, head).id);
   assert.equal(await publish({ pass: false }), 'neutral');
 });
 
