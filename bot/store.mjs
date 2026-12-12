@@ -367,6 +367,11 @@ export class Store {
   }
   recordVerdict(row, review) {
     this.#publishingReview(row);
+    if (review.verdict?.temporaryPolicyIds?.length) {
+      review.result.freshPolicyReclassifiedIds = [...new Set([
+        ...(review.result.freshPolicyReclassifiedIds ?? []), ...review.verdict.temporaryPolicyIds,
+      ])];
+    }
     if (!review.carried_forward_from) {
       const { unverified } = this.#priorSettlements(review, row.pr);
       if (unverified.length) review.unverifiedResolvedIds = unverified;
@@ -404,11 +409,25 @@ export class Store {
     return prior?.result_json && JSON.parse(prior.result_json).result?.freshPolicyReclassifiedIds?.length
       ? 'failure' : 'neutral';
   }
-  temporaryApprovalVeto(pr, head_sha) {
-    const attempt = this.get(`SELECT id,pr,head_sha,status,conclusion FROM reviews WHERE pr=? AND head_sha=?
-      AND base_ref='main' AND status IN ('publishing','completed','failed') ORDER BY id DESC LIMIT 1`, pr, head_sha);
-    return Boolean(attempt && !(attempt.status === 'completed' && attempt.conclusion === 'success')
-      && this.inconclusiveReviewConclusion(attempt) === 'failure');
+  temporaryApprovalNeedsReplacement(pr, head_sha, before = Number.MAX_SAFE_INTEGER) {
+    // An unadmitted green review cannot replace the approval that authorized
+    // this head, or hide a later failure that invalidated that approval.
+    const approval = this.get(`SELECT a.review_id FROM approvals a JOIN reviews r ON r.id=a.review_id
+      WHERE a.pr=? AND a.head_sha=? AND a.review_id<? AND r.base_ref='main'
+      AND r.status='completed' AND r.conclusion='success'
+      AND a.outcome IN ('approved','merged_direct') AND a.github_review_id IS NOT NULL
+      ORDER BY a.review_id DESC LIMIT 1`, pr, head_sha, before);
+    return Boolean(this.get(`SELECT 1 FROM reviews rated JOIN reviews later
+      ON later.pr=rated.pr AND later.head_sha=rated.head_sha AND later.id>rated.id
+      WHERE rated.pr=? AND rated.head_sha=? AND rated.id>=? AND later.id<?
+      AND rated.base_ref='main' AND rated.status='completed' AND rated.conclusion='success'
+      AND json_array_length(rated.result_json, '$.result.freshPolicyReclassifiedIds')>0
+      AND later.base_ref='main' AND (
+        later.status='failed' OR (later.status='completed' AND later.conclusion IS NOT 'success')
+        OR (later.status='publishing' AND (later.conclusion='failure'
+          OR json_extract(later.result_json, '$.result.pass')=0
+          OR json_extract(later.result_json, '$.verdict.decision') IN ('block','ambiguous')))
+      ) LIMIT 1`, pr, head_sha, approval?.review_id ?? 0, before));
   }
   exhaustedFailure(pr, head) {
     return this.get(`SELECT id, reason FROM reviews WHERE pr=? AND head_sha=? AND status='failed'

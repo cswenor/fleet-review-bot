@@ -422,6 +422,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const criteriaChange = await rerate('main-changed-criteria', { resolution_reason: 'Criterion changed at .github/review-policy.md:2.' });
   assert.deepEqual(criteriaChange.result.policyReclassifiedIds, [blockerId]);
   assert.equal(criteriaChange.result.freshPolicyReclassifiedIds, undefined, 'a substantive change retains legacy precedence');
+  assert.deepEqual(criteriaChange.result.freshPolicyFallbackIds, [blockerId], 'an unverified criterion change cannot foreclose the temporary route');
   const [change] = Object.values(await mirror.policyChanges(criteriaChange, [blockerId]));
   assert.match(change, /^\+Uncommon retries are advisory\.$/mu, 'judge still gets the verified policy diff');
   assert.doesNotMatch(change, /Fresh full-review prior blocker downgrades/u, 'judge cannot use the switch as a criterion');

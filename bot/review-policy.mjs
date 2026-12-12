@@ -7,6 +7,10 @@ export function freshDowngradeSeverities(policy) {
   return freshDowngradeDirective.exec(policy ?? '')?.[2].split(', ') ?? [];
 }
 
+export function substantivePolicy(policy) {
+  return policy?.replace(freshDowngradeDirective, '$1\n'); // Preserve citation line indices.
+}
+
 export function freshDowngradeDirectiveLine(policy) {
   const match = freshDowngradeDirective.exec(policy ?? '');
   return match && match[1].split('\n').length;

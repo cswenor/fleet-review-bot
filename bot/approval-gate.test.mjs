@@ -97,7 +97,11 @@ test('a later report for one PR cannot clear a sibling temporary-approval veto o
     store.completePublication(row, { ...review, findings: [] }, pass ? 'success' : 'failure', 2);
     return row;
   };
-  publish(a, true, true);
+  const admit = ({ id }, github_review_id) => {
+    store.reserveApproval({ ...a, id, publication_id: id }, 'PR_A', 3);
+    store.updateApproval(id, { outcome: 'approved', github_review_id }, 3);
+  };
+  admit(publish(a, true, true), 1);
   await f.delivery('pull_request_review', 'submitted');
   assert.equal(result(f).conclusion, 'success');
   const failed = publish(a, false);
@@ -111,8 +115,19 @@ test('a later report for one PR cannot clear a sibling temporary-approval veto o
   await f.gate.reconcile();
   assert.equal(result(f).conclusion, 'failure', 'reconciliation cannot clear A’s veto');
   assert.deepEqual([...f.reviews.values()], [approved(), approved()], 'neither native approval was mutated');
-  assert.equal(store.temporaryApprovalVeto(2, head_sha), false, 'B has no per-PR veto');
-  await f.gate.refreshTemporaryApproval(publish(a, true, true));
+  const green = publish(a, true);
+  await f.gate.refreshTemporaryApproval(green);
+  assert.equal(result(f).conclusion, 'failure', 'green verdict without admitted approval cannot restore authority');
+  f.pulls[0].state = 'closed';
+  f.pulls.shift(); // Only B remains open with the shared head.
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'success', 'the temporary veto does not belong to B');
+  f.pulls.unshift(pr(1));
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'failure');
+  admit(green, 2);
+  f.reviews.set(1, [{ ...approved()[0], id: 2 }]);
+  await f.gate.refreshTemporaryApproval(green);
   assert.equal(result(f).conclusion, 'success');
 });
 

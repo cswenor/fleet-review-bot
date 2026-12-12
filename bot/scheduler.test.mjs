@@ -9,6 +9,7 @@ import { Publisher } from './publish.mjs';
 import { Mirror } from './mirror.mjs';
 import { prContextDigest } from './evidence.mjs';
 import { Approval } from './approval.mjs';
+import { ApprovalGate } from './approval-gate.mjs';
 import { Shepherd } from './shepherd.mjs';
 import { minimalPayload } from './webhook.mjs';
 import { readSelectionDrainRequest } from './merge-drain.mjs';
@@ -1341,6 +1342,33 @@ test('losing or restarting a same-head re-review cannot restore the temporary ap
         kind === 'check' && id === row.id && conclusion === 'failure' && summary === reason));
     });
   }
+});
+
+test('temporary approval revocation backoff leaves restart recovery pending without aborting startup', async (t) => {
+  const f = await fixture(t);
+  const request = { base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'rerequested' };
+  const prior = f.store.enqueue(request, 1);
+  f.store.update(prior.id, { status: 'completed', conclusion: 'success',
+    result_json: JSON.stringify({ result: { pass: true, freshPolicyReclassifiedIds: ['F1'] } }) });
+  const row = f.store.enqueue(request, 2);
+  f.store.update(row.id, { status: 'running', check_run_id: 101, run_id: '1-aaaaaaaaaaaa-12345678' });
+  let limited = true;
+  const gate = new ApprovalGate({ store: f.store, github: {
+    ...f.github,
+    paginate: async () => {
+      if (limited) throw Object.assign(new Error('Backoff'), { code: 'github_rate_limited', retryAt: 2000000 });
+      return [];
+    },
+    request: async (_method, _path, body) => ({ ...body, id: 102, app: { id: Number(f.github.appId) } }),
+  } });
+  f.scheduler.approvalGate = gate;
+  await f.scheduler.recover({ waitForPublications: false });
+  assert.equal(f.store.review(row.id).reason, 'restart_terminal_pending');
+  assert.equal(f.calls.some(([kind, id, conclusion]) => kind === 'check' && id === row.id && conclusion === 'failure'), false);
+  limited = false;
+  await f.scheduler.resumeRestartTerminals();
+  assert.equal(f.store.review(row.id).reason, 'restart');
+  assert.ok(f.calls.some(([kind, id, conclusion]) => kind === 'check' && id === row.id && conclusion === 'failure'));
 });
 
 test('completed execution re-checks head, persists findings and publishes once after transient check failure', async (t) => {

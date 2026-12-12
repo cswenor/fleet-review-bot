@@ -1272,6 +1272,10 @@ export class Scheduler {
     review.approval = { ...receipt, branch_update: this.mergeLaneEnabled
       ? this.store.failedUpdate(row.pr, row.head_sha)?.outcome ?? null : null };
     this.store.update(row.id, { result_json: JSON.stringify(review) });
+    if (['approved', 'merged_direct'].includes(receipt.outcome) && receipt.github_review_id !== null
+      && this.store.temporaryApprovalNeedsReplacement(row.pr, row.head_sha, row.id)) {
+      await this.approvalGate?.refreshTemporaryApproval(row);
+    }
     // A completed review/approval is lane work, not a request to wait behind
     // informational status updates and an unrelated full-repository sweep.
     if (this.mergeLaneEnabled && !alreadyApproved && receipt.outcome === 'approved' && this.shepherd) {
@@ -1307,12 +1311,7 @@ export class Scheduler {
       this.releasedRuns.delete(row.run_id);
       // Only completed-row reconciliation retries approval and evidence. A
       // tail error must never reenter publication or review-start recovery.
-      try {
-        await this.approveCompleted(completed, review);
-        if (completed.conclusion === 'success' && this.store.inconclusiveReviewConclusion(completed) === 'failure') {
-          await this.approvalGate?.refreshTemporaryApproval(completed);
-        }
-      }
+      try { await this.approveCompleted(completed, review); }
       catch (error) {
         if (this.deferBudget(error, row.pr, 'approval')) return;
         if (error.message !== 'publication_cancelled') this.recordPollFailure(completed, error, 'approval_reconcile_pending');

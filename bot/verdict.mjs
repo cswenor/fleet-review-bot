@@ -100,7 +100,8 @@ export async function callJev({ gatewayUrl, token, body, fetchImpl = fetch }) {
 }
 
 export function scoreVerdict({ model, answers, thresholds, structuredFindings, fixIds = [], eligibleFixIds = fixIds,
-  policyIds = [], policyEvidenceIds = [], freshPolicyReclassifiedIds = [], baselineIds = [], baselineEvidenceIds = [] }) {
+  policyIds = [], policyEvidenceIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [],
+  baselineIds = [], baselineEvidenceIds = [] }) {
   // The requested pin must still match the provider's returned calibration ID.
   // Provider misrouting never grants approval authority.
   const ambiguous = { decision: 'ambiguous' };
@@ -115,10 +116,13 @@ export function scoreVerdict({ model, answers, thresholds, structuredFindings, f
     const value = answers?.[question]?.noul;
     return probability(value) && value >= minimum;
   };
+  const legacyValidated = (id) => policyEvidenceIds.includes(id) && validates(policyQuestion(id));
+  const temporaryPolicyIds = freshPolicyFallbackIds.filter((id) => !legacyValidated(id));
   const evidence = {
     validatedCodeFixIds: fixIds.filter((id) => eligibleFixIds.includes(id) && validates(fixQuestion(id))),
     ...(policyIds.length && { validatedPolicyReclassifiedIds: policyIds.filter((id) =>
-      freshPolicyReclassifiedIds.includes(id) || (policyEvidenceIds.includes(id) && validates(policyQuestion(id)))) }),
+      freshPolicyReclassifiedIds.includes(id) || temporaryPolicyIds.includes(id) || legacyValidated(id)) }),
+    ...(temporaryPolicyIds.length && { temporaryPolicyIds }),
     ...(baselineIds.length && { validatedBaselineIds: baselineIds.filter((id) =>
       baselineEvidenceIds.includes(id) && validates(baselineQuestion(id), thresholds.baselineUnchangedMin ?? thresholds.priorResolvedMin)) }),
   };

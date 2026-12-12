@@ -159,9 +159,11 @@ applies only to this review's publication. The blocker stays in the ledger, and
 each later review must account for it again. An inconclusive re-review of the
 same head after an opted-in success fails the required review check and prevents
 the App approval gate from accepting that PR's prior approval. This remains true
-when another PR shares the same head. An eligible citation of a changed trusted
-criterion still goes to the judge and can settle the blocker durably; the judge
-does not receive the opt-in directive as evidence of a change. Adding or removing
+when another PR shares the same head. A later fresh passing review must also get
+App approval before the gate restores authority. A citation of a changed trusted
+criterion can settle the blocker durably if the judge verifies it; if it does
+not, an independently eligible temporary rating can still apply. The judge does
+not receive the opt-in directive as trusted criteria. Adding or removing
 only the opt-in bullet does not change the review criteria when both receipts
 have a criteria fingerprint. Older blocker receipts track only the full policy
 hash, so a switch-only edit can still send a cited downgrade to the legacy judge.

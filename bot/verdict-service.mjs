@@ -1,5 +1,6 @@
 import { buildVerdictRequest, callJev, scoreVerdict } from './verdict.mjs';
 import { sanitize } from './evidence.mjs';
+import { substantivePolicy } from './review-policy.mjs';
 
 function settlementInputs(review) {
   const policyIds = review.result.policyReclassifiedIds ?? [], baselineIds = review.result.baselineIds ?? [];
@@ -13,7 +14,8 @@ function settlementInputs(review) {
 function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines }) {
   return scoreVerdict({ answers: response.answers, thresholds, model: response.model, structuredFindings: review.findings,
     fixIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines,
-    freshPolicyReclassifiedIds: review.result.freshPolicyReclassifiedIds });
+    freshPolicyReclassifiedIds: review.result.freshPolicyReclassifiedIds,
+    freshPolicyFallbackIds: review.result.freshPolicyFallbackIds });
 }
 
 function redactJudgeState(value, clean) {
@@ -60,7 +62,7 @@ export class VerdictService {
       const policyChanges = judgePolicyIds.length ? await this.mirror.policyChanges(review, judgePolicyIds) : {};
       const options = { secrets: [this.token, this.judgeToken, ...this.secrets], limit: Infinity };
       const evidence = authorizedEvidence({ policyChanges,
-        trustedPolicy: baselineIds.length ? review.policy.review_policy_text : undefined },
+        trustedPolicy: baselineIds.length ? substantivePolicy(review.policy.review_policy_text) : undefined },
       { ...options, neutralizeMentions: false });
       const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText,
         priorFindings: priors.filter(({ id }) => fixIds.includes(id)),
