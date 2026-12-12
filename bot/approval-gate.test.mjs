@@ -1464,6 +1464,82 @@ test('one hard exact rejection is not repeated by another delivery or the fresh 
   for (const id of ['first', 'second']) assert.equal(store.hasPendingRevocations(id), true);
 });
 
+test('a later live hold revokes a same-pass verified success after journal replay', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await gate.reconcile();
+  const head = sha('a');
+  const peer = pr(4, head);
+  f.pulls.push(peer);
+  f.reviews.set(peer.number, approved(head));
+  f.queue.length = 0;
+  const id = 'shared-head-recovery';
+  store.receiveDelivery(id, 'pull_request', {}, f.gate.now());
+  gate.recordRevocations(id, [head], 1, 0);
+  const checkPath = `${root}/check-runs/${result(f, head).id}`;
+  const outcomes = [];
+  const request = f.github.request;
+  f.github.request = (method, endpoint, body) => {
+    const response = request(method, endpoint, body);
+    if (method === 'PATCH' && endpoint === checkPath) {
+      outcomes.push(body.conclusion);
+      if (body.conclusion === 'success') peer.labels = [{ name: 'hold' }];
+    }
+    return response;
+  };
+  const paginate = f.github.paginate;
+  f.github.paginate = (path, key) => path.startsWith(`${root}/pulls?`) ? [] : paginate(path, key);
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
+  f.advance();
+  scheduler.lastPruneAt = f.gate.now();
+  await scheduler.tick();
+  assert.deepEqual(outcomes, ['failure', 'success', 'failure']);
+  assert.equal(result(f, head).conclusion, 'failure');
+});
+
+test('deferred peer confirmation re-evaluates drift without binding a native suffix', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const pull = f.pulls[0];
+  const peer = pr(4);
+  f.pulls.push(peer);
+  f.reviews.set(peer.number, approved());
+  await gate.reconcile();
+  f.reviews.set(peer.number, []);
+  f.queue.length = 0;
+  const next = sha('8');
+  const request = f.github.request;
+  let deferrals = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`)) pull.head.sha = next;
+    if (method === 'GET' && endpoint === `${root}/pulls/4` && githubPriority() === 'presentation') {
+      deferrals++;
+      throw Object.assign(new Error('Peer confirmation deferred'), { code: 'github_budget_deferred' });
+    }
+    return request(method, endpoint, body);
+  };
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
+  const id = 'deferred-peer-confirmation';
+  store.receiveDelivery(id, 'pull_request_review', {
+    action: 'dismissed', repository: { full_name: repository }, pull_request: pull,
+  }, f.gate.now());
+  await assert.rejects(scheduler.processDelivery(id), /Peer confirmation deferred/u);
+  assert.equal(deferrals, 1);
+  assert.equal(result(f, next), undefined);
+  assert.equal(store.get('SELECT pending_native_json FROM deliveries WHERE id=?', id).pending_native_json, null);
+  f.github.request = request;
+  pull.head.sha = sha('9');
+  f.reviews.set(pull.number, approved(pull.head.sha));
+  f.advance();
+  await scheduler.retryReceivedNow();
+  assert.equal(result(f, next), undefined);
+  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+});
+
 test('journal recovery precedes independent cancellation backoff and holds the bound native suffix', async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-cancel-plan-'));
@@ -1472,16 +1548,15 @@ test('journal recovery precedes independent cancellation backoff and holds the b
   t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
   const queued = [];
   const terminal = [];
-  let terminalStatus = 422;
+  let terminalStatus = 422, boundTerminalStatus = 200;
   const start = () => {
     const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
     const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false,
       workRoot: directory, sessionsRoot: directory,
       publisher: { queued: async (row) => queued.push(row.id), terminal: async (row) => {
         terminal.push(row.id);
-        if (row.pr === 3 && terminalStatus !== 200) {
-          throw Object.assign(new Error(`Native terminal HTTP ${terminalStatus}`), { github: { status: terminalStatus } });
-        }
+        const status = row.pr === 3 ? terminalStatus : boundTerminalStatus;
+        if (status !== 200) throw Object.assign(new Error(`Native terminal HTTP ${status}`), { github: { status } });
       } } });
     scheduler.runner = async () => new Response(null, { status: 204 });
     return { gate, scheduler };
@@ -1547,6 +1622,15 @@ test('journal recovery precedes independent cancellation backoff and holds the b
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'received');
 
   terminalStatus = 200;
+  boundTerminalStatus = 422;
+  for (let redelivery = 0; redelivery < 2; redelivery++) {
+    await assert.rejects(scheduler.processDelivery(id), /Native terminal HTTP 422/u);
+    assert.equal(store.review(existing.id).status, 'cancelled');
+    assert.equal(store.active(1), undefined);
+    assert.deepEqual(queued, []);
+  }
+  assert.deepEqual(terminal.slice(-2), [existing.id, existing.id], 'only the bound marker was reattempted');
+  boundTerminalStatus = 200;
   store.run(`CREATE TRIGGER reject_native_enqueue BEFORE INSERT ON reviews
     WHEN NEW.pr=1 BEGIN SELECT RAISE(ABORT,'native enqueue temporarily unavailable'); END`);
   for (let attempt = 0; attempt < 4; attempt++) {

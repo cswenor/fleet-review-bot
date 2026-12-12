@@ -344,8 +344,8 @@ export class ApprovalGate {
     }
     let dispatchFailed = false;
     let deferred = false;
-    let confirmationDeferred = false;
-    const deferConfirmation = () => { confirmationDeferred = true; };
+    let confirmationDeferred;
+    const deferConfirmation = (error) => { confirmationDeferred ??= error; };
     let evaluationError;
     const publish = async (sha, state, ...payload) => {
       if (state === 'failure') {
@@ -355,6 +355,7 @@ export class ApprovalGate {
       try {
         const result = await this.publish(sha, state, ...payload);
         if (result === false) deferred = true;
+        else if (state === 'success') attempted.delete(sha);
         return result;
       } catch (error) {
         dispatchFailed = true;
@@ -555,6 +556,10 @@ export class ApprovalGate {
     }
     assertJournal();
     if (receiptRevocationError) throw receiptRevocationError;
+    if (durable && confirmationDeferred && (changedHead || this.store.get(`SELECT 1 FROM approval_gate_revocations
+      WHERE delivery_id=? AND app_id=? AND repo=? AND drift_attempt>0 LIMIT 1`, id, this.github.appId, this.github.repo))) {
+      throw confirmationDeferred;
+    }
     if (evaluationError) {
       if (!dispatchFailed && !deferred && !confirmationDeferred && saved.size) {
         await this.drainRevocations(id, { onlyHeads: saved, attempted });
@@ -574,7 +579,7 @@ export class ApprovalGate {
     } catch (error) {
       this.log({ event: error.code === 'github_budget_deferred'
         ? 'app_approval_receipt_revocation_deferred' : 'app_approval_receipt_review_head_unverified', pr: number, head });
-      if (revocationDeferred(error)) onDeferred?.();
+      if (revocationDeferred(error)) onDeferred?.(error);
       return;
     }
     if (current?.number !== reviewedPull || !SHA.test(current.head?.sha)) return;
@@ -624,10 +629,12 @@ export class ApprovalGate {
     if (this.now() < this.nextAt) return;
     this.nextAt = this.now() + this.intervalMs;
     this.observed = new Set(attempted);
-    const publish = (sha, state, description, diagnostic) => {
+    const publish = async (sha, state, description, diagnostic) => {
       if (state !== 'success' && attempted?.has(sha)) return;
       if (state === 'failure') attempted?.add(sha);
-      return this.publish(sha, state, description, diagnostic);
+      const result = await this.publish(sha, state, description, diagnostic);
+      if (state === 'success' && result !== false) attempted?.delete(sha);
+      return result;
     };
     let complete = false;
     let entries;

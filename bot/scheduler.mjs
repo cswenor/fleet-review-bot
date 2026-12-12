@@ -369,9 +369,10 @@ export class Scheduler {
             native.pr, draft ? 'draft' : native.reason, cancelReviewId);
           if (!draft) return;
         }
-        // A retarget's enqueue can also supersede by PR number. Never let a
-        // saved operation supersede a review created since the suffix was saved.
-        if (operation.latestReviewId === undefined
+        // A saved retarget enqueue must not supersede a newer review.
+        if (operation.type === 'finishBoundCancellation') {
+          await this.finishBoundCancellation(operation.reviewId);
+        } else if (operation.latestReviewId === undefined
           || this.deliveryReviewBoundary(operation.pr) === operation.latestReviewId) {
           await this.apply(operation);
         }
@@ -381,16 +382,27 @@ export class Scheduler {
   }
   async cancelDeliveryReview(id, remaining, pr, reason, reviewId) {
     const row = this.store.active(pr);
-    const matches = !this.frozenCarrier(pr) && (row?.id ?? null) === reviewId;
-    this.store.transaction(() => {
-      if (matches && row) this.recordCancellation(row, reason, true);
+    if (this.frozenCarrier(pr) || (row?.id ?? null) !== reviewId) {
       this.checkpointDeliveryOperations(id, remaining);
+      return;
+    }
+    if (!row) {
+      await this.disarm(pr);
+      this.checkpointDeliveryOperations(id, remaining);
+      return;
+    }
+    this.store.transaction(() => {
+      this.recordCancellation(row, reason, true);
+      this.checkpointDeliveryOperations(id, [{ type: 'finishBoundCancellation', pr, reviewId }, ...remaining]);
     });
-    if (!matches) return;
-    try {
-      if (row) await this.finishCancellationTerminal(this.store.review(row.id));
-      else await this.resumeCancellationTerminals(pr);
-    } finally { await this.disarm(pr); }
+    try { await this.finishBoundCancellation(reviewId); }
+    finally { await this.disarm(pr); }
+    this.checkpointDeliveryOperations(id, remaining);
+  }
+  async finishBoundCancellation(reviewId) {
+    await this.finishCancellationTerminal(this.store.review(reviewId));
+    const marker = JSON.parse(this.store.review(reviewId).result_json ?? '{}').cancellation_terminal_pending;
+    if (marker && !marker.check_done) throw new Error('Bound cancellation terminal publication pending');
   }
   async drainDeliveryRevocations(id, pass) {
     if (!this.store.hasPendingRevocations(id)) return;
