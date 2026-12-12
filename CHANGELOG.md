@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.9
 
 - Moving a PR to draft or unticking a `Gate:` checkbox now triggers revocation attempts for `app-approval` on affected known merge groups, even if GitHub's queue view temporarily omits them. The bot uses current PR metadata, not the webhook's snapshot.
 - If an approval event observes that its PR moved during evaluation, fail `app-approval` on the last observed head other than the one under evaluation, and revoke known merge groups containing that PR. An incomplete queue scan can provide evidence of drift, but cannot grant approval.
