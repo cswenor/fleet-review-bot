@@ -4144,6 +4144,37 @@ for (const missingIdentity of [false, true]) {
   });
 }
 
+for (const endpoint of ['installation', 'access_tokens', 'check-runs/91']) {
+  test(`cancellation does not isolate a 422 from ${endpoint} on the strict path`, async t => {
+    const { store, scheduler } = await fixture(t, { mode: 'off' });
+    const row = store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    store.update(row.id, { check_run_id: 91 });
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const requests = [];
+    const github = new GitHubApp({ appId: 1001, repo: 'example-org/example-project', now: scheduler.now,
+      privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      fetchImpl: async (url, { method }) => {
+        requests.push(method);
+        if (url.endsWith(`/${endpoint}`)) return Response.json({ message: 'validation failed' }, { status: 422 });
+        if (url.endsWith('/installation')) return Response.json({ id: 1 });
+        if (url.endsWith('/access_tokens')) return Response.json({ token: 'fixture-token', expires_at: new Date(4600000).toISOString() });
+        assert.fail(`unexpected ${method} ${url}`);
+      } });
+    Object.assign(scheduler, { github, publisher: new Publisher({ github, store, now: scheduler.now }) });
+    if (endpoint === 'check-runs/91') {
+      await assert.rejects(scheduler.cancel(1, 'closed'), { message: /PATCH.*HTTP 422/u });
+      await assert.rejects(scheduler.resumeCancellationTerminals(1), { message: /PATCH.*HTTP 422/u });
+      assert.deepEqual(requests, ['GET', 'POST', 'PATCH', 'PATCH']);
+    } else {
+      store.update(row.id, { status: 'cancelled', reason: 'closed',
+        result_json: JSON.stringify({ cancellation_terminal_pending: { retry_at: 0 } }) });
+      await assert.rejects(scheduler.recover(), { message: new RegExp(`${endpoint} HTTP 422$`, 'u') });
+      assert.deepEqual(requests, endpoint === 'installation' ? ['GET'] : ['GET', 'POST']);
+    }
+    assert.deepEqual(JSON.parse(store.review(row.id).result_json), { cancellation_terminal_pending: { retry_at: 0 } });
+  });
+}
+
 for (const failureKind of ['timeout', '503', 'unrelated', 'store']) {
   test(`cancellation terminal defers only recognized external failures: ${failureKind}`, async t => {
     const f = await fixture(t);

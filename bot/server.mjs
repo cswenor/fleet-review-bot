@@ -138,14 +138,19 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
         }
         const budgetHealthy = githubBudget === null || githubBudget.state !== 'fault';
         const approvalGateSweep = runtime.mode === 'off' ? null : scheduler.approvalGate?.sweep ?? null;
+        const cancellationTerminalRejections = store.all(`SELECT id AS review, pr, check_run_id AS checkRunId
+          FROM reviews WHERE status='cancelled'
+          AND json_extract(result_json,'$.cancellation_terminal_pending.rejected_status')=422 ORDER BY id`);
         const ok = !runtime.modeDegraded && runner === 'up' && gateway === 'up' && alive && reconciled
-          && publicationFailures.length === 0 && mergeFailures.length === 0 && budgetHealthy && !approvalGateSweep?.failure;
+          && publicationFailures.length === 0 && mergeFailures.length === 0 && cancellationTerminalRejections.length === 0
+          && budgetHealthy && !approvalGateSweep?.failure;
         const failures = [
           ...(runtime.modeDegraded ? ['admission_degraded'] : []),
           ...(runner !== 'up' ? ['runner_unavailable'] : []),
           ...(gateway !== 'up' ? ['gateway_unavailable'] : []),
           ...(!alive ? ['tick_stale'] : []), ...(!reconciled ? ['reconcile_stale'] : []),
           ...(publicationFailures.length ? ['publication_pending'] : []),
+          ...(cancellationTerminalRejections.length ? ['cancellation_terminal_rejected'] : []),
           ...(mergeFailures.length ? ['merge_pending'] : []),
           ...(!budgetHealthy ? ['github_budget_accounting_unavailable'] : []),
           ...(approvalGateSweep?.failure ? [`approval_gate_sweep_${approvalGateSweep.failure}`] : []),
@@ -158,7 +163,8 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
         return send(res, ok ? 200 : 503, { ok, revision, mode: runtime.mode, mode_degraded: runtime.modeDegraded,
           ...store.counts({ includeMergeLane: scheduler.mergeLaneEnabled !== false }), lastWebhookAt, lastTickCompletedAt,
           lastReconcileAt: scheduler.lastReconcileAt || null, lastReconcileOkAt,
-          lastReconcileCounts: scheduler.lastReconcileCounts ?? null, publicationFailures, mergeFailures, runner, gateway,
+          lastReconcileCounts: scheduler.lastReconcileCounts ?? null, publicationFailures, cancellationTerminalRejections,
+          mergeFailures, runner, gateway,
           mergeLaneEnabled: scheduler.mergeLaneEnabled ?? true, mergeDrain: scheduler.mergeDrain ?? null, githubBudget, approvalGateSweep });
       }
       if (req.method !== 'POST' || req.url !== '/github') return send(res, 404, { error: 'not_found' });
