@@ -641,7 +641,8 @@ for (const interruption of ['shared hold before review', 'synthetic snapshot mis
   });
 }
 
-test('a complete drift snapshot journals its SHA-shared built group before the final live read', async (t) => {
+for (const interruption of ['final live read', 'next branch queue']) {
+test(`complete drift evidence survives interruption at the ${interruption}`, async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-visible-drift-'));
   const path = join(directory, 'state.sqlite');
@@ -662,15 +663,21 @@ test('a complete drift snapshot journals its SHA-shared built group before the f
   f.queue.push({ position: 2, state: 'QUEUED', headCommit: null,
     pullRequest: { number: pull.number, headRefOid: sha('8') } });
   const request = f.github.request;
+  const graphql = f.github.graphql;
   const reached = Promise.withResolvers();
-  let snapshots = 0;
-  f.github.request = (method, endpoint, body) => {
-    if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`) && ++snapshots === 2) {
-      reached.resolve();
-      return new Promise(() => {}); // The process stops while reading the final snapshot.
-    }
-    return request(method, endpoint, body);
+  const stopped = () => {
+    reached.resolve();
+    return new Promise(() => {}); // The next request never completes.
   };
+  if (interruption === 'next branch queue') {
+    f.pulls[2].base.ref = 'release';
+    f.github.graphql = (query, variables) => variables.branch === 'release'
+      ? stopped() : graphql(query, variables);
+  } else {
+    let snapshots = 0;
+    f.github.request = (method, endpoint, body) => method === 'GET'
+      && endpoint.startsWith(`${root}/pulls?`) && ++snapshots === 2 ? stopped() : request(method, endpoint, body);
+  }
   const id = 'observed-built-drift';
   const event = 'pull_request_review';
   const payload = { action: 'dismissed', repository: { full_name: repository }, pull_request: pull };
@@ -681,6 +688,7 @@ test('a complete drift snapshot journals its SHA-shared built group before the f
   store.close();
 
   f.github.request = request;
+  f.github.graphql = graphql;
   pull.head.sha = sha('9');
   f.queue.length = 0;
   store = new Store(path);
@@ -689,7 +697,9 @@ test('a complete drift snapshot journals its SHA-shared built group before the f
   assert.equal(result(f, group).conclusion, 'failure');
 });
 
-test('promotion preserves the receipt map order under a one-write presentation budget', async (t) => {
+}
+for (const recover of [false, true]) {
+test(`promotion preserves receipt-map order with one presentation slot (retry: ${recover})`, async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
   t.after(() => store.close());
@@ -724,16 +734,28 @@ test('promotion preserves the receipt map order under a one-write presentation b
     fetchImpl: async (url, { method, body }) => Response.json(await request(method, new URL(url).pathname, JSON.parse(body))),
   });
   app.token = async () => 'fixture';
+  let writer = recover ? exhaustedPresentationApp(f, store) : app;
   f.github.request = (method, endpoint, body) => method === 'PATCH' && ids.has(Number(endpoint.split('/').at(-1)))
-    ? app.request(method, endpoint, body) : request(method, endpoint, body);
+    ? writer.request(method, endpoint, body) : request(method, endpoint, body);
   const event = 'pull_request';
   const payload = { action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: pull };
   const id = 'promoted-receipt-order';
   store.receiveDelivery(id, event, payload, f.gate.now());
-  await gate.delivery(event, payload, id);
+  if (recover) {
+    const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
+    await assert.rejects(scheduler.processDelivery(id), /revocations pending/u);
+    assert.equal(result(f, early).conclusion, 'success');
+    assert.equal(result(f, late).conclusion, 'success');
+    writer = app;
+    f.advance();
+    await scheduler.retryReceivedNow();
+  } else {
+    await gate.delivery(event, payload, id);
+  }
   assert.equal(result(f, early).conclusion, 'failure');
   assert.equal(result(f, late).conclusion, 'success');
 });
+}
 
 test('a cold pending check cannot outrun the journal for a fetched hold', async (t) => {
   const f = queuedFixture();

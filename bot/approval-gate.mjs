@@ -25,7 +25,7 @@ export class ApprovalGate {
     this.dependencies = new Map();
     this.observed = null;
     let identity;
-    for (const receipt of store?.all('SELECT * FROM approval_gate_heads WHERE app_id=? AND repo=?',
+    for (const receipt of store?.all('SELECT * FROM approval_gate_heads WHERE app_id=? AND repo=? ORDER BY rowid',
       github.appId, github.repo) ?? []) {
       if (!SHA.test(receipt.head_sha) || (receipt.check_run_id !== null
         && (!Number.isSafeInteger(receipt.check_run_id) || receipt.check_run_id < 1))
@@ -164,13 +164,35 @@ export class ApprovalGate {
       this.github.appId, this.github.repo, sha);
   }
 
-  async drainRevocations(id, onlyHeads) {
+  *orderedRevocations(id, priority = null) {
     const targets = this.store.all(`SELECT head_sha,MIN(priority) AS priority FROM approval_gate_revocations
-      WHERE delivery_id=? AND app_id=? AND repo=? GROUP BY head_sha ORDER BY MIN(priority),MIN(rowid)`,
-    id, this.github.appId, this.github.repo);
+      WHERE delivery_id=? AND app_id=? AND repo=? GROUP BY head_sha
+      HAVING ? IS NULL OR MIN(priority)=? ORDER BY MIN(priority),MIN(rowid)`,
+    id, this.github.appId, this.github.repo, priority, priority);
+    let index = 0;
+    for (; index < targets.length && targets[index].priority < REVOCATION_ORDER.listed; index++) yield targets[index];
+    while (index < targets.length) {
+      const tier = targets[index].priority;
+      const pending = new Map();
+      do {
+        const target = targets[index++];
+        pending.set(target.head_sha, target);
+      } while (targets[index]?.priority === tier);
+      // Promotion changes the tier, not the receipt's legacy place in it.
+      for (const sha of this.dependencies.keys()) {
+        const target = pending.get(sha);
+        if (!target) continue;
+        pending.delete(sha);
+        yield target;
+      }
+      yield* pending.values();
+    }
+  }
+
+  async drainRevocations(id, onlyHeads) {
     let failure;
     let normalFailed = false;
-    for (const target of targets) {
+    for (const target of this.orderedRevocations(id)) {
       if (onlyHeads && !onlyHeads.has(target.head_sha)) continue;
       const normal = target.priority < REVOCATION_ORDER.listed;
       if (!normal && normalFailed) break;
@@ -361,14 +383,7 @@ export class ApprovalGate {
         yield* receiptHeads(matches);
         return;
       }
-      const pending = new Set(gate.store.all(`SELECT head_sha FROM approval_gate_revocations
-        WHERE delivery_id=? AND app_id=? AND repo=? GROUP BY head_sha HAVING MIN(priority)=? ORDER BY MIN(rowid)`,
-      id, gate.github.appId, gate.github.repo, priority).map(({ head_sha }) => head_sha));
-      // Promotion changes the tier, not the receipt's legacy place in it.
-      for (const sha of gate.dependencies.keys()) {
-        if (pending.delete(sha)) yield sha;
-      }
-      yield* pending;
+      for (const { head_sha } of gate.orderedRevocations(id, priority)) yield head_sha;
     }
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {

@@ -369,13 +369,12 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         const queued = await readQueue(github, repo, branch, observeQueuePage);
         if (branch === 'main') mainEntries = queued;
         requireData(!queued.some((entry) => entry.headCommit?.oid === target), 'PR head aliases a synthetic queue head');
+        if (!visibleHeads && headChanged && mainEntries && !isKnownSyntheticHead(target) && recordDenials) {
+          // Commit affected built targets before another queue or live read.
+          visibleHeads = affectedHeads(mainEntries);
+          recordDenials(visibleHeads, pull.number);
+        }
       }
-    }
-    if (headChanged && mainEntries && !isKnownSyntheticHead(target) && recordDenials) {
-      // The completed snapshot already proves which built groups the drift
-      // affects. Do not lose that evidence while awaiting the final live read.
-      visibleHeads = affectedHeads(mainEntries);
-      recordDenials(visibleHeads, pull.number);
     }
     // Preserve the final live read and its normal failure path, even after queue drift.
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
