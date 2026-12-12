@@ -15,6 +15,7 @@ import { withReconcileMetrics, withRequestPhase, withoutRequestMetrics } from '.
 import { invalidateInformational } from './informational-cache.mjs';
 import { prepareInOrder } from './read-preparation.mjs';
 import { withGitHubPriority } from './github-budget.mjs';
+import { githubRequestRejected } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
@@ -419,14 +420,16 @@ export class Scheduler {
     if (this.store.hasPendingRevocations(id)) throw new Error('Approval-gate revocations pending');
   }
   async #recoverExactRevocations() {
-    if (this.mode === 'off' || !this.approvalGate) return;
+    const { appId, repo } = this.github ?? {};
+    if (appId == null || !repo) return;
     // A provisional observation never became a denial. Once unbound intake
     // exhausts its cap, retire that candidate without touching exact debt.
     this.store.run(`DELETE FROM approval_gate_revocations WHERE app_id=? AND repo=? AND drift_attempt>0 AND delivery_id IN (
       SELECT id FROM deliveries WHERE state='received' AND attempts>=3 AND pending_native_json IS NULL)`,
-    this.github.appId, this.github.repo);
+    appId, repo);
+    if (this.mode === 'off' || !this.approvalGate) return;
     const plans = this.store.all(`SELECT delivery_id FROM approval_gate_revocations
-      WHERE app_id=? AND repo=? AND drift_attempt=0 GROUP BY delivery_id ORDER BY MIN(rowid)`, this.github.appId, this.github.repo);
+      WHERE app_id=? AND repo=? AND drift_attempt=0 GROUP BY delivery_id ORDER BY MIN(rowid)`, appId, repo);
     // Keep already handled (or deferred) deliveries out of the ordinary retry pass.
     if (!plans.length) return;
     const pass = { swept: new Set(plans.map(({ delivery_id }) => delivery_id)) };
@@ -700,7 +703,8 @@ export class Scheduler {
       try { await this.publisher.terminal(row, 'cancelled', row.reason); }
       catch (error) {
         failure = error;
-        rejected = historical && error.github?.status === 422;
+        rejected = historical && error.github?.status === 422
+          && githubRequestRejected(error, 'PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, 422);
       }
     }
     if (failure) {

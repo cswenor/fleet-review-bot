@@ -1963,6 +1963,87 @@ for (const sweep of [false, true]) {
   });
 }
 
+test('an ordinary sweep retirement fault does not skip independent ordinary or group denials', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const unrelated = pr(4, sha('8'));
+  f.pulls.push(unrelated);
+  f.reviews.set(4, approved(unrelated.head.sha));
+  await gate.reconcile();
+  const affected = f.pulls[2].head.sha;
+  const group = f.payload.merge_group.head_sha;
+  for (const head of [affected, unrelated.head.sha, group]) assert.equal(result(f, head).conclusion, 'success');
+  store.receiveDelivery('old-ordinary-denial', 'pull_request', {}, f.gate.now());
+  gate.recordRevocations('old-ordinary-denial', [affected], 3, 0);
+  store.run(`CREATE TRIGGER blocked_ordinary_retirement BEFORE DELETE ON approval_gate_revocations
+    WHEN OLD.head_sha='${affected}' BEGIN SELECT RAISE(ABORT, 'fixture ordinary retirement failed'); END`);
+
+  unrelated.labels = [{ name: 'hold' }];
+  const request = f.github.request;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/git/matching-refs/heads/gh-readonly-queue/main/`) {
+      f.pulls[0].labels = [{ name: 'hold' }];
+    }
+    return request(method, endpoint, body);
+  };
+  f.advance();
+  const error = await gate.reconcile().then(() => assert.fail('the sweep lost the retirement fault'), (failure) => failure);
+  assert.equal(result(f, affected).conclusion, 'success');
+  assert.equal(result(f, unrelated.head.sha).conclusion, 'failure', 'a later ordinary head still re-evaluates');
+  assert.equal(result(f, group).conclusion, 'failure', 'a newly held group still re-evaluates');
+  assert.ok(error.errors.some((failure) => failure.cause?.message === 'fixture ordinary retirement failed'));
+  assert.equal(store.hasPendingRevocations('old-ordinary-denial'), true);
+});
+
+test('historical terminal recovery propagates a nested GitHub installation 422 without marking the check', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const calls = [];
+  const github = new GitHubApp({ appId: f.github.appId, repo: repository, now: f.gate.now,
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, opts) => {
+      calls.push([opts.method, new URL(url).pathname]);
+      return new Response('{"message":"Installation unavailable"}', { status: 422 });
+    },
+  });
+  const publisher = new Publisher({ github, store, now: f.gate.now });
+  const scheduler = new Scheduler({ store, github, publisher, now: f.gate.now, mode: 'off', mergeLaneEnabled: false });
+  const row = store.enqueue({ pr: 1, head_sha: sha('a'), base_ref: 'main', reason: 'synchronize', due: 0 }, f.gate.now());
+  store.update(row.id, { check_run_id: 321 });
+  scheduler.recordCancellation(row, 'closed');
+  await assert.rejects(scheduler.recover(), /installation HTTP 422/u);
+  assert.deepEqual(calls, [['GET', `${root}/installation`]]);
+  assert.deepEqual(JSON.parse(store.review(row.id).result_json).cancellation_terminal_pending, { retry_at: 0 });
+});
+
+test('off-mode startup retires only exhausted unbound provisional observations without GitHub I/O', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const github = { appId: f.github.appId, repo: repository, request: () => assert.fail('off cleanup must not contact GitHub') };
+  const scheduler = new Scheduler({ store, github, mode: 'off', mergeLaneEnabled: false, now: f.gate.now });
+  const insert = (id, attempts, { appId = github.appId, repo = repository, pending = null, drift = 1 } = {}) => {
+    store.receiveDelivery(id, 'pull_request', {}, f.gate.now());
+    store.run('UPDATE deliveries SET attempts=?,pending_native_json=? WHERE id=?', attempts, pending, id);
+    store.run(`INSERT INTO approval_gate_revocations(delivery_id,app_id,repo,head_sha,member_pr,priority,evidence_at,drift_attempt)
+      VALUES(?,?,?,?,?,?,?,?)`, id, appId, repo, sha('e'), 1, 1, f.gate.now(), drift);
+  };
+  insert('exhausted', 3);
+  insert('fresh', 2);
+  insert('bound', 3, { pending: '[{"type":"finishBoundCancellation","pr":1,"reviewId":10}]' });
+  insert('exact', 3, { drift: 0 });
+  insert('other-app', 3, { appId: github.appId + 1 });
+  insert('other-repo', 3, { repo: 'somewhere/else' });
+  await scheduler.recover();
+  assert.deepEqual(store.all('SELECT delivery_id FROM approval_gate_revocations ORDER BY delivery_id').map(row => row.delivery_id),
+    ['bound', 'exact', 'fresh', 'other-app', 'other-repo']);
+  assert.deepEqual(JSON.parse(store.get('SELECT pending_native_json FROM deliveries WHERE id=?', 'bound').pending_native_json),
+    [{ type: 'finishBoundCancellation', pr: 1, reviewId: 10 }]);
+});
+
 test('group review denial from a stale shared-head listing is live-only', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
@@ -2466,18 +2547,20 @@ test(`an unrelated historical 422 does not strand a newly paid native suffix (st
   f.github.paginate = (endpoint) => endpoint === `${root}/pulls?state=open` ? f.pulls : paginate(endpoint);
   const queued = [];
   let rejectLater = true, rejectUnrelated = true;
+  const app = exhaustedPresentationApp(f, store);
   const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false, concurrency: 0,
     workRoot: directory, sessionsRoot: directory, publisher: {
       queued: async (row) => queued.push(row.id),
       terminal: async (row) => {
         if ((row.id === unrelated.id && rejectUnrelated) || (row.id === later.id && rejectLater)) {
-          throw Object.assign(new Error('Historical terminal HTTP 422'), { github: { status: 422 } });
+          throw app.failure('PATCH', `${root}/check-runs/${row.check_run_id}`, new Response('', { status: 422 }), '', 'fixture-token');
         }
       },
     } });
   store.update(unrelated.id, { check_run_id: 321 });
-  await assert.rejects(scheduler.cancel(3, 'retargeted'), /Historical terminal HTTP 422/u);
-  await assert.rejects(scheduler.cancel(4, 'retargeted'), /Historical terminal HTTP 422/u);
+  store.update(later.id, { check_run_id: 322 });
+  await assert.rejects(scheduler.cancel(3, 'retargeted'), /check-runs\/321 HTTP 422/u);
+  await assert.rejects(scheduler.cancel(4, 'retargeted'), /check-runs\/322 HTTP 422/u);
   rejectLater = false;
 
   const group = sha('e');
