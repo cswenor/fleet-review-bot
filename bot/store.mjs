@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
-import { bindLiveBlockers } from './operator-exemptions.mjs';
+import { bindLiveBlockers, exactHeadExemptions, OPERATOR_EXEMPTION_WITHDRAWN } from './operator-exemptions.mjs';
 
 const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals(publication_id INTEGER PRIMARY KEY,
   pr INTEGER NOT NULL,head_sha TEXT NOT NULL,review_id INTEGER NOT NULL,pull_request_id TEXT NOT NULL,
@@ -365,12 +365,32 @@ export class Store {
     }
     return { accepted, unverified };
   }
-  recordVerdict(row, review) {
+  #lostExemption(row, review, accepted) {
+    const current = exactHeadExemptions(review);
+    const settled = new Set(accepted.map(({ id }) => id));
+    const unresolved = this.findings(row.pr, true).filter(({ id }) => !settled.has(id) && !current?.has(id));
+    if (!unresolved.length) return false;
+    return this.all(`SELECT result_json FROM reviews WHERE pr=? AND head_sha=? AND id<?
+      AND status='completed' AND conclusion='success'
+      AND json_array_length(result_json, '$.policy.operator_exemptions.overrides') > 0`, row.pr, row.head_sha, row.id)
+      .some(({ result_json }) => {
+        const previous = exactHeadExemptions(JSON.parse(result_json));
+        return unresolved.some(({ id }) => previous?.has(id));
+      });
+  }
+  recordVerdict(row, review, { native = false } = {}) {
     this.#publishingReview(row);
     if (!review.carried_forward_from) {
-      const { unverified } = this.#priorSettlements(review, row.pr);
+      const { accepted, unverified } = this.#priorSettlements(review, row.pr);
       if (unverified.length) review.unverifiedResolvedIds = unverified;
       else delete review.unverifiedResolvedIds;
+      // A neutral check and COMMENT would leave old exact-head approval usable.
+      if (native && review.result.pass && review.review_route?.scope !== 'delta'
+        && review.verdict?.decision === 'ambiguous' && this.#lostExemption(row, review, accepted)) {
+        review.verdict.decision = 'block';
+        review.result.reasons.push(OPERATOR_EXEMPTION_WITHDRAWN);
+        review.waitingForHuman = false;
+      }
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }

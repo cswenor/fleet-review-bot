@@ -1341,11 +1341,13 @@ export class Scheduler {
         review.verdict = await this.verdict.carry(review);
         review.carry.verdict_rescored = true;
       } else if (!review.verdict) review.verdict = await this.verdict.evaluate(review);
-      if (review.verdict?.reason === 'verdict_unavailable') review.result.reasons = ['verdict_unavailable'];
+      if (review.verdict?.decision === 'ambiguous' && review.verdict.reason === 'verdict_unavailable') {
+        review.result.reasons = ['verdict_unavailable'];
+      }
       review.waitingForHuman = review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews >= 1;
     }
     await guard();
-    this.store.recordVerdict(row, review);
+    this.store.recordVerdict(row, review, { native: !this.mergeLaneEnabled });
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
     await guard();
     if (this.pendingCancels.has(row.id)) {

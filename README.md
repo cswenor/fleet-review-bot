@@ -178,9 +178,13 @@ Use a repository-local PR number, an existing blocker ID, the full lowercase
 head SHA and `P2` or `P3`. The path, line, category, title and scenario must match
 both the open blocker and the fresh review exactly; a reworded report won't
 match, and an ID alone is not authority. No wildcards or duplicate PR/head/ID
-entries. An empty array or invalid file grants no exemptions. With the legacy merge lane enabled, this file
-grants no exemptions. Without a matching grant, the normal review and judge
-path still applies, including trusted-policy downgrades.
+entries. An empty array or invalid file grants no exemptions. With the legacy
+merge lane enabled, this file grants no exemptions. Without a matching grant,
+the normal review and judge path still applies, including trusted-policy
+downgrades. If a fresh review of the same head no longer matches an exemption
+used for a passing check and the original blocker remains open, a neutral
+verdict instead fails the check and requests changes. The old App approval
+cannot be reused after that change request.
 After merging an entry, request a rereview of the target PR. An exemption
 applies only to that review head and doesn't close the blocker. A different
 head needs its own entry or normal verified closure. Code fixes,
