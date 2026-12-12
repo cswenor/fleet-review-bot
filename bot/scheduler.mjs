@@ -308,8 +308,8 @@ export class Scheduler {
     try {
       if (!rerequest) {
         payload = JSON.parse(delivery.payload_json);
-        // Only defer deliveries that must pass GitHub admission before local work.
-        deferred = replay && this.approvalGate?.deliveryBackedOff(delivery.event, payload);
+        // Dismissals and holds re-read live authority; lifecycle events retain their usual replay.
+        deferred = replay && this.approvalGate?.revocationBackedOff(delivery.event, payload);
       }
     } finally {
       if (!deferred) this.store.run('UPDATE deliveries SET attempts=attempts+1,updated_at=? WHERE id=?', this.now(), id);

@@ -22,7 +22,8 @@ const pr = (number, head = sha('a')) => ({ number, state: 'open', draft: false, 
 const approved = (head = sha('a')) => [{ id: 1, user: bot, state: 'APPROVED', commit_id: head,
   submitted_at: '2026-11-12T12:00:00Z' }];
 
-function fixture({ pulls = [pr(1)], queue = [], refs = [] } = {}) {
+function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository } = {}) {
+  const root = `/repos/${repo}`;
   const checks = [];
   const writes = [];
   const logs = [];
@@ -30,7 +31,7 @@ function fixture({ pulls = [pr(1)], queue = [], refs = [] } = {}) {
   let clock = 100000;
   let sequence = 0;
   const github = {
-    repo: repository, appId: 1007,
+    repo, appId: 1007,
     graphql: async (_query, { branch }) => ({ repository: { mergeQueue: branch === 'main' && queue.length ? { entries: {
       nodes: queue, totalCount: queue.length, pageInfo: { hasNextPage: false, endCursor: null },
     } } : null } }),
@@ -64,7 +65,7 @@ function fixture({ pulls = [pr(1)], queue = [], refs = [] } = {}) {
   };
   const gate = new ApprovalGate({ github, now: () => clock, log: (event) => logs.push(event) });
   const delivery = (event, action, pull = pulls[0]) => gate.delivery(event,
-    { action, repository: { full_name: repository }, pull_request: pull });
+    { action, repository: { full_name: repo }, pull_request: pull });
   return { gate, github, checks, writes, logs, reviews, pulls, delivery, advance: (ms = 300001) => { clock += ms; } };
 }
 
@@ -298,14 +299,14 @@ test('restart after an accepted success with a lost response reads and revokes r
   assert.equal(result(f).conclusion, 'failure');
 });
 
-const queuedFixture = () => {
+const queuedFixture = (repo = repository) => {
   const queue = [
     { position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: sha('d') }, pullRequest: { number: 1, headRefOid: sha('a') } },
     { position: 2, baseCommit: { oid: sha('d') }, headCommit: { oid: sha('e') }, pullRequest: { number: 2, headRefOid: sha('b') } },
   ];
   const refs = queue.map((entry, i) => ({ ref: `refs/heads/gh-readonly-queue/main/pr-${i + 1}-fixture`, object: { sha: entry.headCommit.oid } }));
-  const f = fixture({ pulls: [pr(1), pr(2, sha('b')), pr(3, sha('f'))], queue, refs });
-  const payload = { action: 'checks_requested', repository: { full_name: repository }, merge_group: {
+  const f = fixture({ pulls: [pr(1), pr(2, sha('b')), pr(3, sha('f'))], queue, refs, repo });
+  const payload = { action: 'checks_requested', repository: { full_name: repo }, merge_group: {
     head_sha: sha('e'), base_sha: sha('d'), base_ref: 'refs/heads/main', head_ref: refs[1].ref,
   } };
   return { ...f, queue, refs, payload };
@@ -398,13 +399,15 @@ test('a failed receipt cleanup keeps approval sweep health unhealthy after a lat
   assert.equal(store.get('SELECT head_sha FROM approval_gate_heads'), undefined);
 });
 
-test('due and non-due ledger-blocked ticks preserve the final signed dismissal retry', async (t) => {
-  const f = queuedFixture();
+async function retrySignedRevocationThroughBackoff(t, event, action) {
+  const f = queuedFixture(REPOSITORY);
   const head = sha('e');
   await f.gate.reconcile();
   assert.equal(result(f, head).conclusion, 'success');
   f.queue.length = 0;
-  f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+  const label = { name: 'hold' };
+  if (action === 'dismissed') f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+  else f.pulls[0].labels = [label];
   const store = new Store(':memory:');
   const budget = new GitHubBudget({ store, scope: 'ledger-backoff', now: f.gate.now });
   f.github.budget = budget;
@@ -431,10 +434,10 @@ test('due and non-due ledger-blocked ticks preserve the final signed dismissal r
     await new Promise((resolve) => server.close(resolve));
     store.close();
   });
-  const id = 'dismiss-ledger-final-attempt';
-  const body = JSON.stringify({ action: 'dismissed', repository: { full_name: repository }, pull_request: f.pulls[0] });
+  const id = 'revocation-ledger-final-attempt';
+  const body = JSON.stringify({ action, label, repository: { full_name: REPOSITORY }, pull_request: f.pulls[0] });
   const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body, headers: {
-    'x-github-event': 'pull_request_review', 'x-github-delivery': id,
+    'x-github-event': event, 'x-github-delivery': id,
     'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`,
   } });
   assert.equal(response.status, 202);
@@ -462,10 +465,19 @@ test('due and non-due ledger-blocked ticks preserve the final signed dismissal r
     action: 'closed', repository: { full_name: REPOSITORY },
     pull_request: { ...closed, state: 'closed', merged: false, head: { ...closed.head, repo: { full_name: REPOSITORY } } },
   }, f.gate.now());
+  const retargeted = f.pulls[2];
+  const retarget = 'retarget-final-attempt';
+  store.receiveDelivery(retarget, 'pull_request', {
+    action: 'edited', changes: { base: true }, repository: { full_name: REPOSITORY },
+    pull_request: { ...retargeted, base: { ref: 'release' }, head: { ...retargeted.head, repo: { full_name: REPOSITORY } } },
+  }, f.gate.now());
+  store.run('UPDATE deliveries SET attempts=2 WHERE id=?', retarget);
   f.advance(20_000);
   await scheduler.tickNow();
   assert.equal(store.review(review.id).status, 'cancelled', 'local close replay must not wait behind GitHub backoff');
-  assert.deepEqual(receipt(), { state: 'received', attempts: 2 }, 'a blocked dismissal does not stop local replay');
+  assert.deepEqual(receipt(), { state: 'received', attempts: 2 }, 'blocked revocation does not stop local replay');
+  assert.equal(store.get('SELECT attempts FROM deliveries WHERE id=?', retarget).attempts, 3,
+    'an ordinary retarget uses its usual retry accounting');
   for (let tick = 1; tick < 3; tick++) {
     f.advance(20_000);
     await scheduler.tickNow();
@@ -482,6 +494,16 @@ test('due and non-due ledger-blocked ticks preserve the final signed dismissal r
   assert.deepEqual(receipt(), { state: 'processed', attempts: 3 });
   assert.equal(result(f).conclusion, 'failure');
   assert.equal(result(f, head).conclusion, 'failure');
+  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', retarget).state, 'received',
+    'the exhausted stale retarget is not replayed after backoff');
+}
+
+test('ledger-blocked ticks preserve the final signed dismissal retry', async (t) => {
+  await retrySignedRevocationThroughBackoff(t, 'pull_request_review', 'dismissed');
+});
+
+test('ledger-blocked ticks preserve the final signed hold retry', async (t) => {
+  await retrySignedRevocationThroughBackoff(t, 'pull_request', 'labeled');
 });
 
 for (const [trigger, observation] of [

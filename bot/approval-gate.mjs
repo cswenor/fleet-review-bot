@@ -9,13 +9,8 @@ const SHA = /^[0-9a-f]{40}$/u;
 const HEAD_CHANGED = 'PR head changed during evaluation; re-evaluating';
 const QUEUE_REFS = 'refs/heads/gh-readonly-queue/main/';
 const deferredSweep = (error) => ['github_budget_deferred', 'github_rate_limited'].includes(error?.code);
-function deliveryTarget(event, action) {
-  if (event === 'merge_group' && action === 'checks_requested') return 'group';
-  if ((event === 'pull_request_review' && ['submitted', 'edited', 'dismissed'].includes(action))
-    || (event === 'pull_request' && ['opened', 'reopened', 'synchronize', 'edited', 'labeled', 'unlabeled',
-      'ready_for_review', 'converted_to_draft'].includes(action))) return 'pull';
-  return null;
-}
+const isDismissal = (event, payload) => event === 'pull_request_review' && payload.action === 'dismissed';
+const isHoldAddition = (event, payload) => event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
 
 // Only the deployed App's installation token publishes this check. Actions
 // callers retain the generic hold-only status; no PR workflow is authority.
@@ -219,14 +214,14 @@ export class ApprovalGate {
     return pass && !failed;
   }
 
-  deliveryBackedOff(event, payload) {
-    return payload?.repository?.full_name === this.github.repo && deliveryTarget(event, payload.action) !== null
+  revocationBackedOff(event, payload) {
+    return payload?.repository?.full_name === this.github.repo
+      && (isDismissal(event, payload) || isHoldAddition(event, payload))
       && this.github.budget?.serverBackoffActive();
   }
 
   async delivery(event, payload) {
     if (payload.repository?.full_name !== this.github.repo) return;
-    const target = deliveryTarget(event, payload.action);
     let number;
     let head = payload.pull_request?.head?.sha;
     let blockedPull = false;
@@ -243,14 +238,16 @@ export class ApprovalGate {
       }
     };
     try {
-      if (target === 'group') {
+      if (event === 'merge_group' && payload.action === 'checks_requested') {
         await this.evaluate('merge_group', payload);
-      } else if (target === 'pull') {
+      } else if ((event === 'pull_request_review' && ['submitted', 'edited', 'dismissed'].includes(payload.action))
+        || (event === 'pull_request' && ['opened', 'reopened', 'synchronize', 'edited', 'labeled', 'unlabeled',
+          'ready_for_review', 'converted_to_draft'].includes(payload.action))) {
         // A delayed webhook is only a PR identity hint: fetch its current head.
         number = payload.pull_request?.number ?? payload.number;
         if (!Number.isSafeInteger(number) || number < 1) throw new Error('Missing approval-gate PR identity');
-        const dismissed = event === 'pull_request_review' && payload.action === 'dismissed';
-        const held = event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
+        const dismissed = isDismissal(event, payload);
+        const held = isHoldAddition(event, payload);
         const nativeAction = event === 'pull_request' && ['converted_to_draft', 'edited'].includes(payload.action);
         const pr = await this.github.request('GET', `${this.base}/pulls/${number}`);
         if (nativeAction && pr?.number !== number) throw new Error('Mismatched approval-gate PR identity');
