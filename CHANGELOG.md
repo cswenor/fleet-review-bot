@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Require regular Git files for trusted review policy, reviewer configuration, and verdict thresholds. Symlinks, submodules, and directories are rejected.
+
 ## 0.2.8
 
 - Fix `app-approval` failures when a later GitHub merge-queue entry is still queued without a synthetic head. The earlier group still requires a verified queue prefix and live approval for every member.
