@@ -1569,6 +1569,13 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
     { name: 'later partial queue observes C after LIST B', queue: 'later', list: 'terminal', main: 'c' },
     { name: 'queue C cannot inherit direct proof of B', queue: 'override', direct: 'match', main: 'c' },
     { name: 'saved normal hard failure delays directly confirmed C', direct: 'match', saved: true, main: 'c', debt: 'c' },
+    { name: 'saved normal hard failure does not suppress LIST-only B', list: 'terminal', saved: true, main: 'b' },
+    { name: 'saved normal hard failure does not suppress queue-only B', queue: 'empty fallback', saved: true, main: 'b' },
+    { name: 'saved normal budget refusal still blocks LIST-only B', list: 'terminal', saved: true, budget: true, main: 'b' },
+    { name: 'saved normal hard failure allows existing receipt selection before live-only B',
+      list: 'terminal', saved: true, confirm: 'peer', main: 'b' },
+    { name: 'saved normal hard failure delays C selected by existing receipt lookup',
+      queue: 'complete', saved: true, confirm: 'primary', main: 'c', debt: 'c' },
   ];
   for (const row of cases) await t.test(row.name, async (t) => {
     const f = queuedFixture();
@@ -1584,17 +1591,25 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
     await gate.reconcile();
     f.queue.length = 0;
     const id = 'ordinary-drift-selection';
-    const event = 'pull_request';
-    const payload = { action: 'synchronize', repository: { full_name: repository }, pull_request: structuredClone(pull) };
+    const event = row.confirm ? 'pull_request_review' : 'pull_request';
+    const payload = { action: row.confirm ? 'dismissed' : 'synchronize',
+      repository: { full_name: repository }, pull_request: structuredClone(pull) };
     store.receiveDelivery(id, event, payload, f.gate.now());
     const request = f.github.request;
     const graphql = f.github.graphql;
-    const selected = row.saved ? c : b;
+    const selected = row.saved && row.debt ? c : b;
     let attempt = 1, prReads = 0, listReads = 0, queueReads = 0;
-    const attempts = [];
+    const attempts = [], wire = [];
+    const savedError = Object.assign(new Error('Saved normal write unavailable'),
+      row.budget ? { code: 'github_budget_deferred' } : {});
     let blocked = true;
     const code = (head) => head === b ? 'b' : 'c';
-    f.github.request = (method, endpoint, body) => {
+    const requestUnderTest = (method, endpoint, body) => {
+      if (row.confirm && githubPriority() === 'presentation' && method === 'GET'
+        && endpoint === `${root}/pulls/${row.confirm === 'peer' ? peer.number : pull.number}`) {
+        wire.push('confirm');
+        if (row.confirm === 'primary') pull.head.sha = c;
+      }
       if (method === 'GET' && endpoint === `${root}/pulls/1` && ++prReads === 2 && row.direct && (!row.saved || attempt > 1)) {
         if (row.direct === 'fail') throw new Error('Direct PR lookup unavailable');
         if (row.direct === 'mismatch') return pr(45, b);
@@ -1606,7 +1621,7 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
         if (++listReads === 2 && row.list) {
           if (row.list === 'fail') throw new Error('Final PR list unavailable');
           pull.head.sha = b;
-          if (row.rejectReview) f.reviews.set(peer.number, []);
+          if (row.rejectReview || row.confirm === 'peer') f.reviews.set(peer.number, []);
           if (row.list === 'partial') return [...f.pulls,
             ...Array.from({ length: 100 - f.pulls.length }, (_, i) => pr(i + 100, sha('6')))];
         }
@@ -1615,13 +1630,19 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
         const head = body.head_sha ?? f.checks.find(({ id }) => endpoint.endsWith(`/${id}`))?.head_sha;
         if (head === b || head === c) {
           attempts.push(code(head));
+          wire.push(code(head));
           throw new Error('Changed-head write unavailable');
         }
-        if (row.saved && head === original) throw new Error('Saved normal write unavailable');
+        if (row.saved && head === original) {
+          wire.push('saved');
+          throw savedError;
+        }
+        if (row.confirm && githubPriority() === 'presentation') wire.push('presentation failure');
       }
       return request(method, endpoint, body);
     };
-    f.github.graphql = async (query, { after, ...vars }) => {
+    f.github.request = requestUnderTest;
+    const graphqlUnderTest = async (query, { after, ...vars }) => {
       if (after) throw new Error('Next queue page unavailable');
       const read = ++queueReads;
       if ((!row.queue && row.list && read === 1) || (row.queue === 'empty fallback' && read === 2)) {
@@ -1641,17 +1662,39 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
       throw new Error('Queue unavailable');
     };
     if (row.saved) {
-      f.github.graphql = graphql;
       pull.labels = [{ name: 'hold' }];
       await assert.rejects(gate.delivery(event, payload, id, attempt), /Saved normal write unavailable/u);
       pull.head.sha = sha('7');
       pull.labels = [];
       f.reviews.set(pull.number, approved(pull.head.sha));
-      prReads = 0;
+      if (row.confirm) {
+        const group = sha('3');
+        const ref = 'refs/heads/gh-readonly-queue/main/pr-1-current';
+        f.queue.push({ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
+          pullRequest: { number: pull.number, headRefOid: pull.head.sha } });
+        f.refs.push({ ref, object: { sha: group } });
+        f.github.request = request;
+        await gate.delivery('merge_group', { ...f.payload, merge_group: {
+          ...f.payload.merge_group, head_sha: group, base_sha: sha('c'), head_ref: ref,
+        } });
+        assert.equal(result(f, group)?.conclusion, 'success');
+        f.queue.length = 0;
+        f.github.request = requestUnderTest;
+        if (row.confirm === 'peer') {
+          peer.head.sha = pull.head.sha;
+          f.reviews.set(peer.number, approved(peer.head.sha));
+        } else f.reviews.set(pull.number, []);
+      }
+      prReads = listReads = queueReads = wire.length = 0;
       attempt++;
     }
-    await assert.rejects(gate.delivery(event, payload, id, attempt));
-    assert.deepEqual(attempts, row.main && !row.saved ? [row.main] : [], 'legacy live write, except saved normal debt');
+    f.github.graphql = graphqlUnderTest;
+    if (row.saved) await assert.rejects(gate.delivery(event, payload, id, attempt), (error) => error === savedError);
+    else await assert.rejects(gate.delivery(event, payload, id, attempt));
+    assert.deepEqual(attempts, row.main && !row.budget && !(row.saved && row.debt) ? [row.main] : [],
+      'legacy live write, except when saved normal debt delays a durable drift');
+    if (row.saved) assert.deepEqual(wire, ['saved', ...(row.confirm ? ['confirm'] : []),
+      ...(!row.debt && !row.budget ? [row.main] : [])], 'A is attempted before any selected live write');
     const debt = store.all('SELECT head_sha FROM approval_gate_revocations WHERE delivery_id=? AND drift_attempt=0', id)
       .map(({ head_sha }) => head_sha).filter((head) => head === b || head === c).map(code);
     assert.deepEqual(debt, row.debt ? [row.debt] : [], 'only direct exact evidence can become recovery debt');
@@ -1661,7 +1704,9 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
     const writesBefore = f.writes.length;
     await gate.drainRevocations(id, { recoveryOnly: true });
     const recovered = f.writes.slice(writesBefore).filter(({ conclusion }) => conclusion === 'failure').map(({ head_sha }) => head_sha);
-    if (row.saved) assert.deepEqual(recovered, [original, c], 'saved normal write precedes C during recovery');
+    if (row.saved) assert.deepEqual(recovered.filter((head) => head !== sha('3')), row.debt ? [original, c] : [original],
+      'saved normal debt replays before exact drift; live-only drift does not replay');
+    if (row.confirm) assert.equal(result(f, sha('3'))?.conclusion, 'failure', 'the listed exact target is not lost');
     for (const [label, head] of [['b', b], ['c', c]]) {
       assert.equal(result(f, head).conclusion, row.debt === label ? 'failure' : 'success');
     }

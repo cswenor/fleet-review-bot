@@ -524,9 +524,17 @@ export class ApprovalGate {
       const confirmListed = unapprovedPull !== undefined
         && this.dependencies.values().some((members) => members?.some(listedAtHead));
       const sealBeforeDrain = savedNormal.size && !confirmListed && directDriftHeads.has(changedHead);
+      let savedNormalError;
       if (!journalError && !deferred && savedNormal.size) {
         if (sealBeforeDrain) observeDenial({ kind: 'selectedDrift' });
-        await this.drainRevocations(id, { onlyHeads: savedNormal, attempted, acknowledged });
+        try {
+          await this.drainRevocations(id, { onlyHeads: savedNormal, attempted, acknowledged });
+        } catch (error) {
+          if (revocationDeferred(error) || !changedHead || sealBeforeDrain) throw error;
+          // A target-specific write error can delay exact debt, but replay
+          // cannot pay a live-only drift. Finish the existing selection first.
+          savedNormalError = error;
+        }
       }
       if (!journalError && !deferred && (blockedMember !== undefined || changedHead)) {
         // Visible groups and queue-error fallback retain their normal priority.
@@ -545,15 +553,19 @@ export class ApprovalGate {
             listed: Boolean(changedHead) || unapprovedPull === undefined,
             shared: blockedMember !== undefined && unapprovedPull === undefined,
             sealDrift: changedHead && !confirmationDeferred && !sealBeforeDrain });
-          if (changedHead && !attempted.has(changedHead) && await publish(changedHead, 'failure', HEAD_CHANGED) === false) {
+          if (changedHead && !attempted.has(changedHead)
+            && (!savedNormalError || (!confirmationDeferred && !directDriftHeads.has(changedHead)))
+            && await publish(changedHead, 'failure', HEAD_CHANGED) === false) {
             throw new Error('Changed PR head revocation deferred');
           }
         } catch (error) {
           if (revocationDeferred(error)) deferPublication(error);
           receiptRevocationError = error;
         }
+        // A failed saved normal target still blocks presentation and native work.
+        assertJournal();
+        if (savedNormalError) throw savedNormalError;
         try {
-          assertJournal();
           if (!deferred) await withGitHubPriority('presentation', async () => {
             if (durable || changedHead || unapprovedPull === undefined) {
               const { deferred, error } = await this.revokeReceiptGroups(number, head,
