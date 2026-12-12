@@ -3027,6 +3027,31 @@ for (const interruption of ['lookup', 'evaluation']) {
   });
 }
 
+test('an unverified retarget receipt fences an in-flight merge without invalidating matching review authority', async (t) => {
+  const f = await fixture(t), native = nativeApprovalFixture(f);
+  const { row } = completedApprovalRow(f);
+  const readStarted = Promise.withResolvers(), resume = Promise.withResolvers();
+  const merging = f.scheduler.serialize(async () => {
+    f.scheduler.approvalCheckpoint(row);
+    readStarted.resolve();
+    await resume.promise; // The final main-ref read does not observe the PR base.
+    f.scheduler.approvalCheckpoint(row);
+    await f.github.request('PUT', `/repos/${f.github.repo}/pulls/1/merge`, { sha: row.head_sha });
+  });
+  await readStarted.promise;
+  native.pr.base.ref = 'release';
+  f.store.receiveDelivery('retarget-during-merge', 'pull_request', { repository: { full_name: f.github.repo },
+    action: 'edited', changes: { base: true }, pull_request: structuredClone(native.pr) }, f.scheduler.now());
+  const delivery = f.scheduler.processDelivery('retarget-during-merge');
+  native.pr.base.ref = 'main';
+  resume.resolve();
+  await assert.rejects(merging, /publication_cancelled/u);
+  await delivery;
+  assert.equal(native.calls.some(({ method }) => method === 'PUT'), false);
+  assert.equal(f.store.review(row.id).status, 'completed');
+  f.scheduler.approvalCheckpoint(row);
+});
+
 test('retarget back to main replaces a review for a different live head', async (t) => {
   const f = await fixture(t), native = nativeApprovalFixture(f);
   const old = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' });
