@@ -580,11 +580,13 @@ export class ApprovalGate {
     }
     assertJournal();
     if (receiptRevocationError) throw receiptRevocationError;
-    // Exact replay cannot resolve a provisional observation. Leave the delivery
-    // on the intake path until a later selection finalizes or discards it.
+    // A shared-only confirmation can defer after the live drift was finalized.
+    // Keep that delivery on intake as well: exact replay cannot confirm a peer
+    // or resolve any provisional observation from an unfinished selection.
     const selectionDeferred = confirmationDeferred ?? deferred;
-    if (durable && selectionDeferred && this.store.get(`SELECT 1 FROM approval_gate_revocations
-      WHERE delivery_id=? AND app_id=? AND repo=? AND drift_attempt>0 LIMIT 1`, id, this.github.appId, this.github.repo)) {
+    if (durable && selectionDeferred && ((changedHead && confirmationDeferred)
+      || this.store.get(`SELECT 1 FROM approval_gate_revocations
+        WHERE delivery_id=? AND app_id=? AND repo=? AND drift_attempt>0 LIMIT 1`, id, this.github.appId, this.github.repo))) {
       throw selectionDeferred;
     }
     if (evaluationError) {

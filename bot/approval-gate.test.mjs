@@ -2083,6 +2083,64 @@ test('a later live hold revokes a same-pass verified success after journal repla
   assert.equal(result(f, head).conclusion, 'failure');
 });
 
+test('deferred shared-only receipt confirmation keeps intake pending after the live drift write', async (t) => {
+  const pull = pr(1);
+  const peer = pr(4);
+  const group = sha('e');
+  const next = sha('8');
+  const queue = [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
+    pullRequest: { number: peer.number, headRefOid: peer.head.sha } }];
+  const refs = [{ ref: 'refs/heads/gh-readonly-queue/main/pr-4-shared', object: { sha: group } }];
+  const f = fixture({ pulls: [pull, peer], queue, refs });
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await gate.reconcile();
+  assert.equal(result(f, group)?.conclusion, 'success');
+  queue.length = 0;
+
+  let lists = 0;
+  let deferrals = 0;
+  const request = f.github.request;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`) && endpoint.endsWith('page=1') && ++lists === 2) {
+      pull.head.sha = next;
+      f.reviews.set(peer.number, []);
+    }
+    if (method === 'GET' && endpoint === `${root}/pulls/${peer.number}` && githubPriority() === 'presentation') {
+      deferrals++;
+      throw Object.assign(new Error('Shared-only receipt confirmation deferred'), { code: 'github_budget_deferred' });
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'deferred-shared-only-confirmation';
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
+  store.receiveDelivery(id, 'pull_request_review', {
+    action: 'dismissed', repository: { full_name: repository }, pull_request: pull,
+  }, f.gate.now());
+  const outcome = await scheduler.processDelivery(id).catch((error) => error);
+  assert.equal(deferrals, 1, 'reached the later shared-only peer confirmation');
+  assert.equal(result(f, next)?.conclusion, 'failure', 'preserve the live drift write');
+  assert.equal(result(f, group)?.conclusion, 'success', 'no confirmed denial for the omitted group');
+  const delivery = store.get('SELECT state,pending_native_json FROM deliveries WHERE id=?', id);
+  assert.equal(delivery.state, 'received');
+  assert.match(outcome?.message ?? '', /Shared-only receipt confirmation deferred/u);
+  assert.equal(delivery.pending_native_json, null);
+  const priorWrites = () => f.writes.filter(({ head_sha }) => head_sha === next || head_sha === group).length;
+  const liveWrites = priorWrites();
+  await gate.drainRevocations(id, { recoveryOnly: true });
+  assert.equal(priorWrites(), liveWrites, 'neither the live-only head nor the unconfirmed group replays');
+
+  f.github.request = request;
+  pull.head.sha = sha('9');
+  f.reviews.set(pull.number, approved(pull.head.sha));
+  f.advance();
+  await scheduler.retryReceivedNow();
+  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+  assert.equal(result(f, pull.head.sha)?.conclusion, 'success', 'retry ran live intake at the current head');
+  assert.equal(priorWrites(), liveWrites, 'retry did not replay the older head or unconfirmed group');
+});
+
 for (const confirmation of ['primary', 'peer']) {
 for (const exhausted of [false, true]) {
 test(`deferred ${confirmation} confirmation preserves live denial without binding unfinished drift (exhausted: ${exhausted})`, async (t) => {
