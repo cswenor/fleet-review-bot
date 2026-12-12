@@ -190,7 +190,15 @@ export class GitHubApp {
         finish({ status: response.status, latencyMs: latencyMs + Math.max(0, metricTime() - started),
           outcome: signal.aborted ? 'timeout' : 'body_error' });
         if (!['GET', 'PATCH'].includes(method) && response.status >= 400 && response.status < 500) detail = '';
-        else { if (signal.aborted) throw new Error('github_timeout'); throw error; }
+        else {
+          const cause = signal.aborted ? new Error('github_timeout') : error;
+          // The received PATCH rejection is independent of its diagnostic body.
+          // Preserve the original error contract for callers that don't opt in.
+          if (method === 'PATCH' && response.status === 422 && cause && typeof cause === 'object') {
+            requestDispatch.set(cause, { method, path, status: 422 });
+          }
+          throw cause;
+        }
       }
       latencyMs += Math.max(0, metricTime() - started);
       finish({ status: response.status, latencyMs, outcome: 'http_error' });

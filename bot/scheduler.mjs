@@ -544,7 +544,7 @@ export class Scheduler {
       catch (error) {
         failure = error;
         // Only the historical sweep may skip this exact check, not an auth failure or a live cancellation.
-        rejected = historical && row.check_run_id && error.github?.status === 422 && !this.github.budgetFailure
+        rejected = historical && row.check_run_id && this.github && !this.github.budgetFailure
           && githubRequestRejected(error, 'PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, 422);
       }
     }

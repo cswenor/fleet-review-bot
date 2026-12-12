@@ -22,7 +22,8 @@ const invoke = (server, method, url, body, headers = {}) => new Promise((done) =
   server.emit('request', req, { writeHead: (value) => { status = value; }, end: (value) => done({ status, body: JSON.parse(value) }) });
 });
 
-test('production CLI isolates a rejected historical cancellation and retries it in off mode', { timeout: 20000 }, async () => {
+for (const truncatedRejection of [false, true])
+test(`production CLI isolates a rejected historical cancellation (truncated body: ${truncatedRejection})`, { timeout: 20000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'review-off-cli-'));
   const clock = join(root, 'clock'), preload = join(root, 'preload.mjs');
   const initialNow = 1000000, retryAt = initialNow + 60000;
@@ -69,7 +70,13 @@ test('production CLI isolates a rejected historical cancellation and retries it 
       const id = Number(check[1]);
       patches.push({ id, ...JSON.parse(text) });
       if (id === 901 && rejectFirstCheck) {
-        res.writeHead(422); res.end('{"message":"fixture validation failed"}'); return;
+        if (truncatedRejection) {
+          res.writeHead(422, { 'Content-Length': '256', Connection: 'close' });
+          res.end('{"message":');
+        } else {
+          res.writeHead(422); res.end('{"message":"fixture validation failed"}');
+        }
+        return;
       }
       res.end(JSON.stringify({ id })); return;
     }
