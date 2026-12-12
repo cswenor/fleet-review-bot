@@ -7,7 +7,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from './store.mjs';
-import { GitHubBudget, githubPriority } from './github-budget.mjs';
+import { GitHubBudget, githubPriority, withGitHubPriority } from './github-budget.mjs';
 import { GitHubApp } from './github-app.mjs';
 import { Publisher } from './publish.mjs';
 import { Scheduler } from './scheduler.mjs';
@@ -362,6 +362,93 @@ test('restart denies only the current exact App check on unmatched live refs', a
   assert.deepEqual(f.writes.slice(before).map(({ id, head_sha, conclusion }) => [id, head_sha, conclusion]),
     [[100, orphanHead, 'failure']]);
   assert.equal(result(f, sha('d')).conclusion, 'success', 'the valid built prefix must stay green');
+});
+
+test('a known omitted ref keeps review capacity when presentation is exhausted', async (t) => {
+  const f = queuedFixture();
+  const omitted = sha('e');
+  const unknown = sha('8');
+  await f.gate.reconcile();
+  f.queue.pop();
+  f.refs.push({ ref: `${f.refs[1].ref}-unknown`, object: { sha: unknown } });
+  f.checks.push({ ...result(f, omitted), id: 100, head_sha: unknown });
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const budget = new GitHubBudget({ store, scope: 'ref-tier-parity', now: f.gate.now,
+    limits: { presentation: { charge: 1 } } });
+  const request = f.github.request;
+  const paginate = f.github.paginate;
+  const app = new GitHubApp({
+    appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      const path = new URL(url).pathname;
+      if (path === '/prime') return Response.json({});
+      if (method === 'GET') return Response.json({ check_runs: await paginate(path) });
+      return Response.json(await request(method, path, JSON.parse(body)));
+    },
+  });
+  app.token = async () => 'fixture';
+  f.github.paginate = (path, key) => app.paginate(path, key);
+  f.github.request = (method, endpoint, body) => method === 'PATCH'
+    ? app.request(method, endpoint, body)
+    : request(method, endpoint, body);
+  f.advance();
+  await withGitHubPriority('presentation', () => app.request('GET', '/prime'));
+  await f.gate.reconcile();
+  assert.equal(result(f, omitted).conclusion, 'failure');
+  assert.equal(result(f, sha('d')).conclusion, 'success');
+  assert.equal(result(f, unknown).conclusion, 'success');
+  assert.equal(f.gate.sweep.failure, 'deferred');
+});
+
+test('a group built during the queue read is verified against the later ref snapshot', async () => {
+  const f = queuedFixture();
+  const last = f.queue.pop();
+  const ref = f.refs.pop();
+  const graphql = f.github.graphql;
+  let building = true;
+  f.github.graphql = async (...args) => {
+    if (building) {
+      building = false;
+      f.queue.push(last);
+      f.refs.push(ref);
+    }
+    return graphql(...args);
+  };
+  await f.gate.reconcile();
+  const head = last.headCommit.oid;
+  assert.equal(result(f, head).conclusion, 'success');
+  assert.ok(f.writes.filter((write) => write.head_sha === head).every((write) => write.conclusion !== 'failure'));
+});
+
+test('a late empty-queue ref outage leaves ordinary PR results intact and retries the ref', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const lastCompleteAt = f.gate.now();
+  f.queue.length = 0;
+  const added = pr(4, sha('8'));
+  f.pulls.push(added);
+  f.reviews.set(4, approved(added.head.sha));
+  const request = f.github.request;
+  let unavailable = true;
+  f.github.request = (method, path, body) => {
+    if (unavailable && path.includes('/git/matching-refs/')) throw new Error('Temporary ref enumeration failure');
+    return request(method, path, body);
+  };
+  f.advance();
+  await f.gate.reconcile();
+  assert.equal(result(f, sha('a')).conclusion, 'success');
+  assert.equal(result(f, added.head.sha).conclusion, 'success');
+  assert.equal(result(f, sha('e')).conclusion, 'success');
+  assert.deepEqual(f.gate.sweep, { lastCompleteAt, failure: 'error' });
+
+  unavailable = false;
+  f.advance();
+  await f.gate.reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+  assert.equal(result(f, added.head.sha).conclusion, 'success');
+  assert.deepEqual(f.gate.sweep, { lastCompleteAt: f.gate.now(), failure: null });
 });
 
 for (const fault of ['lost before write', 'lost after write', 'presentation budget']) {

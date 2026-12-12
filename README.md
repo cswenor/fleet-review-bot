@@ -194,9 +194,12 @@ head, not unrelated approved groups; periodic reconciliation reevaluates
 current groups after approval returns.
 GitHub [rebuilds temporary queue branches after membership changes](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue#failing-ci)
 and uses checks on the rebuilt group. A superseded ref is not merge authority
-for its replacement. During a nonempty-queue sweep, the App revokes known refs
-still visible without a matching queue head. Their old checks can remain visible
-until that sweep.
+for its replacement. The five-minute sweep reads live synthetic refs even
+when the queue is empty and revokes an unmatched ref's current green App check
+without creating a check. Known unmatched refs on nonempty queues keep review
+priority; the added coverage uses the presentation budget. A failed or deferred
+sweep can delay recovery; `/health` reports the last complete pass. This is not
+an atomic merge fence.
 Only publication receipts and immutable Bot identity are cached; approval,
 hold and queue authority are always read afresh. Unchanged results are not
 republished, avoiding check-event churn and unnecessary review API consumption.
