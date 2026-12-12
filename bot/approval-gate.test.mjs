@@ -1059,18 +1059,30 @@ test('a Gate cleared before the evaluation read leaves an exact queued group gre
   assert.ok(f.writes.slice(before).every((write) => write.conclusion !== 'failure'));
 });
 
-for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'group gone', 'exhausted']) {
+for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'group gone', 'ref lookup failed',
+  'exhausted', 'partial exhaustion', 'draft recovered', 'draft redelivered', 'retarget recovered']) {
   test(`omitted group delivery replay: ${outcome}`, async (t) => {
-    const f = queuedFixture();
+    const f = queuedFixture(REPOSITORY);
     await f.gate.reconcile();
     const omitted = f.queue.at(-1).headCommit.oid;
-    const endpoint = `${root}/check-runs/${result(f, omitted).id}`;
+    const base = `/repos/${REPOSITORY}`;
+    const endpoint = `${base}/check-runs/${result(f, omitted).id}`;
     f.queue.length = 0;
-    const pull = f.pulls[1]; // Only the second group contains this PR.
+    const partial = outcome === 'partial exhaustion';
+    const pull = f.pulls[partial ? 0 : 1]; // Only the second group contains PR 2.
     const native = outcome === 'native deferral';
-    if (native) pull.body = '- [ ] Gate: owner sign-off';
+    const draft = outcome === 'draft recovered' || outcome === 'draft redelivered';
+    const retarget = outcome === 'retarget recovered';
+    const lifecycle = draft || retarget;
+    pull.head.repo = { full_name: REPOSITORY };
+    if (native || retarget) pull.body = '- [ ] Gate: owner sign-off';
+    else if (draft) pull.draft = true;
+    else if (partial) f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
     else pull.labels = [{ name: 'hold' }];
     const store = new Store(':memory:');
+    const old = lifecycle && store.enqueue({ pr: pull.number, head_sha: pull.head.sha,
+      base_ref: 'main', due: f.gate.now() + 60000, reason: 'synchronize' }, f.gate.now());
+    if (retarget) pull.base.ref = 'release';
     const scheduler = new Scheduler({ store, github: f.github, publisher: new Publisher({ github: f.github, store }),
       approvalGate: f.gate, now: f.gate.now, mode: 'advisory', mergeLaneEnabled: false,
       log: (event) => f.logs.push(event) });
@@ -1084,6 +1096,7 @@ for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'gr
 
     const request = f.github.request;
     let blocked = true;
+    let failConfirmation = false;
     let refReads = 0;
     let revocations = 0;
     let app;
@@ -1091,13 +1104,19 @@ for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'gr
       const budget = new GitHubBudget({ store, scope: 'approval-budget', now: f.gate.now,
         limits: { presentation: { charge: 1 } } });
       budget.settle(budget.reserve('presentation'), { status: 200 });
-      app = new GitHubApp({ appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+      app = new GitHubApp({ appId: f.github.appId, repo: REPOSITORY, budget, now: f.gate.now,
         privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
         fetchImpl: async () => assert.fail('Presentation deferral must not dispatch the write') });
       app.token = async () => 'fixture';
     }
     f.github.request = async (method, path, body) => {
-      if (path.includes('/git/matching-refs/')) refReads++;
+      if (path.includes('/git/matching-refs/')) {
+        refReads++;
+        if (outcome === 'ref lookup failed') throw new Error('Ref listing unavailable');
+      }
+      if (failConfirmation && githubPriority() === 'presentation' && path === `${base}/pulls/1`) {
+        throw new Error('Confirmation unavailable');
+      }
       if (method === 'PATCH' && path === endpoint && body.conclusion === 'failure') {
         assert.equal(githubPriority(), 'presentation');
         revocations++;
@@ -1110,10 +1129,13 @@ for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'gr
     };
 
     const id = 'omitted-group-replay';
-    const body = JSON.stringify({ action: native ? 'edited' : 'labeled', label: pull.labels[0],
-      repository: { full_name: repository }, pull_request: pull });
+    const body = JSON.stringify({
+      action: native || retarget ? 'edited' : draft ? 'converted_to_draft' : partial ? 'dismissed' : 'labeled',
+      label: pull.labels[0], changes: retarget ? { base: {} } : undefined,
+      repository: { full_name: REPOSITORY }, pull_request: pull,
+    });
     const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body, headers: {
-      'x-github-event': 'pull_request', 'x-github-delivery': id,
+      'x-github-event': partial ? 'pull_request_review' : 'pull_request', 'x-github-delivery': id,
       'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`,
     } });
     assert.equal(response.status, 202);
@@ -1126,29 +1148,44 @@ for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'gr
 
     if (outcome === 'healthy again') pull.labels = [];
     if (outcome === 'group gone') f.refs.pop();
-    blocked = outcome === 'exhausted';
+    let newer;
+    if (lifecycle) {
+      assert.equal(store.review(old.id).status, 'cancelled', 'lifecycle cancellation runs on the initial delivery');
+      f.advance(1);
+      pull.draft = false;
+      pull.base.ref = 'main';
+      pull.body = '';
+      if (draft) pull.head.sha = sha('9');
+      f.reviews.set(pull.number, approved(pull.head.sha));
+      newer = store.enqueue({ pr: pull.number, head_sha: pull.head.sha, base_ref: 'main',
+        due: f.gate.now() + 600000, reason: 'ready_for_review' }, f.gate.now());
+    }
+    blocked = outcome === 'exhausted' || partial;
     f.advance();
-    await scheduler.tickNow(); // The due sweep sees an empty queue; delivery replay owns the revocation.
+    if (outcome === 'draft redelivered') await scheduler.processDelivery(id);
+    else await scheduler.tickNow(); // The due sweep sees an empty queue; delivery replay owns the revocation.
     if (blocked) {
+      failConfirmation = partial;
       for (let i = 0; i < 2; i++) {
         f.advance(20_000);
         await scheduler.tickNow();
       }
       assert.deepEqual(receipt(), { state: 'received', attempts: 3 });
-      assert.equal(revocations, 3, 'no fourth attempt');
+      assert.equal(revocations, partial ? 2 : 3, 'no fourth attempt');
       assert.equal(result(f, omitted).conclusion, 'success');
       assert.deepEqual(f.logs.find((event) => event.exhausted), {
         event: 'delivery_retry_failed', id, exhausted: 'approval_gate_revocation', group: omitted,
-        cause: { name: 'Error', message: 'Receipt write unavailable' },
+        cause: { name: 'Error', message: partial ? 'Confirmation unavailable' : 'Receipt write unavailable' },
       });
     } else {
-      const revoke = native || outcome === 'signed failure';
+      const revoke = native || outcome === 'signed failure' || outcome === 'ref lookup failed';
       assert.deepEqual(receipt(), { state: 'processed', attempts: 2 });
       assert.equal(revocations, revoke ? 2 : 1);
-      assert.equal(refReads, outcome === 'healthy again' ? 0 : 1);
+      assert.equal(refReads, outcome === 'healthy again' || lifecycle ? 0 : 1);
       assert.equal(result(f, omitted).conclusion, revoke ? 'failure' : 'success');
     }
-    assert.equal(result(f, sha('d')).conclusion, 'success', 'the unrelated group stays green');
+    if (newer) assert.equal(store.review(newer.id).status, 'queued', 'stale replay must not cancel the fresh review');
+    assert.equal(result(f, sha('d')).conclusion, partial ? 'failure' : 'success');
   });
 }
 

@@ -26,6 +26,8 @@ const COMMENT_COVERAGE_MARGIN_MS = 30000;
 // Reasons eligible for branch-update carry, which does not read comments.
 const CARRY_REASONS = ['synchronize', 'reconcile'];
 const minorFinding = (finding) => ['P2', 'P3'].includes(finding.severity);
+const draftDelivery = (event, payload) => event === 'pull_request' && payload.action === 'converted_to_draft';
+const retargetDelivery = (event, payload) => event === 'pull_request' && payload.action === 'edited' && payload.changes?.base;
 
 class PriorityDiscoveryUnavailable extends Error {
   constructor(cause) {
@@ -278,7 +280,10 @@ export class Scheduler {
         invalidateInformational(this.github, { headSha: head, pr, all });
         this.batchLane?.invalidateCandidates({ headSha: head, pr, all });
       }
-      for (const operation of this.deliveryOperations(delivery.event, payload, {
+      // Redelivery must recheck native lifecycle facts before fencing current work.
+      const recheckLifecycle = delivery.attempts > 0 && this.approvalGate
+        && (draftDelivery(delivery.event, payload) || retargetDelivery(delivery.event, payload));
+      if (!recheckLifecycle) for (const operation of this.deliveryOperations(delivery.event, payload, {
         appId: this.github?.appId, now: this.now(),
       })) {
         if (operation.reason === 'rerequested') operation.deliveryId = id;
@@ -331,12 +336,31 @@ export class Scheduler {
     }
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
     this.dirtyDelivery(delivery.event, payload);
-    if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined, replay) === false) return;
     const pr = payload.pull_request;
+    const draftEvent = draftDelivery(delivery.event, payload);
+    const retrying = replay || delivery.attempts > 0;
+    const checkLifecycle = retrying && this.approvalGate && (draftEvent || retargetDelivery(delivery.event, payload));
+    let livePull;
+    let receiptError;
+    try {
+      if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined, {
+        replay: retrying, observePull: checkLifecycle ? (pull) => { livePull = pull; } : undefined,
+      }) === false) return;
+    } catch (error) {
+      if (!error.approvalGroup) throw error;
+      receiptError = error;
+    }
+    // A revocation miss must not postpone the original lifecycle action. On
+    // replay, do not route an old draft/retarget over a now-current review.
+    const currentLifecycle = !checkLifecycle || (livePull?.state === 'open'
+      && livePull.head?.sha === pr?.head?.sha && livePull.base?.ref === pr?.base?.ref
+      && (!draftEvent || livePull.draft)
+      && !(this.store.active(livePull.number)?.created_at > delivery.received_at));
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
-    if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
+    if (this.mode !== 'off' && currentLifecycle) for (const operation of this.deliveryOperations(delivery.event, payload, {
       appId: this.github.appId, now: this.now(), completed,
     })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+    if (receiptError) throw receiptError;
     this.store.processedDelivery(id, this.now());
   }
   async retryReceivedNow() {

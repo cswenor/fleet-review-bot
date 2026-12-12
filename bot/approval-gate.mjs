@@ -225,7 +225,7 @@ export class ApprovalGate {
       && (isDismissal(event, payload) || isHoldAddition(event, payload));
   }
 
-  async delivery(event, payload, chargeRevocationAttempt, replay = false) {
+  async delivery(event, payload, chargeRevocationAttempt, { replay = false, observePull } = {}) {
     if (payload.repository?.full_name !== this.github.repo) return;
     let number;
     let head = payload.pull_request?.head?.sha;
@@ -258,6 +258,7 @@ export class ApprovalGate {
         }
         chargeRevocationAttempt?.();
         if (nativeAction && pr?.number !== number) throw new Error('Mismatched approval-gate PR identity');
+        observePull?.(pr);
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
@@ -284,17 +285,22 @@ export class ApprovalGate {
         const nativeDenial = nativeDeniedHead !== undefined;
         // Visible groups and queue-error fallback retain their normal priority.
         const listedAtHead = (member) => member.number === number && member.head === head;
+        const needsRevocation = ([sha]) => !this.receiptRevoked(sha);
         const confirmListed = unapprovedPull !== undefined
-          && this.dependencies.entries().find(([, members]) => members?.some(listedAtHead))?.[0];
+          && this.dependencies.entries().find((entry) => needsRevocation(entry) && entry[1]?.some(listedAtHead))?.[0];
         let liveGroups;
         // Only replay needs to distinguish an omitted live ref from a retired group.
         const isLive = replay ? async (sha) => {
-          if (!liveGroups) {
-            const refs = await this.github.request('GET', `${this.base}/git/matching-refs/${QUEUE_REFS.slice('refs/'.length)}`);
-            if (!Array.isArray(refs)) throw new Error('Unknown approval-gate queue refs');
-            liveGroups = new Set(refs.filter((ref) => ref.ref?.startsWith(QUEUE_REFS)).map((ref) => ref.object?.sha));
+          if (liveGroups === undefined) {
+            try {
+              const refs = await this.github.request('GET', `${this.base}/git/matching-refs/${QUEUE_REFS.slice('refs/'.length)}`);
+              liveGroups = new Set(refs.filter((ref) => ref.ref?.startsWith(QUEUE_REFS)).map((ref) => ref.object?.sha));
+            } catch {
+              // No evidence of retirement. Preserve the existing revocation attempt.
+              liveGroups = null;
+            }
           }
-          return liveGroups.has(sha);
+          return liveGroups === null || liveGroups.has(sha);
         } : undefined;
         try {
           if (confirmListed) {
@@ -330,7 +336,7 @@ export class ApprovalGate {
             const sharedOnly = (members) => members?.some((member) => member.head === sharedHead) && !listed(members);
             if (unapprovedPull !== undefined) {
               if (confirmListed) return;
-              const match = this.dependencies.entries().find(([, members]) => sharedOnly(members));
+              const match = this.dependencies.entries().find((entry) => needsRevocation(entry) && sharedOnly(entry[1]));
               if (!match) return;
               const current = await this.confirmReceiptPull(unapprovedPull, number, head, match[0]);
               if (current?.head.sha !== head) return;
@@ -362,19 +368,15 @@ export class ApprovalGate {
     }
   }
 
+  receiptRevoked(sha) {
+    const check = this.checks.get(sha);
+    return check?.status === 'completed' && check.conclusion === 'failure';
+  }
+
   async revokeReceiptGroups(number, head, matches, isLive) {
     let error;
     for (const [sha, members] of this.dependencies) {
-      if (!matches(members)) continue;
-      const check = this.checks.get(sha);
-      if (check?.status === 'completed' && check.conclusion === 'failure') continue;
-      if (isLive) {
-        try {
-          if (!await isLive(sha)) continue;
-        } catch (cause) {
-          return { deferred: true, error: receiptRevocationError(sha, cause) };
-        }
-      }
+      if (!matches(members) || this.receiptRevoked(sha) || (isLive && !await isLive(sha))) continue;
       try {
         if (await this.publish(sha, 'failure', 'Queue approval or hold authority blocked; re-evaluation required') === false) {
           this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });
