@@ -160,14 +160,15 @@ export class ApprovalGate {
     return Boolean(this.dependencies.get(sha)?.length);
   }
 
-  affectedPull(number, head) {
+  affectedPull(number, head, vetoedHeads) {
     return new Set([...this.checks.keys()].filter((sha) => {
       const members = this.dependencies.get(sha);
-      return sha === head || !members || members.some((member) => member.number === number || member.head === head);
+      return sha === head || !members
+        || members.some((member) => member.number === number || member.head === head || vetoedHeads?.has(member.head));
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload, { noteBlockedPullHead, matchMetadataBlock, onPullHeadChanged } = {}) {
+  async evaluate(eventName, payload, { noteBlockedPullHead, matchMetadataBlock, vetoedHeads, onPullHeadChanged } = {}) {
     let failed = false;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
@@ -175,7 +176,7 @@ export class ApprovalGate {
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
-      noteBlockedPullHead, matchMetadataBlock, onPullHeadChanged,
+      noteBlockedPullHead, matchMetadataBlock, vetoedHeads, onPullHeadChanged,
       publishStatus: (sha, state, description, diagnostic) => {
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
@@ -200,7 +201,7 @@ export class ApprovalGate {
       } });
     if (incomplete.length) {
       const heads = new Set(incomplete.flatMap((pull) => pull
-        ? [...this.affectedPull(pull.number, pull.head)] : [...this.checks.keys()]));
+        ? [...this.affectedPull(pull.number, pull.head, vetoedHeads)] : [...this.checks.keys()]));
       await this.revokeKnown(heads);
       const error = new Error('Approval-gate membership or revocation incomplete');
       error.scopedApproval = incomplete.every(Boolean);
@@ -214,7 +215,7 @@ export class ApprovalGate {
     let number;
     let head = payload.pull_request?.head?.sha;
     let blockedPull = false;
-    let matchMetadataBlock;
+    let vetoedHeads;
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
@@ -229,6 +230,7 @@ export class ApprovalGate {
         if (!Number.isSafeInteger(number) || number < 1) throw new Error('Missing approval-gate PR identity');
         const dismissed = event === 'pull_request_review' && payload.action === 'dismissed';
         const held = event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
+        let matchMetadataBlock;
         if (event === 'pull_request') {
           if (payload.action === 'converted_to_draft') matchMetadataBlock = (pr) => pr.draft;
           if (payload.action === 'edited') matchMetadataBlock = (_pr, gate) => gate.gates.some(({ ticked }) => !ticked);
@@ -236,12 +238,13 @@ export class ApprovalGate {
         const pr = await this.github.request('GET', `${this.base}/pulls/${number}`);
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
+          if (matchMetadataBlock) vetoedHeads = new Set();
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
-            noteBlockedPullHead: dismissed || held || matchMetadataBlock ? (reviewedPull) => {
+            noteBlockedPullHead: dismissed || held ? (reviewedPull) => {
               blockedPull = true;
               unapprovedPull = reviewedPull;
             } : undefined,
-            matchMetadataBlock,
+            matchMetadataBlock, vetoedHeads,
             onPullHeadChanged: (sha) => { changedHead = sha; },
           });
         }
@@ -249,9 +252,10 @@ export class ApprovalGate {
     } catch (error) {
       await this.revokeKnown(event === 'merge_group'
         ? [payload.merge_group?.head_sha].filter((sha) => SHA.test(sha))
-        : this.affectedPull(number, head));
+        : this.affectedPull(number, head, vetoedHeads));
       throw error;
     } finally {
+      blockedPull ||= Boolean(vetoedHeads?.size);
       if (blockedPull || changedHead) {
         // Visible groups and queue-error fallback retain their normal priority.
         const listedAtHead = (member) => member.number === number && member.head === head;
@@ -272,7 +276,7 @@ export class ApprovalGate {
         try {
           // The queue invalidation also matches a confirmed draft/Gate veto by
           // PR number, even if a known group still lists its previous head.
-          const listed = (members) => members?.some(changedHead || (blockedPull && matchMetadataBlock)
+          const listed = (members) => members?.some(changedHead || vetoedHeads?.size
             ? (member) => member.number === number : listedAtHead);
           await withGitHubPriority('presentation', async () => {
             if (changedHead || unapprovedPull === undefined) {
@@ -283,7 +287,9 @@ export class ApprovalGate {
             if (!blockedPull) return;
 
             // Additional reads and writes must not take budget from existing revocations.
-            const sharedOnly = (members) => members?.some((member) => member.head === head) && !listed(members);
+            const sharedOnly = (members) => members?.some((member) => (
+              vetoedHeads ? vetoedHeads.has(member.head) : member.head === head
+            )) && !listed(members);
             if (unapprovedPull !== undefined) {
               if (confirmListed || !this.dependencies.values().some(sharedOnly)) return;
               const current = await this.confirmReceiptPull(unapprovedPull, number, head);

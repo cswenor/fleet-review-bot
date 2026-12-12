@@ -102,7 +102,7 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  matchMetadataBlock, onPullHeadChanged, settleGroup = (resolve) => resolve(), rememberGroup = () => {},
+  matchMetadataBlock, vetoedHeads, onPullHeadChanged, settleGroup = (resolve) => resolve(), rememberGroup = () => {},
   isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
@@ -164,7 +164,19 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     headChanged = true;
     onPullHeadChanged(sha);
   };
+  const observeMetadataVeto = (candidate) => {
+    if (!vetoedHeads || candidate?.number !== pull.number || candidate.state !== 'open'
+      || typeof candidate.base?.ref !== 'string' || vetoedHeads.has(candidate.head?.sha)) return;
+    let result;
+    try {
+      // Validate the observed PR on its own head before normal checks enforce
+      // the expected head. A queue-only drift hint cannot establish a veto.
+      result = inspectPull(candidate, { number: pull.number, base: candidate.base.ref });
+    } catch { return; }
+    if (!result.pass && matchMetadataBlock(candidate, result.gate)) vetoedHeads.add(result.sha);
+  };
   const observeLiveHead = (candidate) => {
+    observeMetadataVeto(candidate);
     if (candidate?.state === 'open' || candidate?.state === 'closed') {
       noteHeadChange(candidate.number, candidate.head?.sha);
     }
@@ -175,10 +187,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const inspectAuthorityPull = (candidate, expected) => {
     const checkLiveBase = noteBlockedPullHead && expected.head === target && typeof candidate?.base?.ref === 'string';
     const result = inspectPull(candidate, checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
-    if (!result.pass && result.sha === target && (!matchMetadataBlock
-      || (result.number === pull.number && matchMetadataBlock(candidate, result.gate)))) {
-      pullHeadBlocked = true;
-    }
+    if (!result.pass && result.sha === target) pullHeadBlocked = true;
     if (checkLiveBase) requireData(candidate.base.ref === expected.base, 'Live PR base changed');
     return result;
   };
@@ -206,7 +215,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     requireData(complete, 'Review pagination limit exceeded');
     const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha;
-    if (!approved && sha === target && !matchMetadataBlock) unapprovedPull = number;
+    if (!approved && sha === target) unapprovedPull = number;
     requireData(approved, 'Missing configured Review App exact-head approval');
   };
   let stage = 'setup';
@@ -259,16 +268,17 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let mainEntries;
   let base;
   try {
+    observeMetadataVeto(pull);
     await status(target, 'pending', 'Inspecting live holds and complete queue membership');
     requireData(typeof reviewApp === 'string' && (!reviewApp
       || /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(reviewApp)), 'Invalid Review App slug');
     if (noteBlockedPullHead && !group) {
       // The App delivery passes its live PR read, not the webhook snapshot.
-      // Draft and Gate events retain the ordinary live re-read to detect head drift.
+      // A confirmed denial needs neither a reviewer lookup nor another PR read.
       requireData(context.eventName === 'pull_request_target' && Number.isSafeInteger(pull?.number)
         && typeof pull.base?.ref === 'string', 'Unsupported or incomplete PR event');
-      inspectAuthorityPull(pull, { number: pull.number, head: target, base: pull.base.ref });
-      if (!matchMetadataBlock) requireData(!pullHeadBlocked, 'PR is held, draft, or has an unticked Gate');
+      requireData(inspectAuthorityPull(pull, { number: pull.number, head: target, base: pull.base.ref }).pass,
+        'PR is held, draft, or has an unticked Gate');
     }
     await resolveReviewer();
     if (group) {
@@ -350,6 +360,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     // Preserve the final live read and its normal failure path, even after queue drift.
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
+    if (vetoedHeads?.size) {
+      entries = mainEntries;
+      throw new Error('PR draft or Gate veto observed during evaluation');
+    }
     // A missing built entry does not prove that the known queue ref is gone.
     // Leave its existing check alone; only a group evaluation can grant success.
     if (!group && isKnownSyntheticHead(target)) return false;
@@ -386,7 +400,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         // revokes unmatched known refs when it reads a nonempty queue.
         const affected = entries.filter((entry) => !isUnbuiltQueueEntry(entry) && (!reviewApp
           || groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
-            .some((member) => member.pullRequest.number === pull.number || member.pullRequest.headRefOid === target)));
+            .some(({ pullRequest }) => pullRequest.number === pull.number || pullRequest.headRefOid === target
+              || vetoedHeads?.has(pullRequest.headRefOid))));
         for (const sha of new Set(affected.map((entry) => entry?.headCommit?.oid))) {
           await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required');
         }

@@ -701,6 +701,77 @@ for (const action of ['converted_to_draft', 'edited']) {
   }
 }
 
+for (const action of ['converted_to_draft', 'edited']) {
+  for (const queueView of ['visible', 'omitted', 'unavailable', 'veto cleared']) {
+    test(`${action} follows validated vetoes to the new SHA with queue ${queueView}`, async () => {
+      const f = queuedFixture();
+      await f.gate.reconcile();
+      const [unrelated, member, pull] = f.pulls;
+      const next = member.head.sha;
+      const prior = pull.head.sha;
+      const setVeto = (active) => {
+        if (action === 'converted_to_draft') pull.draft = active;
+        else pull.body = active ? '- [ ] Gate: owner sign-off' : '- [x] Gate: owner sign-off';
+      };
+      setVeto(true);
+      if (queueView === 'omitted') f.queue.length = 1;
+      if (queueView === 'unavailable') f.github.graphql = async () => { throw new Error('Queue unavailable'); };
+      const affected = result(f, sha('e'));
+      assert.equal(affected.conclusion, 'success');
+      const request = f.github.request;
+      let liveReads = 0;
+      const groupWritePriorities = [];
+      f.github.request = (method, endpoint, body) => {
+        if (method === 'GET' && endpoint === `${root}/pulls/${pull.number}` && ++liveReads === 2) {
+          pull.head = { sha: next };
+          if (queueView === 'veto cleared') setVeto(false);
+        }
+        if (method === 'PATCH' && endpoint === `${root}/check-runs/${affected.id}`) {
+          groupWritePriorities.push(githubPriority() ?? 'default');
+        }
+        return request(method, endpoint, body);
+      };
+
+      const delivery = f.delivery('pull_request', action, pull);
+      if (queueView === 'unavailable') await assert.rejects(delivery, /revocation incomplete/u);
+      else await delivery;
+      for (const head of [prior, next]) assert.equal(result(f, head).conclusion, 'failure', head);
+      assert.equal(result(f, unrelated.head.sha).conclusion, 'success');
+      assert.equal(result(f, sha('d')).conclusion, 'success');
+      assert.equal(result(f, sha('e')).conclusion, queueView === 'veto cleared' ? 'success' : 'failure');
+      assert.deepEqual(groupWritePriorities, queueView === 'veto cleared' ? []
+        : [queueView === 'omitted' ? 'presentation' : 'default']);
+    });
+  }
+}
+
+test('a same-head recovery does not erase the veto already observed by this delivery', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  const [pull] = f.pulls;
+  pull.body = '- [ ] Gate: owner sign-off';
+  const request = f.github.request;
+  let liveReads = 0;
+  let queueReads = 0;
+  const graphql = f.github.graphql;
+  f.github.graphql = (...args) => { queueReads++; return graphql(...args); };
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) {
+      pull.body = '- [x] Gate: owner sign-off';
+    }
+    return request(method, endpoint, body);
+  };
+
+  await f.delivery('pull_request', 'edited');
+  for (const head of [pull.head.sha, sha('d'), sha('e')]) {
+    assert.equal(result(f, head).conclusion, 'failure', head);
+  }
+  assert.equal(queueReads, 1, 'failure reuses the already observed queue');
+  await f.delivery('pull_request', 'edited');
+  assert.equal(result(f, pull.head.sha).conclusion, 'success', 'the next delivery evaluates fresh evidence');
+});
+
 test('an edit with a ticked Gate does not revoke omitted groups on missing review authority alone', async () => {
   const f = queuedFixture();
   await f.gate.reconcile();
