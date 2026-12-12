@@ -102,7 +102,8 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  onPullHeadChanged, settleGroup = (resolve) => resolve(), rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
+  matchMetadataBlock, onPullHeadChanged, settleGroup = (resolve) => resolve(), rememberGroup = () => {},
+  isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -174,7 +175,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const inspectAuthorityPull = (candidate, expected) => {
     const checkLiveBase = noteBlockedPullHead && expected.head === target && typeof candidate?.base?.ref === 'string';
     const result = inspectPull(candidate, checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
-    if (!result.pass && result.sha === target) pullHeadBlocked = true;
+    if (!result.pass && result.sha === target && (!matchMetadataBlock || matchMetadataBlock(candidate, result.gate))) {
+      pullHeadBlocked = true;
+    }
     if (checkLiveBase) requireData(candidate.base.ref === expected.base, 'Live PR base changed');
     return result;
   };
@@ -202,7 +205,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     requireData(complete, 'Review pagination limit exceeded');
     const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha;
-    if (!approved && sha === target) unapprovedPull = number;
+    if (!approved && sha === target && !matchMetadataBlock) unapprovedPull = number;
     requireData(approved, 'Missing configured Review App exact-head approval');
   };
   let stage = 'setup';
@@ -263,8 +266,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // A confirmed denial needs neither a reviewer lookup nor another PR read.
       requireData(context.eventName === 'pull_request_target' && Number.isSafeInteger(pull?.number)
         && typeof pull.base?.ref === 'string', 'Unsupported or incomplete PR event');
-      requireData(inspectAuthorityPull(pull, { number: pull.number, head: target, base: pull.base.ref }).pass,
-        'PR is held, draft, or has an unticked Gate');
+      inspectAuthorityPull(pull, { number: pull.number, head: target, base: pull.base.ref });
+      requireData(!pullHeadBlocked, 'PR is held, draft, or has an unticked Gate');
     }
     await resolveReviewer();
     if (group) {

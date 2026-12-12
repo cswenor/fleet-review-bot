@@ -167,7 +167,7 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload, { noteBlockedPullHead, onPullHeadChanged } = {}) {
+  async evaluate(eventName, payload, { noteBlockedPullHead, matchMetadataBlock, onPullHeadChanged } = {}) {
     let failed = false;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
@@ -175,7 +175,7 @@ export class ApprovalGate {
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
-      noteBlockedPullHead, onPullHeadChanged,
+      noteBlockedPullHead, matchMetadataBlock, onPullHeadChanged,
       publishStatus: (sha, state, description, diagnostic) => {
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
@@ -228,14 +228,20 @@ export class ApprovalGate {
         if (!Number.isSafeInteger(number) || number < 1) throw new Error('Missing approval-gate PR identity');
         const dismissed = event === 'pull_request_review' && payload.action === 'dismissed';
         const held = event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
+        let matchMetadataBlock;
+        if (event === 'pull_request') {
+          if (payload.action === 'converted_to_draft') matchMetadataBlock = (pr) => pr.draft;
+          if (payload.action === 'edited') matchMetadataBlock = (_pr, gate) => gate.gates.some(({ ticked }) => !ticked);
+        }
         const pr = await this.github.request('GET', `${this.base}/pulls/${number}`);
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
-            noteBlockedPullHead: dismissed || held ? (reviewedPull) => {
+            noteBlockedPullHead: dismissed || held || matchMetadataBlock ? (reviewedPull) => {
               blockedPull = true;
               unapprovedPull = reviewedPull;
             } : undefined,
+            matchMetadataBlock,
             onPullHeadChanged: (sha) => { changedHead = sha; },
           });
         }

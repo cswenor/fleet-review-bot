@@ -344,6 +344,8 @@ for (const [trigger, observation] of [
   ['dismissal', 'empty'],
   ['hold', 'changed'],
   ['dismissal', 'unavailable'],
+  ['converted_to_draft', 'changed'],
+  ['edited', 'changed'],
 ]) {
   test(`member ${trigger} revokes stored groups when the queue is ${observation}`, async (t) => {
     const directory = await mkdtemp(join(tmpdir(), 'approval-member-revocation-'));
@@ -367,14 +369,30 @@ for (const [trigger, observation] of [
     const before = f.writes.length;
     const pull = f.pulls[trigger === 'hold' ? 1 : 0];
     const label = { name: 'Hold' };
+    const nativeVeto = trigger === 'converted_to_draft' || trigger === 'edited';
     if (trigger === 'hold') pull.labels = [label];
+    else if (trigger === 'converted_to_draft') pull.draft = true;
+    else if (trigger === 'edited') pull.body = '- [ ] Gate: owner sign-off';
     else f.reviews.set(pull.number, [{ ...approved()[0], state: 'DISMISSED' }]);
-    const event = trigger === 'hold' ? 'pull_request' : 'pull_request_review';
+    const event = trigger === 'dismissal' ? 'pull_request_review' : 'pull_request';
     const payload = {
-      action: trigger === 'hold' ? 'labeled' : 'dismissed',
+      action: trigger === 'hold' ? 'labeled' : trigger === 'dismissal' ? 'dismissed' : trigger,
       label, repository: { full_name: repository }, pull_request: pull,
     };
-    if (trigger === 'hold') {
+    const reads = [];
+    const priorities = [];
+    if (nativeVeto) {
+      // Both refs still exist, but only the first group appears in the queue.
+      const request = f.github.request;
+      const graphql = f.github.graphql;
+      f.github.request = (method, endpoint, body) => {
+        if (method === 'GET') reads.push(endpoint);
+        else priorities.push(githubPriority() ?? 'default');
+        return request(method, endpoint, body);
+      };
+      f.github.graphql = (...args) => { reads.push('queue'); return graphql(...args); };
+    }
+    if (event === 'pull_request') {
       const publisher = new Publisher({ github: f.github, store });
       const scheduler = new Scheduler({ store, github: f.github, publisher, approvalGate: gate,
         mode: 'advisory', mergeLaneEnabled: false });
@@ -383,12 +401,12 @@ for (const [trigger, observation] of [
       await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
       try {
         const body = JSON.stringify(payload);
-        const headers = { 'x-github-event': event, 'x-github-delivery': 'hold-fixture',
+        const headers = { 'x-github-event': event, 'x-github-delivery': 'veto-fixture',
           'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}` };
         const url = `http://127.0.0.1:${server.address().port}/github`;
         assert.equal((await fetch(url, { method: 'POST', headers, body })).status, 202);
         await scheduler.operations;
-        assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', 'hold-fixture').state, 'processed');
+        assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', 'veto-fixture').state, 'processed');
       } finally {
         await new Promise((resolve) => server.close(resolve));
       }
@@ -400,6 +418,12 @@ for (const [trigger, observation] of [
 
     const affected = trigger === 'hold' ? [sha('e')] : groups;
     for (const head of groups) assert.equal(result(f, head).conclusion, affected.includes(head) ? 'failure' : 'success', head);
+    if (nativeVeto) {
+      assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]),
+        [pull.head.sha, ...groups].map((head) => [head, 'failure']));
+      assert.deepEqual(reads, [`${root}/pulls/${pull.number}`, 'queue']);
+      assert.deepEqual(priorities, ['default', 'default', 'presentation']);
+    }
     assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]).sort(),
       [pull.head.sha, ...affected].map((head) => [head, 'failure']).sort());
     assert.equal(result(f, f.pulls[2].head.sha).conclusion, 'success');
@@ -632,6 +656,8 @@ for (const denial of ['dismissal', 'hold', 'draft', 'Gate', 'dismissal after hea
       await f.gate.delivery('pull_request', {
         action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: peer,
       });
+    } else if (denial === 'draft' || denial === 'Gate') {
+      await f.delivery('pull_request', denial === 'draft' ? 'converted_to_draft' : 'edited', peer);
     } else {
       await f.delivery('pull_request_review', 'dismissed', peer);
     }
@@ -644,6 +670,17 @@ for (const denial of ['dismissal', 'hold', 'draft', 'Gate', 'dismissal after hea
     assert.ok(f.writes.slice(before).every((write) => write.conclusion === 'failure'));
   });
 }
+
+test('an edit with a ticked Gate does not revoke omitted groups on missing review authority alone', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  f.pulls[0].body = '- [x] Gate: owner sign-off';
+  f.reviews.set(1, []);
+  await f.delivery('pull_request', 'edited');
+  assert.equal(result(f).conclusion, 'failure');
+  for (const head of [sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
+});
 
 test('a hold on a retargeted member revokes its omitted groups', async () => {
   const f = queuedFixture();
