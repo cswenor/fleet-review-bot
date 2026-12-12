@@ -231,10 +231,11 @@ export class Scheduler {
     this.batchLane?.invalidateCandidates({ pr: operation.pr, headSha: operation.head_sha, all });
     if (all) this.ciDisplay.clear();
     if (operation.head_sha) this.ciDisplay.delete(operation.head_sha);
-    if (['enqueue', 'reuseVerdict', 'commentRereview', 'verifyRetarget'].includes(operation.type)) this.pendingEnqueues.add(operation);
-    if (operation.pr === undefined || !['cancel', 'markDraft', 'enqueue'].includes(operation.type)) return null;
+    if (['enqueue', 'reuseVerdict', 'commentRereview'].includes(operation.type)) this.pendingEnqueues.add(operation);
+    if (operation.pr === undefined) return null;
     const row = this.store.active(operation.pr) ?? this.store.latest(operation.pr);
-    if (!row || (operation.type === 'enqueue' && operation.head_sha === row.head_sha && operation.reason !== 'rerequested')) return null;
+    if (!row || !(operation.type === 'cancel' || operation.type === 'markDraft'
+      || (operation.type === 'enqueue' && (operation.head_sha !== row.head_sha || operation.reason === 'rerequested')))) return null;
     this.pendingCancels.set(row.id, operation.type === 'enqueue' ? 'superseded' : operation.type === 'markDraft' ? 'draft' : operation.reason);
     return row.id;
   }
@@ -277,19 +278,12 @@ export class Scheduler {
         invalidateInformational(this.github, { headSha: head, pr, all });
         this.batchLane?.invalidateCandidates({ headSha: head, pr, all });
       }
-      const retarget = delivery.event === 'pull_request' && payload.action === 'edited' && payload.changes?.base;
-      for (let operation of this.deliveryOperations(delivery.event, payload, {
+      for (const operation of this.deliveryOperations(delivery.event, payload, {
         appId: this.github?.appId, now: this.now(),
       })) {
-        if (retarget) {
-          // A receipt can fence approval immediately, but cannot cancel a
-          // review until the current PR has been read.
-          if (operation.type !== 'cancel') continue;
-          operation = { type: 'verifyRetarget', pr: operation.pr };
-        }
         if (operation.reason === 'rerequested') operation.deliveryId = id;
         if (operation.type === 'fastCiChanged') this.#invalidateFastCi(operation.head_sha);
-        if (['enqueue', 'reuseVerdict', 'commentRereview', 'verifyRetarget'].includes(operation.type)) pending.push(operation);
+        if (['enqueue', 'reuseVerdict', 'commentRereview'].includes(operation.type)) pending.push(operation);
         const cancelled = this.noteCancellation(operation);
         if (cancelled !== null) marked.push(cancelled);
       }

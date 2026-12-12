@@ -3027,7 +3027,7 @@ for (const interruption of ['lookup', 'evaluation']) {
   });
 }
 
-test('an unverified retarget receipt fences an in-flight merge without invalidating matching review authority', async (t) => {
+test('retarget intake keeps the existing in-flight native merge fence', async (t) => {
   const f = await fixture(t), native = nativeApprovalFixture(f);
   const { row } = completedApprovalRow(f);
   const readStarted = Promise.withResolvers(), resume = Promise.withResolvers();
@@ -3050,6 +3050,49 @@ test('an unverified retarget receipt fences an in-flight merge without invalidat
   assert.equal(native.calls.some(({ method }) => method === 'PUT'), false);
   assert.equal(f.store.review(row.id).status, 'completed');
   f.scheduler.approvalCheckpoint(row);
+});
+
+test('retarget intake keeps the publication fence after a stale final PR read', async (t) => {
+  const f = await publicationFixture(t);
+  f.review.findings = [];
+  const pr = { number: 1, state: 'open', draft: false, base: { ref: 'main' },
+    head: { sha: f.row.head_sha, repo: { full_name: f.github.repo } } };
+  const finalReadStarted = Promise.withResolvers(), resume = Promise.withResolvers();
+  const conclusions = [];
+  let finalRead = false;
+  const completed = f.scheduler.publisher.completed.bind(f.scheduler.publisher);
+  f.scheduler.publisher.completed = async (...args) => {
+    const conclusion = await completed(...args);
+    finalRead = true;
+    return conclusion;
+  };
+  f.github.request = async (method, path, body) => {
+    if (method === 'GET' && path.endsWith('/pulls/1')) {
+      const observed = structuredClone(pr);
+      if (finalRead) {
+        finalRead = false;
+        finalReadStarted.resolve();
+        await resume.promise;
+      }
+      return observed;
+    }
+    if (method === 'POST' && path.endsWith('/reviews')) return { id: 1 };
+    if (method === 'PATCH' && path.endsWith('/check-runs/10')) {
+      conclusions.push(body.conclusion);
+      return {};
+    }
+    assert.fail(`unexpected ${method} ${path}`);
+  };
+  const publication = f.scheduler.serialize(() => f.scheduler.publishNow(f.row, f.review));
+  await Promise.race([finalReadStarted.promise, publication.then(() => assert.fail('publication never reached its final PR read'))]);
+  pr.base.ref = 'release';
+  f.store.receiveDelivery('retarget-before-final-publication', 'pull_request', { repository: { full_name: f.github.repo },
+    action: 'edited', changes: { base: true }, pull_request: structuredClone(pr) }, f.scheduler.now());
+  const delivery = f.scheduler.processDelivery('retarget-before-final-publication');
+  resume.resolve();
+  await Promise.all([assert.rejects(publication, /publication_cancelled/u), delivery]);
+  assert.equal(f.store.review(f.row.id).status, 'cancelled');
+  assert.deepEqual(conclusions, ['success', 'cancelled']);
 });
 
 test('retarget back to main replaces a review for a different live head', async (t) => {
