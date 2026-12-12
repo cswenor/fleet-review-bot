@@ -185,11 +185,11 @@ test('PR events cannot authorize a shared synthetic queue head, including anothe
   assert.ok(!h.statuses.some((status) => status.state === 'success'));
 });
 
-test('PR evaluation leaves a known synthetic head unchanged without a matching built entry', async () => {
+test('PR evaluation leaves a known synthetic head unsettled without a matching built entry', async () => {
   for (const queue of [[], [entries[0], { ...entries[1], state: 'QUEUED', headCommit: null }]]) {
     const h = harness({ queue, event: 'pull_request_target', payload: { action: 'edited', pull_request: pull(1) } });
     assert.equal(await runHoldCheck({ ...h, isKnownSyntheticHead: (sha) => sha === prHead }), false);
-    assert.deepEqual(h.statuses, []);
+    assert.deepEqual(h.statuses.map((status) => status.state), ['pending']);
   }
 });
 

@@ -338,6 +338,24 @@ test('an empty queue preserves known synthetic receipts through a restart withou
   assert.equal(result(f, sha('e')).conclusion, 'failure');
 });
 
+test('an open PR keeps its synthetic receipt observed even when publication is deferred', async () => {
+  const f = queuedFixture();
+  const syntheticHead = sha('e');
+  await f.gate.reconcile();
+  assert.equal(result(f, syntheticHead).conclusion, 'success');
+
+  f.queue.pop();
+  f.refs.pop();
+  f.pulls[2].head.sha = syntheticHead;
+  f.reviews.set(3, approved(syntheticHead));
+  const writes = f.writes.length;
+  f.advance();
+  await f.gate.reconcile();
+
+  assert.equal(f.writes.slice(writes).some((write) => write.head_sha === syntheticHead), false);
+  assert.equal(f.gate.isKnownSyntheticHead(syntheticHead), true);
+});
+
 test('a later unbuilt queue entry does not block the earlier group or acquire authority itself', async () => {
   const f = unbuiltTailFixture();
   f.pulls[1].labels = [{ name: 'hold' }];

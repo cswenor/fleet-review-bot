@@ -211,9 +211,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let entries;
   let base;
   try {
-    if (group || !isKnownSyntheticHead(target)) {
-      await status(target, 'pending', 'Inspecting live holds and complete queue membership');
-    }
+    await status(target, 'pending', 'Inspecting live holds and complete queue membership');
     requireData(typeof reviewApp === 'string' && (!reviewApp
       || /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(reviewApp)), 'Invalid Review App slug');
     if (reviewApp) {

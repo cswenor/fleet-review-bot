@@ -157,7 +157,14 @@ export class ApprovalGate {
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
       publishStatus: (sha, state, description, diagnostic) => {
-        if (state === 'success' && eventName !== 'merge_group') this.remember(sha, []);
+        if (eventName !== 'merge_group') {
+          if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
+            // Keep the receipt live without changing the existing check.
+            this.observed?.add(sha);
+            return;
+          }
+          if (state === 'success') this.remember(sha, []);
+        }
         return this.publish(sha, state, description, diagnostic);
       },
       rememberGroup: (sha, members) => this.remember(sha,

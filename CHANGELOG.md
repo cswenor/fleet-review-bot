@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Preserve known merge-group approval receipts when GitHub reports an empty queue. PR events cannot grant new approval to a known synthetic head when its built queue entry is missing.
+- Preserve receipts for verified merge groups when GitHub reports an empty queue. PR events cannot grant new approval to those synthetic heads when their built queue entries are missing.
 - Keep approvals for unchanged merge-queue prefixes when another PR joins behind them.
 - Require regular Git files for trusted review policy, reviewer configuration, and verdict thresholds. Symlinks, submodules, and directories are rejected.
 
