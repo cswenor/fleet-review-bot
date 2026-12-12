@@ -8,11 +8,16 @@ import { GitHubBudgetDeferred, githubPriority, withGitHubPriority } from './gith
 const ACCEPT = 'application/vnd.github+json';
 const API_VERSION = '2026-03-10';
 
-// Private provenance: error codes alone cannot prove that a mutation was unsent.
+// Private provenance: nested auth and admission failures are not responses to the requested mutation.
 const requestDispatch = new WeakMap();
 export function githubRequestNotDispatched(error, method, path) {
   const request = error && typeof error === 'object' ? requestDispatch.get(error) : null;
   return Boolean(request && request.method === method && request.path === path && request.notDispatched === true);
+}
+
+export function githubRequestRejected(error, method, path, status) {
+  const request = requestDispatch.get(error);
+  return request?.method === method && request.path === path && request.status === status;
 }
 
 function localAdmission(callback, method, path, attempted = false) {
@@ -92,6 +97,7 @@ export class GitHubApp {
       .map((key) => [key, response.headers.get(key) === null ? null : diagnosticText(response.headers.get(key), token, 128)]));
     const github = { status: response.status, headers, message };
     const error = Object.assign(new Error(`GitHub request failed: ${method} ${path} HTTP ${response.status}`), { github });
+    requestDispatch.set(error, { method, path, status: response.status });
     const limited = response.status === 429 || (response.status === 403
       && (headers['retry-after'] !== null || headers['x-ratelimit-remaining'] === '0'
         || /(?:secondary|API) rate limit/iu.test(detail)));

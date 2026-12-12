@@ -1868,6 +1868,101 @@ test('restart pays old-green debt but cannot replay debt superseded by newer exa
   }
 });
 
+test('automatic exact 422 replay backs off each target without blocking independent denials', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  let now = f.gate.now();
+  const gate = new ApprovalGate({ github: f.github, store, now: () => now });
+  await gate.reconcile();
+  const a = sha('a'), c = sha('e');
+  const target = `${root}/check-runs/${result(f, a).id}`;
+  const rejected = [];
+  const original = f.github.request;
+  const app = new GitHubApp({ appId: f.github.appId, repo: repository, now: () => now,
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, opts) => {
+      const path = new URL(url).pathname;
+      if (path === `${root}/installation`) return new Response('{"message":"Installation unavailable"}', { status: 422 });
+      assert.equal(path, target);
+      assert.equal(opts.method, 'PATCH');
+      rejected.push(now);
+      return new Response('{"message":"Rejected this check"}', { status: 422 });
+    },
+  });
+  f.github.request = (method, endpoint, body) => method === 'PATCH' && endpoint === target && body?.conclusion === 'failure'
+    ? app.request(method, endpoint, body) : original(method, endpoint, body);
+  for (const id of ['first', 'overlap']) store.receiveDelivery(id, 'merge_group', f.payload, now);
+  gate.recordRevocations('first', [a, c], 1, 0);
+  gate.recordRevocations('overlap', [a], 1, 0);
+  const firstAt = now;
+  const replay = (id = 'first') => gate.drainRevocations(id, { recoveryOnly: true });
+
+  await assert.rejects(replay(), /installation HTTP 422/u);
+  app.cachedToken = { token: 'fixture-only-token', expiresAt: now + 3600000 };
+  await assert.rejects(replay(), /check-runs\/\d+ HTTP 422/u);
+  assert.equal(result(f, c).conclusion, 'failure', 'unrelated debt was paid in the first walk');
+  for (const delay of [60000, 120000, 240000, 480000, 900000, 900000, 900000]) {
+    const attempts = rejected.length;
+    now += delay - 1;
+    await replay('overlap');
+    await replay();
+    assert.equal(rejected.length, attempts, 'neither delivery can retry this target before its deadline');
+    now++;
+    app.cachedToken.expiresAt = now + 3600000;
+    await assert.rejects(replay(), /HTTP 422/u);
+  }
+  assert.equal(rejected[0], firstAt);
+  assert.equal(result(f, a).conclusion, 'success');
+  assert.equal(store.hasPendingRevocations('first'), true);
+  assert.equal(store.hasPendingRevocations('overlap'), true);
+
+  const restarted = new ApprovalGate({ github: f.github, store, now: () => now });
+  await assert.rejects(restarted.drainRevocations('first', { recoveryOnly: true }), /HTTP 422/u);
+  f.github.request = original;
+  now += 60000;
+  await restarted.drainRevocations('first', { recoveryOnly: true });
+  assert.equal(result(f, a).conclusion, 'failure');
+  assert.equal(store.hasPendingRevocations('first'), false);
+  assert.equal(store.hasPendingRevocations('overlap'), false);
+});
+
+for (const sweep of [false, true]) {
+  test(`pre-success journal retirement error does not send denial on ${sweep ? 'sweep' : 'delivery'}`, async (t) => {
+    const f = queuedFixture();
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    await gate.reconcile();
+    const group = f.payload.merge_group.head_sha;
+    const target = `${root}/check-runs/${result(f, group).id}`;
+    const id = 'unpaid-verified-group';
+    store.receiveDelivery(id, 'merge_group', f.payload, f.gate.now());
+    const pull = f.pulls[0];
+    const request = f.github.request;
+    pull.labels = [{ name: 'hold' }];
+    f.github.request = (method, endpoint, body) => {
+      if (method === 'PATCH' && endpoint === target && body.conclusion === 'failure') {
+        throw new Error('Failure publication refused');
+      }
+      return request(method, endpoint, body);
+    };
+    await assert.rejects(gate.delivery('merge_group', f.payload, id), /Failure publication refused/u);
+    assert.equal(store.hasPendingRevocations(id), true);
+    pull.labels = [];
+    f.github.request = request;
+    f.advance();
+    store.run(`CREATE TRIGGER blocked_retirement BEFORE DELETE ON approval_gate_revocations
+      WHEN OLD.head_sha='${group}' BEGIN SELECT RAISE(ABORT, 'fixture journal retirement failed'); END`);
+    const before = f.writes.length;
+    await assert.rejects(sweep ? gate.reconcile() : gate.delivery('merge_group', f.payload, id),
+      (error) => (sweep ? error.errors?.[0] : error)?.cause?.message === 'fixture journal retirement failed');
+    assert.deepEqual(f.writes.slice(before).filter(({ head_sha }) => head_sha === group), []);
+    assert.equal(result(f, group).conclusion, 'success');
+    assert.equal(store.hasPendingRevocations(id), true);
+  });
+}
+
 test('group review denial from a stale shared-head listing is live-only', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');

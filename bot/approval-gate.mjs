@@ -1,6 +1,6 @@
 import { REVIEW_BOT } from './identity.mjs';
 import { githubPriority, withGitHubPriority } from './github-budget.mjs';
-import { githubRequestNotDispatched } from './github-app.mjs';
+import { githubRequestNotDispatched, githubRequestRejected } from './github-app.mjs';
 import { isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -11,9 +11,16 @@ const REVOCATION_ORDER = { primary: 0, drifted: 1, listed: 2, shared: 3 };
 const revocationDeferred = (error) => ['github_budget_deferred', 'github_rate_limited'].includes(error?.code)
   || /^(ERR_)?SQLITE/u.test(error?.code ?? '');
 
+class RevocationRetirementError extends Error {
+  constructor(cause) { super('Could not retire superseded approval-gate revocations', { cause }); }
+}
+
 // Only the deployed App's installation token publishes this check. Actions
 // callers retain the generic hold-only status; no PR workflow is authority.
 export class ApprovalGate {
+  // Each gate owns one App/repository; only the automatic exact walk uses this clock.
+  #recoveryBackoff = new Map();
+
   constructor({ github, store = null, now = Date.now, intervalMs = 300000, reviewer = REVIEW_BOT, wait = sleep, log = () => {} }) {
     this.github = github;
     this.store = store;
@@ -68,7 +75,7 @@ export class ApprovalGate {
     };
   }
 
-  async publish(sha, state, description, diagnostic, onUnsent) {
+  async publish(sha, state, description, diagnostic, onUnsent, recoveryOnly = false) {
     if (diagnostic) {
       const { stage, reason, group_head, member_head } = diagnostic;
       this.log({ event: 'app_approval_group_failed', stage, reason, group_head, ...(member_head ? { member_head } : {}) });
@@ -150,6 +157,10 @@ export class ApprovalGate {
         onUnsent?.(error);
         return false;
       }
+      if (recoveryOnly && githubRequestRejected(error, method, path, 422)) {
+        const delay = Math.min(900000, (this.#recoveryBackoff.get(sha)?.delay ?? 30000) * 2);
+        this.#recoveryBackoff.set(sha, { delay, due: this.now() + delay });
+      }
       this.checks.set(sha, undefined); // Reconcile an ambiguous write by reading.
       throw error;
     }
@@ -172,6 +183,7 @@ export class ApprovalGate {
     // freshly verified success) settles only previously observed exact targets.
     this.store?.run('DELETE FROM approval_gate_revocations WHERE app_id=? AND repo=? AND head_sha=? AND drift_attempt=0',
       this.github.appId, this.github.repo, sha);
+    this.#recoveryBackoff.delete(sha);
   }
 
   *orderedRevocations(id, priority = null, includePending) {
@@ -232,11 +244,12 @@ export class ApprovalGate {
         }
         continue;
       }
+      if (recoveryOnly && this.now() < this.#recoveryBackoff.get(target.head_sha)?.due) continue;
       attempted?.add(target.head_sha);
       try {
         const completed = await withGitHubPriority(normal ? 'review' : 'presentation',
           () => this.publish(target.head_sha, 'failure', 'Previously observed queue or PR authority blocked; re-evaluation required',
-            undefined, (error) => { throw error; }));
+            undefined, (error) => { throw error; }, recoveryOnly));
         if (completed === false) {
           throw Object.assign(new Error('Pending approval-gate revocation deferred'), { code: 'github_budget_deferred' });
         }
@@ -279,6 +292,11 @@ export class ApprovalGate {
     recordDenials, assertJournal, beforeFallback,
     publish = this.publish.bind(this), attempted } = {}) {
     let failed = false;
+    let retirementFailure;
+    const assertJournals = () => {
+      if (retirementFailure) throw retirementFailure;
+      assertJournal?.();
+    };
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
     const pass = await runHoldCheck({ github: this.adapter,
@@ -287,10 +305,17 @@ export class ApprovalGate {
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
       noteBlockedPullHead, onPullHeadChanged, onDirectHeadChanged, onLiveSelectionComplete, recordDenials,
       publishStatus: (sha, state, description, diagnostic) => {
-        assertJournal?.();
+        assertJournals();
         // Full live verification supersedes exact debt before any check read
         // or success write the process could lose the response to.
-        if (state === 'success') this.settleRevocations(sha);
+        if (state === 'success') {
+          try { this.settleRevocations(sha); }
+          catch (cause) {
+            // Evaluation's failure status is not evidence against this SHA.
+            retirementFailure = new RevocationRetirementError(cause);
+            throw retirementFailure;
+          }
+        }
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
             // Keep the receipt live without changing the existing check.
@@ -312,7 +337,7 @@ export class ApprovalGate {
           }
         }
       } });
-    assertJournal?.();
+    assertJournals();
     if (incomplete.length) {
       const heads = new Set(incomplete.flatMap((pull) => pull
         ? [...this.affectedPull(pull.number, pull.head)] : [...this.checks.keys()]));
@@ -531,6 +556,7 @@ export class ApprovalGate {
         } else if (pr.state === 'closed') liveSelectionComplete = true;
       }
     } catch (error) {
+      if (error instanceof RevocationRetirementError) journalError ??= error;
       assertJournal();
       if (revocationDeferred(error)) deferPublication(error);
       if (!deferred) {
@@ -710,7 +736,7 @@ export class ApprovalGate {
           if (!Array.isArray(refs)) throw new Error('Unknown approval-gate queue refs');
         }
       } catch (error) {
-        await this.revokeKnown();
+        if (!(error instanceof RevocationRetirementError)) await this.revokeKnown();
         throw error;
       }
       // One group's failed publication must not skip validation of later heads.
@@ -731,8 +757,10 @@ export class ApprovalGate {
             head_sha: sha, base_sha: entry?.baseCommit?.oid, base_ref: 'refs/heads/main', head_ref: matches[0].ref,
           } });
         } catch (error) {
-          try { await this.revokeKnown([sha]); }
-          catch (revocationError) { failures.push(revocationError); }
+          if (!(error instanceof RevocationRetirementError)) {
+            try { await this.revokeKnown([sha]); }
+            catch (revocationError) { failures.push(revocationError); }
+          }
           failures.push(error);
         }
       }
