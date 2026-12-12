@@ -845,12 +845,20 @@ test('a held peer on another base revokes groups on the evaluated member head', 
   for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
 });
 
-for (const denial of ['dismissal', 'hold', 'draft', 'Gate', 'dismissal after head drift']) {
+for (const denial of ['dismissal', 'hold', 'draft', 'Gate', 'dismissal after head drift', 'dismissal with late head drift']) {
   test(`nonmember ${denial} affects only omitted groups with a member at the denied head`, async () => {
     const f = queuedFixture();
     const head = sha('b');
-    const peer = pr(4, head);
+    const replacement = sha('9');
+    const lateDrift = denial === 'dismissal with late head drift';
+    const peer = pr(4, lateDrift ? replacement : head);
     f.pulls.push(peer);
+    if (lateDrift) {
+      f.reviews.set(peer.number, approved(replacement));
+      await f.delivery('pull_request_review', 'submitted', peer);
+      assert.equal(result(f, replacement).conclusion, 'success');
+      peer.head = { sha: head };
+    }
     f.reviews.set(peer.number, approved(head));
     await f.gate.reconcile();
     for (const group of [head, sha('d'), sha('e')]) assert.equal(result(f, group).conclusion, 'success');
@@ -875,9 +883,13 @@ for (const denial of ['dismissal', 'hold', 'draft', 'Gate', 'dismissal after hea
         assert.equal(endpoint, `${root}/pulls/4`);
         assert.equal(queueReads, 1, 'visible queue invalidation runs first');
         receiptReads++;
+        if (lateDrift) peer.head = { sha: replacement };
       }
       if (drift && method === 'GET' && endpoint.startsWith(`${root}/pulls/4/reviews?`)) {
-        peer.head = { sha: sha('9') };
+        peer.head = { sha: replacement };
+      }
+      if (lateDrift && method === 'PATCH' && endpoint === `${root}/check-runs/${result(f, replacement).id}`) {
+        assert.notEqual(githubPriority(), 'presentation', 'replacement revocation uses the delivery budget');
       }
       if (method === 'PATCH' && endpoint === `${root}/check-runs/${sharedGroupCheck}`) {
         assert.equal(githubPriority(), 'presentation');
@@ -896,7 +908,11 @@ for (const denial of ['dismissal', 'hold', 'draft', 'Gate', 'dismissal after hea
 
     assert.equal(result(f, head).conclusion, 'failure');
     assert.equal(result(f, sha('d')).conclusion, 'success');
-    assert.equal(result(f, sha('e')).conclusion, drift ? 'success' : 'failure');
+    assert.equal(result(f, sha('e')).conclusion, drift || lateDrift ? 'success' : 'failure');
+    if (lateDrift) {
+      assert.equal(result(f, replacement).conclusion, 'failure');
+      assert.deepEqual(f.writes.slice(before).map((write) => write.head_sha), [head, replacement]);
+    }
     assert.equal(queueReads, 1, 'no extra queue discovery');
     assert.equal(receiptReads, reviewDenied ? 1 : 0);
     assert.ok(f.writes.slice(before).every((write) => write.conclusion === 'failure'));
