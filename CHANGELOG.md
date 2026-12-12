@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- A GitHub rate-limit backoff no longer consumes scheduled retries for signed review dismissals or `hold` label additions. After backoff, the bot rechecks live GitHub state before revoking affected approvals.
+- Scheduled replays of signed review dismissals and `hold` label additions preserve their retry attempts when a shared GitHub rate-limit backoff is already active. After backoff, the bot rechecks live GitHub state before revoking affected approvals.
 
 ## 0.2.9
 
