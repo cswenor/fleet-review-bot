@@ -404,7 +404,7 @@ export class Store {
   inconclusiveReviewConclusion({ id, pr, head_sha }) {
     // A neutral required check can leave an earlier same-head advisory approval usable.
     // A passing advisory-mode verdict does not replace older native authority.
-    return this.#temporaryApprovalRemains(pr, head_sha, id) ? 'failure' : 'neutral';
+    return this.temporaryApprovalRemains(pr, head_sha, id) ? 'failure' : 'neutral';
   }
   #latestAdmittedApproval(pr, head_sha, before) {
     // Several local publications may adopt the same native approval. Reuse
@@ -418,7 +418,7 @@ export class Store {
       WHERE github_review_id=(SELECT github_review_id FROM receipts ORDER BY review_id DESC LIMIT 1)`,
     pr, head_sha, before);
   }
-  #temporaryApprovalRemains(pr, head_sha, before) {
+  temporaryApprovalRemains(pr, head_sha, before) {
     const approval = this.#latestAdmittedApproval(pr, head_sha, before);
     return Boolean(this.get(`SELECT 1 FROM reviews WHERE pr=? AND head_sha=? AND id>=? AND id<?
       AND base_ref='main' AND status='completed' AND conclusion='success'
@@ -440,7 +440,7 @@ export class Store {
       ) LIMIT 1`, pr, head_sha, approval?.review_id ?? 0, before));
   }
   temporaryApprovalSuperseded({ id, pr, head_sha }) {
-    return this.#temporaryApprovalRemains(pr, head_sha, id + 1)
+    return this.temporaryApprovalRemains(pr, head_sha, id + 1)
       && Boolean(this.get(`SELECT 1 FROM reviews WHERE pr=? AND head_sha=? AND id>?
         AND base_ref='main' AND status='failed' LIMIT 1`, pr, head_sha, id));
   }

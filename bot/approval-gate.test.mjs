@@ -106,7 +106,19 @@ test('a later report for one PR cannot clear a sibling temporary-approval veto o
   assert.equal(result(f).conclusion, 'success');
   admit(publish(a, true), 1); // A later green publication adopted the same native receipt.
   const failed = publish(a, false);
+  const healthyGroupHead = sha('e');
+  f.gate.remember(healthyGroupHead, [{ number: 2, head: head_sha }]);
+  await f.gate.publish(healthyGroupHead, 'success', 'B group approved');
+  for (const [state, head] of [['closed', head_sha], ['open', sha('d')]]) {
+    Object.assign(f.pulls[0], { state, head: { sha: head } });
+    const writes = f.writes.length;
+    await f.gate.refreshTemporaryApproval(failed);
+    assert.equal(f.writes.length, writes, 'a stale failed review cannot eject a sibling after the affected PR leaves the shared head');
+    assert.equal(result(f, healthyGroupHead).conclusion, 'success');
+  }
+  Object.assign(f.pulls[0], { state: 'open', head: { sha: head_sha } });
   await f.gate.refreshTemporaryApproval(failed);
+  assert.equal(result(f, healthyGroupHead).conclusion, 'failure', 'live shared authority still invalidates dependent groups');
   assert.equal(result(f).conclusion, 'failure');
   const writes = f.writes.length;
   await f.gate.refreshTemporaryApproval(failed);

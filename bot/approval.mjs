@@ -56,9 +56,18 @@ export class Approval {
     return pr;
   }
   async find(row, marker = null, guard = async () => {}) {
-    return (await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard))
-      .find((review) => ownUser(review.user) && review.commit_id === row.head_sha && review.state === 'APPROVED'
-        && (marker === null || review.body?.split('\n', 1)[0] === marker));
+    const reviews = await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard);
+    let latest, latestTime;
+    for (const review of reviews) {
+      if (!ownUser(review.user) || !['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
+      if (marker !== null && review.body?.split('\n', 1)[0] !== marker) continue;
+      const time = Date.parse(review.submitted_at) || 0;
+      if (!latest || time > latestTime || (time === latestTime && review.id > latest.id)) {
+        latest = review;
+        latestTime = time;
+      }
+    }
+    return latest?.state === 'APPROVED' && latest.commit_id === row.head_sha ? latest : undefined;
   }
   async humanChangesRequested(row, guard) {
     const reviews = await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard);
@@ -104,7 +113,9 @@ export class Approval {
       await this.live(row, guard, review);
     };
     const marker = `<!-- codex-review approval ${row.publication_id} -->`;
-    const replacing = this.store.temporaryApprovalNeedsReplacement(row.pr, row.head_sha, row.id);
+    // A prior temporary POST may have landed with no readable response.
+    // Replace its authority rather than adopting an unknown earlier marker.
+    const replacing = this.store.temporaryApprovalRemains(row.pr, row.head_sha, row.id);
     let existing = this.store.approval(row.publication_id);
     // Disabling the lane freezes legacy merge authority, including uncertain
     // armed intents. Only the enabled lane/operator may reconcile those rows.

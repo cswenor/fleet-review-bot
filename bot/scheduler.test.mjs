@@ -1359,7 +1359,9 @@ test('temporary approval revocation backoff leaves restart recovery pending with
       if (limited) throw Object.assign(new Error('Backoff'), { code: 'github_rate_limited', retryAt: 2000000 });
       return [];
     },
-    request: async (_method, _path, body) => ({ ...body, id: 102, app: { id: Number(f.github.appId) } }),
+    request: async (method, _path, body) => method === 'GET'
+      ? { number: 1, state: 'open', head: { sha: request.head_sha } }
+      : { ...body, id: 102, app: { id: Number(f.github.appId) } },
   } });
   f.scheduler.approvalGate = gate;
   await f.scheduler.recover({ waitForPublications: false });
@@ -2040,6 +2042,24 @@ test('recovery cannot publish a legacy deferral settlement as a fresh review', a
   assert.equal(f.store.active(1)?.reason, 'review_policy_changed');
 });
 
+for (const scope of ['carry', 'delta']) test(`recovery cannot use a ${scope} report to restore a vetoed head`, async (t) => {
+  const f = await fixture(t);
+  const initial = publicationRow(f);
+  f.store.update(initial.id, { status: 'completed', conclusion: 'success',
+    result_json: JSON.stringify({ result: { pass: true, freshPolicyReclassifiedIds: ['F1'] } }) });
+  const loss = publicationRow(f);
+  f.store.update(loss.id, { status: 'failed', conclusion: 'failure', reason: 'runner_lost' });
+  const row = publicationRow(f);
+  const report = { ...verdictReport(f), verdict: { decision: 'approve' }, pr_context_sha256: prContextDigest({}) };
+  if (scope === 'carry') report.carried_forward_from = sha('b');
+  else report.review_route.scope = 'delta';
+  f.store.publicationIntent(row, report);
+  f.scheduler.publisher.completed = () => assert.fail('a non-full report must not publish success over the veto');
+  await f.scheduler.recover();
+  assert.equal(f.store.review(row.id).conclusion, 'failure');
+  assert.equal(f.store.active(1)?.reason, 'review_policy_changed');
+});
+
 test('recovery cannot publish a legacy report that did not check a restored blocker', async (t) => {
   const f = await fixture(t);
   const { target } = sameHeadPrior(f);
@@ -2369,10 +2389,6 @@ test('an unadmitted green review cannot replace temporary approval after a newer
   await f.scheduler.approveCompleted(initial.row, initial.report);
   assert.equal(reviews.length, 1);
 
-  const adopted = completedApprovalRow(f);
-  await f.scheduler.approveCompleted(adopted.row, adopted.report);
-  assert.equal(reviews.length, 1, 'an intervening success can adopt the existing native approval');
-  assert.equal(f.store.approvalForReview(adopted.row.id).github_review_id, reviews[0].id);
   const advisory = completedApprovalRow(f);
   const later = f.store.enqueue({ pr: initial.row.pr, head_sha: initial.row.head_sha, base_ref: 'main',
     due: 0, reason: 'rerequested' }, 1000000);
@@ -2388,6 +2404,10 @@ test('an unadmitted green review cannot replace temporary approval after a newer
   assert.equal(f.store.approvalForReview(replacement.row.id).github_review_id, reviews[1].id);
   await f.scheduler.approveCompleted(replacement.row, replacement.report);
   assert.equal(reviews.length, 2, 'reconciling the exact replacement does not post again');
+  const after = completedApprovalRow(f);
+  await f.scheduler.approveCompleted(after.row, after.report);
+  assert.equal(reviews.length, 2, 'ordinary later review can reuse the effective replacement');
+  assert.equal(f.store.approvalForReview(after.row.id).github_review_id, reviews[1].id, 'never re-adopt the older approval');
 });
 
 for (const reserved of [false, true]) test(`a changed PR queues fresh review after approval veto (reserved=${reserved})`, async (t) => {

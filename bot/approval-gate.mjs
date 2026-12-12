@@ -387,18 +387,18 @@ export class ApprovalGate {
 
   async refreshTemporaryApproval({ pr, head_sha }) {
     this.nextAt = 0; // Repair interrupted or deferred writes using the normal live sweep.
+    const pull_request = await this.github.request('GET', `${this.base}/pulls/${pr}`);
+    if (pull_request?.number !== pr || !SHA.test(pull_request.head?.sha)) throw new Error('Unverified temporary approval PR');
+    if (pull_request.state !== 'open' || pull_request.head.sha !== head_sha) return;
     if (this.store.temporaryApprovalNeedsReplacement(pr, head_sha)) {
       const heads = [...this.dependencies].filter(([, members]) =>
-        members?.some(({ number, head }) => number === pr || head === head_sha)).map(([sha]) => sha);
+        members?.some(({ head }) => head === head_sha)).map(([sha]) => sha);
       for (const sha of new Set([head_sha, ...heads])) {
         await this.publish(sha, 'failure', 'Temporary review approval no longer applies; a fresh passing review is required');
       }
       return;
     }
-    const pull_request = await this.github.request('GET', `${this.base}/pulls/${pr}`);
-    if (pull_request.state === 'open' && pull_request.head?.sha === head_sha) {
-      await this.evaluate('pull_request_target', { action: 'edited', pull_request });
-    }
+    await this.evaluate('pull_request_target', { action: 'edited', pull_request });
   }
 
   deferSweep(reason) {

@@ -822,7 +822,8 @@ export class Scheduler {
       const branchUpdate = CARRY_REASONS.includes(row.reason) && previous?.head_sha !== row.head_sha;
       const explicitCheckRerequest = ['rerequested', 'rerequest_recovered'].includes(row.reason);
       const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
-      const reusable = previousReport?.carry?.kind !== 'deferral_settlement';
+      const reusable = previousReport?.carry?.kind !== 'deferral_settlement'
+        && !this.store.temporaryApprovalNeedsReplacement(row.pr, row.head_sha);
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
         && !explicitCheckRerequest && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr, settledBaseline) : null;
@@ -1230,7 +1231,10 @@ export class Scheduler {
   approvalCheckpoint(row) {
     if (this.frozenCarrier(row.pr)) throw new Error('publication_cancelled');
     const persisted = this.store.review(row.id);
-    if (!persisted?.result_json || !this.reviewRouteMatches(JSON.parse(persisted.result_json))) throw new Error('publication_cancelled');
+    const report = persisted?.result_json && JSON.parse(persisted.result_json);
+    if (!report || !this.reviewRouteMatches(report) || this.partialTemporaryReplacement(row, report)) {
+      throw new Error('publication_cancelled');
+    }
     if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
       || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(persisted)
       || persisted.status !== 'completed' || this.store.active(row.pr)
@@ -1326,12 +1330,18 @@ export class Scheduler {
       if (this.shepherd) this.statusDue.add(row.pr);
     });
   }
+  partialTemporaryReplacement(row, review) {
+    return (review.carried_forward_from || review.review_route?.scope === 'delta')
+      && this.store.temporaryApprovalNeedsReplacement(row.pr, row.head_sha, row.id);
+  }
   async #publishNow(row, review) {
     const guard = () => this.checkpoint(row, review);
     await guard();
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();
-    if (review.carry?.kind === 'deferral_settlement') return this.fail(row, 'review_policy_changed', true);
+    if (review.carry?.kind === 'deferral_settlement' || this.partialTemporaryReplacement(row, review)) {
+      return this.fail(row, 'review_policy_changed', true);
+    }
     if (review.result.pass && this.revision !== null && row.bot_revision !== this.revision) {
       // Old pending results may omit or relabel restored blockers without a policy proposal.
       const priorBlockers = new Set((review.priorFindings ?? [])
