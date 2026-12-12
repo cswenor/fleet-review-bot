@@ -98,7 +98,8 @@ function snapshot(members) {
   return JSON.stringify(members, (key, value) => key === 'state' ? undefined : value);
 }
 
-export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, settleGroup = (resolve) => resolve(), rememberGroup = () => {} }) {
+export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus,
+  settleGroup = (resolve) => resolve(), rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -120,7 +121,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       requireData(complete, 'Review-signal PR pagination limit exceeded');
       let pass = true;
       for (const pr of pulls) {
-        const result = await runHoldCheck({ github, core, reviewApp, publishStatus,
+        const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -210,7 +211,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let entries;
   let base;
   try {
-    await status(target, 'pending', 'Inspecting live holds and complete queue membership');
+    if (group || !isKnownSyntheticHead(target)) {
+      await status(target, 'pending', 'Inspecting live holds and complete queue membership');
+    }
     requireData(typeof reviewApp === 'string' && (!reviewApp
       || /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(reviewApp)), 'Invalid Review App slug');
     if (reviewApp) {
@@ -297,6 +300,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       }
     }
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
+    // A missing built entry does not prove that the known queue ref is gone.
+    // Leave its existing check alone; only a group evaluation can grant success.
+    if (!group && isKnownSyntheticHead(target)) return false;
     stage = 'publish';
     reason = 'evaluation_failed';
     await status(target, 'success', 'Live hold, draft, and Gate checks passed');

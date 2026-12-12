@@ -308,6 +308,36 @@ function unbuiltTailFixture() {
   return f;
 }
 
+test('an empty queue preserves known synthetic receipts through a restart without reading refs', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'approval-empty-queue-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const f = queuedFixture();
+  let gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await gate.reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'success');
+
+  f.queue.length = 0;
+  let refReads = 0;
+  const request = f.github.request;
+  f.github.request = async (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.includes('/git/')) refReads++;
+    return request(method, endpoint, body);
+  };
+  f.advance();
+  await gate.reconcile();
+  assert.equal(refReads, 0);
+  assert.equal(result(f, sha('e')).conclusion, 'success');
+
+  store.close();
+  store = new Store(path);
+  gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  f.github.graphql = async () => { throw new Error('Queue discovery unavailable'); };
+  await assert.rejects(gate.reconcile());
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+});
+
 test('a later unbuilt queue entry does not block the earlier group or acquire authority itself', async () => {
   const f = unbuiltTailFixture();
   f.pulls[1].labels = [{ name: 'hold' }];
