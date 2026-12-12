@@ -136,11 +136,10 @@ the bot does not verify the cited artifact's line contents. A PR's own policy
 edits are not trusted evidence for a downgrade. P2/P3 are visible in reviews and
 checks; they never require a fix, deferral or reply.
 
-The bot records the blocker as originally reported in a separate receipt when
-the review checkout and pinned file agree. Transformed or unverifiable exports
-do not qualify. For older blockers without a receipt, re-reporting the same
-blocker can establish one only if its file is unchanged; edits to other files
-don't prevent this. A receipt doesn't settle a blocker.
+When a blocker is first reported, the bot records a separate receipt if the
+review checkout and pinned file agree. Transformed or unverifiable exports
+do not qualify. The bot doesn't backfill older blockers or use receipts to
+settle blockers.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
 Judge request failures produce a `verdict_unavailable` container log event with

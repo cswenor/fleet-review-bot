@@ -7,7 +7,7 @@ import test from 'node:test';
 import { Mirror } from './mirror.mjs';
 import { Store } from './store.mjs';
 
-test('pinned blocker fingerprints survive retry and only enroll legacy rows from the original defect', async (t) => {
+test('origin receipts preserve the first pinned blocker through retries and same-ID re-reports', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'finding-identity-'));
   const source = join(root, 'origin');
   const path = join(root, 'state.sqlite');
@@ -31,18 +31,9 @@ test('pinned blocker fingerprints survive retry and only enroll legacy rows from
   const code = 'function originalHandler() {\nenter();\nprocess(input);\nleave();\n}\n';
   await writeFile(join(source, 'input.mjs'), code);
   const original = commit('Introduces defect');
-  await writeFile(join(source, 'unrelated.mjs'), 'export const unrelated = true;\n');
-  const unrelated = commit('Edits an unrelated file');
-  await writeFile(join(source, 'input.mjs'), code.replace('originalHandler', 'replacementHandler'));
-  const replaced = commit('Replaces the handler but reuses the same anchor');
   await writeFile(join(source, '.gitattributes'), 'input.mjs export-subst\n');
   await writeFile(join(source, 'input.mjs'), `// $Format:%h%n$\n${code}`);
   const transformed = commit('Archive expands a line before the handler');
-  git('switch', '-qc', 'historical-attributes', original);
-  await writeFile(join(source, '.gitattributes'), 'input.mjs text eol=crlf\n');
-  const converted = commit('Historical checkout conversion');
-  await rm(join(source, '.gitattributes'));
-  const restoredCheckout = commit('Removes checkout conversion without changing the source blob');
   const mirror = new Mirror({ github: { repo: 'example-org/example-project', token: async () => 'fixture-token' },
     stateRoot: root, workRoot: join(root, 'work'), sessionsRoot: join(root, 'sessions'), reviewRound1Thinking: 'medium' });
   await mirror.command(['init', '--bare', mirror.gitDir]);
@@ -56,9 +47,7 @@ test('pinned blocker fingerprints survive retry and only enroll legacy rows from
     git('update-ref', 'refs/pull/7/head', head_sha);
     const queued = store.enqueue({ pr: 7, base_ref: 'main', head_sha, due: 0, reason: 'rerequested' }, clock);
     const row = store.update(queued.id, { status: 'running', run_id });
-    const blockers = store.findings(7, true);
-    await mirror.prepare(row, { base: { ref: 'main' }, title: 'Input processing' }, blockers, null, null,
-      null, false, false, store.legacyFindingOrigins(7, blockers));
+    await mirror.prepare(row, { base: { ref: 'main' }, title: 'Input processing' }, store.findings(7, true), null, null);
     const events = [
       { type: 'model_change', model: 'openai-codex/gpt-6.2-sol' },
       { type: 'thinking_level_change', thinkingLevel: 'medium' },
@@ -82,7 +71,10 @@ test('pinned blocker fingerprints survive retry and only enroll legacy rows from
     store.publicationIntent(row, report);
     store.completePublication(row, report, 'failure', clock);
   };
-  const stored = () => store.findings(7, true).map(({ id }) => store.findingOrigin(7, id)?.fingerprint ?? null);
+  const stored = (id) => {
+    const row = store.get('SELECT receipt_json FROM finding_origins WHERE pr=? AND finding_id=?', 7, id);
+    return row && JSON.parse(row.receipt_json);
+  };
   const another = { ...finding, title: 'Replacement scenario', scenario: 'Different failure via the same line' };
   const missing = { ...finding, file: 'missing.mjs' };
   const outside = { ...finding, file: 'input.mjs', line: 6 };
@@ -102,42 +94,40 @@ test('pinned blocker fingerprints survive retry and only enroll legacy rows from
   assert.notEqual(originalFingerprint, finding.fingerprint);
   const secondReceipt = first.report.findingOriginReceipts.get(secondFinding);
   assert.notEqual(originalFingerprint, secondReceipt.fingerprint);
-  // Simulate a pre-upgrade F1 row.
-  first.report.findingOriginReceipts.delete(firstFinding);
-  complete(first);
-  assert.equal(stored()[0], null);
-  const secondFingerprint = stored()[1];
-  const current = (proposal, id) => ({ ...proposal, id, status: 'still_open' });
-  const relocated = await review(replaced, [current(finding, 'F1'), current(another, 'F2')]);
-  complete(relocated);
-  assert.deepEqual(stored(), [null, secondFingerprint], 'the same unique span in a new blob cannot enroll a legacy blocker');
-  const substituted = await review(unrelated, [current(another, 'F1'), current(finding, 'F2')]);
-  complete(substituted);
-  assert.deepEqual(stored(), [null, secondFingerprint], 'neither a legacy substitution nor a re-report can replace identity');
-  assert.equal(store.findings(7, true).find(({ id }) => id === 'F2').scenario, finding.scenario);
-  assert.deepEqual(store.findingOrigin(7, 'F2'), secondReceipt);
-  assert.equal(secondReceipt.scenario, another.scenario);
-  const restored = await review(unrelated, [current(finding, 'F1'), current(another, 'F2')]);
-  store.publicationIntent(restored.row, restored.report);
+  assert.equal(originalReceipt.blob, git('rev-parse', `${original}:input.mjs`));
+  assert.equal(originalReceipt.sha, original);
+  store.publicationIntent(first.row, first.report);
   store.close(); store = new Store(path);
   const retry = {};
-  store.publicationIntent(restored.row, retry);
-  assert.deepEqual(stored(), [originalFingerprint, secondFingerprint]);
-  assert.deepEqual(store.findingOrigin(7, 'F1'), originalReceipt);
-  assert.equal(originalReceipt.blob, git('rev-parse', `${original}:input.mjs`));
+  store.publicationIntent(first.row, retry);
   assert.deepEqual(retry.findings.map(({ id }) => id), ['F1', 'F2']);
-  store.completePublication(restored.row, retry, 'failure', clock);
-  const superseded = await review(unrelated, [current(another, 'F1'), current(finding, 'F2')]);
+  assert.deepEqual(stored('F1'), originalReceipt);
+  assert.deepEqual(stored('F2'), secondReceipt);
+  store.completePublication(first.row, retry, 'failure', clock);
+
+  const current = (proposal, id) => ({ ...proposal, id, status: 'still_open' });
+  const superseded = await review(original, [current(finding, 'F1'), current(another, 'F2'),
+    { ...finding, title: 'New finding in cancelled run' }]);
   store.update(superseded.row.id, { status: 'cancelled' });
   assert.throws(() => store.publicationIntent(superseded.row, superseded.report), /Publication cancelled/u);
-  assert.deepEqual(stored(), [originalFingerprint, secondFingerprint]);
-  const existing = [current(finding, 'F1'), current(another, 'F2')];
-  const convertedFinding = { ...finding, title: 'Reported with historical checkout conversion' };
-  const oldExport = await review(converted, [...existing, convertedFinding]);
-  assert.match(await readFile(join(mirror.workRoot, oldExport.row.run_id, 'repo', 'input.mjs'), 'utf8'), /\r\n/u);
-  complete(oldExport);
-  assert.equal(store.findingOrigin(7, 'F3'), undefined);
-  const cleanExport = await review(restoredCheckout, [...existing, current(convertedFinding, 'F3')]);
-  complete(cleanExport);
-  assert.equal(store.findingOrigin(7, 'F3'), undefined, 'a clean current checkout does not certify the converted original');
+  assert.equal(stored('F3'), undefined);
+
+  const substituted = await review(original, [current(another, 'F1'), current(finding, 'F2')]);
+  complete(substituted);
+  assert.equal(store.findings(7, true).find(({ id }) => id === 'F2').scenario, finding.scenario);
+  assert.deepEqual(stored('F1'), originalReceipt);
+  assert.deepEqual(stored('F2'), secondReceipt);
+
+  const prior = [current(another, 'F1'), current(finding, 'F2')];
+  const third = { ...finding, title: 'Reported from the raw evidence copy' };
+  const attributes = join(mirror.gitDir, 'info', 'attributes');
+  await writeFile(attributes, 'input.mjs export-ignore\n');
+  const omitted = await review(original, [...prior, third]);
+  await assert.rejects(readFile(join(mirror.workRoot, omitted.row.run_id, 'repo', 'input.mjs')), { code: 'ENOENT' });
+  complete(omitted);
+  assert.equal(stored('F3'), undefined);
+  await rm(attributes);
+  const present = await review(original, [...prior, current(third, 'F3')]);
+  complete(present);
+  assert.equal(stored('F3'), undefined, 'today’s restored checkout cannot certify a past report');
 });

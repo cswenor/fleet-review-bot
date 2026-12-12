@@ -2229,7 +2229,8 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
       minorsOnly || rediscovered ? undefined : 'blocking');
     if (scenario === 'blocking') {
       const { id } = f.store.findings(1).find(({ title }) => title === 'New correctness defect');
-      assert.equal(f.store.findingOrigin(1, id)?.fingerprint, 'f'.repeat(64));
+      const origin = f.store.get('SELECT receipt_json FROM finding_origins WHERE pr=? AND finding_id=?', 1, id);
+      assert.equal(origin && JSON.parse(origin.receipt_json).fingerprint, 'f'.repeat(64));
     }
     assert.equal(f.store.findings(1).some((finding) => finding.title === 'New minor'), !demote);
     assert.equal(f.store.findings(1).some((finding) => finding.title === 'New nit'), !demote);

@@ -221,8 +221,7 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
-  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false,
-    legacyFindingOrigins = {}) {
+  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -256,7 +255,7 @@ export class Mirror {
       await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
-        policy, review_route, legacyFindingOrigins,
+        policy, review_route,
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
           .map(({ id, blocker_policy }) => [id, blocker_policy])),
         pr_context_sha256: prContextDigest(pr) };
@@ -298,60 +297,42 @@ export class Mirror {
     }
     return changes;
   }
-  async #findingOriginReceipts(head, findings, checkout, origins = {}) {
+  async #findingOriginReceipts(head, findings, checkout) {
     const cache = new Map();
-    const fingerprint = async (sha, finding) => {
+    const receipt = async (finding) => {
       const { file } = finding;
-      if (!/^[0-9a-f]{40}$/u.test(sha) || !file || file.includes('\0') || file === 'review'
-        || file.startsWith('review/') || policyRoot(file)) return null;
-      const key = `${sha}:${file}`;
-      if (!cache.has(key)) {
+      if (!file || file.includes('\0') || file === 'review' || file.startsWith('review/') || policyRoot(file)) return null;
+      if (!cache.has(file)) {
         let source;
         try {
-          const entry = await this.git('--no-replace-objects', '--literal-pathspecs', 'ls-tree', '-l', '-z', sha, '--', file);
+          const entry = await this.git('--no-replace-objects', '--literal-pathspecs', 'ls-tree', '-l', '-z', head, '--', file);
           const blob = /^(100(?:644|755)) blob ([a-f0-9]{40}) +(\d+)\t/u.exec(entry);
           if (blob && entry.slice(blob[0].length) === `${file}\0` && Number(blob[3]) <= 1024 * 1024) {
             const [, mode, oid] = blob;
             const { stdout } = await this.command([`--git-dir=${this.gitDir}`, '--no-replace-objects',
               'cat-file', 'blob', oid], { encoding: 'buffer', maxBuffer: 1024 * 1024 });
             const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(stdout);
-            // A historical export may use ref-dependent pretty placeholders.
-            if (!text.includes('\0') && (sha === head || !text.includes('$Format:'))) {
-              let exported;
-              if (sha === head) {
-                const path = join(checkout, file);
-                const stat = await lstat(path);
-                if (stat.isFile() && stat.size === stdout.length) exported = await readFile(path);
-              } else {
-                // Older runs no longer have a checkout. Reproduce Git archive's
-                // export for the original pinned commit and this literal path.
-                const { stdout: archive } = await this.command([`--git-dir=${this.gitDir}`, '--no-replace-objects',
-                  '--literal-pathspecs', 'archive', sha, '--', file], { encoding: 'buffer', maxBuffer: 2 * 1024 * 1024 });
-                ({ stdout: exported } = await this.execute('tar', ['--ignore-zeros', '--no-wildcards',
-                  '-xOf', '-', '--', file], { input: archive, encoding: 'buffer', maxBuffer: 1024 * 1024 }));
-              }
-              if (exported?.equals(stdout)) source = { mode, oid, lines: normalizeLines(text).replace(/\n$/u, '').split('\n') };
+            const path = join(checkout, file);
+            const stat = await lstat(path);
+            if (!text.includes('\0') && stat.isFile() && stat.size === stdout.length && stdout.equals(await readFile(path))) {
+              source = { mode, oid, lines: normalizeLines(text).replace(/\n$/u, '').split('\n') };
             }
           }
         } catch { /* Missing or non-text Git objects never supply identity evidence. */ }
-        cache.set(key, source);
+        cache.set(file, source);
       }
-      const source = cache.get(key);
+      const source = cache.get(file);
       const digest = source && hashFinding(finding, source);
       if (!digest) return null;
       const { file: originalPath, line, category, title, scenario } = finding;
-      return { sha, file: originalPath, line, category, title, scenario,
+      return { sha: head, file: originalPath, line, category, title, scenario,
         mode: source.mode, blob: source.oid, fingerprint: digest };
     };
     let receipts;
     for (const finding of findings) {
-      if (finding.severity !== 'blocking') continue;
-      const origin = finding.status === 'still_open' ? origins[finding.id] : undefined;
-      if (finding.status !== 'new' && origin?.file !== finding.file) continue;
-      const candidate = await fingerprint(head, finding);
-      if (!candidate) continue;
-      const original = origin ? await fingerprint(origin.sha, origin) : candidate;
-      if (original?.fingerprint === candidate.fingerprint) (receipts ??= new Map()).set(finding, original);
+      if (finding.severity !== 'blocking' || finding.status !== 'new') continue;
+      const origin = await receipt(finding);
+      if (origin) (receipts ??= new Map()).set(finding, origin);
     }
     return receipts;
   }
@@ -384,9 +365,7 @@ export class Mirror {
       allowModelFallback: false,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });
     const findings = result.pass ? scopedFindings ?? session.json.findings : [];
-    const findingOriginReceipts = await this.#findingOriginReceipts(row.head_sha, findings, join(work, 'repo'),
-      metadata.legacyFindingOrigins);
-    delete metadata.legacyFindingOrigins;
+    const findingOriginReceipts = await this.#findingOriginReceipts(row.head_sha, findings, join(work, 'repo'));
     // The judge sees only findings admitted by the delta scope. The raw report
     // remains in the transcript.
     const reportText = scopedFindings ? JSON.stringify({ findings }) : session.finalText;

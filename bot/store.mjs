@@ -764,33 +764,17 @@ export class Store {
     if (!first?.result_json) return null;
     const original = JSON.parse(first.result_json).findings?.find((finding) =>
       finding.id === id && finding.severity === 'blocking' && finding.status === 'new');
-    return original ? { sha: first.head_sha, file: original.file, line: original.line, category: original.category,
-      title: original.title, scenario: original.scenario } : null;
-  }
-  findingOrigin(pr, id) {
-    const row = this.get('SELECT receipt_json FROM finding_origins WHERE pr=? AND finding_id=?', pr, id);
-    return row && JSON.parse(row.receipt_json);
-  }
-  legacyFindingOrigins(pr, blockers) {
-    const enrolled = new Set(this.all('SELECT finding_id FROM finding_origins WHERE pr=?', pr).map(({ finding_id }) => finding_id));
-    return Object.fromEntries(blockers.flatMap(({ id, first_review_id }) => {
-      if (enrolled.has(id)) return [];
-      const origin = this.#blockerOrigin(pr, first_review_id, id);
-      return origin ? [[id, origin]] : [];
-    }));
+    return original ? { sha: first.head_sha, file: original.file } : null;
   }
   findings(pr, blockersOnly = false) {
     return this.all('SELECT * FROM findings WHERE pr=? ORDER BY first_review_id,finding_id', pr)
       .map((row) => this.restoreOpenBlocker(row))
       .filter((row) => !blockersOnly || (row.severity === 'blocking' && row.status !== 'resolved'))
-      .map((row) => {
-        const origin = blockersOnly ? this.#blockerOrigin(pr, row.first_review_id, row.finding_id) : null;
-        return { ...row, id: row.finding_id,
-          ...(blockersOnly && { blocker_policy: row.blocker_policy
-            ?? this.blockerPolicyReceipt(row.last_review_id, row.finding_id),
-          blocker_origin: origin && { sha: origin.sha, file: origin.file } }),
-          introduced_by_pr: row.introduced_by_pr === null ? null : Boolean(row.introduced_by_pr) };
-      });
+      .map((row) => ({ ...row, id: row.finding_id,
+        ...(blockersOnly && { blocker_policy: row.blocker_policy
+          ?? this.blockerPolicyReceipt(row.last_review_id, row.finding_id),
+        blocker_origin: this.#blockerOrigin(pr, row.first_review_id, row.finding_id) }),
+        introduced_by_pr: row.introduced_by_pr === null ? null : Boolean(row.introduced_by_pr) }));
   }
   saveFindings(row, findings) {
     const known = new Set(this.all('SELECT finding_id FROM findings WHERE pr=?', row.pr).map(({ finding_id }) => finding_id));
