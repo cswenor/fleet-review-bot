@@ -63,7 +63,7 @@ const QUEUE_QUERY = `query($owner:String!,$repo:String!,$branch:String!,$after:S
   }
 }`;
 
-export async function readQueue(github, repo, branch) {
+export async function readQueue(github, repo, branch, observePage) {
   const entries = [];
   const cursors = new Set();
   let after = null;
@@ -77,8 +77,11 @@ export async function readQueue(github, repo, branch) {
     const connection = data?.repository?.mergeQueue?.entries;
     requireData(connection && Number.isSafeInteger(connection.totalCount) && connection.totalCount >= 0
       && Array.isArray(connection.nodes) && typeof connection.pageInfo?.hasNextPage === 'boolean', 'Unknown queue page');
+    requireData(connection.nodes.every(Boolean), 'Queue changed or partial page');
+    // A valid page can give deny-only evidence even if the full queue cannot be verified.
+    observePage?.(connection.nodes);
     count ??= connection.totalCount;
-    requireData(count === connection.totalCount && connection.nodes.every(Boolean), 'Queue changed or partial page');
+    requireData(count === connection.totalCount, 'Queue changed or partial page');
     entries.push(...connection.nodes);
     requireData(entries.length <= count, 'Inconsistent queue count');
     if (!connection.pageInfo.hasNextPage) {
@@ -154,25 +157,18 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   };
   let pullHeadBlocked = false;
   let unapprovedPull;
-  let changedHead;
+  let headChanged = false;
   const noteHeadChange = (number, sha) => {
     if (!onPullHeadChanged || number !== pull.number || !SHA.test(sha) || sha === target) return false;
-    if (!changedHead) {
-      changedHead = sha;
-      onPullHeadChanged(sha);
-    }
+    headChanged = true;
+    onPullHeadChanged(sha);
     return true;
   };
-  const checkEventHead = (candidate) => {
-    if (candidate?.state === 'open' && noteHeadChange(candidate.number, candidate.head?.sha)) {
-      throw new Error('PR head changed during evaluation');
-    }
-  };
-  const noteQueueHeadChange = (queued) => {
-    if (onPullHeadChanged && !changedHead) {
-      queued.some(({ pullRequest }) => noteHeadChange(pullRequest?.number, pullRequest?.headRefOid));
-    }
-  };
+  const observeLiveHead = (candidate) =>
+    candidate?.state === 'open' && noteHeadChange(candidate.number, candidate.head?.sha);
+  const observeQueuePage = onPullHeadChanged && ((entries) => {
+    for (const { pullRequest } of entries) noteHeadChange(pullRequest?.number, pullRequest?.headRefOid);
+  });
   const inspectAuthorityPull = (candidate, expected) => {
     const checkLiveBase = noteBlockedPullHead && expected.head === target && typeof candidate?.base?.ref === 'string';
     const result = inspectPull(candidate, checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
@@ -212,7 +208,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let memberHead;
   const livePull = async (number, head, base) => {
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
-    checkEventHead(data);
+    requireData(!observeLiveHead(data), 'PR head changed during evaluation');
     const result = inspectAuthorityPull(data, { number, head, base });
     await requireApproval(number, result.sha);
     if (reviewer && group) {
@@ -231,10 +227,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     for (let page = 1; page <= MAX_PAGES; page++) {
       const { data } = await github.rest.pulls.list({ ...repo, state: 'open', per_page: 100, page });
       requireData(Array.isArray(data) && data.length <= 100, 'Unknown open PR page');
+      requireData(!onPullHeadChanged || !data.some(observeLiveHead), 'PR head changed during evaluation');
       const first = results.length;
       let unsupportedBase = false;
       for (const candidate of data) {
-        checkEventHead(candidate);
         requireData(Number.isSafeInteger(candidate?.number) && !numbers.has(candidate.number)
           && SHA.test(candidate.head?.sha) && typeof candidate.base?.ref === 'string', 'Unknown open PR membership');
         numbers.add(candidate.number);
@@ -340,10 +336,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // event cannot grant that SHA authority without checking group members.
       let mainEntries;
       for (const branch of shared.bases) {
-        const queued = await readQueue(github, repo, branch);
+        const queued = await readQueue(github, repo, branch, observeQueuePage);
         if (branch === 'main') mainEntries = queued;
-        noteQueueHeadChange(queued);
-        if (changedHead && mainEntries) {
+        if (headChanged && mainEntries) {
           // Reuse the read that exposed drift for visible-group invalidation.
           entries = mainEntries;
           throw new Error('PR head changed during evaluation');
@@ -378,8 +373,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         if (pullHeadBlocked || unapprovedPull !== undefined) {
           noteBlockedPullHead?.(pullHeadBlocked ? undefined : unapprovedPull);
         }
-        entries ??= await readQueue(github, repo, reviewApp ? 'main' : base);
-        noteQueueHeadChange(entries);
+        entries ??= await readQueue(github, repo, reviewApp ? 'main' : base, observeQueuePage);
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
         // revokes unmatched known refs when it reads a nonempty queue.
         const affected = entries.filter((entry) => !isUnbuiltQueueEntry(entry) && (!reviewApp
