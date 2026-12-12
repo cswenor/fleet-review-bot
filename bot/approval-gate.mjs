@@ -15,6 +15,13 @@ class RevocationRetirementError extends Error {
   constructor(cause) { super('Could not retire superseded approval-gate revocations', { cause }); }
 }
 
+class ConfirmedRevocationCleanupError extends Error {
+  constructor(cause) {
+    super('Could not clear exact debt after confirmed approval-gate failure', { cause });
+    this.code = cause.code;
+  }
+}
+
 // Only the deployed App's installation token publishes this check. Actions
 // callers retain the generic hold-only status; no PR workflow is authority.
 export class ApprovalGate {
@@ -113,7 +120,7 @@ export class ApprovalGate {
     if (pending && existing) return;
     const conclusion = state === 'success' ? 'success' : 'failure';
     if (!pending && existing?.status === 'completed' && existing.conclusion === conclusion) {
-      if (state === 'failure') this.settleRevocations(sha);
+      if (state === 'failure') this.#settleConfirmedRevocation(sha);
       return;
     }
     const body = {
@@ -144,7 +151,7 @@ export class ApprovalGate {
       this.store?.transaction(() => {
         this.store.run('UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
           receipt.id, pending ? null : conclusion, this.github.appId, this.github.repo, sha);
-        if (state === 'failure') this.settleRevocations(sha);
+        if (state === 'failure') this.#settleConfirmedRevocation(sha);
       });
     } catch (error) {
       if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation'
@@ -175,6 +182,16 @@ export class ApprovalGate {
         ON CONFLICT(delivery_id,app_id,repo,head_sha,drift_attempt) DO UPDATE SET
           rowid=excluded.rowid,priority=excluded.priority WHERE excluded.priority<priority`,
       id, this.github.appId, this.github.repo, sha, member, priority, evidence);
+    }
+  }
+
+  #settleConfirmedRevocation(sha) {
+    try { this.settleRevocations(sha); }
+    catch (error) {
+      // Only a SQLite constraint is tied to this DELETE's row. Database-wide
+      // I/O, locking, or availability errors retain the ordinary strict path.
+      if ((error.errcode & 0xff) === 19) throw new ConfirmedRevocationCleanupError(error);
+      throw error;
     }
   }
 
@@ -289,7 +306,7 @@ export class ApprovalGate {
   }
 
   async evaluate(eventName, payload, { noteBlockedPullHead, onPullHeadChanged, onDirectHeadChanged, onLiveSelectionComplete,
-    recordDenials, assertJournal, beforeFallback, sweepRetirementFailures,
+    recordDenials, assertJournal, beforeFallback, sweepRetirementFailures, sweepCleanupFailures,
     publish = this.publish.bind(this), attempted } = {}) {
     let failed = false;
     let retirementFailure;
@@ -351,7 +368,7 @@ export class ApprovalGate {
         ? [...this.affectedPull(pull.number, pull.head)] : [...this.checks.keys()]));
       if (sweepRetirementFailures) for (const sha of sweepRetirementFailures.keys()) heads.delete(sha);
       beforeFallback?.(heads);
-      await this.revokeKnown(heads, undefined, publish, attempted);
+      await this.revokeKnown(heads, undefined, publish, attempted, sweepCleanupFailures);
       const error = new Error('Approval-gate membership or revocation incomplete');
       error.scopedApproval = incomplete.every(Boolean);
       throw error;
@@ -717,12 +734,16 @@ export class ApprovalGate {
   }
 
   async revokeKnown(heads = this.checks.keys(), summary = 'Live approval membership unavailable; prior authority revoked',
-    publish = this.publish.bind(this), attempted) {
+    publish = this.publish.bind(this), attempted, sweepCleanupFailures) {
     let failed = false;
     for (const sha of [...heads]) {
-      if (attempted?.has(sha)) continue;
+      if (attempted?.has(sha) || sweepCleanupFailures?.has(sha)) continue;
       try { await publish(sha, 'failure', summary); }
       catch (error) {
+        if (sweepCleanupFailures && error instanceof ConfirmedRevocationCleanupError) {
+          sweepCleanupFailures.set(sha, error);
+          continue;
+        }
         if (revocationDeferred(error)) throw error;
         failed = true;
       }
@@ -738,10 +759,15 @@ export class ApprovalGate {
     let entries;
     const failures = [];
     const sweepRetirementFailures = new Map();
+    const sweepCleanupFailures = new Map();
+    const revokeFallback = (heads) => this.revokeKnown(heads, undefined, undefined, undefined, sweepCleanupFailures);
+    const journalFailures = () => [...sweepRetirementFailures.values(), ...sweepCleanupFailures.values()];
     try {
       let refs = [];
       try {
-        try { await this.evaluate('approval_reconcile', { action: 'reconcile' }, { sweepRetirementFailures }); }
+        try {
+          await this.evaluate('approval_reconcile', { action: 'reconcile' }, { sweepRetirementFailures, sweepCleanupFailures });
+        }
         catch (error) {
           if (!error.scopedApproval) throw error;
           failures.push(error);
@@ -752,13 +778,15 @@ export class ApprovalGate {
           if (!Array.isArray(refs)) throw new Error('Unknown approval-gate queue refs');
         }
       } catch (error) {
-        if (!sweepRetirementFailures.size) {
-          await this.revokeKnown();
-          throw error;
+        const heads = sweepRetirementFailures.size
+          ? this.checks.keys().filter((sha) => !sweepRetirementFailures.has(sha)) : undefined;
+        try { await revokeFallback(heads); }
+        catch (failure) {
+          if (!sweepRetirementFailures.size && !sweepCleanupFailures.size) throw failure;
+          failures.push(failure);
         }
-        try { await this.revokeKnown(this.checks.keys().filter((sha) => !sweepRetirementFailures.has(sha))); }
-        catch (failure) { failures.push(failure); }
-        throw new AggregateError([error, ...sweepRetirementFailures.values(), ...failures], 'Approval-gate reconciliation incomplete');
+        if (!sweepRetirementFailures.size && !sweepCleanupFailures.size) throw error;
+        throw new AggregateError([error, ...journalFailures(), ...failures], 'Approval-gate reconciliation incomplete');
       }
       // One group's failed publication must not skip validation of later heads.
       const built = new Set();
@@ -780,7 +808,7 @@ export class ApprovalGate {
           } });
         } catch (error) {
           if (!(error instanceof RevocationRetirementError)) {
-            try { await this.revokeKnown([sha]); }
+            try { await revokeFallback([sha]); }
             catch (revocationError) { failures.push(revocationError); }
           }
           failures.push(error);
@@ -795,11 +823,11 @@ export class ApprovalGate {
           && this.checks.has(sha) && !built.has(sha) && !sweepRetirementFailures.has(sha)) unmatched.add(sha);
       }
       if (unmatched.size) {
-        try { await this.revokeKnown(unmatched); }
+        try { await revokeFallback(unmatched); }
         catch (error) { failures.push(error); }
       }
-      complete = failures.length === 0 && sweepRetirementFailures.size === 0;
-      if (!complete) throw new AggregateError([...failures, ...sweepRetirementFailures.values()], 'Approval-gate reconciliation incomplete');
+      complete = failures.length === 0 && sweepRetirementFailures.size === 0 && sweepCleanupFailures.size === 0;
+      if (!complete) throw new AggregateError([...failures, ...journalFailures()], 'Approval-gate reconciliation incomplete');
     } finally {
       if (complete) for (const sha of this.checks.keys()) {
         // An empty queue skipped ref discovery, so it cannot retire a known group.

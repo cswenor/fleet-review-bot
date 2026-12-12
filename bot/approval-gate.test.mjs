@@ -2036,6 +2036,41 @@ for (const sweep of [false, true]) {
   });
 }
 
+test('periodic discovery fallback continues after confirmed failure cleanup cannot delete exact debt', async (t) => {
+  for (const alreadyRed of [false, true]) await t.test(alreadyRed ? 'already-red canonical check' : 'newly acknowledged failure', async (t) => {
+    const f = queuedFixture();
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    const first = f.pulls[0].head.sha;
+    const second = f.pulls[1].head.sha;
+    await gate.publish(first, alreadyRed ? 'failure' : 'success', 'prior outcome');
+    await gate.publish(second, 'success', 'prior outcome');
+    store.receiveDelivery('unpaid-fallback', 'pull_request', {}, f.gate.now());
+    gate.recordRevocations('unpaid-fallback', [first, second], 1, 0);
+    store.run(`CREATE TRIGGER blocked_fallback_cleanup BEFORE DELETE ON approval_gate_revocations
+      WHEN OLD.head_sha='${first}' BEGIN SELECT RAISE(ABORT, 'fixture acknowledged failure cleanup'); END`);
+    if (alreadyRed) {
+      await assert.rejects(gate.drainRevocations('unpaid-fallback', { recoveryOnly: true }),
+        (error) => (error.cause ?? error).message === 'fixture acknowledged failure cleanup');
+      assert.equal(result(f, second).conclusion, 'success', 'the autonomous exact drain still stops on a SQLite fault');
+    }
+    const request = f.github.request;
+    f.github.request = (method, endpoint, body) => {
+      if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`)) throw new Error('ordinary discovery unavailable');
+      return request(method, endpoint, body);
+    };
+
+    const writes = f.writes.length;
+    const error = await gate.reconcile().then(() => assert.fail('the sweep lost the cleanup fault'), (failure) => failure);
+    assert.equal(result(f, first).conclusion, 'failure');
+    assert.equal(result(f, second).conclusion, 'failure', 'unrelated B is revoked despite the first cleanup failure');
+    assert.equal(f.writes.length - writes, alreadyRed ? 1 : 2, 'only unacknowledged failure checks are written');
+    assert.deepEqual([...gate.orderedRevocations('unpaid-fallback')].map(row => row.head_sha), [first]);
+    assert.ok(error.errors.some((failure) => failure.cause?.message === 'fixture acknowledged failure cleanup'));
+  });
+});
+
 test('an ordinary sweep retirement fault does not skip independent ordinary or group denials', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
