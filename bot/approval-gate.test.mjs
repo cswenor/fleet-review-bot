@@ -667,7 +667,7 @@ for (const [trigger, observation] of [
 for (const observation of [
   'final PR list', 'hold live PR read', 'dismissal receipt confirmation', 'hold failure queue read',
   'healthy-path queue read', 'later queue head', 'partial queue read',
-  'receipt confirmation after queue drift', 'final PR list after queue drift',
+  'receipt confirmation after queue drift', 'final PR list after queue drift', 'red-group receipt confirmation',
   'closed live PR read', 'closed receipt confirmation', 'paginated final PR list',
 ]) {
   test(`head drift observed in ${observation} fails the new head and stored groups`, async () => {
@@ -687,6 +687,7 @@ for (const observation of [
     f.queue.length = 0;
     for (const group of [sha('d'), sha('e')]) assert.equal(result(f, group).conclusion, 'success');
 
+    if (observation === 'red-group receipt confirmation') await f.gate.revokeKnown([sha('d'), sha('e')]);
     const before = f.writes.length;
     const graphql = f.github.graphql;
     const laterRestDrift = observation.endsWith('after queue drift');
@@ -738,11 +739,12 @@ for (const observation of [
     }
     if (observation.includes('receipt confirmation')) f.reviews.set(1, []);
     if (['dismissal receipt confirmation', 'hold live PR read', 'later queue head', 'closed live PR read',
-      'closed receipt confirmation'].includes(observation)) {
+      'closed receipt confirmation', 'red-group receipt confirmation'].includes(observation)) {
       const request = f.github.request;
       let liveReads = 0;
       f.github.request = (method, endpoint, body) => {
-        if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) {
+        if (method === 'GET' && endpoint === `${root}/pulls/1` && (observation === 'red-group receipt confirmation'
+          ? githubPriority() === 'presentation' : ++liveReads === 2)) {
           if (observation === 'later queue head') pull.head = { sha: sha('8') };
           else move();
           if (observation.startsWith('closed')) pull.state = 'closed';
@@ -1059,8 +1061,8 @@ test('a Gate cleared before the evaluation read leaves an exact queued group gre
   assert.ok(f.writes.slice(before).every((write) => write.conclusion !== 'failure'));
 });
 
-for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'group gone', 'ref lookup failed',
-  'exhausted', 'partial exhaustion', 'draft recovered', 'draft redelivered', 'retarget recovered']) {
+for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'gone without proof', 'last two requests',
+  'exhausted', 'exhausted redelivery', 'confirmation exhausted', 'draft recovered', 'draft redelivered', 'retarget recovered']) {
   test(`omitted group delivery replay: ${outcome}`, async (t) => {
     const f = queuedFixture(REPOSITORY);
     await f.gate.reconcile();
@@ -1068,8 +1070,8 @@ for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'gr
     const base = `/repos/${REPOSITORY}`;
     const endpoint = `${base}/check-runs/${result(f, omitted).id}`;
     f.queue.length = 0;
-    const partial = outcome === 'partial exhaustion';
-    const pull = f.pulls[partial ? 0 : 1]; // Only the second group contains PR 2.
+    const confirmation = outcome === 'confirmation exhausted';
+    const pull = f.pulls[confirmation ? 0 : 1]; // Only the second group contains PR 2.
     const native = outcome === 'native deferral';
     const draft = outcome === 'draft recovered' || outcome === 'draft redelivered';
     const retarget = outcome === 'retarget recovered';
@@ -1077,7 +1079,7 @@ for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'gr
     pull.head.repo = { full_name: REPOSITORY };
     if (native || retarget) pull.body = '- [ ] Gate: owner sign-off';
     else if (draft) pull.draft = true;
-    else if (partial) f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+    else if (confirmation) f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
     else pull.labels = [{ name: 'hold' }];
     const store = new Store(':memory:');
     const old = lifecycle && store.enqueue({ pr: pull.number, head_sha: pull.head.sha,
@@ -1099,6 +1101,14 @@ for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'gr
     let failConfirmation = false;
     let refReads = 0;
     let revocations = 0;
+    let replayBudget;
+    const meter = () => {
+      if (replayBudget && githubPriority() === 'presentation') {
+        replayBudget.settle(replayBudget.reserve('presentation'), { status: 200 });
+      }
+    };
+    const paginate = f.github.paginate;
+    f.github.paginate = (...args) => { meter(); return paginate(...args); };
     let app;
     if (native) {
       const budget = new GitHubBudget({ store, scope: 'approval-budget', now: f.gate.now,
@@ -1110,12 +1120,13 @@ for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'gr
       app.token = async () => 'fixture';
     }
     f.github.request = async (method, path, body) => {
-      if (path.includes('/git/matching-refs/')) {
-        refReads++;
-        if (outcome === 'ref lookup failed') throw new Error('Ref listing unavailable');
-      }
+      if (path.includes('/git/matching-refs/')) refReads++;
+      meter();
       if (failConfirmation && githubPriority() === 'presentation' && path === `${base}/pulls/1`) {
         throw new Error('Confirmation unavailable');
+      }
+      if (confirmation && method === 'PATCH' && path === `${base}/check-runs/${result(f, sha('d')).id}`) {
+        throw new Error('First receipt write unavailable');
       }
       if (method === 'PATCH' && path === endpoint && body.conclusion === 'failure') {
         assert.equal(githubPriority(), 'presentation');
@@ -1130,12 +1141,12 @@ for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'gr
 
     const id = 'omitted-group-replay';
     const body = JSON.stringify({
-      action: native || retarget ? 'edited' : draft ? 'converted_to_draft' : partial ? 'dismissed' : 'labeled',
+      action: native || retarget ? 'edited' : draft ? 'converted_to_draft' : confirmation ? 'dismissed' : 'labeled',
       label: pull.labels[0], changes: retarget ? { base: {} } : undefined,
       repository: { full_name: REPOSITORY }, pull_request: pull,
     });
     const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body, headers: {
-      'x-github-event': partial ? 'pull_request_review' : 'pull_request', 'x-github-delivery': id,
+      'x-github-event': confirmation ? 'pull_request_review' : 'pull_request', 'x-github-delivery': id,
       'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`,
     } });
     assert.equal(response.status, 202);
@@ -1147,7 +1158,14 @@ for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'gr
     assert.equal(refReads, 0, 'initial delivery does not read refs');
 
     if (outcome === 'healthy again') pull.labels = [];
-    if (outcome === 'group gone') f.refs.pop();
+    if (outcome === 'gone without proof') f.refs.pop();
+    if (confirmation) {
+      f.refs.shift(); // The first unresolved candidate is no longer live.
+      failConfirmation = true;
+    }
+    if (outcome === 'last two requests') replayBudget = new GitHubBudget({
+      store, scope: 'approval-replay-budget', now: f.gate.now, limits: { presentation: { charge: 2 } },
+    });
     let newer;
     if (lifecycle) {
       assert.equal(store.review(old.id).status, 'cancelled', 'lifecycle cancellation runs on the initial delivery');
@@ -1160,32 +1178,34 @@ for (const outcome of ['native deferral', 'signed failure', 'healthy again', 'gr
       newer = store.enqueue({ pr: pull.number, head_sha: pull.head.sha, base_ref: 'main',
         due: f.gate.now() + 600000, reason: 'ready_for_review' }, f.gate.now());
     }
-    blocked = outcome === 'exhausted' || partial;
+    const redelivery = outcome === 'exhausted redelivery';
+    blocked = outcome === 'exhausted' || redelivery || confirmation;
     f.advance();
     if (outcome === 'draft redelivered') await scheduler.processDelivery(id);
     else await scheduler.tickNow(); // The due sweep sees an empty queue; delivery replay owns the revocation.
     if (blocked) {
-      failConfirmation = partial;
-      for (let i = 0; i < 2; i++) {
-        f.advance(20_000);
-        await scheduler.tickNow();
-      }
+      f.advance(20_000);
+      if (redelivery) await assert.rejects(scheduler.processDelivery(id), /authority could not be fully revoked/u);
+      else await scheduler.tickNow();
+      f.advance(20_000);
+      await scheduler.tickNow();
       assert.deepEqual(receipt(), { state: 'received', attempts: 3 });
-      assert.equal(revocations, partial ? 2 : 3, 'no fourth attempt');
+      assert.equal(revocations, confirmation ? 1 : 3, 'no fourth attempt');
       assert.equal(result(f, omitted).conclusion, 'success');
-      assert.deepEqual(f.logs.find((event) => event.exhausted), {
-        event: 'delivery_retry_failed', id, exhausted: 'approval_gate_revocation', group: omitted,
-        cause: { name: 'Error', message: partial ? 'Confirmation unavailable' : 'Receipt write unavailable' },
-      });
+      assert.deepEqual(f.logs.filter((event) => event.exhausted), [{
+        event: 'delivery_retry_failed', id, exhausted: 'approval_gate_revocation',
+        ...(confirmation ? { reason: 'confirmation_unresolved' } : { group: omitted }),
+        cause: { name: 'Error', message: confirmation ? 'Confirmation unavailable' : 'Receipt write unavailable' },
+      }]);
     } else {
-      const revoke = native || outcome === 'signed failure' || outcome === 'ref lookup failed';
+      const revoke = !lifecycle && outcome !== 'healthy again';
       assert.deepEqual(receipt(), { state: 'processed', attempts: 2 });
       assert.equal(revocations, revoke ? 2 : 1);
-      assert.equal(refReads, outcome === 'healthy again' || lifecycle ? 0 : 1);
+      assert.equal(refReads, 0, 'replay does not spend the write budget discovering refs');
       assert.equal(result(f, omitted).conclusion, revoke ? 'failure' : 'success');
     }
     if (newer) assert.equal(store.review(newer.id).status, 'queued', 'stale replay must not cancel the fresh review');
-    assert.equal(result(f, sha('d')).conclusion, partial ? 'failure' : 'success');
+    assert.equal(result(f, sha('d')).conclusion, 'success');
   });
 }
 

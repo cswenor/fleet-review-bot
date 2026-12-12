@@ -343,12 +343,16 @@ export class Scheduler {
     let livePull;
     let receiptError;
     try {
-      if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined, {
-        replay: retrying, observePull: checkLifecycle ? (pull) => { livePull = pull; } : undefined,
-      }) === false) return;
+      if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined,
+        checkLifecycle ? (pull) => { livePull = pull; } : undefined) === false) return;
     } catch (error) {
-      if (!error.approvalGroup) throw error;
+      if (!error.receiptRevocation) throw error;
       receiptError = error;
+      if (charged && delivery.attempts === 2) {
+        this.logDeliveryRetryFailure(id, error.cause, {
+          exhausted: 'approval_gate_revocation', ...error.receiptRevocation,
+        });
+      }
     }
     // A revocation miss must not postpone the original lifecycle action. On
     // replay, do not route an old draft/retarget over a now-current review.
@@ -369,14 +373,14 @@ export class Scheduler {
       this.now() - 15000, this.now() - 15000)) {
       try { await this.processDeliveryNow(delivery.id, true); } catch (error) {
         if (this.reconcileCounts) this.reconcileCounts.failed++;
-        const clean = (value, limit) => sanitize(value, { secrets: this.publisher?.secrets ?? [], limit });
-        const exhaustedRevocation = delivery.attempts === 2 && error?.approvalGroup;
-        const cause = exhaustedRevocation ? error.cause : error;
-        this.log({ event: 'delivery_retry_failed', id: delivery.id,
-          ...(exhaustedRevocation ? { exhausted: 'approval_gate_revocation', group: error.approvalGroup } : {}),
-          cause: { name: clean(cause?.name ?? 'Error', 100), message: clean(cause?.message ?? cause, 1000) } });
+        if (!(delivery.attempts === 2 && error.receiptRevocation)) this.logDeliveryRetryFailure(delivery.id, error);
       }
     }
+  }
+  logDeliveryRetryFailure(id, cause, details) {
+    const clean = (value, limit) => sanitize(value, { secrets: this.publisher?.secrets ?? [], limit });
+    this.log({ event: 'delivery_retry_failed', id, ...details,
+      cause: { name: clean(cause?.name ?? 'Error', 100), message: clean(cause?.message ?? cause, 1000) } });
   }
   #invalidateFastCi(head) {
     // A check change invalidates live evidence; its webhook does not establish a pass.
