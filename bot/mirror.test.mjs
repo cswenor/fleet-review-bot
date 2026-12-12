@@ -330,11 +330,11 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal((await prepareRereview('policy-drift')).sameHeadRereview, undefined, 'a stale proof cannot narrow a new run');
   const rerate = async (id) => {
     const row = { ...sameHead, run_id: id, head_sha: missing };
-    const prior = { id: 'F10', severity: 'blocking', file: 'feature.txt', line: 1, status: 'still_open' };
+    const prior = { id: 'F10', severity: 'blocking', file: 'feature.txt', line: 1, status: 'still_open',
+      category: 'correctness', title: 'Retry gap', scenario: 'An uncommon retry fails' };
     const metadata = await mirror.prepare(row, pr, [prior], null, null);
     const report = { reviewed_sha: missing, inputs_sufficient: true, prior_findings_checked: true, suggestions: [],
-      findings: [{ ...prior, severity: 'P2', category: 'correctness', title: 'Retry gap', scenario: 'An uncommon retry fails',
-        resolution_reason: 'This is advisory under .github/review-policy.md:1.' }] };
+      findings: [{ ...prior, severity: 'P2', resolution_reason: 'This is advisory under .github/review-policy.md:1.' }] };
     const reads = ['review/diff.patch', 'review/head/feature.txt'].flatMap((path, i) => [
       { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: `${i}`, toolName: 'read', args: { path } } },
       { type: 'message', message: { role: 'toolResult', toolCallId: `${i}`, toolName: 'read', isError: false } },

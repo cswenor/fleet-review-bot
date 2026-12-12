@@ -382,17 +382,20 @@ test('an opted-in fresh exact-head review can re-rate a prior blocker without a 
       .replace('review/diff.patch', patch)),
     { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch'],
       inspectionPatch: patch, trustedFullReviewPolicy: policy,
-      priorFindings: [{ id: 'F10', severity: 'blocking' }], reviewPolicyHash: 'c'.repeat(64),
+      priorFindings: [{ ...finding, severity: 'blocking' }], reviewPolicyHash: 'c'.repeat(64),
       priorPolicies: { F10: { sha256: (legacy ? 'b' : 'c').repeat(64) } } });
-  for (const [policy, severity] of [[`${directive} P2, P3`, 'P2'], [`${directive} P2`, 'P2'], [`${directive} P3`, 'P3']]) {
-    const result = check({ policy, disposition: { severity } });
+  for (const [policy, severity] of [[`${directive} P2, P3`, 'P2'], [`\r\n \r\n${directive} P2\r\n# Policy`, 'P2'],
+    [`${directive} P3`, 'P3']]) {
+    const result = check({ policy, disposition: { severity, line: 42 } });
     assert.equal(result.pass, true);
     assert.deepEqual(result.policyReclassifiedIds, ['F10']);
     assert.deepEqual(result.freshPolicyReclassifiedIds, ['F10']);
   }
   for (const input of [{ policy: '' }, { policy: `${directive} P3` }, { policy: `${directive} P2, P1` },
-    { policy: `${directive} P2\n${directive} P3` },
+    { policy: `# Policy\n${directive} P2` }, { policy: `<pre>\n${directive} P2\n</pre>` },
     { policy: `\`\`\`markdown\n${directive} P2\n\`\`\`` }, { policy: `<!--\n${directive} P2\n-->` },
+    { disposition: { file: 'src/neighbor.mjs' } }, { disposition: { category: 'test' } },
+    { disposition: { title: 'Another retry' } }, { disposition: { scenario: 'An unrelated call needs merging' } },
     { patch: 'review/delta.patch' }, { changes: { reviewed_sha: 'f'.repeat(40) } },
     { changes: { inputs_sufficient: false } }, { changes: { prior_findings_checked: false } },
     { disposition: { resolution_reason: 'No citation' } },
@@ -401,10 +404,12 @@ test('an opted-in fresh exact-head review can re-rate a prior blocker without a 
     assert.equal(result.pass, false, JSON.stringify(input));
     assert.equal(result.freshPolicyReclassifiedIds, undefined);
   }
-  const legacy = check({ patch: 'review/delta.patch', legacy: true });
-  assert.equal(legacy.pass, true);
-  assert.deepEqual(legacy.policyReclassifiedIds, ['F10']);
-  assert.equal(legacy.freshPolicyReclassifiedIds, undefined);
+  for (const legacy of [check({ patch: 'review/delta.patch', legacy: true }),
+    check({ disposition: { scenario: 'An unrelated call needs merging' }, legacy: true })]) {
+    assert.equal(legacy.pass, true);
+    assert.deepEqual(legacy.policyReclassifiedIds, ['F10']);
+    assert.equal(legacy.freshPolicyReclassifiedIds, undefined);
+  }
   const fixed = check({ disposition: { status: 'resolved', resolution_reason: 'Fixed in src/example.mjs:12.' } });
   assert.equal(fixed.pass, true);
   assert.equal(fixed.policyReclassifiedIds, undefined);

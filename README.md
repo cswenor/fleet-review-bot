@@ -137,21 +137,22 @@ edits are not trusted evidence for a downgrade. P2/P3 are visible in reviews and
 checks; they never require a fix, deferral or reply.
 
 To let a fresh full review re-rate a prior blocker as advisory without a separate
-per-finding judge question, add this exact standalone list item to
+per-finding judge question, put this exact bullet on the first nonblank line of
 `.github/review-policy.md` on protected `main`:
 
 ```markdown
 - Fresh full-review prior blocker downgrades: P2, P3
 ```
 
-Use `P2` or `P3` in place of `P2, P3` to opt in to only that severity. An absent,
-duplicate or malformed directive leaves normal downgrade handling unchanged.
+Use `P2` or `P3` in place of `P2, P3` to opt in to only that severity.
+A missing or malformed first-line bullet leaves normal downgrade handling unchanged.
 The full review must cover the exact current head, account for every prior blocker,
 and report the same finding as `still_open` with an eligible severity and a
-`.github/review-policy.md:line` citation in its rationale. The overall judge and
-publication gates still apply, and a claim that the defect is fixed still goes to
-the judge. A review that uses this opt-in cannot be carried forward or become
-the baseline for a partial review.
+`.github/review-policy.md:line` citation in its rationale. The finding's ID, file,
+category, title and failure scenario must match the prior blocker exactly; its line
+number may change. The overall judge and publication gates still apply, and a
+claim that the defect is fixed still goes to the judge. A review that uses this
+opt-in cannot be carried forward or become the baseline for a partial review.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
 Judge request failures produce a `verdict_unavailable` container log event with

@@ -49,9 +49,11 @@ Report contract; a report that breaks it cannot pass review:
   blocker to avoid fixing it. If the trusted policy changed the applicable criterion,
   report the reclassified advisory as \`still_open\` and explain the change in
   \`resolution_reason\`, citing \`.github/review-policy.md:line\` in the trusted policy above.${freshDowngrades.length ? `
-  This full review may also re-rate the same still-open defect as ${freshDowngrades.join(' or ')}
-  under the trusted policy even if the policy did not change. Use the same ID and
-  cite the applicable trusted policy in \`resolution_reason\`. Do not report it as fixed.` : ''}
+  This full review may also re-rate a prior blocker as ${freshDowngrades.join(' or ')}
+  under the trusted policy even if the policy did not change. First confirm that it
+  is the same still-open defect, then repeat its exact ID, file, category, title and
+  scenario. Update the line if it moved. Cite the applicable trusted policy in
+  \`resolution_reason\`; do not report the defect as fixed.` : ''}
   Set \`prior_findings_checked\` to true only after checking every supplied prior.
 - If a prior blocker is confirmed unchanged baseline and the trusted policy says it does
   not block this PR, report the same ID as \`severity: "blocking", status: "resolved",
