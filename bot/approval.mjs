@@ -56,16 +56,9 @@ export class Approval {
     return pr;
   }
   async find(row, marker = null, guard = async () => {}) {
-    const reviews = await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard);
-    if (!this.mergeLaneEnabled && marker === null) {
-      // The native gate uses the latest decisive App review, not any old
-      // approval. GitHub lists reviews in chronological order.
-      const latest = reviews.findLast((review) => ownUser(review.user)
-        && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state));
-      return latest?.state === 'APPROVED' && latest.commit_id === row.head_sha ? latest : undefined;
-    }
-    return reviews.find((review) => ownUser(review.user) && review.commit_id === row.head_sha && review.state === 'APPROVED'
-      && (marker === null || review.body?.split('\n', 1)[0] === marker));
+    return (await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard))
+      .find((review) => ownUser(review.user) && review.commit_id === row.head_sha && review.state === 'APPROVED'
+        && (marker === null || review.body?.split('\n', 1)[0] === marker));
   }
   async humanChangesRequested(row, guard) {
     const reviews = await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard);

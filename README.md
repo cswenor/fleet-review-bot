@@ -181,12 +181,12 @@ match, and an ID alone is not authority. No wildcards or duplicate PR/head/ID
 entries. An empty array or invalid file grants no exemptions. With the legacy
 merge lane enabled, this file grants no exemptions. Without a matching grant,
 the normal review and judge path still applies, including trusted-policy
-downgrades. If a fresh review of the same head no longer matches an exemption
-used for a passing check and the original blocker remains open, a neutral
-verdict instead fails the check and requests changes. The old App approval
-cannot be reused after that change request.
+downgrades.
 After merging an entry, request a rereview of the target PR. An exemption
-applies only to that review head and doesn't close the blocker. A different
+can clear the `codex-review` check on that head, but it doesn't close the
+blocker or cause the Review App to approve the PR. The repository's configured
+approval requirements still apply; an exemption alone cannot satisfy a gate
+that specifically requires Review App approval. A different
 head needs its own entry or normal verified closure. Code fixes,
 unchanged-baseline claims, the overall verdict, and merge gates still run. The
 review pins the file from target `main`; neither the PR's copy nor a judge score

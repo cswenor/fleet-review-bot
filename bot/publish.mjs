@@ -4,7 +4,6 @@ import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
-import { OPERATOR_EXEMPTION_WITHDRAWN } from './operator-exemptions.mjs';
 
 export function rightSideLines(diff) {
   const lines = new Map();
@@ -97,9 +96,9 @@ export class Publisher {
     await guard();
     return { ...live, ...saved };
   }
-  async findReview(review, marker, guard = async () => {}, state) {
+  async findReview(review, marker, guard = async () => {}) {
     return (await this.guarded(guard, () => this.github.paginate(`/repos/${this.github.repo}/pulls/${review.pr}/reviews`, null, guard)))
-      .find((receipt) => ownUser(receipt.user) && (!state || receipt.state === state)
+      .find((receipt) => ownUser(receipt.user)
         && receipt.commit_id === review.head_sha && receipt.body?.split('\n', 1)[0] === marker);
   }
   async started(row, guard = async () => {}) {
@@ -131,51 +130,45 @@ export class Publisher {
     }
   }
   async postReview(review, diff, row, guard = async () => {}) {
-    const withdrawal = review.result.reasons.includes(OPERATOR_EXEMPTION_WITHDRAWN);
-    if ((!review.result.pass && !withdrawal) || review.carried_forward_from) return;
-    const event = withdrawal ? 'REQUEST_CHANGES' : 'COMMENT';
-    const state = withdrawal ? 'CHANGES_REQUESTED' : undefined;
-    if (!withdrawal && !review.findings.length && !review.priorFindingIds.length
+    if (!review.result.pass || review.carried_forward_from) return;
+    if (!review.findings.length && !review.priorFindingIds.length
       && !(review.sameHeadRereview && review.suggestions?.length)) return;
     const clean = (text, limit) => sanitize(text, { secrets: this.secrets, limit });
     const prose = (text, limit) => clean(text.replaceAll('<!-- codex-review divergence', '< !- codex-review divergence'), limit);
-    const eligible = review.result.pass ? rightSideLines(diff) : undefined;
-    const comments = review.findings.filter((finding) => finding.status === 'new' && eligible?.get(finding.file)?.has(finding.line)
+    const eligible = rightSideLines(diff);
+    const comments = review.findings.filter((finding) => finding.status === 'new' && eligible.get(finding.file)?.has(finding.line)
       && clean(finding.file) === finding.file)
       .map((finding) => ({ path: finding.file, line: finding.line, side: 'RIGHT',
         body: prose(`<!-- codex-review finding ${finding.id} -->\n${finding.severity}: ${finding.title}\n\n${finding.scenario}`) }));
     const output = buildCheckOutput(review, { secrets: this.secrets });
     if (!review.postedReviewId) {
       const marker = `<!-- codex-review review ${row.check_external_id ?? review.publication_id ?? row.publication_id ?? row.id} -->`;
-      let receipt = await this.findReview(review, marker, guard, state);
+      let receipt = await this.findReview(review, marker, guard);
       if (!receipt) {
         const findingsBody = prose(`${marker}\n${output.summary}\n\n${output.text}`, 65_000);
         const body = findingsBody + divergenceMarker(this.store, review, 65_000 - findingsBody.length);
         try {
           receipt = await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`, {
-            commit_id: review.head_sha, event, body, comments }, guard));
+            commit_id: review.head_sha, event: 'COMMENT', body, comments }, guard));
         } catch (error) {
           if (githubRequestNotDispatched(error, 'POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`)) throw error;
           if (error.message === 'publication_cancelled') throw error;
-          receipt = await this.findReview(review, marker, guard, state);
+          receipt = await this.findReview(review, marker, guard);
           if (!receipt && comments.length && error.github?.status === 422) {
             // GitHub conclusively rejected the anchors. Keep the same exact-head
             // review and finding body, but make only one body-only attempt.
             try {
               receipt = await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`, {
-                commit_id: review.head_sha, event, body }, guard));
+                commit_id: review.head_sha, event: 'COMMENT', body }, guard));
             } catch (fallbackError) {
               if (githubRequestNotDispatched(fallbackError, 'POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`)) throw fallbackError;
               if (fallbackError.message === 'publication_cancelled') throw fallbackError;
-              receipt = await this.findReview(review, marker, guard, state);
+              receipt = await this.findReview(review, marker, guard);
               if (!receipt) throw fallbackError;
             }
           }
           if (!receipt) throw error;
         }
-      }
-      if (state && (receipt.state !== state || receipt.commit_id !== review.head_sha || !ownUser(receipt.user))) {
-        throw new Error('change_request_receipt_invalid');
       }
       review.postedReviewId = receipt.id;
       review.publication_state = 'review_posted';
@@ -190,9 +183,8 @@ export class Publisher {
     }
   }
   async completed(row, review, diff, guard = async () => {}) {
-    const conclusion = review.result.reasons.includes(OPERATOR_EXEMPTION_WITHDRAWN) ? 'failure'
-      : !review.result.pass ? 'neutral'
-        : review.verdict?.decision === 'approve' ? 'success' : review.verdict?.decision === 'block' ? 'failure' : 'neutral';
+    const conclusion = !review.result.pass ? 'neutral'
+      : review.verdict?.decision === 'approve' ? 'success' : review.verdict?.decision === 'block' ? 'failure' : 'neutral';
     review.outcome = conclusion;
     await this.guarded(guard, () => this.postReview(review, diff, row, guard));
     const output = buildCheckOutput(review, { secrets: this.secrets });

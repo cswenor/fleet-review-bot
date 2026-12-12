@@ -4723,96 +4723,49 @@ function nativeExemptionIntent(f, row, { judged = false } = {}) {
   return review;
 }
 
-for (const scenario of ['withdrawn', 'rejected', 'valid', 'fixed']) {
-  test(`a same-head native rereview after an exemption-backed approval: ${scenario}`, async (t) => {
-    const f = await fixture(t, { mergeLaneEnabled: false });
-    const { reviews, calls } = nativeApprovalFixture(f);
-    f.scheduler.approval.mergeLaneEnabled = false;
-    f.scheduler.publisher = new Publisher({ github: f.github, store: f.store, now: f.scheduler.now });
-    const request = f.github.request;
-    let interruptChangeRequest = scenario === 'withdrawn';
-    let interruptCheck = scenario === 'withdrawn';
-    f.github.request = async (method, path, body, guard = async () => {}) => {
-      if (method === 'PATCH' && path.includes('/check-runs/')) {
-        await guard();
-        if (body.conclusion === 'failure' && interruptCheck) {
-          interruptCheck = false;
-          throw new Error('Check write interrupted');
-        }
-        calls.push({ method, path, body });
-        return {};
-      }
-      const receipt = await request(method, path, body, guard);
-      if (method === 'POST' && path.endsWith('/reviews')) {
-        receipt.state = { APPROVE: 'APPROVED', COMMENT: 'COMMENTED', REQUEST_CHANGES: 'CHANGES_REQUESTED' }[body.event];
-        if (body.event === 'REQUEST_CHANGES' && interruptChangeRequest) {
-          interruptChangeRequest = false;
-          throw new Error('Review accepted but response lost');
-        }
-      }
-      return receipt;
-    };
-
-    const initial = publicationRow(f);
-    const granted = nativeExemptionIntent(f, initial, { judged: true });
-    const prior = granted.priorFindings[0];
-    await f.scheduler.publishNow(initial, granted);
-    assert.equal(f.store.review(initial.id).conclusion, 'success');
-    assert.equal(reviews.at(-1).state, 'APPROVED');
-    const originalApproval = reviews.at(-1).id;
-
-    const publish = async ({ grants, fixed, rejected = false }) => {
-      const row = publicationRow(f);
-      const report = verdictReport(f);
-      report.review_route.scope = 'full';
-      report.priorFindingIds = [prior.id];
-      report.priorFindings = [prior];
-      report.findings = [{
-        ...prior, status: fixed ? 'resolved' : 'still_open',
-        resolution_reason: fixed ? 'input.mjs:1 now loads fresh input' : '',
-      }];
-      if (grants) report.policy.operator_exemptions = structuredClone(granted.policy.operator_exemptions);
-      if (rejected) {
-        report.result.pass = false;
-        report.result.reasons = ['prior_findings_incomplete'];
-        report.findings = [];
-      }
-      f.scheduler.verdict.evaluate = async () => {
-        assert.equal(rejected, false, 'a rejected transcript must not reach the judge');
-        return fixed ? { decision: 'approve', validatedCodeFixIds: [prior.id] }
-          : { decision: 'ambiguous', reason: 'verdict_unavailable' };
-      };
-      f.store.publicationIntent(row, report);
-      if (scenario === 'withdrawn' && !fixed) {
-        await assert.rejects(f.scheduler.publishNow(row, report), /Check write interrupted/u);
-        await f.scheduler.publishNow(row, JSON.parse(f.store.review(row.id).result_json));
-      } else {
-        await f.scheduler.publishNow(row, report);
-      }
-      return f.store.review(row.id);
-    };
-
-    const replacement = await publish({ grants: scenario === 'valid', fixed: scenario === 'fixed', rejected: scenario === 'rejected' });
-    const check = () => calls.findLast(({ method, body }) => method === 'PATCH' && body.status === 'completed');
-    assert.equal(check().body.conclusion, { withdrawn: 'failure', rejected: 'failure', valid: 'neutral', fixed: 'success' }[scenario]);
-    assert.equal(replacement.conclusion, check().body.conclusion);
-    if (scenario === 'withdrawn' || scenario === 'rejected') {
-      const requests = reviews.filter(({ state }) => state === 'CHANGES_REQUESTED');
-      assert.deepEqual(requests.map(({ commit_id }) => commit_id), [initial.head_sha]);
-      assert.equal(reviews.at(-1).id, requests[0].id);
-      assert.equal(f.store.findings(initial.pr, true)[0].id, prior.id);
-
-      const recovered = await publish({ fixed: true });
-      assert.equal(recovered.conclusion, 'success');
-      assert.equal(reviews.at(-1).state, 'APPROVED');
-      assert.ok(reviews.at(-1).id > requests[0].id);
-    } else {
-      assert.equal(reviews.at(-1).state, 'COMMENTED');
-      assert.equal(reviews.findLast(({ state }) => state !== 'COMMENTED').id, originalApproval);
-      assert.equal(Boolean(f.store.findings(initial.pr, true).length), scenario === 'valid');
+test('native exemption can pass the check without issuing an App approval', async (t) => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const { calls } = nativeApprovalFixture(f);
+  f.scheduler.approval.mergeLaneEnabled = false;
+  f.scheduler.publisher = new Publisher({ github: f.github, store: f.store, now: f.scheduler.now });
+  const request = f.github.request;
+  f.github.request = async (method, path, body, guard = async () => {}) => {
+    if (method === 'PATCH' && path.includes('/check-runs/')) {
+      await guard();
+      calls.push({ method, path, body });
+      return {};
     }
-  });
-}
+    const receipt = await request(method, path, body, guard);
+    if (method === 'POST' && path.endsWith('/reviews') && body.event === 'COMMENT') receipt.state = 'COMMENTED';
+    return receipt;
+  };
+
+  const row = publicationRow(f);
+  const review = nativeExemptionIntent(f, row, { judged: true });
+  const [prior] = review.priorFindings;
+  await f.scheduler.publishNow(row, review);
+  const completed = f.store.review(row.id);
+  const check = () => calls.findLast(({ method, body }) => method === 'PATCH' && body.status === 'completed');
+  const appApprovals = () => calls.filter(({ body }) => body?.event === 'APPROVE');
+  assert.equal(check().body.conclusion, 'success');
+  assert.equal(completed.conclusion, 'success');
+  assert.deepEqual(appApprovals(), []);
+  assert.equal(f.store.approvalForReview(row.id), undefined);
+  assert.throws(() => f.scheduler.approvalCheckpoint(completed), /publication_cancelled/u);
+  assert.equal(f.store.findings(row.pr, true)[0].id, prior.id);
+
+  const repaired = publicationRow(f);
+  const report = verdictReport(f);
+  report.priorFindingIds = [prior.id];
+  report.priorFindings = [prior];
+  report.findings = [{ ...prior, status: 'resolved', resolution_reason: 'input.mjs:1 now loads fresh input' }];
+  f.scheduler.verdict.evaluate = async () => ({ decision: 'approve', validatedCodeFixIds: [prior.id] });
+  f.store.publicationIntent(repaired, report);
+  await f.scheduler.publishNow(repaired, report);
+  assert.equal(check().body.conclusion, 'success');
+  assert.deepEqual(appApprovals().map(({ body }) => body.commit_id), [repaired.head_sha]);
+  assert.deepEqual(f.store.findings(row.pr, true), []);
+});
 
 for (const judged of [false, true]) {
   test(`legacy restart retries a native exemption publication (judged=${judged})`, async (t) => {

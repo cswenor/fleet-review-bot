@@ -1217,15 +1217,14 @@ export class Scheduler {
   reviewRouteMatches(review) {
     return matchesReviewRoute(review, this.mirror?.reviewModel, this.mirror?.reviewThinking, this.mirror?.reviewRound1Thinking);
   }
-  #legacyRejectsExemptions(review) {
-    // The feature is native-only even when a same-image restart reuses the database.
-    return this.mergeLaneEnabled && Boolean(review.policy?.operator_exemptions?.overrides?.length);
+  #usesOperatorExemption(review) {
+    return Boolean(review.policy?.operator_exemptions?.overrides?.length);
   }
   approvalCheckpoint(row) {
     if (this.frozenCarrier(row.pr)) throw new Error('publication_cancelled');
     const persisted = this.store.review(row.id);
     const review = persisted?.result_json && JSON.parse(persisted.result_json);
-    if (!review || this.#legacyRejectsExemptions(review) || !this.reviewRouteMatches(review)) {
+    if (!review || this.#usesOperatorExemption(review) || !this.reviewRouteMatches(review)) {
       throw new Error('publication_cancelled');
     }
     if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
@@ -1240,7 +1239,10 @@ export class Scheduler {
     // blocker. Don't create fresh approval authority from it during migration.
     if (!this.mergeLaneEnabled && this.revision !== null && row.bot_revision !== this.revision
       && this.store.findings(row.pr, true).length) return;
-    if (this.#legacyRejectsExemptions(review) || !this.reviewRouteMatches(review)) {
+    // An exemption can clear the review check, but never grants App approval.
+    const exempt = this.#usesOperatorExemption(review);
+    if (exempt && !this.mergeLaneEnabled) return;
+    if (exempt || !this.reviewRouteMatches(review)) {
       if (this.store.review(row.id)?.status === 'completed' && this.store.latest(row.pr)?.id === row.id
         && !this.store.active(row.pr)) {
         await this.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref, due: this.now(), reason: 'reconcile' });
@@ -1310,8 +1312,7 @@ export class Scheduler {
         if (error.message !== 'publication_cancelled') this.recordPollFailure(completed, error, 'approval_reconcile_pending');
       }
       this.reconcileSoon(0);
-      if (completed.conclusion === 'neutral' && review.verdict?.decision === 'ambiguous'
-        && !review.verdict.reason && row.ambiguous_rereviews < 1) {
+      if (review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews < 1) {
         await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(), reason: 'ambiguous_rereview',
           attempt: 1, ambiguousRereviews: row.ambiguous_rereviews + 1, allowDraft: Boolean(row.allow_draft) });
       }
@@ -1323,7 +1324,7 @@ export class Scheduler {
     await guard();
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();
-    if (review.carry?.kind === 'deferral_settlement' || this.#legacyRejectsExemptions(review)) {
+    if (review.carry?.kind === 'deferral_settlement' || (this.mergeLaneEnabled && this.#usesOperatorExemption(review))) {
       return this.fail(row, 'review_policy_changed', true);
     }
     if (review.result.pass && this.revision !== null && row.bot_revision !== this.revision) {
@@ -1342,13 +1343,11 @@ export class Scheduler {
         review.verdict = await this.verdict.carry(review);
         review.carry.verdict_rescored = true;
       } else if (!review.verdict) review.verdict = await this.verdict.evaluate(review);
-      if (review.verdict?.reason === 'verdict_unavailable' && !review.result.reasons.includes('verdict_unavailable')) {
-        review.result.reasons.push('verdict_unavailable');
-      }
+      if (review.verdict?.reason === 'verdict_unavailable') review.result.reasons = ['verdict_unavailable'];
       review.waitingForHuman = review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews >= 1;
     }
     await guard();
-    this.store.recordVerdict(row, review, { native: !this.mergeLaneEnabled });
+    this.store.recordVerdict(row, review);
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
     await guard();
     if (this.pendingCancels.has(row.id)) {

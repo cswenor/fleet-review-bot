@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 
 export const OPERATOR_EXEMPTIONS_PATH = '.github/review-finding-overrides.json';
-export const OPERATOR_EXEMPTION_WITHDRAWN = 'operator_exemption_withdrawn';
 const advisory = (severity) => severity === 'P2' || severity === 'P3';
 const headSha = /^[a-f0-9]{40}$/u;
 const findingId = /^F[1-9][0-9]*$/u;
