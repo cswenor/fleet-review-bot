@@ -409,6 +409,11 @@ export class Scheduler {
   }
   async finishBoundCancellation(reviewId) {
     const row = this.store.review(reviewId);
+    // Restart-terminal maintenance owns the retry cadence. A delivery keeps
+    // its exact checkpoint until that maintenance confirms this predecessor.
+    if (row.status === 'failed' && row.reason === 'restart_terminal_pending') {
+      throw new Error('Bound restart terminal publication pending');
+    }
     if (row.status !== 'cancelled') return;
     await this.finishCancellationTerminal(row);
     const marker = JSON.parse(this.store.review(reviewId).result_json ?? '{}').cancellation_terminal_pending;
@@ -793,6 +798,18 @@ export class Scheduler {
         cause: sanitize(error.message, { secrets: this.publisher?.secrets ?? [], limit: 1000 }) }));
     }
   }
+  #hasBoundRestartSuccessor(row) {
+    return this.store.get(`SELECT 1 FROM deliveries AS d, json_each(d.pending_native_json) AS op
+      WHERE d.state='received' AND d.pending_native_json IS NOT NULL AND json_extract(op.value,'$.pr')=?
+        AND (
+          (json_extract(op.value,'$.type') IN ('enqueue','reuseVerdict')
+            AND json_extract(op.value,'$.latestReviewId')=? AND json_extract(op.value,'$.activePredecessorId')=?)
+          OR (json_extract(op.value,'$.type') IN ('cancel','markDraft') AND json_extract(op.value,'$.cancelReviewId')=?)
+          OR (json_extract(op.value,'$.type')='finishBoundCancellation' AND json_extract(op.value,'$.reviewId')=?)
+        )
+      LIMIT 1`, row.pr, row.id, row.id, row.id, row.id);
+  }
+
   async resumeRestartTerminals() {
     for (const row of this.store.all("SELECT * FROM reviews WHERE status='failed' AND reason='restart_terminal_pending' ORDER BY id")) {
       if (this.frozenCarrier(row.pr)) continue;
@@ -802,14 +819,16 @@ export class Scheduler {
       }
       try {
         await this.publisher.terminal(row, 'neutral', 'restart');
-        const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
-        const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
-        if (row.attempt < 2 && retryAllowed() && !replaced()) {
+        const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off'
+          && !this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id)
+          // The exact bound delivery already owns what follows this terminal.
+          && !this.#hasBoundRestartSuccessor(row);
+        if (row.attempt < 2 && retryAllowed()) {
           await this.disarm(row.pr);
           // The replacement and completion marker commit together. A crash after
           // the remote PATCH can repeat it, but cannot consume another attempt.
           this.store.transaction(() => {
-            if (retryAllowed() && !replaced()) this.store.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref,
+            if (retryAllowed()) this.store.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref,
               due: this.now(), reason: 'restart', attempt: row.attempt + 1,
               ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) }, this.now());
             this.store.update(row.id, { reason: 'restart' });

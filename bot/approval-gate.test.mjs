@@ -2419,6 +2419,64 @@ test('ordinary review reconciliation leaves a bound replacement to its held deli
   assert.deepEqual(queued, [4, 1]);
 });
 
+test('a persisted bound replacement waits for its exact restart terminal receipt', async (t) => {
+  const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-held-restart-terminal-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const first = sha('6');
+  const next = sha('9');
+  const active = store.enqueue({ pr: 1, head_sha: first, base_ref: 'main', reason: 'synchronize',
+    due: f.gate.now() + 3600000 }, f.gate.now());
+  store.update(active.id, { status: 'running', check_run_id: 321 });
+  const id = 'bound-restart-terminal';
+  store.receiveDelivery(id, 'pull_request', {}, f.gate.now());
+  store.run('UPDATE deliveries SET pending_native_json=? WHERE id=?', JSON.stringify([{
+    type: 'enqueue', pr: 1, head_sha: next, base_ref: 'main', reason: 'synchronize',
+    due: f.gate.now() + 3600000, latestReviewId: active.id, activePredecessorId: active.id,
+  }]), id);
+  store.close();
+
+  f.advance();
+  store = new Store(path);
+  const remote = [];
+  let writable = false;
+  const scheduler = new Scheduler({ store, github: f.github, now: f.gate.now, mergeLaneEnabled: false, concurrency: 0,
+    workRoot: directory, sessionsRoot: directory, publisher: {
+      terminal: async (row, conclusion, reason) => {
+        remote.push([row.id, row.check_run_id, conclusion, reason, writable]);
+        if (!writable) throw Object.assign(new Error('Restart terminal HTTP 503'), { github: { status: 503 } });
+      },
+      queued: async (row) => remote.push(['queued', row.head_sha]),
+    } });
+  const received = () => store.get('SELECT state,pending_native_json FROM deliveries WHERE id=?', id);
+  await scheduler.recover();
+  assert.equal(store.review(active.id).reason, 'restart_terminal_pending');
+  assert.equal(received().state, 'received');
+  assert.ok(received().pending_native_json);
+  assert.equal(store.active(1), undefined);
+
+  f.advance();
+  await scheduler.resumeRestartTerminals();
+  await scheduler.retryReceivedNow();
+  assert.equal(received().state, 'received');
+  assert.equal(store.active(1), undefined);
+  assert.deepEqual(remote, [
+    [active.id, 321, 'neutral', 'restart', false],
+    [active.id, 321, 'neutral', 'restart', false],
+  ]);
+
+  writable = true;
+  f.advance();
+  await scheduler.resumeRestartTerminals();
+  await scheduler.retryReceivedNow();
+  assert.equal(store.review(active.id).reason, 'restart');
+  assert.equal(store.active(1)?.head_sha, next);
+  assert.equal(received().state, 'processed');
+  assert.deepEqual(remote.slice(2), [[active.id, 321, 'neutral', 'restart', true], ['queued', next]]);
+});
+
 for (const startup of [false, true]) {
 test(`presentation refusal does not block already-paid native work (startup: ${startup})`, async (t) => {
   const f = queuedFixture();
