@@ -10,8 +10,6 @@ const HEAD_CHANGED = 'PR head changed during evaluation; re-evaluating';
 const REVOCATION_ORDER = { primary: 0, drifted: 1, listed: 2, shared: 3 };
 const revocationDeferred = (error) => ['github_budget_deferred', 'github_rate_limited'].includes(error?.code)
   || /^(ERR_)?SQLITE/u.test(error?.code ?? '');
-const presentationQuotaDeferred = (error) => error?.code === 'github_budget_deferred'
-  && error.priority === 'presentation' && ['github_core_reserve', 'github_hourly_budget'].includes(error.reason);
 
 // Only the deployed App's installation token publishes this check. Actions
 // callers retain the generic hold-only status; no PR workflow is authority.
@@ -70,7 +68,7 @@ export class ApprovalGate {
     };
   }
 
-  async publish(sha, state, description, diagnostic, onUnsent) {
+  async publish(sha, state, description, diagnostic) {
     if (diagnostic) {
       const { stage, reason, group_head, member_head } = diagnostic;
       this.log({ event: 'app_approval_group_failed', stage, reason, group_head, ...(member_head ? { member_head } : {}) });
@@ -87,10 +85,7 @@ export class ApprovalGate {
       try {
         checks = await this.github.paginate(path, 'check_runs');
       } catch (error) {
-        if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation') {
-          onUnsent?.(error);
-          return false;
-        }
+        if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation') return false;
         throw error;
       }
       const own = checks.filter((check) => check.name === APPROVAL_GATE && check.head_sha === sha
@@ -149,7 +144,6 @@ export class ApprovalGate {
           'UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
           existing.id, ['success', 'failure'].includes(existing.conclusion) ? existing.conclusion : null,
           this.github.appId, this.github.repo, sha);
-        onUnsent?.(error);
         return false;
       }
       this.checks.set(sha, undefined); // Reconcile an ambiguous write by reading.
@@ -157,23 +151,15 @@ export class ApprovalGate {
     }
   }
 
-  nextNormalRevocationOrder(id) {
-    return this.store.get(`SELECT COALESCE(MAX(normal_order),0)+1 AS next_order FROM approval_gate_revocations
-      WHERE delivery_id=? AND app_id=? AND repo=?`, id, this.github.appId, this.github.repo).next_order;
-  }
-
   recordRevocations(id, heads, member, priority) {
     const evidence = this.now();
-    let normalOrder;
     for (const sha of heads) {
-      // A receipt's insertion order is not its first normal observation order.
-      if (priority < REVOCATION_ORDER.listed) normalOrder ??= this.nextNormalRevocationOrder(id);
+      // A newly promoted row joins the end of its new phase in observation order.
       this.store.run(`INSERT INTO approval_gate_revocations
-        (delivery_id,app_id,repo,head_sha,member_pr,priority,evidence_at,normal_order) VALUES(?,?,?,?,?,?,?,?)
+        (delivery_id,app_id,repo,head_sha,member_pr,priority,evidence_at) VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(delivery_id,app_id,repo,head_sha,drift_attempt) DO UPDATE SET
-          priority=min(priority,excluded.priority),normal_order=COALESCE(normal_order,excluded.normal_order)`,
-      id, this.github.appId, this.github.repo, sha, member, priority, evidence, normalOrder ?? null);
-      if (normalOrder !== undefined) normalOrder++;
+          rowid=excluded.rowid,priority=excluded.priority WHERE excluded.priority<priority`,
+      id, this.github.appId, this.github.repo, sha, member, priority, evidence);
     }
   }
 
@@ -185,13 +171,9 @@ export class ApprovalGate {
   }
 
   *orderedRevocations(id, priority = null, includePending) {
-    const targets = this.store.all(`SELECT head_sha,MIN(priority) AS priority FROM approval_gate_revocations
-      WHERE delivery_id=? AND app_id=? AND repo=? AND drift_attempt=0 GROUP BY head_sha
-      HAVING ? IS NULL OR MIN(priority)=?
-      ORDER BY MIN(priority),CASE WHEN ? IS NULL THEN
-        COALESCE(MIN(normal_order) FILTER (WHERE priority=${REVOCATION_ORDER.primary}),MIN(normal_order))
-      END,MIN(rowid)`,
-    id, this.github.appId, this.github.repo, includePending ? null : priority, priority, priority);
+    const targets = this.store.all(`SELECT head_sha,priority FROM approval_gate_revocations
+      WHERE delivery_id=? AND app_id=? AND repo=? AND drift_attempt=0 AND (? IS NULL OR priority=?)
+      ORDER BY priority,rowid`, id, this.github.appId, this.github.repo, includePending ? null : priority, priority);
     if (priority !== null) {
       // A receipt already journaled for normal recovery can still be due in
       // its legacy presentation phase if the visible/fallback write missed it.
@@ -211,6 +193,7 @@ export class ApprovalGate {
         const target = targets[index++];
         pending.set(target.head_sha, target);
       } while (targets[index]?.priority === tier);
+      // Persist only the obligation's phase; reuse the live receipt order.
       yield* this.receiptOrder(pending);
     }
   }
@@ -226,30 +209,21 @@ export class ApprovalGate {
     yield* pending.values();
   }
 
-  async drainRevocations(id, { onlyHeads, pass, attempted = pass?.attempted, recoveryOnly = false } = {}) {
+  async drainRevocations(id, { onlyHeads, attempted, recoveryOnly = false } = {}) {
     let failure;
     let normalFailed = false;
     for (const target of this.orderedRevocations(id)) {
       if ((onlyHeads && !onlyHeads.has(target.head_sha)) || attempted?.has(target.head_sha)) continue;
       const normal = target.priority < REVOCATION_ORDER.listed;
-      if (!normal && (pass?.presentationDeferred || (normalFailed && !recoveryOnly))) break;
+      if (!normal && normalFailed && !recoveryOnly) break;
       attempted?.add(target.head_sha);
-      let unsent = false;
       try {
         const completed = await withGitHubPriority(normal ? 'review' : 'presentation',
-          () => this.publish(target.head_sha, 'failure', 'Previously observed queue or PR authority blocked; re-evaluation required',
-            undefined, (error) => { unsent = true; throw error; }));
+          () => this.publish(target.head_sha, 'failure', 'Previously observed queue or PR authority blocked; re-evaluation required'));
         if (completed === false) {
           throw Object.assign(new Error('Pending approval-gate revocation deferred'), { code: 'github_budget_deferred' });
         }
       } catch (error) {
-        if (pass && unsent && presentationQuotaDeferred(error)) {
-          // A refused presentation write may still be admissible in a
-          // separately proven normal obligation for this exact head.
-          attempted.delete(target.head_sha);
-          pass.presentationDeferred = true;
-          break;
-        }
         if (revocationDeferred(error)) throw error;
         failure ??= error;
         normalFailed ||= normal;
@@ -329,7 +303,7 @@ export class ApprovalGate {
     return pass && !failed;
   }
 
-  async delivery(event, payload, id, attempt = 1, attempted = new Set()) {
+  async delivery(event, payload, id, attempt = 1) {
     if (payload.repository?.full_name !== this.github.repo) return;
     const durable = this.store && id !== undefined;
     // A discovery failure can only fall back to the exact obligations known
@@ -342,6 +316,7 @@ export class ApprovalGate {
         if (priority < REVOCATION_ORDER.listed) savedNormal.add(head_sha);
       }
     }
+    const attempted = new Set();
     let dispatchFailed = false;
     let deferred = false;
     let confirmationDeferred;
@@ -392,11 +367,10 @@ export class ApprovalGate {
     const recordDrift = (sha) => {
       // Attempts can record candidates, but only finalized rows can dispatch.
       this.store.run(`INSERT INTO approval_gate_revocations
-        (delivery_id,app_id,repo,head_sha,member_pr,priority,evidence_at,drift_attempt,normal_order) VALUES(?,?,?,?,?,?,?,?,?)
+        (delivery_id,app_id,repo,head_sha,member_pr,priority,evidence_at,drift_attempt) VALUES(?,?,?,?,?,?,?,?)
         ON CONFLICT(delivery_id,app_id,repo,drift_attempt) WHERE drift_attempt>0
         DO UPDATE SET head_sha=excluded.head_sha,evidence_at=excluded.evidence_at`,
-      id, this.github.appId, this.github.repo, sha, number, REVOCATION_ORDER.drifted, this.now(), attempt,
-      this.nextNormalRevocationOrder(id));
+      id, this.github.appId, this.github.repo, sha, number, REVOCATION_ORDER.drifted, this.now(), attempt);
       recordGroups(listed, number, REVOCATION_ORDER.listed);
     };
     const observeDenial = (observation) => {
@@ -625,24 +599,17 @@ export class ApprovalGate {
     if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
   }
 
-  async reconcile(attempted) {
+  async reconcile() {
     if (this.now() < this.nextAt) return;
     this.nextAt = this.now() + this.intervalMs;
-    this.observed = new Set(attempted);
-    const publish = async (sha, state, description, diagnostic) => {
-      if (state !== 'success' && attempted?.has(sha)) return;
-      if (state === 'failure') attempted?.add(sha);
-      const result = await this.publish(sha, state, description, diagnostic);
-      if (state === 'success' && result !== false) attempted?.delete(sha);
-      return result;
-    };
+    this.observed = new Set();
     let complete = false;
     let entries;
     const failures = [];
     try {
       let refs = [];
       try {
-        try { await this.evaluate('approval_reconcile', { action: 'reconcile' }, { publish, attempted }); }
+        try { await this.evaluate('approval_reconcile', { action: 'reconcile' }); }
         catch (error) {
           if (!error.scopedApproval) throw error;
           failures.push(error);
@@ -653,7 +620,7 @@ export class ApprovalGate {
           if (!Array.isArray(refs)) throw new Error('Unknown approval-gate queue refs');
         }
       } catch (error) {
-        await this.revokeKnown(undefined, undefined, publish, attempted);
+        await this.revokeKnown();
         throw error;
       }
       // One group's failed publication must not skip validation of later heads.
@@ -666,15 +633,15 @@ export class ApprovalGate {
           const matches = refs.filter((ref) => ref.object?.sha === sha
             && ref.ref?.startsWith('refs/heads/gh-readonly-queue/main/'));
           if (matches.length !== 1) {
-            await publish(sha, 'failure', 'Current synthetic queue ref could not be verified',
+            await this.publish(sha, 'failure', 'Current synthetic queue ref could not be verified',
               typeof sha === 'string' && SHA.test(sha) ? { stage: 'resolve', reason: 'ref_unverified', group_head: sha } : undefined);
             continue;
           }
           await this.evaluate('merge_group', { action: 'checks_requested', merge_group: {
             head_sha: sha, base_sha: entry?.baseCommit?.oid, base_ref: 'refs/heads/main', head_ref: matches[0].ref,
-          } }, { publish, attempted });
+          } });
         } catch (error) {
-          try { await this.revokeKnown([sha], undefined, publish, attempted); }
+          try { await this.revokeKnown([sha]); }
           catch (revocationError) { failures.push(revocationError); }
           failures.push(error);
         }
@@ -688,7 +655,7 @@ export class ApprovalGate {
           && this.checks.has(sha) && !built.has(sha)) unmatched.add(sha);
       }
       if (unmatched.size) {
-        try { await this.revokeKnown(unmatched, undefined, publish, attempted); }
+        try { await this.revokeKnown(unmatched); }
         catch (error) { failures.push(error); }
       }
       complete = failures.length === 0;

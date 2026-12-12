@@ -1389,81 +1389,6 @@ test('one evaluation revokes only the last observed changed head on retry', asyn
   assert.equal(result(f, first)?.conclusion, 'success', 'the valid peer must not lose its check on replay');
 });
 
-test('an older presentation quota refusal does not block a normal journal target', async (t) => {
-  const f = queuedFixture();
-  const store = new Store(':memory:');
-  t.after(() => store.close());
-  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
-  await gate.reconcile();
-  const presentation = sha('e');
-  const normal = sha('a');
-  const paths = new Set([presentation, normal].map((head) => `${root}/check-runs/${result(f, head).id}`));
-  const request = f.github.request;
-  const wire = [];
-  const app = new GitHubApp({
-    appId: f.github.appId, repo: repository, now: f.gate.now,
-    budget: new GitHubBudget({ store, scope: 'independent-recovery-priorities', now: f.gate.now,
-      limits: { presentation: { charge: 0 }, review: { charge: 10 } } }),
-    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
-    fetchImpl: async (url, { method, body }) => {
-      wire.push(githubPriority());
-      return Response.json(await request(method, new URL(url).pathname, JSON.parse(body)));
-    },
-  });
-  app.token = async () => 'fixture';
-  f.github.request = (method, endpoint, body) => method === 'PATCH' && paths.has(endpoint)
-    ? app.request(method, endpoint, body) : request(method, endpoint, body);
-  for (const [head, priority] of [[presentation, 2], [normal, 0]]) {
-    store.receiveDelivery(head, 'pull_request', {}, f.gate.now());
-    gate.recordRevocations(head, [head], 1, priority);
-  }
-  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
-  await scheduler.tick();
-  assert.deepEqual(wire, ['review']);
-  assert.equal(result(f, presentation).conclusion, 'success');
-  assert.equal(result(f, normal).conclusion, 'failure');
-  assert.equal(store.hasPendingRevocations(presentation), true);
-  assert.equal(store.hasPendingRevocations(normal), false);
-});
-
-test('one hard exact rejection is not repeated by another delivery or the fresh live sweep', async (t) => {
-  const f = queuedFixture();
-  const store = new Store(':memory:');
-  t.after(() => store.close());
-  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
-  await gate.reconcile();
-  const head = sha('e');
-  const checkPath = `${root}/check-runs/${result(f, head).id}`;
-  for (const id of ['first', 'second']) {
-    store.receiveDelivery(id, 'pull_request', {}, f.gate.now());
-    gate.recordRevocations(id, [head], 1, 0);
-  }
-  const request = f.github.request;
-  const paginate = f.github.paginate;
-  f.github.paginate = (path, key) => path.startsWith(`${root}/pulls?`) ? [] : paginate(path, key);
-  f.pulls[0].labels = [{ name: 'hold' }];
-  let exactAttempts = 0, queueReads = 0;
-  const graphql = f.github.graphql;
-  f.github.graphql = (...args) => { queueReads++; return graphql(...args); };
-  f.github.request = (method, endpoint, body) => {
-    if (method === 'PATCH' && endpoint === checkPath && body?.conclusion === 'failure') {
-      exactAttempts++;
-      throw Object.assign(new Error('Exact check rejected'), { github: { status: 422 } });
-    }
-    return request(method, endpoint, body);
-  };
-  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
-  f.advance();
-  scheduler.lastPruneAt = f.gate.now();
-  await scheduler.tick().catch((error) => {
-    if (!['Approval-gate reconciliation incomplete', 'Known approval-gate authority could not be fully revoked'].includes(error.message)) throw error;
-  });
-  assert.ok(queueReads > 0, 'the live sweep actually ran');
-  assert.equal(exactAttempts, 1);
-  assert.equal(result(f, head).conclusion, 'success');
-  for (const id of ['first', 'second']) assert.equal(store.hasPendingRevocations(id), true);
-});
-
 test('a later live hold revokes a same-pass verified success after journal replay', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
@@ -1499,10 +1424,12 @@ test('a later live hold revokes a same-pass verified success after journal repla
   assert.equal(result(f, head).conclusion, 'failure');
 });
 
-test('deferred peer confirmation re-evaluates drift without binding a native suffix', async (t) => {
+for (const exhausted of [false, true]) {
+test(`deferred peer confirmation never binds unfinished drift (exhausted: ${exhausted})`, async (t) => {
   const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-provisional-exhaustion-'));
   const store = new Store(':memory:');
-  t.after(() => store.close());
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
   const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
   const pull = f.pulls[0];
   const peer = pr(4);
@@ -1522,11 +1449,13 @@ test('deferred peer confirmation re-evaluates drift without binding a native suf
     }
     return request(method, endpoint, body);
   };
-  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false,
+    workRoot: directory, sessionsRoot: directory });
   const id = 'deferred-peer-confirmation';
   store.receiveDelivery(id, 'pull_request_review', {
     action: 'dismissed', repository: { full_name: repository }, pull_request: pull,
   }, f.gate.now());
+  if (exhausted) store.run('UPDATE deliveries SET attempts=2 WHERE id=?', id);
   await assert.rejects(scheduler.processDelivery(id), /Peer confirmation deferred/u);
   assert.equal(deferrals, 1);
   assert.equal(result(f, next), undefined);
@@ -1537,10 +1466,22 @@ test('deferred peer confirmation re-evaluates drift without binding a native suf
   f.advance();
   await scheduler.retryReceivedNow();
   assert.equal(result(f, next), undefined);
-  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+  if (exhausted) {
+    await scheduler.recover({ waitForPublications: false });
+    await scheduler.operations;
+    assert.equal(store.hasPendingRevocations(id), false);
+    await assert.rejects(scheduler.processDelivery(id), /Delivery retries exhausted/u);
+    store.run('UPDATE deliveries SET received_at=? WHERE id=?', f.gate.now() - 8 * 86400000, id);
+    await scheduler.prune();
+    assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id), undefined);
+  } else {
+    assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+  }
 });
+}
 
-test('journal recovery precedes independent cancellation backoff and holds the bound native suffix', async (t) => {
+for (const action of ['edited', 'synchronize']) {
+test(`journal recovery holds terminal and native suffix (pull request ${action})`, async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-cancel-plan-'));
   const path = join(directory, 'state.sqlite');
@@ -1584,7 +1525,7 @@ test('journal recovery precedes independent cancellation backoff and holds the b
     return request(method, endpoint, body);
   };
   const id = 'retarget-held-by-denial';
-  store.receiveDelivery(id, 'pull_request', { action: 'edited', changes: { base: {} },
+  store.receiveDelivery(id, 'pull_request', { action, changes: { base: {} },
     repository: { full_name: repository }, pull_request: edited }, f.gate.now());
   await assert.rejects(scheduler.processDelivery(id), /revocations pending/u);
   assert.equal(store.active(1)?.id, existing.id);
@@ -1661,6 +1602,7 @@ test('journal recovery precedes independent cancellation backoff and holds the b
   assert.equal(queued.length, 1);
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
 });
+}
 
 for (const restart of [false, true]) {
 test(`unfinished drift cannot dispatch after a failed replacement (restart: ${restart})`, async (t) => {

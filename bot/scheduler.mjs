@@ -297,14 +297,14 @@ export class Scheduler {
       for (const operation of pending) this.pendingEnqueues.delete(operation);
     });
   }
-  async processDeliveryNow(id, pass) {
+  async processDeliveryNow(id) {
     const delivery = this.store.get('SELECT * FROM deliveries WHERE id=?', id);
     if (!delivery || delivery.state === 'processed') return;
     const rerequest = this.store.get('SELECT * FROM rerequests WHERE delivery_id=?', id);
     const remaining = delivery.pending_native_json === null ? null : JSON.parse(delivery.pending_native_json);
     const exhausted = delivery.attempts >= 3 && !rerequest;
     if (remaining !== null) {
-      await this.drainDeliveryRevocations(id, pass);
+      await this.drainDeliveryRevocations(id);
       if (remaining.length) {
         this.store.run('UPDATE deliveries SET attempts=attempts+1,updated_at=? WHERE id=?', this.now(), id);
         await this.applyDeliveryOperations(id, remaining, true);
@@ -313,7 +313,7 @@ export class Scheduler {
       return;
     }
     if (exhausted) {
-      await this.drainDeliveryRevocations(id, pass);
+      await this.drainDeliveryRevocations(id);
       throw new Error('Delivery retries exhausted');
     }
     this.store.run('UPDATE deliveries SET attempts=attempts+1,updated_at=? WHERE id=?', this.now(), id);
@@ -325,7 +325,7 @@ export class Scheduler {
     const payload = JSON.parse(delivery.payload_json);
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
     this.dirtyDelivery(delivery.event, payload);
-    await this.approvalGate?.delivery(delivery.event, payload, id, delivery.attempts + 1, pass?.attempted);
+    await this.approvalGate?.delivery(delivery.event, payload, id, delivery.attempts + 1);
     const pr = payload.pull_request;
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     const operations = this.mode === 'off' ? [] : this.deliveryOperations(delivery.event, payload, {
@@ -374,7 +374,9 @@ export class Scheduler {
           await this.finishBoundCancellation(operation.reviewId);
         } else if (operation.latestReviewId === undefined
           || this.deliveryReviewBoundary(operation.pr) === operation.latestReviewId) {
-          await this.apply(operation);
+          const cancelActive = operation.latestReviewId === undefined ? undefined
+            : (active, reason) => this.cancelDeliveryReview(id, [operation, ...rest], operation.pr, reason, active.id);
+          await this.apply(operation, cancelActive);
         }
         if (checkpoint) this.checkpointDeliveryOperations(id, rest);
       });
@@ -404,23 +406,29 @@ export class Scheduler {
     const marker = JSON.parse(this.store.review(reviewId).result_json ?? '{}').cancellation_terminal_pending;
     if (marker && !marker.check_done) throw new Error('Bound cancellation terminal publication pending');
   }
-  async drainDeliveryRevocations(id, pass) {
+  async drainDeliveryRevocations(id) {
     if (!this.store.hasPendingRevocations(id)) return;
-    await this.approvalGate?.drainRevocations(id, { recoveryOnly: true, pass });
+    await this.approvalGate?.drainRevocations(id, { recoveryOnly: true });
     if (this.store.hasPendingRevocations(id)) throw new Error('Approval-gate revocations pending');
   }
   async #recoverExactRevocations() {
     if (this.mode === 'off' || !this.approvalGate) return;
+    // A provisional observation never became a denial. Once unbound intake
+    // exhausts its cap, retire that candidate without touching exact debt.
+    this.store.run(`DELETE FROM approval_gate_revocations WHERE app_id=? AND repo=? AND drift_attempt>0 AND delivery_id IN (
+      SELECT id FROM deliveries WHERE state='received' AND attempts>=3 AND pending_native_json IS NULL)`,
+    this.github.appId, this.github.repo);
     const plans = this.store.all(`SELECT delivery_id FROM approval_gate_revocations
       WHERE app_id=? AND repo=? AND drift_attempt=0 GROUP BY delivery_id ORDER BY MIN(rowid)`, this.github.appId, this.github.repo);
     // Keep already handled (or deferred) deliveries out of the ordinary retry pass.
-    const pass = { swept: new Set(plans.map(({ delivery_id }) => delivery_id)), attempted: new Set() };
+    if (!plans.length) return;
+    const pass = { swept: new Set(plans.map(({ delivery_id }) => delivery_id)) };
     for (const { delivery_id } of plans) {
       if (this.now() < this.github.retryAt || this.github.budgetFailure) {
         pass.blocked = true;
         break;
       }
-      try { await this.drainDeliveryRevocations(delivery_id, pass); }
+      try { await this.drainDeliveryRevocations(delivery_id); }
       catch (error) {
         this.log({ event: 'approval_gate_revocation_retry_failed', cause: safeErrorCause(error) });
         if (error.code === 'github_budget_deferred' || error.code === 'github_rate_limited' || /^(ERR_)?SQLITE/u.test(error.code ?? '')) {
@@ -440,7 +448,7 @@ export class Scheduler {
       AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id)`,
     this.now() - 15000, this.now() - 15000)) {
       if (pass?.swept.has(delivery.id)) continue;
-      try { await this.processDeliveryNow(delivery.id, pass); } catch (error) {
+      try { await this.processDeliveryNow(delivery.id); } catch (error) {
         if (this.reconcileCounts) this.reconcileCounts.failed++;
         const clean = (value, limit) => sanitize(value, { secrets: this.publisher?.secrets ?? [], limit });
         this.log({ event: 'delivery_retry_failed', id: delivery.id,
@@ -456,7 +464,7 @@ export class Scheduler {
     }
   }
 
-  async apply(operation) {
+  async apply(operation, cancelActive) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
     if (operation.type === 'fastCiChanged') {
       this.#invalidateFastCi(operation.head_sha);
@@ -487,7 +495,7 @@ export class Scheduler {
       }
       return;
     }
-    if (operation.type === 'enqueue') return this.enqueue(operation);
+    if (operation.type === 'enqueue') return this.enqueue(operation, cancelActive);
     if (operation.type === 'cancel') return this.cancel(operation.pr, operation.reason);
     if (operation.type === 'markDraft') {
       if (!operation.cancellationDone) await this.cancel(operation.pr, 'draft');
@@ -516,7 +524,7 @@ export class Scheduler {
       } else this.reconcileSoon(0);
       return;
     }
-    if (operation.type === 'reuseVerdict') return this.enqueue({ ...operation, due: this.now(), reason: 'reuse_verdict' });
+    if (operation.type === 'reuseVerdict') return this.enqueue({ ...operation, due: this.now(), reason: 'reuse_verdict' }, cancelActive);
   }
   disarm(pr) {
     if (!this.mergeLaneEnabled || !this.approval) return;
@@ -530,7 +538,7 @@ export class Scheduler {
       AND NOT EXISTS (SELECT 1 FROM reviews AS newer WHERE newer.pr=pending.pr AND newer.id>pending.id)
       ORDER BY id DESC LIMIT 1`, pr, head);
   }
-  async enqueue(operation) {
+  async enqueue(operation, cancelActive) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return null;
     if (operation.base_ref === undefined) {
       const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
@@ -547,8 +555,10 @@ export class Scheduler {
       if (active.status === 'queued') this.store.update(active.id, { due_at: operation.due });
       return active;
     }
-    if (active) await this.cancel(operation.pr, 'superseded');
-    else await this.disarm(operation.pr);
+    if (active) {
+      if (cancelActive) await cancelActive(active, 'superseded');
+      else await this.cancel(operation.pr, 'superseded');
+    } else await this.disarm(operation.pr);
     if (pendingAutomaticRetry()) return null;
     const row = this.store.enqueue(operation, this.now());
     try { return await this.publisher.queued(row, async () => {
@@ -2063,7 +2073,7 @@ export class Scheduler {
       await this.resumeCancellationTerminals();
       if (this.mode === 'off') { await this.reconcileArmed(); return; }
       if (pass?.blocked || this.now() < this.github?.retryAt) return;
-      await this.approvalGate?.reconcile(pass?.attempted);
+      await this.approvalGate?.reconcile();
       await this.resumeRestartTerminals();
       await this.reconcileRerequests();
       const sweepDue = this.now() - this.lastReconcileAt >= 300000

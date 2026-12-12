@@ -125,7 +125,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS approval_gate_revocations(
         delivery_id TEXT NOT NULL REFERENCES deliveries(id),app_id INTEGER NOT NULL,repo TEXT NOT NULL,
         head_sha TEXT NOT NULL,member_pr INTEGER NOT NULL,priority INTEGER NOT NULL CHECK(priority BETWEEN 0 AND 3),
-        evidence_at INTEGER NOT NULL,drift_attempt INTEGER NOT NULL DEFAULT 0,normal_order INTEGER,
+        evidence_at INTEGER NOT NULL,drift_attempt INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(delivery_id,app_id,repo,head_sha,drift_attempt));
       CREATE UNIQUE INDEX IF NOT EXISTS approval_gate_revocations_drift
         ON approval_gate_revocations(delivery_id,app_id,repo,drift_attempt) WHERE drift_attempt>0;
