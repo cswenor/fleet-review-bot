@@ -137,7 +137,7 @@ function hasFileLineReference(text, files, allowSourceAliases = true) {
 
 const policyCitation = new Set(['.github/review-policy.md']);
 
-function completePriorFindings(report, priors, entries, inspected, reviewPolicyHash, priorPolicies,
+function completePriorFindings(report, priors, entries, inspected, reviewPolicyHash, reviewCriteriaHash, priorPolicies,
   policyReclassifiedIds, baselineIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
@@ -176,9 +176,11 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     if (finding?.status !== 'still_open') return false;
     if (severity !== 'blocking' || finding.severity === 'blocking') return true;
     const receipt = priorPolicies[id];
-    const priorHash = receipt?.criteria_sha256 ?? receipt?.sha256;
-    const legacy = /^[0-9a-f]{64}$/u.test(priorHash ?? '') && /^[0-9a-f]{64}$/u.test(reviewPolicyHash ?? '')
-      && priorHash !== reviewPolicyHash && hasFileLineReference(finding.resolution_reason, policyCitation, false);
+    const compareCriteria = receipt?.criteria_sha256 !== undefined && reviewCriteriaHash !== undefined;
+    const priorHash = compareCriteria ? receipt.criteria_sha256 : receipt?.sha256;
+    const currentHash = compareCriteria ? reviewCriteriaHash : reviewPolicyHash;
+    const legacy = /^[0-9a-f]{64}$/u.test(priorHash ?? '') && /^[0-9a-f]{64}$/u.test(currentHash ?? '')
+      && priorHash !== currentHash && hasFileLineReference(finding.resolution_reason, policyCitation, false);
     if (!legacy) {
       const headPath = `review/head/${prior.file}`;
       if (!freshDowngrades.includes(finding.severity) || finding.file !== prior.file || finding.category !== prior.category
@@ -192,7 +194,7 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
 
 export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = false, exitCode, signal,
   headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
-  trustedFullReviewPolicy, priorPolicies = {},
+  reviewCriteriaHash, trustedFullReviewPolicy, priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true }) {
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
@@ -240,7 +242,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const policyReclassifiedIds = [], baselineIds = [], freshPolicyReclassifiedIds = [];
   if (session.json?.prior_findings_checked === false
       || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries, inspected,
-        reviewPolicyHash, priorPolicies, policyReclassifiedIds, baselineIds,
+        reviewPolicyHash, reviewCriteriaHash, priorPolicies, policyReclassifiedIds, baselineIds,
         inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined,
         freshPolicyReclassifiedIds))) {
     reasons.push('prior_findings_incomplete');

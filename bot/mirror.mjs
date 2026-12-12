@@ -306,8 +306,8 @@ export class Mirror {
       ? { ...read, path: read.path.slice(prefix.length) } : read);
     const { scopedFindings, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
-      reviewPolicyHash: metadata.policy.review_policy_criteria_sha256 ?? metadata.policy.review_policy_sha256,
-      priorPolicies: metadata.priorPolicies,
+      reviewPolicyHash: metadata.policy.review_policy_sha256,
+      reviewCriteriaHash: metadata.policy.review_policy_criteria_sha256, priorPolicies: metadata.priorPolicies,
       trustedFullReviewPolicy: metadata.review_route.scope === 'full' ? metadata.policy.review_policy_text : undefined,
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
       allowModelFallback: false,

@@ -331,22 +331,26 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal((await prepareRereview('policy-drift')).sameHeadRereview, undefined, 'a stale proof cannot narrow a new run');
   const ratingStore = new Store(':memory:');
   t.after(() => ratingStore.close());
-  const queueRating = () => ratingStore.update(ratingStore.enqueue({
+  const queueRating = (ledger = ratingStore) => ledger.update(ledger.enqueue({
     ...sameHead, head_sha: missing, due: 0, reason: 'rerequested',
   }, 1).id, { status: 'running' });
-  const blockerReview = { result: { pass: true }, policy: recovered.policy, findings: [{ severity: 'blocking', file: 'baseline.txt',
-    line: 1, status: 'new', category: 'correctness', title: 'Retry gap', scenario: 'An uncommon retry fails' }] };
-  const blockerRow = queueRating();
-  ratingStore.publicationIntent(blockerRow, blockerReview);
-  ratingStore.completePublication(blockerRow, blockerReview, 'failure', 2);
-  const blockerId = blockerReview.findings[0].id;
+  const publishBlocker = (ledger, policy) => {
+    const blockerReview = { result: { pass: true }, policy, findings: [{ severity: 'blocking', file: 'baseline.txt',
+      line: 1, status: 'new', category: 'correctness', title: 'Retry gap', scenario: 'An uncommon retry fails' }] };
+    const blockerRow = queueRating(ledger);
+    ledger.publicationIntent(blockerRow, blockerReview);
+    ledger.completePublication(blockerRow, blockerReview, 'failure', 2);
+    return blockerReview.findings[0].id;
+  };
+  const blockerId = publishBlocker(ratingStore, recovered.policy);
   const scoreRating = (review) => scoreVerdict({ model: thresholds.model, thresholds,
     answers: { blocking_defect: { noul: 0.1 }, most_severe: { probabilities: { blocking: 0.1, non_blocking: 0.8, none: 0.1 } } },
     structuredFindings: review.findings, policyIds: review.result.policyReclassifiedIds,
     freshPolicyReclassifiedIds: review.result.freshPolicyReclassifiedIds });
-  const rerate = async (id, { findingPath = 'review/head/baseline.txt', afterPrepare, severity = 'P2', resolution_reason } = {}) => {
+  const rerate = async (id, { ledger = ratingStore, findingPath = 'review/head/baseline.txt', afterPrepare, severity = 'P2',
+    resolution_reason } = {}) => {
     const row = { ...sameHead, run_id: id, head_sha: missing };
-    const priors = ratingStore.findings(row.pr, true);
+    const priors = ledger.findings(row.pr, true);
     const metadata = await mirror.prepare(row, pr, priors, null, null);
     await afterPrepare?.();
     const report = { reviewed_sha: missing, inputs_sufficient: true, prior_findings_checked: true, suggestions: [],
@@ -384,6 +388,15 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   ratingStore.publicationIntent(optedInRow, trusted);
   ratingStore.completePublication(optedInRow, trusted, 'success', 3);
   assert.deepEqual(ratingStore.findings(optedInRow.pr, true).map(({ id }) => id), [blockerId]);
+  const oldStore = new Store(':memory:');
+  t.after(() => oldStore.close());
+  const oldPolicy = { ...trusted.policy };
+  delete oldPolicy.review_policy_criteria_sha256;
+  const oldBlockerId = publishBlocker(oldStore, oldPolicy);
+  const oldReceipt = await rerate('main-opt-in-old-receipt', { ledger: oldStore,
+    resolution_reason: 'Opted in under .github/review-policy.md:1.' });
+  assert.deepEqual(oldReceipt.result.freshPolicyReclassifiedIds, [oldBlockerId],
+    'identical policy pinned before deployment is not a legacy change');
   const repeat = await rerate('main-opt-in-repeat', { afterPrepare: async () => {
     await writeFile(join(source, '.github/review-policy.md'), originalCriteria);
     commit('Withdraw trusted main opt-in after dispatch');
@@ -394,6 +407,11 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.notEqual(rejected.policy.review_policy_sha256, trusted.policy.review_policy_sha256, 'the policy receipt still pins exact content');
   assert.equal(rejected.policy.review_policy_criteria_sha256, trusted.policy.review_policy_criteria_sha256, 'removing only the directive leaves criteria unchanged');
   assert.ok(rejected.result.reasons.includes('prior_findings_incomplete'), 'withdrawal applies to the next review of the same head');
+  const oldReceiptChanged = await rerate('old-receipt-changed-full-hash', { ledger: oldStore,
+    resolution_reason: 'See .github/review-policy.md:1.' });
+  assert.deepEqual(oldReceiptChanged.result.policyReclassifiedIds, [oldBlockerId],
+    'pre-upgrade receipts with a changed full policy hash still reach the legacy judge');
+  assert.equal(oldReceiptChanged.result.freshPolicyReclassifiedIds, undefined);
   const blocking = await rerate('main-opt-in-withdrawn-blocked', { severity: 'blocking' });
   assert.equal(blocking.result.pass, true);
   assert.equal(scoreRating(blocking).decision, 'block');
