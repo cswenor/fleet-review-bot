@@ -1539,7 +1539,7 @@ test(`recovery cannot fail a provisional peer head (${scenario})`, async (t) => 
   store.receiveDelivery(id, event, payload, f.gate.now());
   await assert.rejects(gate.delivery(event, payload, id));
   assert.equal(rejectedPages, { 'both reads fail': 2, 'empty fallback': 1, 'invalid built prefix': 0 }[scenario]);
-  assert.equal(driftWrites, scenario === 'both reads fail' ? 0 : 1, 'only a complete read permits a live-only write');
+  assert.equal(driftWrites, 1, 'keep the legacy live write even after incomplete queue reads');
   assert.equal(result(f, drift).conclusion, 'success');
   assert.equal(result(f, pull.head.sha).conclusion, 'failure', 'confirmed denial still fails the original head');
 
@@ -1551,84 +1551,121 @@ test(`recovery cannot fail a provisional peer head (${scenario})`, async (t) => 
 });
 }
 
-test('final PR list drift keeps its live write after fallback queue failure without authorizing replay', async (t) => {
-  const f = queuedFixture();
-  const store = new Store(':memory:');
-  t.after(() => store.close());
-  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
-  const drift = sha('8');
-  f.pulls.push(pr(4, drift));
-  f.reviews.set(4, approved(drift));
-  await gate.reconcile();
-  const pull = f.pulls[0];
-  const original = pull.head.sha;
-  const driftCheck = `${root}/check-runs/${result(f, drift).id}`;
-  const request = f.github.request;
-  const graphql = f.github.graphql;
-  let queueReads = 0, lists = 0, driftWrites = 0;
-  f.github.graphql = (query, variables) => {
-    if (++queueReads === 2) throw new Error('Fallback queue unavailable');
-    return graphql(query, variables);
-  };
-  f.github.request = (method, endpoint, body) => {
-    if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`) && ++lists === 2) pull.head.sha = drift;
-    if (method === 'PATCH' && endpoint === driftCheck && body.conclusion === 'failure') {
-      driftWrites++;
-      throw new Error('Drift PATCH unavailable before recovery');
+test('ordinary drift selection keeps legacy live targets and journals only directly confirmed heads', async (t) => {
+  // Main's last-observation write is independent of later read/review errors.
+  // The only live exception is saved normal debt: its hard failure delays C.
+  const cases = [
+    { name: 'direct GET confirms B, queue fails', direct: 'match', main: 'b', debt: 'b' },
+    { name: 'direct GET mismatches PR identity', direct: 'mismatch' },
+    { name: 'direct GET fails', direct: 'fail' },
+    { name: 'terminal LIST confirms B, queue fallback fails', list: 'terminal', main: 'b' },
+    { name: 'terminal LIST then peer review rejects', list: 'terminal', rejectReview: true, main: 'b' },
+    { name: 'partial LIST sees B then next page fails', list: 'partial', main: 'b' },
+    { name: 'final LIST fails without observing a head', list: 'fail' },
+    { name: 'partial LIST then peer review rejects before completion', list: 'partial', rejectReview: true, main: 'b' },
+    { name: 'complete queue observes B, later fallback fails', queue: 'complete', list: 'fail', main: 'b' },
+    { name: 'partial queue observes B, both reads fail', queue: 'partial', main: 'b' },
+    { name: 'partial queue observes B, empty fallback completes', queue: 'empty fallback', main: 'b' },
+    { name: 'later partial queue observes C after LIST B', queue: 'later', list: 'terminal', main: 'c' },
+    { name: 'queue C cannot inherit direct proof of B', queue: 'override', direct: 'match', main: 'c' },
+    { name: 'saved normal hard failure delays directly confirmed C', direct: 'match', saved: true, main: 'c', debt: 'c' },
+  ];
+  for (const row of cases) await t.test(row.name, async (t) => {
+    const f = queuedFixture();
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    const pull = f.pulls[0];
+    const original = pull.head.sha;
+    const b = sha('8'), c = sha('9');
+    const peer = pr(4, original);
+    f.pulls.push(peer, pr(5, b), pr(6, c));
+    for (const p of f.pulls) f.reviews.set(p.number, approved(p.head.sha));
+    await gate.reconcile();
+    f.queue.length = 0;
+    const id = 'ordinary-drift-selection';
+    const event = 'pull_request';
+    const payload = { action: 'synchronize', repository: { full_name: repository }, pull_request: structuredClone(pull) };
+    store.receiveDelivery(id, event, payload, f.gate.now());
+    const request = f.github.request;
+    const graphql = f.github.graphql;
+    const selected = row.saved ? c : b;
+    let attempt = 1, prReads = 0, listReads = 0, queueReads = 0;
+    const attempts = [];
+    let blocked = true;
+    const code = (head) => head === b ? 'b' : 'c';
+    f.github.request = (method, endpoint, body) => {
+      if (method === 'GET' && endpoint === `${root}/pulls/1` && ++prReads === 2 && row.direct && (!row.saved || attempt > 1)) {
+        if (row.direct === 'fail') throw new Error('Direct PR lookup unavailable');
+        if (row.direct === 'mismatch') return pr(45, b);
+        pull.head.sha = selected;
+      }
+      if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`)) {
+        const page = new URL(endpoint, 'https://api.github.com').searchParams.get('page');
+        if (page === '2') throw new Error('Next PR list page unavailable');
+        if (++listReads === 2 && row.list) {
+          if (row.list === 'fail') throw new Error('Final PR list unavailable');
+          pull.head.sha = b;
+          if (row.rejectReview) f.reviews.set(peer.number, []);
+          if (row.list === 'partial') return [...f.pulls,
+            ...Array.from({ length: 100 - f.pulls.length }, (_, i) => pr(i + 100, sha('6')))];
+        }
+      }
+      if (blocked && method !== 'GET' && body?.conclusion === 'failure') {
+        const head = body.head_sha ?? f.checks.find(({ id }) => endpoint.endsWith(`/${id}`))?.head_sha;
+        if (head === b || head === c) {
+          attempts.push(code(head));
+          throw new Error('Changed-head write unavailable');
+        }
+        if (row.saved && head === original) throw new Error('Saved normal write unavailable');
+      }
+      return request(method, endpoint, body);
+    };
+    f.github.graphql = async (query, { after, ...vars }) => {
+      if (after) throw new Error('Next queue page unavailable');
+      const read = ++queueReads;
+      if ((!row.queue && row.list && read === 1) || (row.queue === 'empty fallback' && read === 2)) {
+        return graphql(query, { after, ...vars });
+      }
+      if (row.queue) {
+        if (row.queue === 'complete' && read > 1) throw new Error('Fallback queue unavailable');
+        if (row.queue === 'later' && read === 1) return graphql(query, { after, ...vars });
+        const partial = row.queue !== 'complete';
+        return { repository: { mergeQueue: { entries: {
+          nodes: [{ position: 1, state: 'QUEUED', headCommit: null,
+            pullRequest: { number: pull.number, headRefOid: row.queue === 'later' || row.queue === 'override' ? c : b } }],
+          totalCount: partial ? 2 : 1,
+          pageInfo: { hasNextPage: partial, endCursor: partial ? 'next' : null },
+        } } } };
+      }
+      throw new Error('Queue unavailable');
+    };
+    if (row.saved) {
+      f.github.graphql = graphql;
+      pull.labels = [{ name: 'hold' }];
+      await assert.rejects(gate.delivery(event, payload, id, attempt), /Saved normal write unavailable/u);
+      pull.head.sha = sha('7');
+      pull.labels = [];
+      f.reviews.set(pull.number, approved(pull.head.sha));
+      prReads = 0;
+      attempt++;
     }
-    return request(method, endpoint, body);
-  };
-  const id = 'final-list-drift-before-queue-failure';
-  const event = 'pull_request_review';
-  const payload = { action: 'submitted', repository: { full_name: repository }, pull_request: structuredClone(pull) };
-  store.receiveDelivery(id, event, payload, f.gate.now());
-  await assert.rejects(gate.delivery(event, payload, id));
-  assert.equal(queueReads, 2);
-  assert.equal(result(f, original).conclusion, 'failure');
-  assert.equal(driftWrites, 1, 'a completed final list permits the legacy live write');
+    await assert.rejects(gate.delivery(event, payload, id, attempt));
+    assert.deepEqual(attempts, row.main && !row.saved ? [row.main] : [], 'legacy live write, except saved normal debt');
+    const debt = store.all('SELECT head_sha FROM approval_gate_revocations WHERE delivery_id=? AND drift_attempt=0', id)
+      .map(({ head_sha }) => head_sha).filter((head) => head === b || head === c).map(code);
+    assert.deepEqual(debt, row.debt ? [row.debt] : [], 'only direct exact evidence can become recovery debt');
 
-  pull.head.sha = sha('9');
-  f.github.request = request;
-  await gate.drainRevocations(id, { recoveryOnly: true });
-  assert.equal(result(f, drift).conclusion, 'success', 'the failed live write cannot be replayed automatically');
-});
-
-test('direct GET drift survives queue failure and a failed live revocation', async (t) => {
-  const f = queuedFixture();
-  const store = new Store(':memory:');
-  t.after(() => store.close());
-  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
-  const drift = sha('8');
-  f.pulls.push(pr(4, drift));
-  f.reviews.set(4, approved(drift));
-  await gate.reconcile();
-  const pull = f.pulls[0];
-  const original = pull.head.sha;
-  const driftCheck = `${root}/check-runs/${result(f, drift).id}`;
-  const request = f.github.request;
-  let reads = 0, driftWrites = 0;
-  f.github.request = (method, endpoint, body) => {
-    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++reads === 2) pull.head.sha = drift;
-    if (method === 'PATCH' && endpoint === driftCheck && body.conclusion === 'failure') {
-      driftWrites++;
-      throw new Error('Drift PATCH unavailable before recovery');
+    pull.head.sha = sha('2');
+    blocked = false;
+    const writesBefore = f.writes.length;
+    await gate.drainRevocations(id, { recoveryOnly: true });
+    const recovered = f.writes.slice(writesBefore).filter(({ conclusion }) => conclusion === 'failure').map(({ head_sha }) => head_sha);
+    if (row.saved) assert.deepEqual(recovered, [original, c], 'saved normal write precedes C during recovery');
+    for (const [label, head] of [['b', b], ['c', c]]) {
+      assert.equal(result(f, head).conclusion, row.debt === label ? 'failure' : 'success');
     }
-    return request(method, endpoint, body);
-  };
-  f.github.graphql = async () => { throw new Error('Queue unavailable'); };
-  const id = 'direct-head-confirmed-before-queue-failure';
-  const event = 'pull_request_review';
-  const payload = { action: 'submitted', repository: { full_name: repository }, pull_request: structuredClone(pull) };
-  store.receiveDelivery(id, event, payload, f.gate.now());
-  await assert.rejects(gate.delivery(event, payload, id));
-  assert.equal(result(f, original).conclusion, 'failure');
-  assert.equal(driftWrites, 1, 'direct evidence still attempts the legacy write');
-  assert.equal(result(f, drift).conclusion, 'success');
-
-  pull.head.sha = sha('9');
-  f.github.request = request;
-  await gate.drainRevocations(id, { recoveryOnly: true });
-  assert.equal(result(f, drift).conclusion, 'failure');
+  });
 });
 
 test('a deferred receipt write cannot bind native work to unfinished drift from prior intake', async (t) => {
