@@ -415,13 +415,20 @@ async function retrySignedRevocationThroughBackoff(t, event, action) {
   let rejectPull = false;
   let dispatched = 0;
   let pauseLookup;
+  let pauseInstallation;
   const request = f.github.request;
-  const privateKey = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
   const app = new GitHubApp({ appId: f.github.appId, privateKey, repo: REPOSITORY, budget, now: f.gate.now,
     fetchImpl: async (url, { method }) => {
       dispatched++;
       const { pathname } = new URL(url);
       if (pathname === '/fixture-backoff') return Response.json({}, { headers: { 'retry-after': '5' } });
+      if (pathname === '/fixture-rate-limit') return Response.json({}, { status: 429, headers: { 'retry-after': '1' } });
+      if (pathname === `/repos/${REPOSITORY}/installation` && pauseInstallation) {
+        pauseInstallation.admitted();
+        await pauseInstallation.resume;
+        return Response.json({ id: 1 });
+      }
       if (upstreamUnavailable) throw new Error('fixture upstream unavailable');
       if (rejectPull) return Response.json({}, { status: 429, headers: { 'retry-after': '1' } });
       return Response.json(await request(method, pathname));
@@ -500,6 +507,27 @@ async function retrySignedRevocationThroughBackoff(t, event, action) {
   assert.equal(result(f).conclusion, 'success');
   assert.equal(result(f, head).conclusion, 'success');
   f.advance(5_000);
+
+  // The PR GET is also unsent when backoff begins during a cold token refresh.
+  const warmToken = app.cachedToken;
+  app.cachedToken = null;
+  const authenticating = Promise.withResolvers();
+  const finishLookup = Promise.withResolvers();
+  pauseInstallation = { admitted: authenticating.resolve, resume: finishLookup.promise };
+  const beforeAuthRace = dispatched;
+  const coldRetry = scheduler.retryReceivedNow();
+  await authenticating.promise;
+  try {
+    await assert.rejects(app.send('GET', '/fixture-rate-limit', undefined, warmToken.token), { code: 'github_rate_limited' });
+  } finally {
+    finishLookup.resolve();
+    await coldRetry;
+  }
+  assert.equal(dispatched, beforeAuthRace + 2, 'only installation lookup and concurrent request dispatched');
+  assert.equal(updated(), lastAttempt, 'local backoff during token refresh must also preserve the retry receipt');
+  assert.deepEqual(receipt(), { state: 'received', attempts: 2 });
+  app.cachedToken = warmToken;
+  f.advance(1_000);
 
   budget.settle(budget.reserve(), { status: 200, headers: {
     'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '800',

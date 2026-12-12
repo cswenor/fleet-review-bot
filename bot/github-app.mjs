@@ -236,12 +236,16 @@ export class GitHubApp {
       try {
         token = await this.token();
       } catch (error) {
-        if (error.code !== 'github_budget_deferred') throw error;
+        const unsentAuth = requestDispatch.get(error)?.notDispatched === true;
+        const localRateLimit = options.onDispatch && unsentAuth && error.code === 'github_rate_limited';
+        if (error.code !== 'github_budget_deferred' && !localRateLimit) throw error;
         // The shared auth failure may be reused by several outer requests.
         // Mark this request as unsent without changing the auth error's provenance.
-        const deferred = new GitHubBudgetDeferred(priority, error.retryAt, error.reason);
+        const deferred = localRateLimit
+          ? Object.assign(new Error(error.message), { code: error.code, retryAt: error.retryAt, github: error.github })
+          : new GitHubBudgetDeferred(priority, error.retryAt, error.reason);
         deferred.cause = error;
-        deferred.serverBackoff = error.serverBackoff && requestDispatch.get(error)?.notDispatched === true;
+        deferred.serverBackoff = error.serverBackoff && unsentAuth;
         requestDispatch.set(deferred, { method, path, notDispatched: true });
         throw deferred;
       }
