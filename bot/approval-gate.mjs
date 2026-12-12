@@ -7,6 +7,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 export const APPROVAL_GATE = 'app-approval';
 const SHA = /^[0-9a-f]{40}$/u;
 const HEAD_CHANGED = 'PR head changed during evaluation; re-evaluating';
+const QUEUE_REFS = 'refs/heads/gh-readonly-queue/main/';
+const deferredSweep = (error) => ['github_budget_deferred', 'github_rate_limited'].includes(error?.code);
 
 // Only the deployed App's installation token publishes this check. Actions
 // callers retain the generic hold-only status; no PR workflow is authority.
@@ -17,6 +19,7 @@ export class ApprovalGate {
     this.now = now;
     this.intervalMs = intervalMs;
     this.nextAt = 0;
+    this.sweep = { lastReturnedAt: null, failure: null };
     this.reviewer = reviewer;
     this.wait = wait;
     this.log = log;
@@ -337,9 +340,24 @@ export class ApprovalGate {
     if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
   }
 
+  deferSweep(reason) {
+    if (this.now() >= this.nextAt) this.sweep = { lastReturnedAt: this.sweep.lastReturnedAt, failure: 'deferred', reason };
+  }
+
   async reconcile() {
     if (this.now() < this.nextAt) return;
     this.nextAt = this.now() + this.intervalMs;
+    try {
+      await this.#reconcileDue();
+    } catch (error) {
+      this.sweep = { lastReturnedAt: this.sweep.lastReturnedAt,
+        failure: deferredSweep(error) || this.now() < this.github.retryAt ? 'deferred' : 'error' };
+      throw error;
+    }
+    this.sweep = { lastReturnedAt: this.now(), failure: null };
+  }
+
+  async #reconcileDue() {
     this.observed = new Set();
     let complete = false;
     let entries;
@@ -402,10 +420,10 @@ export class ApprovalGate {
       if (complete) for (const sha of this.checks.keys()) {
         // An empty queue skipped ref discovery, so it cannot retire a known group.
         if (this.observed.has(sha) || (!entries.length && this.isKnownSyntheticHead(sha))) continue;
-        this.checks.delete(sha);
-        this.dependencies.delete(sha);
         this.store?.run('DELETE FROM approval_gate_heads WHERE app_id=? AND repo=? AND head_sha=?',
           this.github.appId, this.github.repo, sha);
+        this.checks.delete(sha);
+        this.dependencies.delete(sha);
       }
       this.observed = null;
     }

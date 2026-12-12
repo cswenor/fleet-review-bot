@@ -137,8 +137,9 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
           }
         }
         const budgetHealthy = githubBudget === null || githubBudget.state !== 'fault';
+        const approvalGateSweep = runtime.mode === 'off' ? null : scheduler.approvalGate?.sweep ?? null;
         const ok = !runtime.modeDegraded && runner === 'up' && gateway === 'up' && alive && reconciled
-          && publicationFailures.length === 0 && mergeFailures.length === 0 && budgetHealthy;
+          && publicationFailures.length === 0 && mergeFailures.length === 0 && budgetHealthy && !approvalGateSweep?.failure;
         const failures = [
           ...(runtime.modeDegraded ? ['admission_degraded'] : []),
           ...(runner !== 'up' ? ['runner_unavailable'] : []),
@@ -147,6 +148,7 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
           ...(publicationFailures.length ? ['publication_pending'] : []),
           ...(mergeFailures.length ? ['merge_pending'] : []),
           ...(!budgetHealthy ? ['github_budget_accounting_unavailable'] : []),
+          ...(approvalGateSweep?.failure ? [`approval_gate_sweep_${approvalGateSweep.failure}`] : []),
         ];
         const signature = JSON.stringify(failures);
         if (signature !== lastHealthFailures) {
@@ -157,7 +159,7 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
           ...store.counts({ includeMergeLane: scheduler.mergeLaneEnabled !== false }), lastWebhookAt, lastTickCompletedAt,
           lastReconcileAt: scheduler.lastReconcileAt || null, lastReconcileOkAt,
           lastReconcileCounts: scheduler.lastReconcileCounts ?? null, publicationFailures, mergeFailures, runner, gateway,
-          mergeLaneEnabled: scheduler.mergeLaneEnabled ?? true, mergeDrain: scheduler.mergeDrain ?? null, githubBudget });
+          mergeLaneEnabled: scheduler.mergeLaneEnabled ?? true, mergeDrain: scheduler.mergeDrain ?? null, githubBudget, approvalGateSweep });
       }
       if (req.method !== 'POST' || req.url !== '/github') return send(res, 404, { error: 'not_found' });
       if (!req.headers['x-hub-signature-256']) { req.resume(); return send(res, 401, { error: 'invalid_signature' }); }

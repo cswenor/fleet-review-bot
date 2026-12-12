@@ -1920,7 +1920,10 @@ export class Scheduler {
       if (this.admission) this.mode = (await this.admission.refresh()).mode;
       await this.resumeCancellationTerminals();
       if (this.mode === 'off') { await this.reconcileArmed(); return; }
-      if (this.now() < this.github?.retryAt) return;
+      if (this.now() < this.github?.retryAt) {
+        this.approvalGate?.deferSweep('github_rate_limited');
+        return;
+      }
       await this.approvalGate?.reconcile();
       await this.resumeRestartTerminals();
       await this.reconcileRerequests();
