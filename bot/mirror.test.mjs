@@ -334,7 +334,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const queueRating = () => ratingStore.update(ratingStore.enqueue({
     ...sameHead, head_sha: missing, due: 0, reason: 'rerequested',
   }, 1).id, { status: 'running' });
-  const blockerReview = { result: { pass: true }, findings: [{ severity: 'blocking', file: 'baseline.txt',
+  const blockerReview = { result: { pass: true }, policy: recovered.policy, findings: [{ severity: 'blocking', file: 'baseline.txt',
     line: 1, status: 'new', category: 'correctness', title: 'Retry gap', scenario: 'An uncommon retry fails' }] };
   const blockerRow = queueRating();
   ratingStore.publicationIntent(blockerRow, blockerReview);
@@ -344,14 +344,14 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     answers: { blocking_defect: { noul: 0.1 }, most_severe: { probabilities: { blocking: 0.1, non_blocking: 0.8, none: 0.1 } } },
     structuredFindings: review.findings, policyIds: review.result.policyReclassifiedIds,
     freshPolicyReclassifiedIds: review.result.freshPolicyReclassifiedIds });
-  const rerate = async (id, { findingPath = 'review/head/baseline.txt', afterPrepare, severity = 'P2' } = {}) => {
+  const rerate = async (id, { findingPath = 'review/head/baseline.txt', afterPrepare, severity = 'P2', resolution_reason } = {}) => {
     const row = { ...sameHead, run_id: id, head_sha: missing };
     const priors = ratingStore.findings(row.pr, true);
     const metadata = await mirror.prepare(row, pr, priors, null, null);
     await afterPrepare?.();
     const report = { reviewed_sha: missing, inputs_sufficient: true, prior_findings_checked: true, suggestions: [],
       findings: priors.map((prior) => ({ id: prior.id, file: prior.file, category: prior.category, title: prior.title,
-        scenario: prior.scenario, line: prior.line, severity, status: 'still_open' })) };
+        scenario: prior.scenario, line: prior.line, severity, status: 'still_open', resolution_reason })) };
     const reads = ['review/diff.patch', 'review/head/feature.txt', findingPath].flatMap((path, i) => [
       { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: `${i}`, toolName: 'read', args: { path } } },
       { type: 'message', message: { role: 'toolResult', toolCallId: `${i}`, toolName: 'read', isError: false } },
@@ -370,11 +370,12 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   };
   const untrustedRating = await rerate('head-only-opt-in');
   assert.ok(untrustedRating.result.reasons.includes('prior_findings_incomplete'), 'the PR policy cannot opt in');
-  await writeFile(join(source, '.github/review-policy.md'), directive);
+  const originalCriteria = recovered.policy.review_policy_text;
+  await writeFile(join(source, '.github/review-policy.md'), directive + originalCriteria);
   commit('Opt in on trusted main');
   const notInspected = await rerate('main-opt-in-uninspected', { findingPath: 'review/base/baseline.txt' });
   assert.ok(notInspected.result.reasons.includes('prior_findings_incomplete'), 'the diff and other files do not prove a read of the prior finding at head');
-  const trusted = await rerate('main-opt-in');
+  const trusted = await rerate('main-opt-in', { resolution_reason: 'Opted in under .github/review-policy.md:1.' });
   assert.deepEqual(trusted.result.freshPolicyReclassifiedIds, [blockerId]);
   assert.equal(trusted.findings[0].severity, 'P2');
   trusted.verdict = scoreRating(trusted);
@@ -384,16 +385,25 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   ratingStore.completePublication(optedInRow, trusted, 'success', 3);
   assert.deepEqual(ratingStore.findings(optedInRow.pr, true).map(({ id }) => id), [blockerId]);
   const repeat = await rerate('main-opt-in-repeat', { afterPrepare: async () => {
-    await writeFile(join(source, '.github/review-policy.md'), 'Withdraw advisory downgrade opt-in\n');
+    await writeFile(join(source, '.github/review-policy.md'), originalCriteria);
     commit('Withdraw trusted main opt-in after dispatch');
   } });
   assert.deepEqual(repeat.result.freshPolicyReclassifiedIds, [blockerId]);
   assert.equal(scoreRating(repeat).decision, 'approve', 'a dispatched review keeps the opted-in rule');
-  const rejected = await rerate('main-opt-in-withdrawn');
+  const rejected = await rerate('main-opt-in-withdrawn', { resolution_reason: 'See .github/review-policy.md:1.' });
+  assert.notEqual(rejected.policy.review_policy_sha256, trusted.policy.review_policy_sha256, 'the policy receipt still pins exact content');
+  assert.equal(rejected.policy.review_policy_criteria_sha256, trusted.policy.review_policy_criteria_sha256, 'removing only the directive leaves criteria unchanged');
   assert.ok(rejected.result.reasons.includes('prior_findings_incomplete'), 'withdrawal applies to the next review of the same head');
   const blocking = await rerate('main-opt-in-withdrawn-blocked', { severity: 'blocking' });
   assert.equal(blocking.result.pass, true);
   assert.equal(scoreRating(blocking).decision, 'block');
+  await writeFile(join(source, '.github/review-policy.md'), `${directive}Uncommon retries are advisory.\n`);
+  commit('Change both the opt-in and substantive trusted criteria');
+  const criteriaChange = await rerate('main-changed-criteria', { resolution_reason: 'Criterion changed at .github/review-policy.md:2.' });
+  assert.deepEqual(criteriaChange.result.policyReclassifiedIds, [blockerId]);
+  assert.equal(criteriaChange.result.freshPolicyReclassifiedIds, undefined, 'a substantive change retains legacy precedence');
+  const [change] = Object.values(await mirror.policyChanges(criteriaChange, [blockerId]));
+  assert.match(JSON.stringify(change), /Uncommon retries are advisory/u, 'judge still gets the verified policy diff');
   git('switch', '-q', 'rebased');
   git('update-ref', 'refs/heads/main', current);
   assert.equal(await mirror.carry(sameHead, original, pr), null, 'changed base patch invalidates exact-head reuse even with identical policy');
@@ -448,8 +458,9 @@ test('trusted review criteria require a regular Git file', async (t) => {
 test('review criteria load only main and fail closed when absent, empty or unreadable', async () => {
   const calls = [];
   const git = async (...args) => { calls.push(args); return args[0] === 'ls-tree' ? '100644\n' : 'Main criteria'; };
+  const sha256 = createHash('sha256').update('Main criteria').digest('hex');
   assert.deepEqual(await loadReviewPolicy({ git, mainSha }),
-    { text: 'Main criteria', source: `main@${mainSha}`, sha256: createHash('sha256').update('Main criteria').digest('hex') });
+    { text: 'Main criteria', source: `main@${mainSha}`, sha256, criteriaSha256: sha256 });
   assert.deepEqual(calls, [['ls-tree', '--full-tree', '--format=%(objectmode)', mainSha, '--', '.github/review-policy.md'],
     ['show', `${mainSha}:.github/review-policy.md`]]);
   for (const text of ['', ' \n']) {

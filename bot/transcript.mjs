@@ -175,7 +175,8 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     }
     if (finding?.status !== 'still_open') return false;
     if (severity !== 'blocking' || finding.severity === 'blocking') return true;
-    const priorHash = priorPolicies[id]?.sha256;
+    const receipt = priorPolicies[id];
+    const priorHash = receipt?.criteria_sha256 ?? receipt?.sha256;
     const legacy = /^[0-9a-f]{64}$/u.test(priorHash ?? '') && /^[0-9a-f]{64}$/u.test(reviewPolicyHash ?? '')
       && priorHash !== reviewPolicyHash && hasFileLineReference(finding.resolution_reason, policyCitation, false);
     if (!legacy) {

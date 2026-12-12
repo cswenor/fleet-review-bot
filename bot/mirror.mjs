@@ -8,8 +8,9 @@ import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs'
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
 import { validJob } from './runner.mjs';
+import { reviewCriteriaHash } from './review-policy.mjs';
 
-async function loadTrustedSource({ git, mainSha, path, reason }) {
+async function loadTrustedSource({ git, mainSha, path, reason, criteriaHash = false }) {
   try {
     const mode = (await git('ls-tree', '--full-tree', '--format=%(objectmode)', mainSha, '--', path)).trim();
     if (mode !== '100644' && mode !== '100755') throw new Error(reason);
@@ -17,7 +18,8 @@ async function loadTrustedSource({ git, mainSha, path, reason }) {
     const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content);
     const text = bytes.toString('utf8');
     if (!text.trim()) throw new Error('Empty trusted policy');
-    return { text, source: `main@${mainSha}`, sha256: createHash('sha256').update(bytes).digest('hex') };
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    return { text, source: `main@${mainSha}`, sha256, ...(criteriaHash && { criteriaSha256: reviewCriteriaHash(text, bytes, sha256) }) };
   } catch { throw new Error(reason); }
 }
 
@@ -32,7 +34,7 @@ async function loadTrustedJson(options) {
 
 export async function loadReviewPolicy({ git, mainSha }) {
   const receipt = await loadTrustedSource({ git, mainSha,
-    path: '.github/review-policy.md', reason: 'policy_unavailable' });
+    path: '.github/review-policy.md', reason: 'policy_unavailable', criteriaHash: true });
   return receipt;
 }
 
@@ -142,6 +144,7 @@ export class Mirror {
     if (!role) throw new Error('policy_unavailable');
     return { revision: mainSha, source: reviewPolicy.source, review_role: role,
       review_policy_path: '.github/review-policy.md', review_policy_sha256: reviewPolicy.sha256,
+      review_policy_criteria_sha256: reviewPolicy.criteriaSha256,
       review_policy_source: reviewPolicy.source, review_policy_text: reviewPolicy.text,
       review_config_sha256: configReceipt.sha256, review_overlay_sha256: overlay.sha256 };
   }
@@ -303,7 +306,8 @@ export class Mirror {
       ? { ...read, path: read.path.slice(prefix.length) } : read);
     const { scopedFindings, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
-      reviewPolicyHash: metadata.policy.review_policy_sha256, priorPolicies: metadata.priorPolicies,
+      reviewPolicyHash: metadata.policy.review_policy_criteria_sha256 ?? metadata.policy.review_policy_sha256,
+      priorPolicies: metadata.priorPolicies,
       trustedFullReviewPolicy: metadata.review_route.scope === 'full' ? metadata.policy.review_policy_text : undefined,
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
       allowModelFallback: false,

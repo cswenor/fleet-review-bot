@@ -719,7 +719,9 @@ export class Store {
       if (!review.result?.pass || !review.findings?.some((finding) =>
         finding.id === findingId && finding.severity === 'blocking' && finding.status !== 'resolved')) break;
       if (review.policy?.revision && review.policy.review_policy_sha256) {
-        receipt = { revision: review.policy.revision, sha256: review.policy.review_policy_sha256 };
+        const criteria = review.policy.review_policy_criteria_sha256;
+        receipt = { revision: review.policy.revision, sha256: review.policy.review_policy_sha256,
+          ...(criteria && { criteria_sha256: criteria }) };
       }
       const prior = review.priorFindings?.find((finding) => finding.id === findingId);
       if (prior?.severity !== 'blocking' || prior.status === 'resolved' || !(prior.last_review_id < id)) break;
