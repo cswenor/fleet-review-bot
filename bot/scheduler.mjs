@@ -297,14 +297,14 @@ export class Scheduler {
       for (const operation of pending) this.pendingEnqueues.delete(operation);
     });
   }
-  async processDeliveryNow(id) {
+  async processDeliveryNow(id, pass) {
     const delivery = this.store.get('SELECT * FROM deliveries WHERE id=?', id);
     if (!delivery || delivery.state === 'processed') return;
     const rerequest = this.store.get('SELECT * FROM rerequests WHERE delivery_id=?', id);
     const remaining = delivery.pending_native_json === null ? null : JSON.parse(delivery.pending_native_json);
     const exhausted = delivery.attempts >= 3 && !rerequest;
     if (remaining !== null || exhausted) {
-      await this.drainDeliveryRevocations(id);
+      await this.drainDeliveryRevocations(id, pass);
       if (exhausted && remaining?.length !== 0) throw new Error('Delivery retries exhausted');
       if (remaining.length) {
         this.store.run('UPDATE deliveries SET attempts=attempts+1,updated_at=? WHERE id=?', this.now(), id);
@@ -322,7 +322,7 @@ export class Scheduler {
     const payload = JSON.parse(delivery.payload_json);
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
     this.dirtyDelivery(delivery.event, payload);
-    await this.approvalGate?.delivery(delivery.event, payload, id, delivery.attempts + 1);
+    await this.approvalGate?.delivery(delivery.event, payload, id, delivery.attempts + 1, pass?.attempted);
     const pr = payload.pull_request;
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     const operations = this.mode === 'off' ? [] : this.deliveryOperations(delivery.event, payload, {
@@ -389,37 +389,42 @@ export class Scheduler {
       else await this.resumeCancellationTerminals(pr);
     } finally { await this.disarm(pr); }
   }
-  async drainDeliveryRevocations(id) {
+  async drainDeliveryRevocations(id, pass) {
     if (!this.store.hasPendingRevocations(id)) return;
-    await this.approvalGate?.drainRevocations(id, { recoveryOnly: true });
+    await this.approvalGate?.drainRevocations(id, { recoveryOnly: true, pass });
     if (this.store.hasPendingRevocations(id)) throw new Error('Approval-gate revocations pending');
   }
   async #recoverExactRevocations() {
     if (this.mode === 'off' || !this.approvalGate) return;
     const plans = this.store.all(`SELECT delivery_id FROM approval_gate_revocations
       WHERE app_id=? AND repo=? GROUP BY delivery_id ORDER BY MIN(rowid)`, this.github.appId, this.github.repo);
-    if (!plans.length) return;
     // Keep already handled (or deferred) deliveries out of the ordinary retry pass.
-    const swept = new Set(plans.map(({ delivery_id }) => delivery_id));
+    const pass = { swept: new Set(plans.map(({ delivery_id }) => delivery_id)), attempted: new Set() };
     for (const { delivery_id } of plans) {
-      if (this.now() < this.github.retryAt || this.github.budgetFailure) break;
-      try { await this.drainDeliveryRevocations(delivery_id); }
+      if (this.now() < this.github.retryAt || this.github.budgetFailure) {
+        pass.blocked = true;
+        break;
+      }
+      try { await this.drainDeliveryRevocations(delivery_id, pass); }
       catch (error) {
         this.log({ event: 'approval_gate_revocation_retry_failed', cause: safeErrorCause(error) });
-        if (error.code === 'github_budget_deferred' || error.code === 'github_rate_limited' || /^(ERR_)?SQLITE/u.test(error.code ?? '')) break;
+        if (error.code === 'github_budget_deferred' || error.code === 'github_rate_limited' || /^(ERR_)?SQLITE/u.test(error.code ?? '')) {
+          pass.blocked = true;
+          break;
+        }
       }
     }
-    return swept;
+    return pass;
   }
-  async retryReceivedNow(swept) {
+  async retryReceivedNow(pass) {
     if (this.mode === 'off') return;
     for (const delivery of this.store.all(`SELECT id FROM deliveries WHERE state='received'
       AND received_at<=? AND updated_at<=?
       AND (pending_native_json='[]' OR EXISTS (SELECT 1 FROM approval_gate_revocations WHERE delivery_id=deliveries.id) OR attempts<3)
       AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id)`,
     this.now() - 15000, this.now() - 15000)) {
-      if (swept?.has(delivery.id)) continue;
-      try { await this.processDeliveryNow(delivery.id); } catch (error) {
+      if (pass?.swept.has(delivery.id)) continue;
+      try { await this.processDeliveryNow(delivery.id, pass); } catch (error) {
         if (this.reconcileCounts) this.reconcileCounts.failed++;
         const clean = (value, limit) => sanitize(value, { secrets: this.publisher?.secrets ?? [], limit });
         this.log({ event: 'delivery_retry_failed', id: delivery.id,
@@ -681,7 +686,7 @@ export class Scheduler {
     }
   }
   async recover({ waitForPublications = true } = {}) {
-    const swept = await this.#recoverExactRevocations();
+    const pass = await this.#recoverExactRevocations();
     await this.resumeCancellationTerminals();
     if (this.mode === 'off') { await this.reconcileArmed(); return; }
     const rows = this.store.all("SELECT * FROM reviews WHERE status IN ('running','publishing')");
@@ -726,7 +731,7 @@ export class Scheduler {
     await this.resumeRestartTerminals();
     if (waitForPublications) {
       await this.reconcileRerequests();
-      await this.retryReceivedNow(swept);
+      if (!pass?.blocked) await this.retryReceivedNow(pass);
       await Promise.all([...resumes, ...starts]);
     } else {
       // Startup installs HTTP intake and the execution timer after initialization,
@@ -735,7 +740,7 @@ export class Scheduler {
         cause: sanitize(error.message, { secrets: this.publisher?.secrets ?? [], limit: 1000 }) }));
       this.serialize(async () => {
         await this.reconcileRerequests();
-        await this.retryReceivedNow(swept);
+        if (!pass?.blocked) await this.retryReceivedNow(pass);
       }).catch(error => this.log({ event: 'recovery_maintenance_failed',
         cause: sanitize(error.message, { secrets: this.publisher?.secrets ?? [], limit: 1000 }) }));
     }
@@ -1457,13 +1462,13 @@ export class Scheduler {
     }
     return unresolved;
   }
-  async reconcile(swept) {
+  async reconcile(pass) {
     if (this.mode === 'off') return;
     return withReconcileMetrics(this.log, async () => {
       this.disarmSweep = new Map();
       this.reconcileCounts = { skipped: 0, failed: 0, recovered: 0, deferred: 0 };
       this.reconcileSoonAt = null;
-      try { await this.reconcileNow(swept); }
+      try { await this.reconcileNow(pass); }
       catch (error) {
         if (!this.deferBudget(error, null, 'sweep')) {
           this.reconcileCounts.failed++;
@@ -1479,10 +1484,10 @@ export class Scheduler {
       }
     });
   }
-  async reconcileNow(swept) {
+  async reconcileNow(pass) {
     await withRequestPhase('rerequests', null, () => this.reconcileRerequests());
     const unresolved = await withRequestPhase('disarm', null, () => this.reconcileArmed());
-    await withRequestPhase('deliveries', null, () => this.retryReceivedNow(swept));
+    await withRequestPhase('deliveries', null, () => this.retryReceivedNow(pass));
     // Durable lane progress must not wait behind an unrelated informational scan.
     const hadActiveLane = this.mergeLaneEnabled && Boolean(this.store.activeMergeBatch() || this.store.pendingBatchPublications().length);
     if (hadActiveLane && unresolved.size === 0) await withRequestPhase('lane', null, () => this.advanceMergeLane([]));
@@ -1942,7 +1947,7 @@ export class Scheduler {
     // Keep approval-fencing comments and unresolved check identities needed for
     // correlation. Once a rerun is bound, the durable PR number suffices.
     this.store.run(`DELETE FROM deliveries WHERE received_at<?
-      AND NOT (state='received' AND (event='issue_comment' OR pending_native_json IS '[]'))
+      AND NOT (state='received' AND (event='issue_comment' OR pending_native_json IS NOT NULL))
       AND NOT EXISTS (SELECT 1 FROM approval_gate_revocations WHERE delivery_id=deliveries.id)
       AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id
         AND pr IS NULL AND parked=0 AND satisfied_by_review_id IS NULL AND moot_at IS NULL)`, this.now() - 7 * 86400000);
@@ -2038,21 +2043,21 @@ export class Scheduler {
   async tickNow() {
     try {
       if (this.admission) this.mode = (await this.admission.refresh()).mode;
-      const swept = await this.#recoverExactRevocations();
+      const pass = await this.#recoverExactRevocations();
       await this.resumeCancellationTerminals();
       if (this.mode === 'off') { await this.reconcileArmed(); return; }
-      if (this.now() < this.github?.retryAt) return;
-      await this.approvalGate?.reconcile();
+      if (pass?.blocked || this.now() < this.github?.retryAt) return;
+      await this.approvalGate?.reconcile(pass?.attempted);
       await this.resumeRestartTerminals();
       await this.reconcileRerequests();
       const sweepDue = this.now() - this.lastReconcileAt >= 300000
         || (this.reconcileSoonAt !== null && this.now() >= this.reconcileSoonAt);
-      if (!sweepDue) await this.retryReceivedNow(swept);
+      if (!sweepDue) await this.retryReceivedNow(pass);
       for (const pr of [...this.statusDue]) {
         this.statusDue.delete(pr);
         try { await this.refreshStatus(pr); } catch { this.log({ event: 'status_refresh_failed', pr }); }
       }
-      if (sweepDue) await this.reconcile(swept);
+      if (sweepDue) await this.reconcile(pass);
       else if (this.mergeLaneEnabled && this.now() - this.lastLaneReconcileAt >= this.reconcileIntervalMs
         && (this.store.activeMergeBatch() || this.laneCandidates.length)) {
         this.lastLaneReconcileAt = this.now();
