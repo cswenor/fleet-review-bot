@@ -92,12 +92,10 @@ export async function readQueue(github, repo, branch) {
   throw new Error('Queue pagination limit exceeded');
 }
 
-function snapshot(entries) {
-  // State transitions on built entries don't change membership. Retain the
-  // state of headless entries because it's what proves they are unbuilt.
-  return JSON.stringify([...entries].sort((a, b) => a.position - b.position), function (key, value) {
-    return key === 'state' && this.headCommit !== null ? undefined : value;
-  });
+function snapshot(members) {
+  // groupMembers returns the prefix in position order. State transitions on
+  // its built entries don't change membership.
+  return JSON.stringify(members, (key, value) => key === 'state' ? undefined : value);
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, settleGroup = (resolve) => resolve(), rememberGroup = () => {} }) {
@@ -241,13 +239,12 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         reason = 'queue_unavailable';
         const current = await readQueue(github, repo, base);
         reason = 'membership_unverified';
-        const resolved = groupMembers(group, current);
-        entries = current;
-        return resolved;
+        return groupMembers(group, current);
       });
+      const expected = snapshot(members);
       stage = 'verify';
       reason = 'evaluation_failed';
-      await rememberGroup(target, members);
+      await rememberGroup(target, members, group.head_ref);
       const results = [];
       for (const member of members) {
         reason = 'member_unverified';
@@ -263,10 +260,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage = 'recheck';
       memberHead = undefined;
       reason = 'queue_unavailable';
-      const expected = snapshot(entries);
       const freshEntries = await readQueue(github, repo, base);
       reason = 'queue_changed';
-      requireData(expected === snapshot(freshEntries), 'Queue changed during evaluation');
+      requireData(expected === snapshot(groupMembers(group, freshEntries)), 'Queue changed during evaluation');
       // Read each member again after resolving the queue; no cached webhook body is authority.
       for (const result of results) {
         reason = 'member_unverified';

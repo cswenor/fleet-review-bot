@@ -55,7 +55,9 @@ function fixture({ pulls = [pr(1)], queue = [], refs = [] } = {}) {
       if (url.pathname.includes('/git/matching-refs/')) return refs;
       if (url.pathname.includes('/git/ref/')) {
         const ref = `refs/${url.pathname.split('/git/ref/')[1]}`;
-        return refs.find((row) => row.ref === ref);
+        const match = refs.find((row) => row.ref === ref);
+        if (!match) throw Object.assign(new Error('Ref not found'), { github: { status: 404 } });
+        return match;
       }
       throw new Error('Unexpected fixture endpoint');
     },
@@ -330,6 +332,82 @@ test('a later unbuilt queue entry does not block the earlier group or acquire au
   assert.equal(result(f, sha('d')).conclusion, 'failure');
 });
 
+test('an enqueue behind the evaluated group does not invalidate its approval', async () => {
+  const f = queuedFixture();
+  const tail = f.queue.pop();
+  f.refs.pop();
+  Object.assign(f.payload.merge_group, {
+    head_sha: sha('d'), base_sha: sha('c'), head_ref: f.refs[0].ref,
+  });
+  const graphql = f.github.graphql;
+  let reads = 0;
+  f.github.graphql = async (...args) => {
+    if (++reads === 2) f.queue.push({ ...tail, state: 'QUEUED', headCommit: null, baseCommit: null });
+    return graphql(...args);
+  };
+  await f.gate.delivery('merge_group', f.payload);
+  assert.equal(result(f, sha('d')).conclusion, 'success', JSON.stringify(f.logs));
+});
+
+test('an empty queue retains a synthetic receipt across restart until its exact ref returns 404', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const newGate = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await newGate().reconcile();
+  const head = sha('e');
+  const receipt = () => store.get('SELECT conclusion FROM approval_gate_heads WHERE head_sha=?', head);
+  assert.equal(receipt().conclusion, 'success');
+
+  f.queue.length = 0;
+  f.refs.shift();
+  const gate = newGate();
+  await gate.reconcile();
+  assert.equal(receipt()?.conclusion, 'failure', 'the still-live ref is revoked, not forgotten');
+  assert.equal(result(f, head).conclusion, 'failure');
+  assert.equal(store.get('SELECT conclusion FROM approval_gate_heads WHERE head_sha=?', sha('d')), undefined);
+
+  const request = f.github.request;
+  const ref = f.refs.pop().ref;
+  let lookupStatus = 503;
+  f.github.request = async (method, path, body) => {
+    if (path === `${root}/git/ref/${ref.slice('refs/'.length)}` && lookupStatus === 503) {
+      throw Object.assign(new Error('Ref lookup unavailable'), { github: { status: 503 } });
+    }
+    return request(method, path, body);
+  };
+  f.advance();
+  await gate.reconcile();
+  assert.equal(receipt()?.conclusion, 'failure', 'a lookup error does not prove ref absence');
+
+  lookupStatus = 404;
+  f.advance();
+  await gate.reconcile();
+  assert.equal(receipt(), undefined);
+});
+
+test('an empty queue recovers a legacy synthetic receipt’s ref when it is still visible', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const newGate = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await newGate().reconcile();
+  store.run('UPDATE approval_gate_heads SET queue_ref=NULL');
+  f.queue.length = 0;
+  f.refs.shift();
+  const receipt = (head) => store.get('SELECT conclusion FROM approval_gate_heads WHERE head_sha=?', head);
+
+  await newGate().reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+  assert.equal(receipt(sha('e'))?.conclusion, 'failure');
+  assert.equal(receipt(sha('d'))?.conclusion, 'success', 'the unknown legacy ref is not proven absent');
+
+  f.refs.length = 0;
+  await newGate().reconcile();
+  assert.equal(receipt(sha('e')), undefined, 'the recovered ref now has a confirmed 404');
+  assert.ok(receipt(sha('d')), 'no exact lookup is possible for the other legacy receipt');
+});
+
 test('a known synthetic ref that outlives its queue head loses approval during reconciliation', async () => {
   const f = queuedFixture();
   await f.gate.reconcile();
@@ -376,6 +454,14 @@ for (const [stage, reason, arrange, member] of [
     let reads = 0;
     f.github.graphql = async (...args) => {
       if (++reads === 2) f.queue.pop();
+      return graphql(...args);
+    };
+  }],
+  ['recheck', 'queue_changed', (f) => {
+    const graphql = f.github.graphql;
+    let reads = 0;
+    f.github.graphql = async (...args) => {
+      if (++reads === 2) f.queue[0] = { ...f.queue[0], baseCommit: { oid: sha('8') } };
       return graphql(...args);
     };
   }],

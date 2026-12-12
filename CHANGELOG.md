@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep approvals for unchanged merge-queue prefixes when another PR joins behind them. Reconciliation keeps a known synthetic check receipt until GitHub confirms its ref is gone.
 - Require regular Git files for trusted review policy, reviewer configuration, and verdict thresholds. Symlinks, submodules, and directories are rejected.
 
 ## 0.2.8

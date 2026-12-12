@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 export const APPROVAL_GATE = 'app-approval';
 const SHA = /^[0-9a-f]{40}$/u;
+const QUEUE_REF = 'refs/heads/gh-readonly-queue/main/';
 
 // Only the deployed App's installation token publishes this check. Actions
 // callers retain the generic hold-only status; no PR workflow is authority.
@@ -19,6 +20,7 @@ export class ApprovalGate {
     this.log = log;
     this.checks = new Map();
     this.dependencies = new Map();
+    this.queueRefs = new Map();
     this.observed = null;
     let identity;
     for (const receipt of store?.all('SELECT * FROM approval_gate_heads WHERE app_id=? AND repo=?',
@@ -36,6 +38,7 @@ export class ApprovalGate {
         throw new Error('Invalid durable approval-gate dependencies');
       }
       this.dependencies.set(receipt.head_sha, dependencies);
+      if (receipt.queue_ref) this.queueRefs.set(receipt.head_sha, receipt.queue_ref);
     }
     const [owner, repo] = github.repo.split('/');
     this.repo = { owner, repo };
@@ -136,6 +139,13 @@ export class ApprovalGate {
     this.dependencies.set(sha, dependencies);
   }
 
+  rememberQueueRef(sha, ref) {
+    if (this.queueRefs.get(sha) === ref) return;
+    this.store?.run('UPDATE approval_gate_heads SET queue_ref=? WHERE app_id=? AND repo=? AND head_sha=?',
+      ref, this.github.appId, this.github.repo, sha);
+    this.queueRefs.set(sha, ref);
+  }
+
   affectedPull(number, head) {
     return new Set([...this.checks.keys()].filter((sha) => {
       const members = this.dependencies.get(sha);
@@ -154,8 +164,10 @@ export class ApprovalGate {
         if (state === 'success' && eventName !== 'merge_group') this.remember(sha, []);
         return this.publish(sha, state, description, diagnostic);
       },
-      rememberGroup: (sha, members) => this.remember(sha,
-        members.map((member) => ({ number: member.pullRequest.number, head: member.pullRequest.headRefOid }))),
+      rememberGroup: (sha, members, ref) => {
+        this.remember(sha, members.map((member) => ({ number: member.pullRequest.number, head: member.pullRequest.headRefOid })));
+        this.rememberQueueRef(sha, ref);
+      },
       settleGroup: async (resolve) => {
         for (const delay of [250, 1000, 2000, 4000, null]) {
           try { return await resolve(); }
@@ -226,8 +238,9 @@ export class ApprovalGate {
           failures.push(error);
         }
         entries = await readQueue(this.adapter, this.repo, 'main');
-        if (entries.length) {
-          refs = await this.github.request('GET', `${this.base}/git/matching-refs/heads/gh-readonly-queue/main/`);
+        if (entries.length || this.checks.keys().some((sha) =>
+          !this.observed.has(sha) && !this.queueRefs.has(sha) && this.dependencies.get(sha)?.length !== 0)) {
+          refs = await this.github.request('GET', `${this.base}/git/matching-refs/${QUEUE_REF.slice('refs/'.length)}`);
           if (!Array.isArray(refs)) throw new Error('Unknown approval-gate queue refs');
         }
       } catch (error) {
@@ -242,7 +255,7 @@ export class ApprovalGate {
         built.add(sha);
         try {
           const matches = refs.filter((ref) => ref.object?.sha === sha
-            && ref.ref?.startsWith('refs/heads/gh-readonly-queue/main/'));
+            && ref.ref?.startsWith(QUEUE_REF));
           if (matches.length !== 1) {
             await this.publish(sha, 'failure', 'Current synthetic queue ref could not be verified',
               typeof sha === 'string' && SHA.test(sha) ? { stage: 'resolve', reason: 'ref_unverified', group_head: sha } : undefined);
@@ -262,8 +275,25 @@ export class ApprovalGate {
       const unmatched = new Set();
       for (const ref of refs) {
         const sha = ref.object?.sha;
-        if (ref.ref?.startsWith('refs/heads/gh-readonly-queue/main/')
-          && this.checks.has(sha) && !built.has(sha)) unmatched.add(sha);
+        if (ref.ref?.startsWith(QUEUE_REF) && this.checks.has(sha) && !built.has(sha)) {
+          if (!this.queueRefs.has(sha)) this.rememberQueueRef(sha, ref.ref);
+          unmatched.add(sha);
+        }
+      }
+      for (const sha of this.checks.keys()) {
+        if (this.observed.has(sha) || unmatched.has(sha)) continue;
+        const ref = this.queueRefs.get(sha);
+        if (!ref) {
+          // A legacy receipt without ref provenance cannot prove absence.
+          if (this.dependencies.get(sha)?.length !== 0) this.observed.add(sha);
+          continue;
+        }
+        try {
+          await this.adapter.rest.git.getRef({ ...this.repo, ref: ref.slice('refs/'.length) });
+        } catch (error) {
+          if (error.github?.status === 404) continue;
+        }
+        unmatched.add(sha);
       }
       if (unmatched.size) {
         try { await this.revokeKnown(unmatched); }
@@ -275,6 +305,7 @@ export class ApprovalGate {
       if (complete) for (const sha of this.checks.keys()) if (!this.observed.has(sha)) {
         this.checks.delete(sha);
         this.dependencies.delete(sha);
+        this.queueRefs.delete(sha);
         this.store?.run('DELETE FROM approval_gate_heads WHERE app_id=? AND repo=? AND head_sha=?',
           this.github.appId, this.github.repo, sha);
       }
