@@ -141,20 +141,20 @@ Independent review, CI, hold and exact-head App approval requirements still appl
 **Exact-head exemptions (native mode).** With `MERGE_LANE_ENABLED=false`, merge
 `.github/review-finding-overrides.json` as a regular file on the target
 repository's protected `main`. A maintainer verifies that an existing open PR
-blocker is advisory on the exact head they intend to authorize. Use the
-original blocker report for its path, line, category, title and scenario,
-not a later rejected closure proposal. When using a bot report for the head
-SHA, copy the full SHA from the report for that head, not the current PR head
-shown in GitHub. The bot does not require a prior completed review on the
-authorized SHA; the fresh review must match the open blocker and the entry.
-For example, to rate PR #42's F10 advisory on the listed head:
+blocker is advisory on the exact head they intend to authorize. An exemption
+applies to the commit, not to one PR: every PR at that head shares the
+commit-scoped check. Use the latest report that established the open
+blocker's path, line, category, title and scenario, not a rejected closure
+proposal. Copy the full SHA from the bot report for that head, not the current
+PR head shown in GitHub. The bot does not require a prior completed review on
+the authorized SHA; the fresh review must match the open blocker and the entry.
+For example, to rate F10 advisory on the listed head:
 
 ```json
 {
   "version": 1,
   "overrides": [
     {
-      "pr": 42,
       "id": "F10",
       "head": "0123456789abcdef0123456789abcdef01234567",
       "severity": "P2",
@@ -174,20 +174,21 @@ Published text inserts an invisible U+200B after `@` to prevent mentions.
 Retype the affected mention instead of pasting it into JSON. If the original
 fields are redacted or truncated and you cannot verify them, omit the entry.
 
-Use a repository-local PR number, an existing blocker ID, the full lowercase
-head SHA and `P2` or `P3`. The path, line, category, title and scenario must match
-both the open blocker and the fresh review exactly; a reworded report won't
-match, and an ID alone is not authority. No wildcards or duplicate PR/head/ID
-entries. An empty array or invalid file grants no exemptions. With the legacy
-merge lane enabled, this file grants no exemptions. Without a matching grant,
+Use an existing blocker ID, the full lowercase head SHA and `P2` or `P3`.
+The path, line, category, title and scenario must match both the open blocker
+and the fresh review exactly; a reworded report won't match, and an ID alone
+is not authority. No wildcards or duplicate entries for the same SHA, ID and
+blocker fields. An empty array or invalid file grants no exemptions. With the
+legacy merge lane enabled, this file grants no exemptions. Without a matching grant,
 the normal review and judge path still applies, including trusted-policy
 downgrades.
 After merging an entry, request a rereview of the target PR. An exemption
 can clear the `codex-review` check on that head, but it doesn't close the
 blocker or cause the Review App to approve the PR. The repository's configured
 approval requirements still apply; an exemption alone cannot satisfy a gate
-that specifically requires Review App approval. A different
-head needs its own entry or normal verified closure. Code fixes,
+that specifically requires Review App approval. Independently verified
+closures still qualify for normal approval. A different head needs its own
+entry or normal verified closure. Code fixes,
 unchanged-baseline claims, the overall verdict, and merge gates still run. The
 review pins the file from target `main`; neither the PR's copy nor a judge score
 can grant an exemption.

@@ -12,7 +12,7 @@ import { Store } from './store.mjs';
 import { VerdictService } from './verdict-service.mjs';
 
 // Real repository/mirror/runner evidence/SQLite; only the hosted judge call is a fixture.
-test('protected-main exemption applies to one existing blocker on one exact PR head without closing it', async (t) => {
+test('protected-main exemption applies to the matching blocker across PRs at the exact head without closing it', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'operator-exemptions-'));
   const source = join(root, 'origin');
   const store = new Store(join(root, 'state.sqlite'));
@@ -40,7 +40,7 @@ test('protected-main exemption applies to one existing blocker on one exact PR h
   const initial = { id: null, status: 'new', severity: 'blocking', category: 'correctness',
     file: 'input.mjs', line: 1, title: 'Unlikely retries leave stale input', scenario: 'Two failures leave stale input in `@org/pkg`' };
   const { file: path, line, category, title, scenario } = initial;
-  const rule = { pr: 7, id: 'F10', head, severity: 'P2', blocker: { path, line, category, title, scenario } };
+  const rule = { id: 'F10', head, severity: 'P2', blocker: { path, line, category, title, scenario } };
   const policyFile = join(source, OPERATOR_EXEMPTIONS_PATH);
   await writeFile(policyFile, JSON.stringify({ version: 1, overrides: [{ ...rule, head: next }] }));
   const prCopy = commit('Untrusted PR branch claims an exemption');
@@ -69,26 +69,29 @@ test('protected-main exemption applies to one existing blocker on one exact PR h
   let judgePolicy = false;
   const policyRationale = '.github/review-policy.md:1 explains why this no longer blocks';
   let tick = 0;
-  const enqueue = (sha) => store.enqueue({ pr: 7, base_ref: 'main', head_sha: sha, due: 0, reason: 'synchronize' }, ++tick);
-  const initialRow = store.update(enqueue(head).id, { status: 'running' });
+  const enqueue = (sha, pr) => store.enqueue({ pr, base_ref: 'main', head_sha: sha, due: 0, reason: 'synchronize' }, ++tick);
   const original = { result: { pass: true }, priorFindings: [],
     policy: { revision: main, review_policy_sha256: createHash('sha256').update(originalPolicy).digest('hex') }, findings: [
     ...Array.from({ length: 9 }, (_, i) => ({ ...initial, title: `Advisory ${i}`, severity: 'P3' })), initial,
   ] };
-  store.publicationIntent(initialRow, original);
-  store.completePublication(initialRow, original, 'failure', tick);
-  assert.deepEqual(store.findings(7, true).map(({ id }) => id), ['F10']);
+  for (const pr of [7, 8]) {
+    const row = store.update(enqueue(head, pr).id, { status: 'running' });
+    const report = structuredClone(original);
+    store.publicationIntent(row, report);
+    store.completePublication(row, report, 'failure', tick);
+    assert.deepEqual(store.findings(pr, true).map(({ id }) => id), ['F10']);
+  }
 
   const updatePolicy = (overrides, subject) => {
     // Commit policies onto the target branch, never the source branch.
     return writeFile(policyFile, typeof overrides === 'string' ? overrides : JSON.stringify({ version: 1, overrides }))
       .then(() => commit(subject));
   };
-  const run = async (sha, { severity = 'blocking', verdict = true, findingScenario = initial.scenario,
+  const run = async (sha, { pr = 7, severity = 'blocking', verdict = true, findingScenario = initial.scenario,
     beforeIntent, ledgerScenario = initial.scenario, resolution_reason, publish = true } = {}) => {
-    git('update-ref', 'refs/pull/7/head', sha);
-    const row = store.update(enqueue(sha).id, { status: 'running', run_id: `run-${tick}` });
-    await mirror.prepare(row, { base: { ref: 'main' }, title: 'Input processing' }, store.findings(7, true), null, null);
+    git('update-ref', `refs/pull/${pr}/head`, sha);
+    const row = store.update(enqueue(sha, pr).id, { status: 'running', run_id: `run-${tick}` });
+    await mirror.prepare(row, { base: { ref: 'main' }, title: 'Input processing' }, store.findings(pr, true), null, null);
     const events = [
       { type: 'model_change', model: 'openai-codex/gpt-6.2-sol' },
       { type: 'thinking_level_change', thinkingLevel: 'medium' },
@@ -115,7 +118,7 @@ test('protected-main exemption applies to one existing blocker on one exact PR h
     if (!publish) { store.update(row.id, { status: 'cancelled' }); return report.verdict; }
     store.recordVerdict(row, report);
     store.completePublication(row, report, report.verdict.decision === 'approve' ? 'success' : 'failure', tick);
-    assert.deepEqual(store.findings(7, true).map(({ id, severity: value, scenario }) => [id, value, scenario]),
+    assert.deepEqual(store.findings(pr, true).map(({ id, severity: value, scenario }) => [id, value, scenario]),
       judgePolicy ? [] : [['F10', 'blocking', ledgerScenario]]);
     const check = buildCheckOutput(report);
     const manifest = JSON.parse(Buffer.from(/<!-- dlq-findings v1 ([A-Za-z0-9+/=]+) -->/u.exec(check.text)[1], 'base64'));
@@ -133,11 +136,17 @@ test('protected-main exemption applies to one existing blocker on one exact PR h
   expect(ungranted, 'block', 'blocking');
   const { operator_exemptions: _receipt, ...withoutOverrides } = ungranted.report.policy;
   assert.deepEqual(ungranted.check, buildCheckOutput({ ...ungranted.report, policy: withoutOverrides }));
-  await updatePolicy([{ ...rule, pr: 8 }, { ...rule, id: 'F11' }], 'Rules for a different PR or ID');
+  await updatePolicy([{ ...rule, head: next }, { ...rule, id: 'F11' }], 'Rules for a different head or ID');
   expect(await run(head), 'block', 'blocking');
-  await updatePolicy([rule], 'Target operator approves the exact blocker and head');
+  await updatePolicy([{ ...rule, pr: 7 }], 'A PR-scoped entry is invalid');
+  const prScoped = await run(head);
+  expect(prScoped, 'block', 'blocking');
+  assert.equal(prScoped.policy.invalid, true);
+  await updatePolicy([rule, { ...rule, severity: 'P3', blocker: { ...rule.blocker, title: 'A different finding under the same ID' } }],
+    'Target operator approves the exact blocker and head');
   expect(await run(head), 'approve', 'P2');
-  expect(await run(head, { severity: 'P2' }), 'approve', 'P2');
+  expect(await run(head, { pr: 8, severity: 'P2' }), 'approve', 'P2');
+  expect(await run(next, { pr: 8 }), 'block', 'blocking');
   mirror.mergeLaneEnabled = true;
   const legacy = await run(head);
   expect(legacy, 'block', 'blocking');

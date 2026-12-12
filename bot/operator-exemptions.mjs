@@ -19,10 +19,9 @@ const matchesBlocker = (blocker, finding) => blocker && blocker.path === finding
   && blocker.line === finding.line && blocker.category === finding.category
   && blocker.title === finding.title && blocker.scenario === finding.scenario;
 
-export function matchesOperatorRule(rule, prior, finding) {
-  return rule && prior.severity === 'blocking' && finding.status === 'still_open'
-    && finding.baseline_base_line === undefined
-    && matchesBlocker(rule.blocker, prior) && matchesBlocker(rule.blocker, finding);
+export function findOperatorRule(rules, prior, finding) {
+  if (prior.severity !== 'blocking' || finding.status !== 'still_open' || finding.baseline_base_line !== undefined) return;
+  return rules?.get(finding.id)?.find(({ blocker }) => matchesBlocker(blocker, prior) && matchesBlocker(blocker, finding));
 }
 
 // Keep invalid-file evidence, but only a valid file can supply grants.
@@ -43,13 +42,14 @@ export async function loadOperatorExemptions(mainSha, git) {
   }
   const keys = new Set();
   for (const rule of value.overrides) {
-    if (!rule || Object.keys(rule).length !== 5 || !Number.isSafeInteger(rule.pr) || rule.pr <= 0
+    if (!rule || Object.keys(rule).length !== 4
       || typeof rule.id !== 'string' || !findingId.test(rule.id)
       || typeof rule.head !== 'string' || !headSha.test(rule.head) || !advisory(rule.severity)
       || !validBlocker(rule.blocker)) {
       return { sha256, invalid: true };
     }
-    const key = `${rule.pr}:${rule.head}:${rule.id}`;
+    const { path, line, category, title, scenario } = rule.blocker;
+    const key = JSON.stringify([rule.head, rule.id, path, line, category, title, scenario]);
     if (keys.has(key)) return { sha256, invalid: true };
     keys.add(key);
   }
@@ -59,8 +59,14 @@ export async function loadOperatorExemptions(mainSha, git) {
 export function exactHeadExemptions(review) {
   const policy = review.policy?.operator_exemptions;
   if (policy?.overrides?.length && !policy.invalid && !policy.unsupported) {
-    return new Map(policy.overrides.filter(({ pr, head }) => pr === review.pr && head === review.head_sha)
-      .map((rule) => [rule.id, rule]));
+    const rules = new Map();
+    for (const rule of policy.overrides) {
+      if (rule.head !== review.head_sha) continue;
+      const candidates = rules.get(rule.id);
+      if (candidates) candidates.push(rule);
+      else rules.set(rule.id, [rule]);
+    }
+    return rules;
   }
 }
 
@@ -75,17 +81,19 @@ export function bindLiveBlockers(review, openBlockers) {
   const keep = new Set();
   const bound = [];
   for (const blocker of openBlockers) {
-    const rule = rules.get(blocker.id);
     const prior = priors.get(blocker.id);
     const report = reports.get(blocker.id);
-    if (!rule || !prior || !report) continue;
+    if (!rules.has(blocker.id) || !prior || !report) continue;
     if (!matchesBlocker(blockerFields(prior), blocker)) {
       // The report was prepared from a stale blocker. Do not overwrite the
       // intervening write (or apply a grant to it) in this publication intent.
       keep.add(blocker.id);
-    } else if (matchesOperatorRule(rule, blocker, report)) {
-      keep.add(blocker.id);
-      bound.push(rule);
+    } else {
+      const rule = findOperatorRule(rules, blocker, report);
+      if (rule) {
+        keep.add(blocker.id);
+        bound.push(rule);
+      }
     }
     // A non-exempt report on a current prior can update the blocking evidence.
   }
@@ -103,10 +111,10 @@ export function assessOperatorFindings(review) {
   return review.findings?.map((finding) => {
     const prior = finding.status === 'still_open' && priors.get(finding.id);
     if (!prior) return finding;
-    const rule = exemptions?.get(finding.id);
+    const rule = findOperatorRule(exemptions, prior, finding);
     // A grant changes effective severity, not the reviewer's rationale for
     // an independent trusted-policy downgrade.
-    if (matchesOperatorRule(rule, prior, finding)) return { ...finding, severity: rule.severity };
+    if (rule) return { ...finding, severity: rule.severity };
     if (!operatorOnly?.includes(finding.id)) return finding;
     const { file, line, title, scenario, category, stock_replacement, introduced_by_pr } = prior;
     return { ...finding, file, line, title, scenario, category, stock_replacement, introduced_by_pr,

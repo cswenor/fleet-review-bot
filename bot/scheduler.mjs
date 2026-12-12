@@ -933,7 +933,7 @@ export class Scheduler {
     }
     this.recordPollFailure(row, error, 'review_start_deferred');
   }
-  async fail(row, reason, retry = false) {
+  async fail(row, reason, retry = false, conclusion = 'neutral') {
     if (this.frozenCarrier(row.pr)) return;
     const current = this.store.review(row.id);
     if (!['queued', 'running', 'publishing'].includes(current.status)) return;
@@ -945,8 +945,10 @@ export class Scheduler {
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
       return;
     }
-    this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now() });
-    await this.publisher.terminal(row, 'neutral', reason);
+    // Do not settle an invalidated passing intent until GitHub confirms the failure.
+    if (conclusion === 'failure') await this.publisher.terminal(row, conclusion, reason);
+    this.store.update(row.id, { status: 'failed', reason, conclusion, finished_at: this.now() });
+    if (conclusion !== 'failure') await this.publisher.terminal(row, conclusion, reason);
     if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),
       reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) });
   }
@@ -1217,14 +1219,16 @@ export class Scheduler {
   reviewRouteMatches(review) {
     return matchesReviewRoute(review, this.mirror?.reviewModel, this.mirror?.reviewThinking, this.mirror?.reviewRound1Thinking);
   }
-  #usesOperatorExemption(review) {
-    return Boolean(review.policy?.operator_exemptions?.overrides?.length);
+  #operatorExemptionBlocksApproval(review) {
+    const independentlyClosed = !this.mergeLaneEnabled && !review.verdict?.reason
+      ? review.verdict?.validatedPolicyReclassifiedIds : undefined;
+    return review.policy?.operator_exemptions?.overrides?.some(({ id }) => !independentlyClosed?.includes(id));
   }
   approvalCheckpoint(row) {
     if (this.frozenCarrier(row.pr)) throw new Error('publication_cancelled');
     const persisted = this.store.review(row.id);
     const review = persisted?.result_json && JSON.parse(persisted.result_json);
-    if (!review || this.#usesOperatorExemption(review) || !this.reviewRouteMatches(review)) {
+    if (!review || this.#operatorExemptionBlocksApproval(review) || !this.reviewRouteMatches(review)) {
       throw new Error('publication_cancelled');
     }
     if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
@@ -1240,7 +1244,7 @@ export class Scheduler {
     if (!this.mergeLaneEnabled && this.revision !== null && row.bot_revision !== this.revision
       && this.store.findings(row.pr, true).length) return;
     // An exemption can clear the review check, but never grants App approval.
-    const exempt = this.#usesOperatorExemption(review);
+    const exempt = this.#operatorExemptionBlocksApproval(review);
     if (exempt && !this.mergeLaneEnabled) return;
     if (exempt || !this.reviewRouteMatches(review)) {
       if (this.store.review(row.id)?.status === 'completed' && this.store.latest(row.pr)?.id === row.id
@@ -1324,7 +1328,10 @@ export class Scheduler {
     await guard();
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();
-    if (review.carry?.kind === 'deferral_settlement' || (this.mergeLaneEnabled && this.#usesOperatorExemption(review))) {
+    if (this.mergeLaneEnabled && this.#operatorExemptionBlocksApproval(review)) {
+      return this.fail(row, 'review_policy_changed', true, 'failure');
+    }
+    if (review.carry?.kind === 'deferral_settlement') {
       return this.fail(row, 'review_policy_changed', true);
     }
     if (review.result.pass && this.revision !== null && row.bot_revision !== this.revision) {

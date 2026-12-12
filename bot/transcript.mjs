@@ -1,5 +1,5 @@
 import { validJob } from './runner.mjs';
-import { matchesOperatorRule } from './operator-exemptions.mjs';
+import { findOperatorRule } from './operator-exemptions.mjs';
 
 const PRIMARY_MODEL = 'openai-codex/gpt-6.2-sol';
 const FALLBACK_MODEL = 'anthropic/claude-opus-5-5';
@@ -177,7 +177,7 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     const priorHash = priorPolicies[id]?.sha256;
     if (!/^[0-9a-f]{64}$/u.test(priorHash ?? '') || !/^[0-9a-f]{64}$/u.test(reviewPolicyHash ?? '')
       || priorHash === reviewPolicyHash || !hasFileLineReference(finding.resolution_reason, policyCitation, false)) {
-      if (!matchesOperatorRule(operatorRules?.get(id), prior, finding)) return false;
+      if (!findOperatorRule(operatorRules, prior, finding)) return false;
       operatorOnlyIds.push(id);
       return true;
     }

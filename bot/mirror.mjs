@@ -233,7 +233,7 @@ export class Mirror {
       // attests to the entire trusted file, but does not govern review reuse.
       if (policy.operator_exemptions?.overrides) {
         policy.operator_exemptions.overrides = policy.operator_exemptions.overrides
-          .filter(({ pr, head }) => pr === row.pr && head === row.head_sha);
+          .filter(({ head }) => head === row.head_sha);
       }
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
       const prior = { prior_head_sha: previous?.head_sha ?? null, findings };
@@ -317,7 +317,7 @@ export class Mirror {
     const { scopedFindings, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
       reviewPolicyHash: metadata.policy.review_policy_sha256, priorPolicies: metadata.priorPolicies,
-      operatorRules: exactHeadExemptions({ pr: row.pr, head_sha: row.head_sha, policy: metadata.policy }),
+      operatorRules: exactHeadExemptions({ head_sha: row.head_sha, policy: metadata.policy }),
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
       allowModelFallback: false,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });

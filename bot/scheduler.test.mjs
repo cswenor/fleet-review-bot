@@ -4712,7 +4712,7 @@ function nativeExemptionIntent(f, row, { judged = false } = {}) {
   review.priorFindings = [prior];
   review.findings = [{ ...prior, status: 'still_open' }];
   review.policy.operator_exemptions = { overrides: [{
-    pr: row.pr, head: row.head_sha, id: prior.id, severity: 'P2',
+    head: row.head_sha, id: prior.id, severity: 'P2',
     blocker: { path: prior.file, line: prior.line, title: prior.title, category: prior.category, scenario: prior.scenario },
   }] };
   f.store.publicationIntent(row, review);
@@ -4758,8 +4758,11 @@ test('native exemption can pass the check without issuing an App approval', asyn
   const report = verdictReport(f);
   report.priorFindingIds = [prior.id];
   report.priorFindings = [prior];
-  report.findings = [{ ...prior, status: 'resolved', resolution_reason: 'input.mjs:1 now loads fresh input' }];
-  f.scheduler.verdict.evaluate = async () => ({ decision: 'approve', validatedCodeFixIds: [prior.id] });
+  report.findings = [{ ...prior, status: 'still_open', severity: 'P3',
+    resolution_reason: '.github/review-policy.md:1 no longer treats this as blocking' }];
+  report.result.policyReclassifiedIds = [prior.id];
+  report.policy.operator_exemptions = structuredClone(review.policy.operator_exemptions);
+  f.scheduler.verdict.evaluate = async () => ({ decision: 'approve', validatedPolicyReclassifiedIds: [prior.id] });
   f.store.publicationIntent(repaired, report);
   await f.scheduler.publishNow(repaired, report);
   assert.equal(check().body.conclusion, 'success');
@@ -4770,19 +4773,28 @@ test('native exemption can pass the check without issuing an App approval', asyn
 for (const judged of [false, true]) {
   test(`legacy restart retries a native exemption publication (judged=${judged})`, async (t) => {
     const f = await fixture(t, { mergeLaneEnabled: false, revision: sha('e') });
-    const row = f.store.update(publicationRow(f).id, { run_id: 'native-review', bot_revision: sha('e') });
+    const row = f.store.update(publicationRow(f, judged ? 2 : 1).id, { run_id: 'native-review', bot_revision: sha('e') });
     nativeExemptionIntent(f, row, { judged });
+    const writes = [];
+    const request = f.github.request;
+    f.github.request = async (method, path, body, guard) => {
+      if (method === 'PATCH' && path.includes('/check-runs/')) { writes.push(body.conclusion); return {}; }
+      return request(method, path, body, guard);
+    };
     const restarted = new Scheduler({
-      ...f.scheduler, mergeLaneEnabled: true,
-      publisher: { ...f.scheduler.publisher, completed: async () => { throw new Error('must not publish native verdict'); } },
+      ...f.scheduler, mergeLaneEnabled: true, publisher: new Publisher({ github: f.github, store: f.store }),
       verdict: { evaluate: async () => { throw new Error('must not judge native intent'); } },
     });
     await restarted.recover();
     assert.equal(f.store.review(row.id).status, 'failed');
+    assert.deepEqual(writes, ['failure']);
     const replacement = f.store.active(row.pr);
-    assert.equal(replacement.status, 'queued');
-    assert.equal(replacement.head_sha, row.head_sha);
-    assert.equal(replacement.result_json, null);
+    if (judged) assert.equal(replacement, undefined);
+    else {
+      assert.equal(replacement.status, 'queued');
+      assert.equal(replacement.head_sha, row.head_sha);
+      assert.equal(replacement.result_json, null);
+    }
   });
 }
 
