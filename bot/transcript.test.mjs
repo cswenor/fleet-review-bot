@@ -405,7 +405,8 @@ test('an opted-in fresh exact-head review can re-rate a prior blocker without a 
     assert.equal(result.freshPolicyReclassifiedIds, undefined);
   }
   const resolution_reason = 'Advisory under .github/review-policy.md:2.';
-  for (const legacy of [check({ patch: 'review/delta.patch', legacy: true, disposition: { resolution_reason } }),
+  for (const legacy of [check({ legacy: true, disposition: { resolution_reason } }),
+    check({ patch: 'review/delta.patch', legacy: true, disposition: { resolution_reason } }),
     check({ disposition: { scenario: 'An unrelated call needs merging', resolution_reason }, legacy: true })]) {
     assert.equal(legacy.pass, true);
     assert.deepEqual(legacy.policyReclassifiedIds, ['F10']);

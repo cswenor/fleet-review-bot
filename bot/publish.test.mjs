@@ -10,13 +10,13 @@ const head = 'a'.repeat(40);
 const finding = { id: 'F1', severity: 'P2', status: 'new', file: 'src/file.mjs', line: 2,
   title: '@bors r+ @person', scenario: 'fixture-gateway-token', resolution_reason: '' };
 const diff = 'diff --git a/src/file.mjs b/src/file.mjs\n--- a/src/file.mjs\n+++ b/src/file.mjs\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n';
-function fixture() {
+function fixture(history) {
   const bodies = [];
   const github = { repo: 'example-org/example-project', request: async (method, path, body) => { bodies.push({ method, path, body }); return { id: 20 }; },
     paginate: async () => [{ id: 30, body: '<!-- codex-review finding F1 -->' }] };
   const updates = [];
-  const store = { update: (id, values) => ({ id, ...values }), run: (...args) => updates.push(args),
-    get: () => ({ previous: 0 }) };
+  const store = history ?? { update: (id, values) => ({ id, ...values }), run: (...args) => updates.push(args),
+    get: () => ({ previous: 0 }), inconclusiveReviewConclusion: () => 'neutral' };
   const publisher = new Publisher({ github, store, secrets: ['fixture-gateway-token'], now: () => 0 });
   const review = { repo: github.repo, pr: 1, head_sha: head, base_sha: 'b'.repeat(40), policy: { source: 'main@' + head },
     priorFindingIds: [], findings: [finding], suggestions: [], result: { pass: true, reasons: [], evidence: { servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium' } } };
@@ -164,6 +164,40 @@ test('clean, closure, non-pass, out-of-hunk and draft paths never submit approva
   assert.doesNotMatch(JSON.stringify(f.bodies), /"event":"(?:APPROVE|REQUEST_CHANGES)"/u);
   assert.match(buildCheckOutput(f.review).summary, /policy.source: main@/u);
 });
+test('an inconclusive re-review fails the required check while same-head temporary authority could survive', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const { publisher, bodies, review } = fixture(store);
+  const queue = (head_sha = head) => {
+    const row = store.enqueue({ pr: review.pr, head_sha, base_ref: 'main', due: 0, reason: 'rerequested' }, 1);
+    return store.update(row.id, { status: 'running', check_run_id: 100 + row.id });
+  };
+  const initialRow = queue();
+  const initial = { result: { pass: true }, findings: [{ ...finding, severity: 'blocking' }] };
+  store.publicationIntent(initialRow, initial);
+  store.completePublication(initialRow, initial, 'failure', 2);
+  const blockerId = initial.findings[0].id;
+  const publish = async ({ headSha = head, pass, fresh = false }) => {
+    const row = queue(headSha);
+    const freshIds = fresh ? [blockerId] : [];
+    const result = { ...review, head_sha: headSha,
+      findings: fresh ? [{ ...finding, id: blockerId, status: 'still_open' }] : [],
+      result: { ...review.result, pass, reasons: pass ? [] : ['prior_findings_incomplete'],
+        policyReclassifiedIds: freshIds, freshPolicyReclassifiedIds: freshIds },
+      verdict: pass ? { ...review.verdict, validatedPolicyReclassifiedIds: freshIds } : undefined };
+    store.publicationIntent(row, result);
+    const conclusion = await publisher.completed(row, result, diff);
+    store.completePublication(row, result, conclusion, 2);
+    return bodies.at(-1).body.conclusion;
+  };
+  assert.equal(await publish({ pass: true, fresh: true }), 'success');
+  assert.equal(await publish({ pass: false }), 'failure');
+  assert.equal(await publish({ pass: false }), 'failure', 'an unsuccessful retry does not acquire authority');
+  assert.equal(await publish({ pass: false, headSha: 'c'.repeat(40) }), 'neutral');
+  assert.equal(await publish({ pass: true }), 'success', 'the head can independently regain authority');
+  assert.equal(await publish({ pass: false }), 'neutral');
+});
+
 test('diff parser does not credit headers as source lines', () => {
   assert.deepEqual([...rightSideLines(diff).get('src/file.mjs')], [1, 2]);
   assert.equal(rightSideLines('diff --git a/x b/x\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n').size, 0);

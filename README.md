@@ -156,8 +156,11 @@ from the next review: after withdrawing the opt-in, a maintainer can re-request
 review of the same head. The overall judge and publication gates still apply, and
 a claim that the defect is fixed still goes to the judge. The advisory rating
 applies only to this review's publication. The blocker stays in the ledger, and
-each later review must account for it again. A review that uses this opt-in cannot
-be carried forward or become the baseline for a partial review.
+each later review must account for it again. An inconclusive re-review of the
+same head after an opted-in success fails the required check, rather than leaving
+the earlier approval usable. An eligible cited downgrade under a changed trusted
+policy still goes to the judge and can settle the blocker durably. A review that
+uses this opt-in cannot be carried forward or become the baseline for a partial review.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
 Judge request failures produce a `verdict_unavailable` container log event with

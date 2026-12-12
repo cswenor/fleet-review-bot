@@ -395,6 +395,14 @@ export class Store {
     return head ? this.get("SELECT * FROM reviews WHERE pr=? AND head_sha=? AND status='completed' ORDER BY id DESC LIMIT 1", pr, head)
       : this.get("SELECT * FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
   }
+  inconclusiveReviewConclusion({ id, pr, head_sha }) {
+    // A neutral required check can leave an earlier same-head advisory approval usable.
+    // Keep failing until a later review actually succeeds, even across intervening failures.
+    const prior = this.get(`SELECT result_json FROM reviews WHERE pr=? AND head_sha=? AND id<?
+      AND status='completed' AND conclusion='success' ORDER BY id DESC LIMIT 1`, pr, head_sha, id);
+    return prior?.result_json && JSON.parse(prior.result_json).result?.freshPolicyReclassifiedIds?.length
+      ? 'failure' : 'neutral';
+  }
   exhaustedFailure(pr, head) {
     return this.get(`SELECT id, reason FROM reviews WHERE pr=? AND head_sha=? AND status='failed'
       AND attempt>=2 ORDER BY id DESC LIMIT 1`, pr, head);

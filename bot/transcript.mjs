@@ -175,14 +175,14 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     }
     if (finding?.status !== 'still_open') return false;
     if (severity !== 'blocking' || finding.severity === 'blocking') return true;
-    const headPath = `review/head/${prior.file}`;
-    if (freshDowngrades.includes(finding.severity) && finding.file === prior.file && finding.category === prior.category
-      && finding.title === prior.title && finding.scenario === prior.scenario && files.has(headPath) && inspected(headPath)) {
+    const priorHash = priorPolicies[id]?.sha256;
+    const legacy = /^[0-9a-f]{64}$/u.test(priorHash ?? '') && /^[0-9a-f]{64}$/u.test(reviewPolicyHash ?? '')
+      && priorHash !== reviewPolicyHash && hasFileLineReference(finding.resolution_reason, policyCitation, false);
+    if (!legacy) {
+      const headPath = `review/head/${prior.file}`;
+      if (!freshDowngrades.includes(finding.severity) || finding.file !== prior.file || finding.category !== prior.category
+        || finding.title !== prior.title || finding.scenario !== prior.scenario || !files.has(headPath) || !inspected(headPath)) return false;
       freshPolicyReclassifiedIds.push(id);
-    } else {
-      const priorHash = priorPolicies[id]?.sha256;
-      if (!/^[0-9a-f]{64}$/u.test(priorHash ?? '') || !/^[0-9a-f]{64}$/u.test(reviewPolicyHash ?? '')
-        || priorHash === reviewPolicyHash || !hasFileLineReference(finding.resolution_reason, policyCitation, false)) return false;
     }
     policyReclassifiedIds.push(id);
     return true;

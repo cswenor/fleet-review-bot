@@ -1321,6 +1321,28 @@ test('lost runner is neutral and re-enqueued only once', async (t) => {
   assert.equal(f.store.active(1).attempt, 2);
 });
 
+test('losing or restarting a same-head re-review cannot restore the temporary approval', async (t) => {
+  for (const reason of ['runner_lost', 'restart']) {
+    await t.test(reason, async (t) => {
+      const f = await fixture(t);
+      const request = { base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'rerequested' };
+      const prior = f.store.enqueue(request, 1);
+      f.store.update(prior.id, { status: 'completed', conclusion: 'success',
+        result_json: JSON.stringify({ result: { pass: true, freshPolicyReclassifiedIds: ['F1'] } }) });
+      const row = f.store.enqueue(request, 2);
+      const running = f.store.update(row.id, { status: 'running', check_run_id: 101, run_id: '1-aaaaaaaaaaaa-12345678' });
+      if (reason === 'restart') await f.scheduler.recover();
+      else {
+        f.scheduler.fetch = async () => ({ status: 404 });
+        await f.scheduler.poll(running);
+      }
+      assert.equal(f.store.review(row.id).conclusion, 'failure');
+      assert.ok(f.calls.some(([kind, id, conclusion, summary]) =>
+        kind === 'check' && id === row.id && conclusion === 'failure' && summary === reason));
+    });
+  }
+});
+
 test('completed execution re-checks head, persists findings and publishes once after transient check failure', async (t) => {
   const f = await fixture(t);
   const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });
