@@ -8,6 +8,7 @@ import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs'
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
 import { validJob } from './runner.mjs';
+import { loadOperatorExemptions } from './operator-exemptions.mjs';
 
 async function loadTrustedSource({ git, mainSha, path, reason }) {
   try {
@@ -49,7 +50,9 @@ export function loadThresholds({ git, mainSha }) {
 
 function sameReviewPolicy(current, previous) {
   return ['review_policy_sha256', 'review_config_sha256', 'review_overlay_sha256']
-    .every((key) => current[key] === previous?.[key]);
+    .every((key) => current[key] === previous?.[key])
+    && current.operator_exemptions?.sha256 === previous?.operator_exemptions?.sha256
+    && Boolean(current.operator_exemptions) === Boolean(previous?.operator_exemptions);
 }
 
 export class Mirror {
@@ -140,7 +143,11 @@ export class Mirror {
     const roleBlock = /^modelRoles:\s*\n((?:[ \t].*(?:\n|$))*)/mu.exec(config)?.[1] ?? '';
     const role = /^\s+review:\s*(.+)$/mu.exec(roleBlock)?.[1]?.trim();
     if (!role) throw new Error('policy_unavailable');
+    const exemptions = await loadOperatorExemptions(mainSha, async (...args) => args.includes('cat-file')
+      ? (await this.command([`--git-dir=${this.gitDir}`, ...args], { encoding: 'buffer', maxBuffer: 1024 * 1024 })).stdout
+      : this.git(...args));
     return { revision: mainSha, source: reviewPolicy.source, review_role: role,
+      ...(exemptions && { operator_exemptions: exemptions }),
       review_policy_path: '.github/review-policy.md', review_policy_sha256: reviewPolicy.sha256,
       review_policy_source: reviewPolicy.source, review_policy_text: reviewPolicy.text,
       review_config_sha256: configReceipt.sha256, review_overlay_sha256: overlay.sha256 };
@@ -163,7 +170,7 @@ export class Mirror {
   carry(row, previous, pr, settledBaseline = false) {
     const work = this.chain.then(async () => {
       const prior = this.#matchingPrior(row, previous, pr);
-      if (!prior?.reportText) return null;
+      if (!prior?.reportText || prior.policy?.operator_exemptions) return null;
       // The normalized PR patch cannot prove the baseline source stayed the same.
       if (prior.result.baselineIds?.length) return null;
       const validated = prior.verdict.validatedPolicyReclassifiedIds;
@@ -221,6 +228,12 @@ export class Mirror {
         ? this.#matchingPrior(row, previous, pr) : null;
       const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
         ? previous.head_sha : undefined;
+      // Only the matching snapshot's rules travel with the review. The digest
+      // still covers the entire trusted file for delta/carry compatibility.
+      if (policy.operator_exemptions?.overrides) {
+        policy.operator_exemptions.overrides = policy.operator_exemptions.overrides
+          .filter(({ pr, head }) => pr === row.pr && head === row.head_sha);
+      }
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
       const prior = { prior_head_sha: previous?.head_sha ?? null, findings };
       const outDir = join(this.workRoot, row.run_id);
@@ -303,6 +316,7 @@ export class Mirror {
     const { scopedFindings, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
       reviewPolicyHash: metadata.policy.review_policy_sha256, priorPolicies: metadata.priorPolicies,
+      operatorExemptions: Boolean(metadata.policy.operator_exemptions),
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
       allowModelFallback: false,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Target maintainers can opt into protected-main P2/P3 exemptions for a published blocker on one exact PR head. An exemption does not close the blocker on later heads.
 - Signed review dismissals and `hold` label additions preserve their retry attempts when GitHub rate-limit backoff prevents the first live PR read, including when it starts after replay admission. After backoff, the bot rechecks live GitHub state before revoking affected approvals.
 
 ## 0.2.9

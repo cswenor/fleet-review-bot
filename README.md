@@ -129,13 +129,37 @@ expose, or worsen the issue. The judge evaluates that cited explanation and the
 trusted policy, not the raw PR diff or source excerpts. Missing or redaction-altered
 trusted policy prevents baseline settlement but does not stop evaluation of proposed fixes.
 A repair to the review-policy artifact can fix a defect in that artifact.
-Changing whether the same defect counts as blocking is instead a downgrade,
-which requires a trusted policy citation and separate judge validation against
-the trusted diff. The source reviewer and judge distinguish fixes from downgrades;
-the bot does not verify the cited artifact's line contents. A PR's own policy
-edits are not trusted evidence for a downgrade. P2/P3 are visible in reviews and
-checks; they never require a fix, deferral or reply.
+Changing whether the same defect counts as blocking is instead a downgrade.
+Unless the repository opts into exact-head exemptions, a downgrade requires a
+trusted policy citation and separate judge validation against the trusted diff.
+The source reviewer and judge distinguish fixes from downgrades; the bot does
+not verify the cited artifact's line contents. A PR's own policy edits are not
+trusted evidence for a downgrade. P2/P3 are visible in reviews and checks; they
+never require a fix, deferral or reply.
 Independent review, CI, hold and exact-head App approval requirements still apply.
+
+**Exact-head exemptions.** To opt in, merge `.github/review-finding-overrides.json`
+as a regular file on the target repository's protected `main`. Before adding an
+entry, a maintainer verifies the published blocker and its applicability on the
+exact PR head. For example:
+
+```json
+{
+  "version": 1,
+  "overrides": [
+    { "pr": 42, "id": "F10", "head": "0123456789abcdef0123456789abcdef01234567", "severity": "P2" }
+  ]
+}
+```
+
+Use a repository-local PR number, an existing blocker ID, the full lowercase
+head SHA and `P2` or `P3`. No wildcards or duplicate PR/head/ID entries. An empty
+array opts in without granting exemptions; an invalid file grants none. After
+merging an entry, request a rereview of the target PR. An exemption applies only
+to that review head and doesn't close the blocker. A different head needs its
+own entry or normal verified closure. Code fixes, unchanged-baseline claims,
+the overall verdict, and merge gates still run. The review pins the file from
+target `main`; neither the PR's copy nor a judge score can grant an exemption.
 
 Judge request failures produce a `verdict_unavailable` container log event with
 sanitized diagnostics, including the HTTP status and provider error type when available.

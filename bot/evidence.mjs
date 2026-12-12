@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { APPROVER_NAMES } from './identity.mjs';
 import { findingsForPublication } from './verdict.mjs';
+import { OPERATOR_EXEMPTIONS_PATH } from './operator-exemptions.mjs';
 
 export function prContextDigest(pr) {
   return createHash('sha256').update(JSON.stringify([pr.title, pr.body ?? ''])).digest('hex');
@@ -32,6 +33,11 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
     ['commit_set', review.commits ?? []], ['ci_run', review.ci ?? 'none'], ['policy.revision', policy.revision],
     ['policy.review_policy_path', policy.review_policy_path], ['policy.review_policy_sha256', policy.review_policy_sha256],
     ['policy.review_policy_source', policy.review_policy_source],
+    ...(policy.operator_exemptions ? [
+      ['policy.operator_exemptions_path', OPERATOR_EXEMPTIONS_PATH],
+      ['policy.operator_exemptions_sha256', policy.operator_exemptions.sha256],
+      ['policy.operator_exemptions_valid', policy.operator_exemptions.invalid !== true],
+    ] : []),
     ['policy.review_role', policy.review_role],
     ['policy.source', policy.source],
     ['reviewer.provider/model/effort', `${evidence.servedModel ?? 'unavailable'} ${evidence.thinkingLevel ?? 'unavailable'}`],

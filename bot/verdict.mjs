@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { assessOperatorFindings } from './operator-exemptions.mjs';
 
 // Wire contract: https://docs.typesafe.ai/api.md; gateway route: omp://auth-broker-gateway.md.
 // Choice options are criteria keys; Noul answers use `noul`, not a probabilities map.
@@ -134,7 +135,7 @@ export function scoreVerdict({ model, answers, thresholds, structuredFindings, f
 }
 
 export function findingsForPublication(review) {
-  const findings = review.findings ?? [];
+  const findings = assessOperatorFindings(review) ?? [];
   const proposed = review.result?.policyReclassifiedIds ?? [];
   const unverified = review.unverifiedResolvedIds ?? [];
   const baseline = review.result?.baselineIds ?? [];

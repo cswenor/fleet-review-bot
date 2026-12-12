@@ -1,5 +1,6 @@
 import { buildVerdictRequest, callJev, scoreVerdict } from './verdict.mjs';
 import { sanitize } from './evidence.mjs';
+import { assessOperatorFindings } from './operator-exemptions.mjs';
 
 function settlementInputs(review) {
   const policyIds = review.result.policyReclassifiedIds ?? [], baselineIds = review.result.baselineIds ?? [];
@@ -10,8 +11,8 @@ function settlementInputs(review) {
   return { priors, fixIds, policyIds, baselineIds };
 }
 
-function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines }) {
-  return scoreVerdict({ answers: response.answers, thresholds, model: response.model, structuredFindings: review.findings,
+function score(structuredFindings, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines }) {
+  return scoreVerdict({ answers: response.answers, thresholds, model: response.model, structuredFindings,
     fixIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines });
 }
 
@@ -54,6 +55,7 @@ export class VerdictService {
       if (typeof this.judgeToken !== 'string' || !this.judgeToken || /\s/u.test(this.judgeToken)) throw new Error('Missing hosted judge credential');
       const thresholds = await this.mirror.thresholds(review.policy.revision);
       const inputs = settlementInputs(review);
+      const findings = assessOperatorFindings(review);
       const { priors, fixIds, policyIds, baselineIds } = inputs;
       const policyChanges = policyIds.length ? await this.mirror.policyChanges(review) : {};
       const options = { secrets: [this.token, this.judgeToken, ...this.secrets], limit: Infinity };
@@ -64,7 +66,7 @@ export class VerdictService {
         priorFindings: priors.filter(({ id }) => fixIds.includes(id)),
         policyPriors: priors.filter(({ id }) => policyIds.includes(id)),
         baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), ...evidence,
-        replies: review.replies, structuredFindings: review.findings, model: thresholds.model });
+        replies: review.replies, structuredFindings: findings, model: thresholds.model });
       const clean = (value) => sanitize(value, options);
       for (const [key, value] of Object.entries(body.state)) {
         if (!PINNED_EVIDENCE.has(key)) body.state[key] = redactJudgeState(value, clean);
@@ -73,7 +75,7 @@ export class VerdictService {
       // fallback; its credential remains in this trusted web process only.
       const response = await this.judgeImpl({ gatewayUrl: 'https://api.typesafe.ai', token: this.judgeToken, body, fetchImpl: this.fetchImpl });
       return { ...response, request_ids: [response.requestId], thresholds,
-        ...score(review, response, thresholds, inputs, {
+        ...score(findings, response, thresholds, inputs, {
           policy: Object.keys(evidence.policyChanges),
           baselines: evidence.trustedPolicy ? baselineIds : [],
         }) };
@@ -91,7 +93,7 @@ export class VerdictService {
     try {
       const thresholds = await this.mirror.thresholds(review.carry.main_sha);
       const { validatedPolicyReclassifiedIds, validatedCodeFixIds, validatedBaselineIds, ...verdict } = review.verdict;
-      const rescored = score(review, verdict, thresholds, settlementInputs(review),
+      const rescored = score(review.findings, verdict, thresholds, settlementInputs(review),
         { eligibleFixIds: validatedCodeFixIds ?? [], policy: validatedPolicyReclassifiedIds });
       // Do not change finding history by carrying a verdict under stricter thresholds.
       if (validatedPolicyReclassifiedIds?.some((id) => !rescored.validatedPolicyReclassifiedIds?.includes(id))
