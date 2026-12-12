@@ -511,6 +511,25 @@ test('a cold held delivery revokes the visible group within the remaining reques
   assert.equal(result(f, sha('d')).conclusion, 'failure');
 });
 
+test('a peer that leaves the evaluated SHA cannot revoke the member’s omitted groups', async () => {
+  const f = queuedFixture();
+  const peer = pr(4);
+  f.pulls.push(peer);
+  f.reviews.set(4, approved());
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  const request = f.github.request;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls/4/reviews?`)) {
+      peer.head.sha = sha('9');
+      f.reviews.set(4, []);
+    }
+    return request(method, endpoint, body);
+  };
+  await f.delivery('pull_request_review', 'dismissed');
+  for (const head of [sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
+});
+
 test('a same-page peer hold revokes member groups despite an earlier review lookup failure', async () => {
   const f = queuedFixture();
   const peer = pr(4);
@@ -624,7 +643,7 @@ test('a deferred historical group write preserves headroom for the next visible 
   t.after(() => store.close());
   const budget = new GitHubBudget({
     store, scope: 'approval-budget', now: f.gate.now,
-    limits: { presentation: { charge: 5 }, review: { charge: 11 } },
+    limits: { presentation: { charge: 6 }, review: { charge: 12 } },
   });
   const meter = (operation) => (...args) => {
     const receipt = budget.reserve(githubPriority() ?? 'review');

@@ -153,6 +153,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     reviewer = { id: data.id, login };
   };
   let pullHeadBlocked = false;
+  let unapprovedPull;
   const inspectAuthorityPull = (candidate, expected) => {
     const checkLiveBase = noteBlockedPullHead && expected.head === target && typeof candidate?.base?.ref === 'string';
     const result = inspectPull(candidate, checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
@@ -184,7 +185,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     requireData(complete, 'Review pagination limit exceeded');
     const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha;
-    if (!approved && sha === target) pullHeadBlocked = true;
+    if (!approved && sha === target) unapprovedPull = number;
     requireData(approved, 'Missing configured Review App exact-head approval');
   };
   let stage = 'setup';
@@ -345,7 +346,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       try {
         // A queue read can omit a still-live group. Report positive evidence after
         // the head write so the caller can revoke receipts after queue invalidation.
-        if (pullHeadBlocked) noteBlockedPullHead?.();
+        if (pullHeadBlocked || unapprovedPull !== undefined) {
+          noteBlockedPullHead?.(pullHeadBlocked ? undefined : unapprovedPull);
+        }
         entries = await readQueue(github, repo, reviewApp ? 'main' : base);
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
         // revokes unmatched known refs when it reads a nonempty queue.
