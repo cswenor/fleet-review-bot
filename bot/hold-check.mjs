@@ -156,7 +156,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     reviewer = { id: data.id, login };
   };
   let pullHeadBlocked = false;
-  let nativePullBlocked = false;
+  let nativeDeniedHead;
   let unapprovedPull;
   let headChanged = false;
   const noteHeadChange = (number, sha) => {
@@ -172,15 +172,27 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const observeQueuePage = onPullHeadChanged && ((entries) => {
     for (const { pullRequest } of entries) noteHeadChange(pullRequest?.number, pullRequest?.headRefOid);
   });
+  const observeNativeVeto = (candidate, inspected) => {
+    if (!nativeBlock || candidate?.number !== pull.number) return;
+    if (!inspected) {
+      if (typeof candidate.base?.ref !== 'string') return;
+      // A stale evaluation can still provide deny-only evidence about the actual PR.
+      try { inspected = inspectPull(candidate, { number: pull.number, base: candidate.base.ref }); }
+      catch { return; } // Invalid live data proves no metadata veto.
+    }
+    const veto = nativeBlock.action === 'converted_to_draft' ? candidate.draft
+      : inspected.gate.gates.some((gate) => !gate.ticked);
+    if (veto) nativeDeniedHead = inspected.sha;
+  };
   const inspectAuthorityPull = (candidate, expected) => {
     const checkLiveBase = noteBlockedPullHead && expected.head === target && typeof candidate?.base?.ref === 'string';
+    if (nativeBlock && (candidate?.base?.ref !== expected.base || candidate?.head?.sha !== expected.head)) {
+      observeNativeVeto(candidate);
+    }
     const result = inspectPull(candidate, checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
     if (!result.pass && result.sha === target) {
       pullHeadBlocked = true;
-      if (nativeBlock && result.number === pull.number) {
-        nativePullBlocked ||= nativeBlock.action === 'converted_to_draft' ? candidate.draft
-          : result.gate.gates.some((gate) => !gate.ticked);
-      }
+      observeNativeVeto(candidate, result);
     }
     if (checkLiveBase) requireData(candidate.base.ref === expected.base, 'Live PR base changed');
     return result;
@@ -331,7 +343,11 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       requireData(context.eventName === 'pull_request_target'
         && Number.isSafeInteger(pull?.number) && typeof pull.base?.ref === 'string', 'Unsupported or incomplete PR event');
       base = pull.base.ref;
-      if (reviewer) requireData(base === 'main', 'Configured App approval supports main only');
+      if (reviewer && base !== 'main') {
+        // Unsupported bases do not reach the authority reads below.
+        observeNativeVeto(pull);
+        throw new Error('Configured App approval supports main only');
+      }
       const result = await livePull(pull.number, target, base);
       requireData(result.pass, 'PR is held, draft, or has an unticked Gate');
       requireData((await livePull(pull.number, target, base)).pass, 'PR changed during evaluation');
@@ -384,7 +400,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         if (pullHeadBlocked || unapprovedPull !== undefined) {
           noteBlockedPullHead?.(pullHeadBlocked ? undefined : unapprovedPull);
         }
-        if (nativePullBlocked) nativeBlock.notify();
+        if (nativeDeniedHead !== undefined) nativeBlock.notify(nativeDeniedHead);
         entries ??= await readQueue(github, repo, reviewApp ? 'main' : base, observeQueuePage);
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
         // revokes unmatched known refs when it reads a nonempty queue.

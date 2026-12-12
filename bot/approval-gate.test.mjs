@@ -830,7 +830,47 @@ for (const [action, deny] of [
     assert.equal(result(f, affected).conclusion, 'failure');
     assert.equal(result(f, unrelated).conclusion, 'success');
   });
+
+  test(`native ${action} revokes omitted main groups after a live retarget`, async () => {
+    const f = queuedFixture();
+    await f.gate.reconcile();
+    const [unrelated, affected] = f.queue.map((entry) => entry.headCommit.oid);
+    assert.equal(result(f, affected).conclusion, 'success');
+    f.queue.pop();
+    const pull = f.pulls[1];
+    const snapshot = structuredClone(pull);
+    deny(pull);
+    pull.base.ref = 'release';
+    await f.delivery('pull_request', action, snapshot);
+    assert.equal(result(f, pull.head.sha).conclusion, 'failure');
+    assert.equal(result(f, affected).conclusion, 'failure');
+    assert.equal(result(f, unrelated).conclusion, 'success');
+  });
 }
+
+test('a live Gate veto after head drift revokes an omitted group sharing the new head', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const omitted = f.queue.pop().headCommit.oid;
+  const visible = f.queue[0].headCommit.oid;
+  assert.equal(result(f, omitted).conclusion, 'success');
+  const pull = f.pulls[2]; // Not a queue member.
+  pull.body = '- [ ] Gate: owner sign-off';
+  const snapshot = structuredClone(pull);
+  const nextHead = f.pulls[1].head.sha;
+  const request = f.github.request;
+  let reads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/3` && ++reads === 2) {
+      pull.head.sha = nextHead;
+    }
+    return request(method, endpoint, body);
+  };
+  await f.delivery('pull_request', 'edited', snapshot);
+  assert.equal(result(f, nextHead).conclusion, 'failure');
+  assert.equal(result(f, omitted).conclusion, 'failure');
+  assert.equal(result(f, visible).conclusion, 'success');
+});
 
 test('a Gate edit still observes a head move after the first native PR read', async () => {
   const nextHead = sha('b');

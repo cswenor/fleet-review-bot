@@ -217,7 +217,7 @@ export class ApprovalGate {
     let number;
     let head = payload.pull_request?.head?.sha;
     let blockedPull = false;
-    let nativeDenial = false;
+    let nativeDeniedHead;
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
@@ -250,8 +250,8 @@ export class ApprovalGate {
               blockedPull = true;
               unapprovedPull = reviewedPull;
             } : undefined,
-            nativeBlock: nativeAction ? { action: payload.action, notify: () => {
-              nativeDenial = true;
+            nativeBlock: nativeAction ? { action: payload.action, notify: (sha) => {
+              nativeDeniedHead = sha;
               blockedPull = true;
             } } : undefined,
             onPullHeadChanged: (sha) => { changedHead = sha; },
@@ -265,6 +265,7 @@ export class ApprovalGate {
       throw error;
     } finally {
       if (blockedPull || changedHead) {
+        const nativeDenial = nativeDeniedHead !== undefined;
         // Visible groups and queue-error fallback retain their normal priority.
         const listedAtHead = (member) => member.number === number && member.head === head;
         const confirmListed = unapprovedPull !== undefined
@@ -295,13 +296,14 @@ export class ApprovalGate {
             if (!blockedPull) return;
 
             // Additional reads and writes must not take budget from existing revocations.
-            const sharedOnly = (members) => members?.some((member) => member.head === head) && !listed(members);
+            const sharedHead = nativeDeniedHead ?? head;
+            const sharedOnly = (members) => members?.some((member) => member.head === sharedHead) && !listed(members);
             if (unapprovedPull !== undefined) {
               if (confirmListed || !this.dependencies.values().some(sharedOnly)) return;
               const current = await this.confirmReceiptPull(unapprovedPull, number, head);
               if (current?.head.sha !== head) return;
             }
-            const { error } = await this.revokeReceiptGroups(number, head, sharedOnly);
+            const { error } = await this.revokeReceiptGroups(number, sharedHead, sharedOnly);
             recordReceiptError(error, nativeDenial);
           });
         } catch (error) {
