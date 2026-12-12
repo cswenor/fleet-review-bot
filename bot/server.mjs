@@ -137,15 +137,15 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
           }
         }
         const budgetHealthy = githubBudget === null || githubBudget.state !== 'fault';
-        const cancellationRecoveryBlocked = scheduler.rejectedCancellationChecks?.size || scheduler.startupRecoveryPending;
+        const revocationsPending = Boolean(store.get('SELECT 1 FROM approval_gate_revocations LIMIT 1'));
         const ok = !runtime.modeDegraded && runner === 'up' && gateway === 'up' && alive && reconciled
-          && !cancellationRecoveryBlocked && publicationFailures.length === 0 && mergeFailures.length === 0 && budgetHealthy;
+          && !revocationsPending && publicationFailures.length === 0 && mergeFailures.length === 0 && budgetHealthy;
         const failures = [
           ...(runtime.modeDegraded ? ['admission_degraded'] : []),
           ...(runner !== 'up' ? ['runner_unavailable'] : []),
           ...(gateway !== 'up' ? ['gateway_unavailable'] : []),
           ...(!alive ? ['tick_stale'] : []), ...(!reconciled ? ['reconcile_stale'] : []),
-          ...(cancellationRecoveryBlocked ? ['cancellation_check_rejected'] : []),
+          ...(revocationsPending ? ['approval_gate_revocations_pending'] : []),
           ...(publicationFailures.length ? ['publication_pending'] : []),
           ...(mergeFailures.length ? ['merge_pending'] : []),
           ...(!budgetHealthy ? ['github_budget_accounting_unavailable'] : []),

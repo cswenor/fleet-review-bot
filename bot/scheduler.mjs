@@ -36,13 +36,6 @@ class PriorityDiscoveryUnavailable extends Error {
   }
 }
 
-class CancellationCheckRejected extends Error {
-  constructor(review, cause) {
-    super(cause.message, { cause });
-    this.review = review;
-  }
-}
-
 class SchedulerTickFailure extends Error {
   constructor(stage, cause) {
     super(cause?.message ?? 'scheduler_tick_failed', { cause });
@@ -268,8 +261,6 @@ export class Scheduler {
     catch { return false; }
   }
   processDelivery(id) {
-    // Intake is durable; review execution must wait for startup recovery.
-    if (this.startupRecoveryPending) return Promise.resolve();
     const delivery = this.store.get('SELECT * FROM deliveries WHERE id=?', id);
     const marked = [];
     const pending = [];
@@ -312,18 +303,17 @@ export class Scheduler {
     const rerequest = this.store.get('SELECT * FROM rerequests WHERE delivery_id=?', id);
     const remaining = delivery.pending_native_json === null ? null : JSON.parse(delivery.pending_native_json);
     const exhausted = delivery.attempts >= 3 && !rerequest;
-    if (exhausted && remaining?.length !== 0 && !this.store.hasPendingRevocations(id)) throw new Error('Delivery retries exhausted');
-    this.store.run('UPDATE deliveries SET attempts=attempts+1,updated_at=? WHERE id=?', this.now(), id);
     if (remaining !== null || exhausted) {
-      try {
-        if (!exhausted && remaining.length) await this.applyDeliveryOperations(id, remaining, true);
-      } finally {
-        await this.drainDeliveryRevocations(id, { recoveryOnly: true });
-      }
+      await this.drainDeliveryRevocations(id);
       if (exhausted && remaining?.length !== 0) throw new Error('Delivery retries exhausted');
+      if (remaining.length) {
+        this.store.run('UPDATE deliveries SET attempts=attempts+1,updated_at=? WHERE id=?', this.now(), id);
+        await this.applyDeliveryOperations(id, remaining, true);
+      }
       this.store.processedDelivery(id, this.now());
       return;
     }
+    this.store.run('UPDATE deliveries SET attempts=attempts+1,updated_at=? WHERE id=?', this.now(), id);
     if (rerequest) {
       if (this.mode !== 'off') await withRequestPhase('deliveries', rerequest.pr, () => this.queueRerequest(rerequest, 'rerequested'));
       this.store.processedDelivery(id, this.now());
@@ -332,15 +322,7 @@ export class Scheduler {
     const payload = JSON.parse(delivery.payload_json);
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
     this.dirtyDelivery(delivery.event, payload);
-    const retryPlan = delivery.attempts > 0 && this.store.hasPendingRevocations(id);
-    try {
-      await this.approvalGate?.delivery(delivery.event, payload, id, delivery.attempts + 1);
-    } catch (error) {
-      // Preserve legacy fail-before-operation behavior. A later discovery
-      // failure cannot prevent an earlier exact target from being revoked.
-      if (retryPlan && error.code !== 'approval_gate_normal_retry_pending') await this.drainDeliveryRevocations(id);
-      throw error;
-    }
+    await this.approvalGate?.delivery(delivery.event, payload, id, delivery.attempts + 1);
     const pr = payload.pull_request;
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     const operations = this.mode === 'off' ? [] : this.deliveryOperations(delivery.event, payload, {
@@ -355,10 +337,14 @@ export class Scheduler {
           operation.latestReviewId = this.deliveryReviewBoundary(operation.pr);
         }
       }
-      this.checkpointDeliveryOperations(id, operations);
+      // The deny journal holds this suffix before its first native attempt.
+      this.store.transaction(() => {
+        this.checkpointDeliveryOperations(id, operations);
+        this.store.run('UPDATE deliveries SET attempts=attempts-1 WHERE id=?', id);
+      });
+      throw new Error('Approval-gate revocations pending');
     }
-    await this.applyDeliveryOperations(id, operations, checkpoint);
-    if (checkpoint) throw new Error('Approval-gate revocations pending');
+    await this.applyDeliveryOperations(id, operations, false);
     this.store.processedDelivery(id, this.now());
   }
   deliveryReviewBoundary(pr) {
@@ -403,30 +389,36 @@ export class Scheduler {
       else await this.resumeCancellationTerminals(pr);
     } finally { await this.disarm(pr); }
   }
-  async drainDeliveryRevocations(id, options) {
+  async drainDeliveryRevocations(id) {
     if (!this.store.hasPendingRevocations(id)) return;
-    await this.approvalGate?.drainRevocations(id, options);
+    await this.approvalGate?.drainRevocations(id, { recoveryOnly: true });
     if (this.store.hasPendingRevocations(id)) throw new Error('Approval-gate revocations pending');
   }
   async #recoverExactRevocations() {
     if (this.mode === 'off' || !this.approvalGate) return;
-    for (const { delivery_id } of this.store.all(`SELECT DISTINCT delivery_id FROM approval_gate_revocations
-      WHERE app_id=? AND repo=? ORDER BY delivery_id`, this.github.appId, this.github.repo)) {
+    const plans = this.store.all(`SELECT delivery_id FROM approval_gate_revocations
+      WHERE app_id=? AND repo=? GROUP BY delivery_id ORDER BY MIN(rowid)`, this.github.appId, this.github.repo);
+    if (!plans.length) return;
+    // Keep already handled (or deferred) deliveries out of the ordinary retry pass.
+    const swept = new Set(plans.map(({ delivery_id }) => delivery_id));
+    for (const { delivery_id } of plans) {
       if (this.now() < this.github.retryAt || this.github.budgetFailure) break;
-      try { await this.drainDeliveryRevocations(delivery_id, { recoveryOnly: true }); }
+      try { await this.drainDeliveryRevocations(delivery_id); }
       catch (error) {
         this.log({ event: 'approval_gate_revocation_retry_failed', cause: safeErrorCause(error) });
+        if (error.code === 'github_budget_deferred' || error.code === 'github_rate_limited' || /^(ERR_)?SQLITE/u.test(error.code ?? '')) break;
       }
     }
+    return swept;
   }
-  async retryReceivedNow({ plansOnly = false } = {}) {
+  async retryReceivedNow(swept) {
     if (this.mode === 'off') return;
     for (const delivery of this.store.all(`SELECT id FROM deliveries WHERE state='received'
       AND received_at<=? AND updated_at<=?
-      AND (pending_native_json='[]' OR EXISTS (SELECT 1 FROM approval_gate_revocations WHERE delivery_id=deliveries.id)
-        OR (?=0 AND attempts<3))
+      AND (pending_native_json='[]' OR EXISTS (SELECT 1 FROM approval_gate_revocations WHERE delivery_id=deliveries.id) OR attempts<3)
       AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id)`,
-    this.now() - 15000, this.now() - 15000, Number(plansOnly))) {
+    this.now() - 15000, this.now() - 15000)) {
+      if (swept?.has(delivery.id)) continue;
       try { await this.processDeliveryNow(delivery.id); } catch (error) {
         if (this.reconcileCounts) this.reconcileCounts.failed++;
         const clean = (value, limit) => sanitize(value, { secrets: this.publisher?.secrets ?? [], limit });
@@ -668,14 +660,7 @@ export class Scheduler {
     }
     if (failure) {
       if (!(['github_rate_limited', 'github_budget_deferred'].includes(failure.code) && Number.isSafeInteger(failure.retryAt))
-        && failure.message !== 'github_timeout' && !(failure.github?.status >= 500 && failure.github.status <= 599)) {
-        // Only a rejection of this particular check lookup/write can open the
-        // independent deny-only path. Local faults and shared limits cannot.
-        if (this.publisher.isCancellationCheckRejection?.(row, failure)) {
-          throw new CancellationCheckRejected(row.id, failure);
-        }
-        throw failure;
-      }
+        && failure.message !== 'github_timeout' && !(failure.github?.status >= 500 && failure.github.status <= 599)) throw failure;
       const result = JSON.parse(this.store.review(row.id).result_json);
       result.cancellation_terminal_pending.retry_at = Math.max(this.now() + 1000,
         Number.isSafeInteger(failure.retryAt) ? failure.retryAt : this.now() + 60000);
@@ -695,32 +680,9 @@ export class Scheduler {
       await this.finishCancellationTerminal(row);
     }
   }
-  async #resumeMaintenanceCancellationTerminals() {
-    try { await this.resumeCancellationTerminals(); }
-    catch (error) {
-      if (error instanceof CancellationCheckRejected) (this.rejectedCancellationChecks ??= new Set()).add(error.review);
-      throw error;
-    }
-    for (const id of this.rejectedCancellationChecks ?? []) {
-      const row = this.store.review(id);
-      const pending = JSON.parse(row?.result_json ?? '{}').cancellation_terminal_pending;
-      if (!pending || pending.check_done) this.rejectedCancellationChecks.delete(id);
-    }
-    return !this.rejectedCancellationChecks?.size;
-  }
   async recover({ waitForPublications = true } = {}) {
-    try { if (!await this.#resumeMaintenanceCancellationTerminals()) return; }
-    catch (error) {
-      if (waitForPublications || !(error instanceof CancellationCheckRejected)) throw error;
-      // Start intake and the timer, but defer the ordinary recovery pass until
-      // the native terminal fence clears. The timer can still pay exact denials.
-      this.startupRecoveryPending = true;
-      this.recordTickFailure(new SchedulerTickFailure('maintenance', error));
-      return;
-    }
-    await this.#recoverExecutions(waitForPublications);
-  }
-  async #recoverExecutions(waitForPublications) {
+    const swept = await this.#recoverExactRevocations();
+    await this.resumeCancellationTerminals();
     if (this.mode === 'off') { await this.reconcileArmed(); return; }
     const rows = this.store.all("SELECT * FROM reviews WHERE status IN ('running','publishing')");
     // Fast CI still owns admission. No runner dispatch or in-progress check
@@ -764,7 +726,7 @@ export class Scheduler {
     await this.resumeRestartTerminals();
     if (waitForPublications) {
       await this.reconcileRerequests();
-      await this.retryReceivedNow();
+      await this.retryReceivedNow(swept);
       await Promise.all([...resumes, ...starts]);
     } else {
       // Startup installs HTTP intake and the execution timer after initialization,
@@ -773,7 +735,7 @@ export class Scheduler {
         cause: sanitize(error.message, { secrets: this.publisher?.secrets ?? [], limit: 1000 }) }));
       this.serialize(async () => {
         await this.reconcileRerequests();
-        await this.retryReceivedNow();
+        await this.retryReceivedNow(swept);
       }).catch(error => this.log({ event: 'recovery_maintenance_failed',
         cause: sanitize(error.message, { secrets: this.publisher?.secrets ?? [], limit: 1000 }) }));
     }
@@ -1495,13 +1457,13 @@ export class Scheduler {
     }
     return unresolved;
   }
-  async reconcile() {
+  async reconcile(swept) {
     if (this.mode === 'off') return;
     return withReconcileMetrics(this.log, async () => {
       this.disarmSweep = new Map();
       this.reconcileCounts = { skipped: 0, failed: 0, recovered: 0, deferred: 0 };
       this.reconcileSoonAt = null;
-      try { await this.reconcileNow(); }
+      try { await this.reconcileNow(swept); }
       catch (error) {
         if (!this.deferBudget(error, null, 'sweep')) {
           this.reconcileCounts.failed++;
@@ -1517,10 +1479,10 @@ export class Scheduler {
       }
     });
   }
-  async reconcileNow() {
+  async reconcileNow(swept) {
     await withRequestPhase('rerequests', null, () => this.reconcileRerequests());
     const unresolved = await withRequestPhase('disarm', null, () => this.reconcileArmed());
-    await withRequestPhase('deliveries', null, () => this.retryReceivedNow());
+    await withRequestPhase('deliveries', null, () => this.retryReceivedNow(swept));
     // Durable lane progress must not wait behind an unrelated informational scan.
     const hadActiveLane = this.mergeLaneEnabled && Boolean(this.store.activeMergeBatch() || this.store.pendingBatchPublications().length);
     if (hadActiveLane && unresolved.size === 0) await withRequestPhase('lane', null, () => this.advanceMergeLane([]));
@@ -2064,16 +2026,11 @@ export class Scheduler {
   tick() {
     // Every existing timer tick observes executions, even when the authority queue
     // is blocked. Per-row leases prevent duplicate polls and publications.
-    const pump = this.startupRecoveryPending ? undefined
-      : this.executionPump().catch((cause) => { throw new SchedulerTickFailure('execution_pump', cause); });
-    if (this.busy) return pump ?? Promise.resolve();
+    const pump = this.executionPump().catch((cause) => { throw new SchedulerTickFailure('execution_pump', cause); });
+    if (this.busy) return pump;
     this.busy = true;
     const maintenance = this.serialize(() => this.tickNow())
-      .then(async () => {
-        if (this.rejectedCancellationChecks?.size) return;
-        this.lastTickCompletedAt = this.now();
-        await Promise.all(await this.refill());
-      })
+      .then(async () => { this.lastTickCompletedAt = this.now(); await Promise.all(await this.refill()); })
       .catch((cause) => { throw new SchedulerTickFailure('maintenance', cause); })
       .finally(() => { this.busy = false; });
     return Promise.all([pump, maintenance]);
@@ -2081,42 +2038,21 @@ export class Scheduler {
   async tickNow() {
     try {
       if (this.admission) this.mode = (await this.admission.refresh()).mode;
-      let terminalRejection;
-      try {
-        await this.#resumeMaintenanceCancellationTerminals();
-      } catch (error) {
-        if (!(error instanceof CancellationCheckRejected)) throw error;
-        terminalRejection = error;
-      }
-      if (this.rejectedCancellationChecks?.size) {
-        // A per-check retry deadline fences native work, not the independent
-        // exact denials. Shared GitHub admission still governs every write.
-        await this.#recoverExactRevocations();
-        if (terminalRejection) throw terminalRejection;
-        return;
-      }
-      if (this.startupRecoveryPending) {
-        await this.#recoverExecutions(false);
-        this.startupRecoveryPending = false;
-        return;
-      }
+      const swept = await this.#recoverExactRevocations();
+      await this.resumeCancellationTerminals();
       if (this.mode === 'off') { await this.reconcileArmed(); return; }
       if (this.now() < this.github?.retryAt) return;
-      try {
-        await this.approvalGate?.reconcile();
-      } catch (error) {
-        await this.retryReceivedNow({ plansOnly: true });
-        throw error;
-      }
+      await this.approvalGate?.reconcile();
       await this.resumeRestartTerminals();
       await this.reconcileRerequests();
-      await this.retryReceivedNow();
+      const sweepDue = this.now() - this.lastReconcileAt >= 300000
+        || (this.reconcileSoonAt !== null && this.now() >= this.reconcileSoonAt);
+      if (!sweepDue) await this.retryReceivedNow(swept);
       for (const pr of [...this.statusDue]) {
         this.statusDue.delete(pr);
         try { await this.refreshStatus(pr); } catch { this.log({ event: 'status_refresh_failed', pr }); }
       }
-      if (this.now() - this.lastReconcileAt >= 300000
-        || (this.reconcileSoonAt !== null && this.now() >= this.reconcileSoonAt)) await this.reconcile();
+      if (sweepDue) await this.reconcile(swept);
       else if (this.mergeLaneEnabled && this.now() - this.lastLaneReconcileAt >= this.reconcileIntervalMs
         && (this.store.activeMergeBatch() || this.laneCandidates.length)) {
         this.lastLaneReconcileAt = this.now();

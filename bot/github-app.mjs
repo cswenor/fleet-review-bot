@@ -15,14 +15,6 @@ export function githubRequestNotDispatched(error, method, path) {
   return Boolean(request && request.method === method && request.path === path && request.notDispatched === true);
 }
 
-export function githubHTTPFailureMatches(error, method, path, { paginated = false } = {}) {
-  const request = requestDispatch.get(error);
-  if (!request?.responded || request.method !== method) return false;
-  if (!paginated) return request.path === path;
-  const prefix = `${path}${path.includes('?') ? '&' : '?'}per_page=100&page=`;
-  return request.path.startsWith(prefix) && /^[1-9]\d*$/u.test(request.path.slice(prefix.length));
-}
-
 function localAdmission(callback, method, path, attempted = false) {
   try { return callback(); }
   catch (error) {
@@ -197,7 +189,6 @@ export class GitHubApp {
       latencyMs += Math.max(0, metricTime() - started);
       finish({ status: response.status, latencyMs, outcome: 'http_error' });
       const failure = this.failure(method, path, response, detail, token);
-      requestDispatch.set(failure, { method, path, responded: true });
       if (!['GET', 'PATCH'].includes(method) && response.status >= 400 && response.status < 500) {
         // A received mutation rejection remains conclusive even if authorization changed.
         throw failure;
