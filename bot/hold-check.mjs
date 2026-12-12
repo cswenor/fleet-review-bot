@@ -159,13 +159,15 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let unapprovedPull;
   let headChanged = false;
   const noteHeadChange = (number, sha) => {
-    if (!onPullHeadChanged || number !== pull.number || !SHA.test(sha) || sha === target) return false;
+    if (!onPullHeadChanged || number !== pull.number || !SHA.test(sha) || sha === target) return;
     headChanged = true;
     onPullHeadChanged(sha);
-    return true;
   };
-  const observeLiveHead = (candidate) =>
-    candidate?.state === 'open' && noteHeadChange(candidate.number, candidate.head?.sha);
+  const observeLiveHead = (candidate) => {
+    if (candidate?.state === 'open' || candidate?.state === 'closed') {
+      noteHeadChange(candidate.number, candidate.head?.sha);
+    }
+  };
   const observeQueuePage = onPullHeadChanged && ((entries) => {
     for (const { pullRequest } of entries) noteHeadChange(pullRequest?.number, pullRequest?.headRefOid);
   });
@@ -208,7 +210,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let memberHead;
   const livePull = async (number, head, base) => {
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
-    requireData(!observeLiveHead(data), 'PR head changed during evaluation');
+    if (onPullHeadChanged && data?.number === number) observeLiveHead(data);
     const result = inspectAuthorityPull(data, { number, head, base });
     await requireApproval(number, result.sha);
     if (reviewer && group) {
@@ -227,7 +229,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     for (let page = 1; page <= MAX_PAGES; page++) {
       const { data } = await github.rest.pulls.list({ ...repo, state: 'open', per_page: 100, page });
       requireData(Array.isArray(data) && data.length <= 100, 'Unknown open PR page');
-      requireData(!onPullHeadChanged || !data.some(observeLiveHead), 'PR head changed during evaluation');
+      // Record deny-only observations before validating the membership snapshot.
+      if (onPullHeadChanged) for (const candidate of data) observeLiveHead(candidate);
       const first = results.length;
       let unsupportedBase = false;
       for (const candidate of data) {
@@ -343,14 +346,14 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     // Preserve the final live read and its normal failure path, even after queue drift.
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
-    if (headChanged) {
-      // Only a denial from the queue observation itself reuses that read.
-      entries = mainEntries;
-      throw new Error('PR head changed during evaluation');
-    }
     // A missing built entry does not prove that the known queue ref is gone.
     // Leave its existing check alone; only a group evaluation can grant success.
     if (!group && isKnownSyntheticHead(target)) return false;
+    if (headChanged) {
+      // A drift-only denial reuses the already validated queue read.
+      entries = mainEntries;
+      throw new Error('PR head changed during evaluation');
+    }
     stage = 'publish';
     reason = 'evaluation_failed';
     await status(target, 'success', 'Live hold, draft, and Gate checks passed');

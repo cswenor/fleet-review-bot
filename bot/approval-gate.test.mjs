@@ -410,6 +410,7 @@ for (const observation of [
   'final PR list', 'hold live PR read', 'dismissal receipt confirmation', 'hold failure queue read',
   'healthy-path queue read', 'later queue head', 'partial queue read',
   'receipt confirmation after queue drift', 'final PR list after queue drift',
+  'closed live PR read', 'closed receipt confirmation', 'paginated final PR list',
 ]) {
   test(`head drift observed in ${observation} fails the new head and stored groups`, async () => {
     const f = queuedFixture();
@@ -436,7 +437,20 @@ for (const observation of [
       pull.head = { sha: next };
       if (observation.startsWith('hold')) pull.labels = [{ name: 'hold' }];
     };
-    if (observation === 'final PR list') {
+    if (observation === 'paginated final PR list') {
+      const request = f.github.request;
+      let firstPages = 0;
+      f.github.request = (method, endpoint, body) => {
+        if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`)) {
+          const page = new URL(endpoint, 'https://api.github.com').searchParams.get('page');
+          if (page === '1' && ++firstPages === 2) {
+            return [...Array.from({ length: 99 }, (_, i) => pr(i + 10, sha('7'))), pr(1, sha('8'))];
+          }
+          if (page === '2') return [pr(1, next)];
+        }
+        return request(method, endpoint, body);
+      };
+    } else if (observation === 'final PR list') {
       f.github.graphql = (...args) => { move(); return graphql(...args); };
     } else if (observation === 'partial queue read') {
       f.github.graphql = async (query, variables) => {
@@ -464,15 +478,16 @@ for (const observation of [
         return graphql(...args);
       };
     }
-    if (observation === 'receipt confirmation after queue drift') f.reviews.set(1, []);
-    if (['dismissal receipt confirmation', 'hold live PR read', 'later queue head'].includes(observation)) {
-      if (observation === 'dismissal receipt confirmation') f.reviews.set(1, []);
+    if (observation.includes('receipt confirmation')) f.reviews.set(1, []);
+    if (['dismissal receipt confirmation', 'hold live PR read', 'later queue head', 'closed live PR read',
+      'closed receipt confirmation'].includes(observation)) {
       const request = f.github.request;
       let liveReads = 0;
       f.github.request = (method, endpoint, body) => {
         if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) {
           if (observation === 'later queue head') pull.head = { sha: sha('8') };
           else move();
+          if (observation.startsWith('closed')) pull.state = 'closed';
         }
         return request(method, endpoint, body);
       };
@@ -491,17 +506,19 @@ for (const observation of [
       .map((check) => check.conclusion), ['failure']);
     for (const group of [sha('d'), sha('e')]) assert.equal(result(f, group).conclusion, 'failure');
     assert.equal(result(f, sha('f')).conclusion, 'success');
-    if (observation === 'later queue head' || laterRestDrift) {
+    if (observation === 'later queue head' || laterRestDrift || observation === 'paginated final PR list') {
       assert.equal(result(f, sha('8')), undefined, 'only fail the last changed head');
     }
     if (observation === 'partial queue read' || observation === 'final PR list after queue drift') {
       assert.equal(queueReads, 2, 'existing queue fallback ran');
+    } else if (observation === 'healthy-path queue read' || observation === 'hold failure queue read') {
+      assert.equal(queueReads, 1, 'reuse the queue read for invalidation');
     }
-    else if (observation.endsWith('queue read')) assert.equal(queueReads, 1, 'reuse the queue read for invalidation');
 
     f.github.graphql = graphql;
     f.queue.length = 0;
     pull.head = { sha: next };
+    pull.state = 'open';
     pull.labels = [];
     f.reviews.set(1, approved(next));
     await f.delivery('pull_request_review', 'submitted');
