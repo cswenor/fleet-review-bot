@@ -9,6 +9,8 @@ const SHA = /^[0-9a-f]{40}$/u;
 const HEAD_CHANGED = 'PR head changed during evaluation; re-evaluating';
 const QUEUE_REFS = 'refs/heads/gh-readonly-queue/main/';
 const deferredSweep = (error) => ['github_budget_deferred', 'github_rate_limited'].includes(error?.code);
+const isDismissal = (event, payload) => event === 'pull_request_review' && payload.action === 'dismissed';
+const isHoldAddition = (event, payload) => event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
 
 // Only the deployed App's installation token publishes this check. Actions
 // callers retain the generic hold-only status; no PR workflow is authority.
@@ -212,6 +214,12 @@ export class ApprovalGate {
     return pass && !failed;
   }
 
+  revocationBackedOff(event, payload) {
+    return payload?.repository?.full_name === this.github.repo
+      && (isDismissal(event, payload) || isHoldAddition(event, payload))
+      && this.github.budget?.serverBackoffActive();
+  }
+
   async delivery(event, payload) {
     if (payload.repository?.full_name !== this.github.repo) return;
     let number;
@@ -238,8 +246,8 @@ export class ApprovalGate {
         // A delayed webhook is only a PR identity hint: fetch its current head.
         number = payload.pull_request?.number ?? payload.number;
         if (!Number.isSafeInteger(number) || number < 1) throw new Error('Missing approval-gate PR identity');
-        const dismissed = event === 'pull_request_review' && payload.action === 'dismissed';
-        const held = event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
+        const dismissed = isDismissal(event, payload);
+        const held = isHoldAddition(event, payload);
         const nativeAction = event === 'pull_request' && ['converted_to_draft', 'edited'].includes(payload.action);
         const pr = await this.github.request('GET', `${this.base}/pulls/${number}`);
         if (nativeAction && pr?.number !== number) throw new Error('Mismatched approval-gate PR identity');
