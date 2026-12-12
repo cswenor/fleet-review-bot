@@ -149,12 +149,24 @@ export class ApprovalGate {
     }
   }
 
+  nextNormalRevocationOrder(id) {
+    return this.store.get(`SELECT COALESCE(MAX(normal_order),0)+1 AS next_order FROM approval_gate_revocations
+      WHERE delivery_id=? AND app_id=? AND repo=?`, id, this.github.appId, this.github.repo).next_order;
+  }
+
   recordRevocations(id, heads, member, priority) {
     const evidence = this.now();
-    for (const sha of heads) this.store.run(`INSERT INTO approval_gate_revocations
-      (delivery_id,app_id,repo,head_sha,member_pr,priority,evidence_at) VALUES(?,?,?,?,?,?,?)
-      ON CONFLICT(delivery_id,app_id,repo,head_sha,drift_attempt) DO UPDATE SET priority=min(priority,excluded.priority)`,
-    id, this.github.appId, this.github.repo, sha, member, priority, evidence);
+    let normalOrder;
+    for (const sha of heads) {
+      // A receipt's insertion order is not its first normal observation order.
+      if (priority < REVOCATION_ORDER.listed) normalOrder ??= this.nextNormalRevocationOrder(id);
+      this.store.run(`INSERT INTO approval_gate_revocations
+        (delivery_id,app_id,repo,head_sha,member_pr,priority,evidence_at,normal_order) VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(delivery_id,app_id,repo,head_sha,drift_attempt) DO UPDATE SET
+          priority=min(priority,excluded.priority),normal_order=COALESCE(normal_order,excluded.normal_order)`,
+      id, this.github.appId, this.github.repo, sha, member, priority, evidence, normalOrder ?? null);
+      if (normalOrder !== undefined) normalOrder++;
+    }
   }
 
   settleRevocations(sha) {
@@ -167,8 +179,11 @@ export class ApprovalGate {
   *orderedRevocations(id, priority = null, includePending) {
     const targets = this.store.all(`SELECT head_sha,MIN(priority) AS priority FROM approval_gate_revocations
       WHERE delivery_id=? AND app_id=? AND repo=? GROUP BY head_sha
-      HAVING ? IS NULL OR MIN(priority)=? ORDER BY MIN(priority),MIN(rowid)`,
-    id, this.github.appId, this.github.repo, includePending ? null : priority, priority);
+      HAVING ? IS NULL OR MIN(priority)=?
+      ORDER BY MIN(priority),CASE WHEN ? IS NULL THEN
+        COALESCE(MIN(normal_order) FILTER (WHERE priority=${REVOCATION_ORDER.primary}),MIN(normal_order))
+      END,MIN(rowid)`,
+    id, this.github.appId, this.github.repo, includePending ? null : priority, priority, priority);
     if (priority !== null) {
       // A receipt already journaled for normal recovery can still be due in
       // its legacy presentation phase if the visible/fallback write missed it.
@@ -332,10 +347,11 @@ export class ApprovalGate {
       // Only a newer observation in this evaluation can replace this candidate.
       // An earlier attempt may already have dispatched its selected head.
       this.store.run(`INSERT INTO approval_gate_revocations
-        (delivery_id,app_id,repo,head_sha,member_pr,priority,evidence_at,drift_attempt) VALUES(?,?,?,?,?,?,?,?)
+        (delivery_id,app_id,repo,head_sha,member_pr,priority,evidence_at,drift_attempt,normal_order) VALUES(?,?,?,?,?,?,?,?,?)
         ON CONFLICT(delivery_id,app_id,repo,drift_attempt) WHERE drift_attempt>0
         DO UPDATE SET head_sha=excluded.head_sha,evidence_at=excluded.evidence_at`,
-      id, this.github.appId, this.github.repo, sha, number, REVOCATION_ORDER.drifted, this.now(), attempt);
+      id, this.github.appId, this.github.repo, sha, number, REVOCATION_ORDER.drifted, this.now(), attempt,
+      this.nextNormalRevocationOrder(id));
       recordGroups(listed, number, REVOCATION_ORDER.listed);
     };
     const observeDenial = (observation) => {

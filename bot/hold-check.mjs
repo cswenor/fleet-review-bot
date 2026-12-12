@@ -42,11 +42,13 @@ export function groupMembers(group, entries) {
   return members;
 }
 
+const isLivePull = (pr, { number, base }) => pr?.number === number && pr.state === 'open' && pr.base?.ref === base
+  && SHA.test(pr.head?.sha) && typeof pr.draft === 'boolean'
+  && (pr.body === null || typeof pr.body === 'string')
+  && Array.isArray(pr.labels) && pr.labels.every((label) => typeof label?.name === 'string');
+
 export function inspectPull(pr, { number, head, base }) {
-  requireData(pr?.number === number && pr.state === 'open' && pr.base?.ref === base
-    && SHA.test(pr.head?.sha) && typeof pr.draft === 'boolean'
-    && (pr.body === null || typeof pr.body === 'string')
-    && Array.isArray(pr.labels) && pr.labels.every((label) => typeof label?.name === 'string'), 'Unknown live PR data');
+  requireData(isLivePull(pr, { number, base }), 'Unknown live PR data');
   requireData(!head || pr.head.sha === head, 'Stale event head');
   const gate = mergeGate(pr);
   return { pass: !pr.draft && gate.pass, sha: pr.head.sha, number, gate };
@@ -173,6 +175,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const observeQueuePage = onPullHeadChanged && ((entries) => {
     for (const { pullRequest } of entries) noteHeadChange(pullRequest?.number, pullRequest?.headRefOid);
   });
+  const recordMemberDrift = (number) => recordDenials?.([target], number, false, true);
   const inspectAuthorityPull = (candidate, expected) => {
     const checkLiveBase = noteBlockedPullHead && expected.head === target && typeof candidate?.base?.ref === 'string';
     const driftedMember = group && expected.head && candidate?.head?.sha !== expected.head;
@@ -181,7 +184,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (driftedMember) {
       // The identity and metadata match the live member, not the queue SHA.
       // Deny the synthetic check; do not infer a failure for the member's SHA.
-      recordDenials?.([target], result.number, false, true);
+      recordMemberDrift(result.number);
       requireData(false, 'Stale event head');
     }
     if (!result.pass) {
@@ -233,7 +236,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     const result = inspectAuthorityPull(data, { number, head, base });
     await requireApproval(number, result.sha);
     if (reviewer && group) {
-      const shared = await sharedHeadPulls(head);
+      const shared = await sharedHeadPulls(head, { number, base });
       const present = shared.pulls.some((candidate) => candidate.number === number);
       const pass = present && shared.pulls.every((candidate) => candidate.pass);
       if (present && !pass) reason = 'member_blocked';
@@ -241,7 +244,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     return result;
   };
-  const sharedHeadPulls = async (sharedHead = target) => {
+  const sharedHeadPulls = async (sharedHead = target, member) => {
     const results = [];
     const numbers = new Set();
     const bases = new Set();
@@ -261,6 +264,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
           unsupportedBase ||= Boolean(reviewer) && candidate.base.ref !== 'main';
           results.push(inspectAuthorityPull(candidate,
             { number: candidate.number, head: sharedHead, base: candidate.base.ref }));
+        } else if (member && isLivePull(candidate, member)) {
+          // Correlate drift before the SHA filter discards the member. Keep
+          // listing, review, and membership validation unchanged.
+          recordMemberDrift(member.number);
         }
       }
       // Check the page's hold metadata before rejecting its base or reading reviews.

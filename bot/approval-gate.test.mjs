@@ -800,7 +800,62 @@ test(`promotion preserves receipt-map order with one presentation slot (retry: $
 });
 }
 
-test('verified merge-group member drift survives failed writes and delivery exhaustion', async (t) => {
+test('normal recovery keeps visible prefix order after reverse-order receipt promotion', async (t) => {
+  const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-normal-order-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const start = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const gate = start();
+  const first = sha('d');
+  const second = sha('e');
+  await gate.delivery('merge_group', f.payload);
+  await gate.delivery('merge_group', { ...f.payload, merge_group: {
+    ...f.payload.merge_group, head_sha: first, base_sha: sha('c'), head_ref: f.refs[0].ref,
+  } });
+  assert.equal(result(f, first).conclusion, 'success');
+  assert.equal(result(f, second).conclusion, 'success');
+  const pull = f.pulls[0];
+  pull.labels = [{ name: 'hold' }];
+  const firstPath = `${root}/check-runs/${result(f, first).id}`;
+  const secondPath = `${root}/check-runs/${result(f, second).id}`;
+  const request = f.github.request;
+  const reached = Promise.withResolvers();
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'PATCH' && (endpoint === firstPath || endpoint === secondPath)) {
+      reached.resolve(endpoint);
+      return new Promise(() => {});
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'normal-prefix-order';
+  const event = 'pull_request';
+  const payload = { action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: pull };
+  store.receiveDelivery(id, event, payload, f.gate.now());
+  void gate.delivery(event, payload, id).catch(() => {});
+  assert.equal(await reached.promise, firstPath, 'fresh writes still begin at the first visible prefix');
+  store.close();
+
+  f.queue.length = 0;
+  store = new Store(path);
+  const app = new GitHubApp({
+    appId: f.github.appId, repo: repository, now: f.gate.now,
+    budget: new GitHubBudget({ store, scope: 'normal-prefix-order', now: f.gate.now,
+      limits: { presentation: { charge: 1 }, review: { charge: 1 } } }),
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => Response.json(await request(method, new URL(url).pathname, JSON.parse(body))),
+  });
+  app.token = async () => 'fixture';
+  f.github.request = (method, endpoint, body) => method === 'PATCH' && (endpoint === firstPath || endpoint === secondPath)
+    ? app.request(method, endpoint, body) : request(method, endpoint, body);
+  await assert.rejects(start().drainRevocations(id), { code: 'github_budget_deferred' });
+  assert.equal(result(f, first).conclusion, 'failure');
+  assert.equal(result(f, second).conclusion, 'success', 'the second normal write is still deferred');
+});
+
+for (const observedAt of ['direct GET', 'shared list', 'absent list member', 'malformed list member']) {
+test(`merge-group member drift recovery from ${observedAt}`, async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-group-member-drift-'));
   const path = join(directory, 'state.sqlite');
@@ -815,9 +870,15 @@ test('verified merge-group member drift survives failed writes and delivery exha
   const target = f.payload.merge_group.head_sha;
   const checkId = result(f, target).id;
   const drift = sha('8');
-  f.pulls[0].head.sha = drift;
+  if (observedAt === 'direct GET') f.pulls[0].head.sha = drift;
   const request = f.github.request;
   f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`) && observedAt !== 'direct GET') {
+      const [member, ...peers] = f.pulls;
+      if (observedAt === 'absent list member') return peers;
+      return [{ ...member, head: { sha: drift }, ...(observedAt === 'malformed list member' && { draft: undefined }) },
+        ...peers];
+    }
     if (method === 'PATCH' && endpoint.endsWith(`/${checkId}`) && body?.conclusion === 'failure') {
       throw new Error('Group check temporarily unwritable');
     }
@@ -838,9 +899,11 @@ test('verified merge-group member drift survives failed writes and delivery exha
   store = new Store(path);
   scheduler = start();
   await scheduler.retryReceivedNow();
-  assert.equal(result(f, target).conclusion, 'failure');
-  assert.equal(result(f, drift), undefined, 'only the synthetic check was denied');
+  const confirmed = observedAt === 'direct GET' || observedAt === 'shared list';
+  assert.equal(result(f, target).conclusion, confirmed ? 'failure' : 'success');
+  assert.equal(result(f, drift), undefined, 'only the synthetic check can be denied');
 });
+}
 
 test('exhausted recovery pays independent saved receipts after a hard normal failure', async (t) => {
   const f = queuedFixture();
