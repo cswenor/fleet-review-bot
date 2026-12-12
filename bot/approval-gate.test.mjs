@@ -6,7 +6,6 @@ import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { Store } from './store.mjs';
 import { GitHubBudget, githubPriority } from './github-budget.mjs';
 import { GitHubApp } from './github-app.mjs';
@@ -317,153 +316,6 @@ function unbuiltTailFixture() {
   return f;
 }
 
-test('empty-queue discovery reports only current exact green checks without writing', async (t) => {
-  const f = queuedFixture();
-  await f.gate.reconcile();
-  const old = result(f, sha('e'));
-  f.queue.length = 0;
-  f.checks.push({ ...old, id: 100, head_sha: sha('d'), conclusion: 'neutral' });
-  f.refs.push({ ref: `${f.refs[1].ref}-wrong-app`, object: { sha: sha('8') } },
-    { ref: `${f.refs[1].ref}-missing`, object: { sha: sha('9') } });
-  f.checks.push({ ...old, id: 101, head_sha: sha('8'), app: { id: f.github.appId + 1 } });
-  const emitted = Promise.withResolvers();
-  const store = new Store(':memory:');
-  t.after(() => store.close());
-  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now, log: emitted.resolve });
-  const before = f.writes.length;
-  await gate.reconcile();
-  const event = await Promise.race([emitted.promise, delay(1000, null, { ref: false })]);
-  assert.deepEqual(event, { event: 'app_approval_empty_queue_green_refs', head_shas: [sha('e')] });
-  assert.deepEqual(gate.emptyQueueDiscovery, { lastCompleteAt: f.gate.now(), failure: null, greenHeads: [sha('e')] });
-  assert.equal(f.writes.length, before, 'a cold observation must not change any check');
-  assert.equal(store.get('SELECT count(*) AS n FROM approval_gate_heads WHERE head_sha=?', sha('e')).n, 0);
-});
-
-test('a stalled empty-queue discovery does not hold a signed review dismissal', async (t) => {
-  const f = fixture();
-  await f.gate.delivery('pull_request_review', { action: 'submitted', repository: { full_name: repository }, pull_request: f.pulls[0] });
-  const started = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  const request = f.github.request;
-  f.github.request = (method, endpoint, body) => {
-    if (endpoint.includes('/git/matching-refs/')) {
-      assert.equal(githubPriority(), 'presentation');
-      started.resolve();
-      return release.promise;
-    }
-    return request(method, endpoint, body);
-  };
-  const store = new Store(':memory:');
-  const scheduler = new Scheduler({ store, github: f.github, publisher: new Publisher({ github: f.github, store }),
-    approvalGate: f.gate, mode: 'advisory', mergeLaneEnabled: false });
-  const secret = 'fixture-webhook-secret';
-  const server = createWebhookServer({ store, scheduler, secret, appId: f.github.appId });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    release.resolve([]);
-    await scheduler.operations;
-    await new Promise((resolve) => server.close(resolve));
-    store.close();
-  });
-  const pass = scheduler.serialize(() => f.gate.reconcile());
-  await Promise.race([started.promise, delay(1000, null, { ref: false })]);
-  f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
-  const body = JSON.stringify({ action: 'dismissed', repository: { full_name: repository }, pull_request: f.pulls[0] });
-  const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body, headers: {
-    'x-github-event': 'pull_request_review', 'x-github-delivery': 'dismiss-while-observing',
-    'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`,
-  } });
-  assert.equal(response.status, 202);
-  await Promise.race([scheduler.operations, delay(1000, null, { ref: false })]);
-  assert.equal(result(f).conclusion, 'failure');
-  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', 'dismiss-while-observing').state, 'processed');
-  release.resolve([]);
-  await pass;
-});
-
-test('diagnostic discovery cannot initiate low-priority auth that a signed dismissal would join', async (t) => {
-  const f = fixture();
-  const store = new Store(':memory:');
-  const budget = new GitHubBudget({ store, scope: 'diagnostic-auth', now: f.gate.now,
-    limits: { presentation: { charge: 1 } } });
-  const auth = Promise.withResolvers();
-  let diagnosticAuth = 0;
-  let reviewAuth = 0;
-  let readsUntilExpiry = 0;
-  const app = new GitHubApp({
-    appId: f.github.appId, repo: repository, budget, now: f.gate.now,
-    privateKey: generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
-    fetchImpl: async (url, { method, body }) => {
-      const endpoint = new URL(url);
-      const input = body === undefined ? undefined : JSON.parse(body);
-      if (endpoint.pathname === `${root}/installation`) {
-        if (githubPriority() === 'presentation') {
-          diagnosticAuth++;
-          await auth.promise;
-        } else reviewAuth++;
-        return Response.json({ id: 123 });
-      }
-      if (endpoint.pathname === '/app/installations/123/access_tokens') {
-        return Response.json({ token: 'fixture-renewed', expires_at: new Date(f.gate.now() + 3600000).toISOString() });
-      }
-      if (endpoint.pathname === '/graphql') {
-        // The last normal sweep read returns just as the renewal threshold passes.
-        if (readsUntilExpiry > 0 && --readsUntilExpiry === 0) app.cachedToken.expiresAt = f.gate.now() + 300000;
-        return Response.json({ data: await f.github.graphql(input.query, input.variables) });
-      }
-      if (endpoint.pathname.includes('/commits/')) {
-        return Response.json({ check_runs: await f.github.paginate(endpoint.pathname) });
-      }
-      return Response.json(await f.github.request(method, endpoint.pathname + endpoint.search, input));
-    },
-  });
-  // Use a clean presentation slot after the normal sweep by ageing its review charges
-  // out while leaving the token exactly at the renewal threshold.
-  app.cachedToken = { token: 'fixture-old', expiresAt: f.gate.now() + 3600000, installationId: 123 };
-  let budgetClock = f.gate.now();
-  budget.clock = () => budgetClock;
-  const gate = new ApprovalGate({ github: app, now: f.gate.now });
-  const scheduler = new Scheduler({ store, github: app, publisher: new Publisher({ github: app, store }),
-    approvalGate: gate, mode: 'advisory', mergeLaneEnabled: false });
-  const secret = 'fixture-auth-webhook';
-  const server = createWebhookServer({ store, scheduler, secret, appId: app.appId });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    auth.resolve();
-    await scheduler.operations;
-    await new Promise((resolve) => server.close(resolve));
-    store.close();
-  });
-  await scheduler.serialize(async () => {
-    await gate.delivery('pull_request_review', { action: 'submitted', repository: { full_name: repository }, pull_request: f.pulls[0] });
-    const readQueue = app.graphql.bind(app);
-    app.graphql = async (...args) => {
-      const age = readsUntilExpiry === 1;
-      const data = await readQueue(...args);
-      if (age) budgetClock += 3660000;
-      return data;
-    };
-    readsUntilExpiry = 2; // The open PR's shared-head scan, then the scheduler's queue snapshot.
-    await gate.reconcile();
-  });
-  await new Promise(setImmediate);
-  f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
-  const body = JSON.stringify({ action: 'dismissed', repository: { full_name: repository }, pull_request: f.pulls[0] });
-  const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body, headers: {
-    'x-github-event': 'pull_request_review', 'x-github-delivery': 'dismiss-token-boundary',
-    'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`,
-  } });
-  assert.equal(response.status, 202);
-  await new Promise(setImmediate);
-  auth.resolve();
-  await scheduler.operations;
-  assert.equal(result(f).conclusion, 'failure');
-  assert.equal(diagnosticAuth, 0, 'diagnostics must not mint a token');
-  assert.equal(reviewAuth, 1, 'signed intake renews independently at review priority');
-  assert.equal(gate.emptyQueueDiscovery.failure, 'deferred');
-  assert.equal(gate.emptyQueueDiscovery.reason, 'no_valid_token');
-});
-
 test('a due approval sweep reports client backoff without GitHub I/O', async (t) => {
   const f = queuedFixture();
   await f.gate.reconcile();
@@ -492,6 +344,42 @@ test('a due approval sweep reports client backoff without GitHub I/O', async (t)
   assert.equal(approvalGateSweep.lastCompleteAt, lastCompleteAt);
   assert.equal((await fetch(`${base}/ready`)).status, 200);
   assert.equal(outbound, 0);
+});
+
+test('a failed receipt cleanup keeps approval sweep health unhealthy after a later tick', async (t) => {
+  const f = fixture();
+  const store = new Store(':memory:');
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await gate.reconcile();
+  const lastCompleteAt = f.gate.now();
+  const scheduler = new Scheduler({ store, github: f.github, publisher: new Publisher({ github: f.github, store }),
+    approvalGate: gate, now: f.gate.now, mode: 'advisory', mergeLaneEnabled: false });
+  const server = createWebhookServer({ store, scheduler, secret: 'fixture-cleanup', now: f.gate.now, revision: sha('a'),
+    fetchImpl: async () => ({ ok: true }) });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise((resolve) => server.close(resolve)); store.close(); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  assert.equal((await fetch(`${base}/health`)).status, 200);
+
+  store.db.exec(`CREATE TRIGGER reject_cleanup BEFORE DELETE ON approval_gate_heads
+    BEGIN SELECT RAISE(ABORT, 'fixture cleanup failed'); END;`);
+  f.pulls.length = 0;
+  f.advance();
+  await assert.rejects(scheduler.tickNow(), /fixture cleanup failed/u);
+  await scheduler.tickNow();
+  scheduler.lastTickCompletedAt = f.gate.now();
+  const failed = await fetch(`${base}/health`);
+  assert.equal(failed.status, 503);
+  assert.deepEqual((await failed.json()).approvalGateSweep, { lastCompleteAt, failure: 'error' });
+  assert.equal((await fetch(`${base}/ready`)).status, 200);
+
+  store.db.exec('DROP TRIGGER reject_cleanup');
+  f.advance();
+  await scheduler.tickNow();
+  scheduler.lastTickCompletedAt = f.gate.now();
+  const recovered = await fetch(`${base}/health`);
+  assert.equal(recovered.status, 200);
+  assert.deepEqual((await recovered.json()).approvalGateSweep, { lastCompleteAt: f.gate.now(), failure: null });
 });
 
 test('a due ledger-blocked sweep preserves the final signed dismissal retry', async (t) => {

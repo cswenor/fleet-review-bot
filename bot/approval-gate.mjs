@@ -13,8 +13,6 @@ const deferredSweep = (error) => ['github_budget_deferred', 'github_rate_limited
 // Only the deployed App's installation token publishes this check. Actions
 // callers retain the generic hold-only status; no PR workflow is authority.
 export class ApprovalGate {
-  #discovery;
-
   constructor({ github, store = null, now = Date.now, intervalMs = 300000, reviewer = REVIEW_BOT, wait = sleep, log = () => {} }) {
     this.github = github;
     this.store = store;
@@ -22,7 +20,6 @@ export class ApprovalGate {
     this.intervalMs = intervalMs;
     this.nextAt = 0;
     this.sweep = { lastCompleteAt: null, failure: null };
-    this.emptyQueueDiscovery = { lastCompleteAt: null, failure: null, greenHeads: [] };
     this.reviewer = reviewer;
     this.wait = wait;
     this.log = log;
@@ -71,17 +68,6 @@ export class ApprovalGate {
     };
   }
 
-  async #liveCheck(sha, options) {
-    const path = `${this.base}/commits/${sha}/check-runs?check_name=${APPROVAL_GATE}&filter=all`;
-    const checks = await this.github.paginate(path, 'check_runs', undefined, options);
-    let newest = null;
-    for (const check of checks) {
-      if (check.name === APPROVAL_GATE && check.head_sha === sha && check.app?.id === Number(this.github.appId)
-        && Number.isSafeInteger(check.id) && (!newest || check.id > newest.id)) newest = check;
-    }
-    return newest;
-  }
-
   async publish(sha, state, description, diagnostic) {
     if (diagnostic) {
       const { stage, reason, group_head, member_head } = diagnostic;
@@ -94,12 +80,17 @@ export class ApprovalGate {
     if (existing === undefined) {
       this.store?.run('INSERT OR IGNORE INTO approval_gate_heads(app_id,repo,head_sha) VALUES(?,?,?)',
         this.github.appId, this.github.repo, sha);
+      const path = `${this.base}/commits/${sha}/check-runs?check_name=${APPROVAL_GATE}&filter=all`;
+      let checks;
       try {
-        existing = await this.#liveCheck(sha);
+        checks = await this.github.paginate(path, 'check_runs');
       } catch (error) {
         if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation') return false;
         throw error;
       }
+      const own = checks.filter((check) => check.name === APPROVAL_GATE && check.head_sha === sha
+        && check.app?.id === Number(this.github.appId) && Number.isSafeInteger(check.id));
+      existing = own.sort((a, b) => b.id - a.id)[0] ?? null;
       this.checks.set(sha, existing);
       if (existing) this.store?.run(
         'UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
@@ -353,42 +344,20 @@ export class ApprovalGate {
     if (this.now() >= this.nextAt) this.sweep = { lastCompleteAt: this.sweep.lastCompleteAt, failure: 'deferred', reason };
   }
 
-  #observeEmptyQueue() {
-    // Diagnostic reads must not occupy the scheduler's signed-delivery chain
-    // or mutate the check and dependency caches used by its writer.
-    this.#discovery ??= withGitHubPriority('presentation', async () => {
-      try {
-        const options = { cachedTokenOnly: true };
-        const refs = await this.github.request('GET', `${this.base}/git/matching-refs/${QUEUE_REFS.slice('refs/'.length)}`,
-          undefined, undefined, options);
-        if (!Array.isArray(refs)) throw new Error('Unknown approval-gate queue refs');
-        const heads = new Set();
-        for (const ref of refs) {
-          const sha = ref?.object?.sha;
-          if (!ref?.ref?.startsWith(QUEUE_REFS) || !SHA.test(sha)) throw new Error('Invalid approval-gate queue ref');
-          heads.add(sha);
-        }
-        const greenHeads = [];
-        for (const sha of heads) {
-          const check = await this.#liveCheck(sha, options);
-          if (check?.status === 'completed' && check.conclusion === 'success') greenHeads.push(sha);
-        }
-        this.emptyQueueDiscovery = { lastCompleteAt: this.now(), failure: null, greenHeads };
-        if (greenHeads.length) this.log({ event: 'app_approval_empty_queue_green_refs', head_shas: greenHeads });
-      } catch (error) {
-        const noToken = error.code === 'github_no_valid_token';
-        const failure = noToken || deferredSweep(error) ? 'deferred' : 'error';
-        const reason = noToken ? 'no_valid_token' : failure;
-        const { lastCompleteAt, greenHeads } = this.emptyQueueDiscovery;
-        this.emptyQueueDiscovery = { lastCompleteAt, greenHeads, failure, reason };
-        this.log({ event: 'app_approval_empty_queue_ref_scan_failed', reason });
-      }
-    }).finally(() => { this.#discovery = undefined; });
-  }
-
   async reconcile() {
     if (this.now() < this.nextAt) return;
     this.nextAt = this.now() + this.intervalMs;
+    try {
+      await this.#reconcileDue();
+    } catch (error) {
+      this.sweep = { lastCompleteAt: this.sweep.lastCompleteAt,
+        failure: deferredSweep(error) || this.now() < this.github.retryAt ? 'deferred' : 'error' };
+      throw error;
+    }
+    this.sweep = { lastCompleteAt: this.now(), failure: null };
+  }
+
+  async #reconcileDue() {
     this.observed = new Set();
     let complete = false;
     let entries;
@@ -447,13 +416,9 @@ export class ApprovalGate {
       }
       complete = failures.length === 0;
       if (failures.length) throw new AggregateError(failures, 'Approval-gate reconciliation incomplete');
-    } catch (error) {
-      this.sweep = { lastCompleteAt: this.sweep.lastCompleteAt,
-        failure: deferredSweep(error) || this.now() < this.github.retryAt ? 'deferred' : 'error' };
-      throw error;
     } finally {
       if (complete) for (const sha of this.checks.keys()) {
-        // Read-only empty-queue diagnostics cannot retire a known group.
+        // An empty queue skipped ref discovery, so it cannot retire a known group.
         if (this.observed.has(sha) || (!entries.length && this.isKnownSyntheticHead(sha))) continue;
         this.checks.delete(sha);
         this.dependencies.delete(sha);
@@ -462,7 +427,5 @@ export class ApprovalGate {
       }
       this.observed = null;
     }
-    this.sweep = { lastCompleteAt: this.now(), failure: null };
-    if (!entries.length) this.#observeEmptyQueue();
   }
 }

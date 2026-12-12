@@ -4,7 +4,7 @@
 
 - If an approval event observes that its PR moved during evaluation, fail `app-approval` on the last observed head other than the one under evaluation, and revoke known merge groups containing that PR. An incomplete queue scan can provide evidence of drift, but cannot grant approval.
 - When a review dismissal or hold label uncovers a confirmed block, fail the evaluated PR head and affected visible merge groups. Also revoke known groups omitted from GitHub's queue view if a member shares the blocked commit, even if the blocked PR is not queued. Receipt-only revocation uses the low-priority request budget. Retries evaluate the PR again.
-- `/health` reports the last complete approval sweep and records when the scheduler skips a due sweep because the GitHub client is already rate limited. After an empty-queue sweep, read-only discovery also reports live synthetic refs with green App checks. Discovery runs outside the signed webhook processing queue and does not revoke checks.
+- `/health` reports the last complete approval sweep and becomes unhealthy if a sweep fails or if the scheduler skips a due sweep because the GitHub client is already rate limited.
 - Keep approvals for unchanged merge-queue prefixes when another PR joins behind them.
 - Require regular Git files for trusted review policy, reviewer configuration, and verdict thresholds. Symlinks, submodules, and directories are rejected.
 
