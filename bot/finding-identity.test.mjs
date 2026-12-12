@@ -78,12 +78,13 @@ test('pinned blocker fingerprints survive retry and only enroll legacy rows from
   assert.equal(unanchored.report.findingFingerprints, undefined);
   store.update(unanchored.row.id, { status: 'cancelled' });
   const first = await review(original, [finding, another]);
-  assert.match(first.report.findingFingerprints?.[0] ?? '', /^[0-9a-f]{64}$/u);
-  const originalFingerprint = first.report.findingFingerprints[0];
+  const [firstFinding, secondFinding] = first.report.findings;
+  const originalFingerprint = first.report.findingFingerprints?.get(firstFinding);
+  assert.match(originalFingerprint ?? '', /^[0-9a-f]{64}$/u);
   assert.notEqual(originalFingerprint, finding.fingerprint);
-  assert.notEqual(originalFingerprint, first.report.findingFingerprints[1]);
-  // Model and workspace fixtures are not identity authorities. Simulate a pre-upgrade F1 row.
-  first.report.findingFingerprints[0] = null;
+  assert.notEqual(originalFingerprint, first.report.findingFingerprints.get(secondFinding));
+  // Simulate a pre-upgrade F1 row.
+  first.report.findingFingerprints.delete(firstFinding);
   complete(first);
   assert.equal(stored()[0], null);
   const secondFingerprint = stored()[1];

@@ -325,13 +325,13 @@ export class Mirror {
       return hashFinding(finding, cache.get(key));
     };
     let fingerprints;
-    for (const [index, finding] of findings.entries()) {
+    for (const finding of findings) {
       if (finding.severity !== 'blocking') continue;
       const origin = finding.status === 'still_open' ? origins[finding.id] : undefined;
       if (finding.status !== 'new' && origin?.file !== finding.file) continue;
       const candidate = await fingerprint(head, finding);
       if (candidate && (!origin || candidate === await fingerprint(origin.sha, origin))) {
-        (fingerprints ??= [])[index] = candidate;
+        (fingerprints ??= new Map()).set(finding, candidate);
       }
     }
     return fingerprints;

@@ -316,7 +316,8 @@ export class Store {
         Object.assign(review, JSON.parse(current.result_json));
         return;
       }
-      const intent = JSON.parse(JSON.stringify(review));
+      const { findingFingerprints, ...input } = review;
+      const intent = JSON.parse(JSON.stringify(input));
       if (intent.result.pass && !intent.findingsAssigned && !intent.carried_forward_from) {
         const proposed = new Set(intent.result.policyReclassifiedIds);
         const blockers = new Set(this.findings(current.pr, true).map(({ id }) => id));
@@ -325,7 +326,9 @@ export class Store {
         const pending = [], fingerprints = [];
         for (const [index, finding] of intent.findings.entries()) {
           if (requiresVerdict(finding)) continue;
-          fingerprints.push(intent.findingFingerprints?.[index]);
+          // The scheduler can omit findings before intent. Evidence is tied to the
+          // finding object, not its position in the original reviewer report.
+          fingerprints.push(findingFingerprints?.get(review.findings[index]));
           pending.push(finding);
         }
         const assigned = this.saveFindings(current, pending, fingerprints);
@@ -334,10 +337,10 @@ export class Store {
         intent.findings = intent.findings.map((finding) => requiresVerdict(finding) ? finding : assigned[index++]);
         intent.findingsAssigned = true;
       }
-      delete intent.findingFingerprints;
       intent.publication_id = current.publication_id ?? current.id;
       intent.publication_state ??= 'pending';
       this.update(current.id, { status: 'publishing', result_json: JSON.stringify(intent) });
+      delete review.findingFingerprints;
       Object.assign(review, intent);
     });
   }

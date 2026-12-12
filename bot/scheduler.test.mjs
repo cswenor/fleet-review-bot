@@ -2194,6 +2194,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
     fresh.priorFindingIds = previous.map((finding) => finding.id);
     fresh.findings = [...resolutions, reviewFinding('P2', 'New minor'), reviewFinding('P3', 'New nit')];
     if (!minorsOnly && !rediscovered) fresh.findings.push(reviewFinding('blocking', 'New correctness defect'));
+    if (scenario === 'blocking') fresh.findingFingerprints = new Map([[fresh.findings.at(-1), 'f'.repeat(64)]]);
     f.scheduler.verdict.evaluate = async (review) => ({
       decision: review.findings.some(({ severity, status }) => severity === 'blocking' && status !== 'resolved') ? 'block' : 'approve',
     });
@@ -2224,6 +2225,9 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
     assert.equal(f.store.findings(1).find((finding) => finding.id === target).severity, liveFinding?.severity ?? 'P2');
     assert.equal(f.store.findings(1).find((finding) => finding.title === 'New correctness defect')?.severity,
       minorsOnly || rediscovered ? undefined : 'blocking');
+    if (scenario === 'blocking') {
+      assert.equal(f.store.findings(1).find(({ title }) => title === 'New correctness defect').fingerprint, 'f'.repeat(64));
+    }
     assert.equal(f.store.findings(1).some((finding) => finding.title === 'New minor'), !demote);
     assert.equal(f.store.findings(1).some((finding) => finding.title === 'New nit'), !demote);
     assert.deepEqual(published.suggestions, demote ? [
