@@ -1414,10 +1414,12 @@ test('unknown synthetic authority retries the same failed transport write withou
   assert.equal(store.hasPendingRevocations(id), false);
 });
 
-test('exhausted receipt presentation does not stop the independent periodic live sweep', async (t) => {
+for (const startup of [false, true]) {
+test(`presentation refusal does not block already-paid native work (startup: ${startup})`, async (t) => {
   const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-presentation-independent'));
   const store = new Store(':memory:');
-  t.after(() => store.close());
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
   const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
   await gate.reconcile();
   const target = sha('e');
@@ -1431,13 +1433,35 @@ test('exhausted receipt presentation does not stop the independent periodic live
   const id = 'blocked-presentation';
   store.receiveDelivery(id, 'pull_request', {}, f.gate.now());
   gate.recordRevocations(id, [target], 1, 2);
-  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
+
+  const paidId = 'paid-bound-suffix';
+  const paid = sha('7');
+  store.receiveDelivery(paidId, 'pull_request', {}, f.gate.now());
+  gate.recordRevocations(paidId, [paid], 4, 0);
+  store.run('UPDATE deliveries SET pending_native_json=? WHERE id=?', JSON.stringify([{
+    type: 'enqueue', pr: 4, head_sha: sha('8'), base_ref: 'main', reason: 'synchronize',
+    due: f.gate.now() + 3600000, latestReviewId: null,
+  }]), paidId);
+  await gate.drainRevocations(paidId);
+  assert.equal(store.hasPendingRevocations(paidId), false);
+
+  const queued = [];
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false,
+    workRoot: directory, sessionsRoot: directory, publisher: { queued: async (row) => queued.push(row.head_sha) } });
+  const paginate = f.github.paginate;
+  f.github.paginate = (url, key) => url.startsWith(`${root}/pulls?`) ? [] : paginate(url, key);
   f.advance();
-  await scheduler.tick();
-  assert.equal(result(f, sha('a')).conclusion, 'failure');
+  if (startup) await scheduler.recover();
+  else {
+    await scheduler.tick();
+    assert.equal(result(f, sha('a')).conclusion, 'failure');
+  }
   assert.equal(result(f, target).conclusion, 'success');
   assert.equal(store.hasPendingRevocations(id), true);
+  assert.deepEqual(queued, [sha('8')]);
+  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', paidId).state, 'processed');
 });
+}
 
 test('a later live hold revokes a same-pass verified success after journal replay', async (t) => {
   const f = queuedFixture();

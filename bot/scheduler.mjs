@@ -439,9 +439,10 @@ export class Scheduler {
       catch (error) {
         this.log({ event: 'approval_gate_revocation_retry_failed', cause: safeErrorCause(error) });
         if (error.code === 'github_budget_deferred' || error.code === 'github_rate_limited' || /^(ERR_)?SQLITE/u.test(error.code ?? '')) {
-          pass.blocked = true;
-          pass.allowLiveGate = error.priority === 'presentation'
-            && ['github_core_reserve', 'github_hourly_budget'].includes(error.reason);
+          // Stop this journal pass even for a presentation-only quota refusal,
+          // but only a shared failure can withhold ordinary maintenance.
+          pass.blocked = !(error.priority === 'presentation'
+            && ['github_core_reserve', 'github_hourly_budget'].includes(error.reason));
           break;
         }
       }
@@ -2081,9 +2082,8 @@ export class Scheduler {
       const pass = await this.#recoverExactRevocations();
       await this.resumeCancellationTerminals();
       if (this.mode === 'off') { await this.reconcileArmed(); return; }
-      if ((pass?.blocked && !pass.allowLiveGate) || this.now() < this.github?.retryAt) return;
+      if (pass?.blocked || this.now() < this.github?.retryAt) return;
       await this.approvalGate?.reconcile();
-      if (pass?.blocked) return;
       await this.resumeRestartTerminals();
       await this.reconcileRerequests();
       const sweepDue = this.now() - this.lastReconcileAt >= 300000
