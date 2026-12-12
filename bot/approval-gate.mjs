@@ -253,7 +253,7 @@ export class ApprovalGate {
   async revokeReceiptGroups(number, head) {
     let failed = false;
     for (const [sha, members] of this.dependencies) {
-      if (!members?.some((member) => member.number === number)) continue;
+      if (!members?.some((member) => member.number === number && member.head === head)) continue;
       try {
         if (await this.publish(sha, 'failure', 'Member approval or hold blocked; re-evaluation required') === false) {
           this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });

@@ -686,13 +686,23 @@ test('a dispatched historical write whose retry is deferred surfaces the failed 
   assert.equal(result(f, sha('d')).conclusion, 'success');
 });
 
+test('denial of a different SHA does not revoke a stored member head', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  const evaluated = sha('9');
+  f.pulls[0].head.sha = evaluated;
+  await f.delivery('pull_request_review', 'dismissed');
+  assert.equal(result(f, evaluated).conclusion, 'failure');
+  for (const head of [sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
+});
+
 test('a failed group write follows the held PR head failure without revoking an unrelated legacy group', async () => {
   const f = queuedFixture();
   await f.gate.reconcile();
   const old = structuredClone(f.pulls[1]);
-  const currentHead = f.pulls[2].head.sha;
-  f.pulls[1].head.sha = currentHead;
-  f.reviews.set(2, approved(currentHead));
+  const currentHead = f.pulls[1].head.sha;
+  old.head.sha = f.pulls[2].head.sha;
   f.pulls[1].labels = [{ name: 'hold' }];
   f.queue.pop();
   f.gate.dependencies.set(sha('d'), null);

@@ -309,6 +309,29 @@ test('durable budget refusal counts no wire attempt, preserves merge reserve and
   assert.equal(calls, 2, 'expired budget does not bypass the authority guard');
 });
 
+test('a budget-deferred installation token refresh leaves the outer write undispatched', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const budget = new GitHubBudget({
+    store, scope: '7:owner/repo', now: () => 1000000, limits: { presentation: { charge: 1 } },
+  });
+  const calls = [];
+  const app = new GitHubApp({ appId: 7, privateKey, repo: 'owner/repo', budget, now: () => 1000000,
+    fetchImpl: async (url) => {
+      calls.push(new URL(url).pathname);
+      return Response.json({ id: 8 });
+    },
+  });
+  const path = '/repos/owner/repo/check-runs/9';
+  await assert.rejects(withGitHubPriority('presentation', () => app.request('PATCH', path, {})), (error) => {
+    assert.equal(error.code, 'github_budget_deferred');
+    assert.equal(githubRequestNotDispatched(error, 'PATCH', path), true);
+    assert.equal(githubRequestNotDispatched(error.cause, 'POST', '/app/installations/8/access_tokens'), true);
+    return true;
+  });
+  assert.deepEqual(calls, ['/repos/owner/repo/installation']);
+});
+
 test('every retry is charged, authenticated informational 304 refunds charge only, authority stays unconditional', async (t) => {
   const store = new Store(':memory:'); t.after(() => store.close());
   const budget = new GitHubBudget({ store, scope: '7:owner/repo', now: () => 1000000 });
