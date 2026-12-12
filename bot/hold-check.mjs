@@ -144,6 +144,12 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       target_url: `${context.serverUrl ?? 'https://github.com'}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}` });
   };
   let reviewer;
+  let pullHeadBlocked = false;
+  const inspectAuthorityPull = (candidate, expected) => {
+    const result = inspectPull(candidate, expected);
+    if (!result.pass && result.sha === target) pullHeadBlocked = true;
+    return result;
+  };
   const requireApproval = async (number, sha) => {
     if (!reviewer) return;
     let latest;
@@ -167,13 +173,13 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       if (data.length < 100) { complete = true; break; }
     }
     requireData(complete, 'Review pagination limit exceeded');
-    requireData(latest?.review.state === 'APPROVED' && latest.review.commit_id === sha,
-      'Missing configured Review App exact-head approval');
+    const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha;
+    if (!approved && sha === target) pullHeadBlocked = true;
+    requireData(approved, 'Missing configured Review App exact-head approval');
   };
   let stage = 'setup';
   let reason = 'evaluation_failed';
   let memberHead;
-  let pullAuthorityVerified = false;
   const livePull = async (number, head, base) => {
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
     await requireApproval(number, data?.head?.sha);
@@ -184,7 +190,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       if (present && !pass) reason = 'member_blocked';
       requireData(pass, 'A PR sharing a queue member head lacks authority');
     }
-    return inspectPull(data, { number, head, base });
+    return inspectAuthorityPull(data, { number, head, base });
   };
   const sharedHeadPulls = async (sharedHead = target) => {
     const results = [];
@@ -200,12 +206,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         bases.add(candidate.base.ref);
         if (candidate.head.sha === sharedHead) {
           if (reviewer) requireData(candidate.base.ref === 'main', 'Shared head includes an unsupported App base branch');
-          const eventPull = !group && candidate.number === pull.number;
-          if (eventPull) pullAuthorityVerified = false;
           await requireApproval(candidate.number, sharedHead);
-          const result = inspectPull(candidate, { number: candidate.number, head: sharedHead, base: candidate.base.ref });
-          if (eventPull) pullAuthorityVerified = result.pass;
-          results.push(result);
+          results.push(inspectAuthorityPull(candidate,
+            { number: candidate.number, head: sharedHead, base: candidate.base.ref }));
         }
       }
       if (data.length < 100) return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };
@@ -286,7 +289,6 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       const result = await livePull(pull.number, target, base);
       requireData(result.pass, 'PR is held, draft, or has an unticked Gate');
       requireData((await livePull(pull.number, target, base)).pass, 'PR changed during evaluation');
-      pullAuthorityVerified = true;
     }
     // Commit statuses are SHA-scoped, not PR-scoped: another branch with this
     // head must not clear a held PR's failure. Reconcile all matching open PRs.
@@ -326,7 +328,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       try {
         // A queue read can omit a still-live group. Revoke known dependencies
         // after failing the current PR head, not merely on receipt of a webhook.
-        if (!pullAuthorityVerified) await revokeBlockedPullGroups?.();
+        if (pullHeadBlocked) await revokeBlockedPullGroups?.();
         entries = await readQueue(github, repo, reviewApp ? 'main' : base);
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
         // revokes unmatched known refs when it reads a nonempty queue.

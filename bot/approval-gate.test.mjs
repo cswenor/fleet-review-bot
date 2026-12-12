@@ -414,6 +414,36 @@ test('dismissing a human review leaves groups green when App approval still pass
   for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
 });
 
+test('a same-head hold blocks groups listing the member PR on its dismissal delivery', async () => {
+  const f = queuedFixture();
+  const peer = pr(4);
+  f.pulls.push(peer);
+  f.reviews.set(4, approved());
+  await f.gate.reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'success');
+  peer.labels = [{ name: 'hold' }];
+  f.queue.length = 0;
+  await f.delivery('pull_request_review', 'dismissed');
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
+});
+
+test('a failed shared-head review read alone does not revoke stored group authority', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  const request = f.github.request;
+  let reads = 0;
+  f.github.request = async (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls/1/reviews?`) && ++reads === 3) {
+      throw new Error('Review lookup temporarily unavailable');
+    }
+    return request(method, endpoint, body);
+  };
+  await f.delivery('pull_request_review', 'dismissed');
+  assert.equal(result(f).conclusion, 'failure');
+  for (const head of [sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
+});
+
 test('dismissal observed on the final approval read still revokes a known group', async () => {
   const f = queuedFixture();
   await f.gate.reconcile();
