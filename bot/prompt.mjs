@@ -72,6 +72,10 @@ Report contract; a report that breaks it cannot pass review:
   backticks or parentheses, for example \`path/to/file.mjs:62-77\`.
   The finding's \`file\` field, a bare line number, or “Lines 62–77” is not a citation.
   Changing the severity or whether the same defect counts as blocking is not a fix.
+- For a new blocking finding only, you may add \`"head_evidence":{"file":"path","line":1}\`
+  if you read \`review/head/<file>\` directly and the finding's file and line point to
+  the cited source in that pinned head copy. Use the same file and line as the
+  finding itself. Don't add this field for a deletion cited on the base side.
 - A \`simplicity\` finding needs a non-empty \`stock_replacement\` that says how it covers the scenario.
   Set \`introduced_by_pr\` to true for machinery this PR adds. Put unrelated existing-code
   complexity notes in \`suggestions\`, not new P3 findings.${delta ? `

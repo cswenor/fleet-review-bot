@@ -56,14 +56,7 @@ function hashFinding(finding, { mode, oid, lines }) {
   if (!Number.isSafeInteger(line) || index < 0 || !lines[index]?.trim()
     || !category || !title?.trim() || !scenario?.trim()) return null;
 
-  // Include adjacent lines to distinguish identical statements in different code.
-  const start = Math.max(0, index - 1);
-  const anchor = lines.slice(start, index + 2);
-  for (let other = 0; other <= lines.length - anchor.length; other++) {
-    if (other !== start && anchor.every((text, offset) => lines[other + offset] === text)) return null;
-  }
-  return sha256(JSON.stringify([1, file, mode, oid, category, normalizeLines(title), normalizeLines(scenario),
-    index - start, sha256(anchor.join('\n'))]));
+  return sha256(JSON.stringify([1, file, mode, oid, line, category, normalizeLines(title), normalizeLines(scenario)]));
 }
 
 function sameReviewPolicy(current, previous) {
@@ -330,7 +323,6 @@ export class Mirror {
     };
     let receipts;
     for (const finding of findings) {
-      if (finding.severity !== 'blocking' || finding.status !== 'new') continue;
       const origin = await receipt(finding);
       if (origin) (receipts ??= new Map()).set(finding, origin);
     }
@@ -358,17 +350,27 @@ export class Mirror {
     const prefix = `${work}/repo/`;
     session.toolReads = session.toolReads.map((read) => typeof read.path === 'string' && read.path.startsWith(prefix)
       ? { ...read, path: read.path.slice(prefix.length) } : read);
-    const { scopedFindings, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
+    const { scopedFindings, receiptFindings, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
       reviewPolicyHash: metadata.policy.review_policy_sha256, priorPolicies: metadata.priorPolicies,
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
       allowModelFallback: false,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });
     const findings = result.pass ? scopedFindings ?? session.json.findings : [];
-    const findingOriginReceipts = await this.#findingOriginReceipts(row.head_sha, findings, join(work, 'repo'));
-    // The judge sees only findings admitted by the delta scope. The raw report
-    // remains in the transcript.
-    const reportText = scopedFindings ? JSON.stringify({ findings }) : session.finalText;
+    const findingOriginReceipts = receiptFindings
+      && await this.#findingOriginReceipts(row.head_sha, receiptFindings, join(work, 'repo'));
+    let omitReceiptEvidence = false;
+    for (const finding of result.pass ? session.json.findings : []) {
+      if (Object.hasOwn(finding, 'head_evidence')) {
+        delete finding.head_evidence;
+        omitReceiptEvidence = true;
+      }
+    }
+    // The judge sees only findings admitted by the delta scope, without
+    // receipt-only metadata. The raw report remains in the transcript.
+    const reportText = scopedFindings ? JSON.stringify({ findings })
+      : omitReceiptEvidence ? session.finalText.replace(/(^|\n)```json\s*\n[\s\S]*?\n```/u,
+        (_block, start) => `${start}\`\`\`json\n${JSON.stringify(session.json)}\n\`\`\``) : session.finalText;
     return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript,
       prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings,
       ...(findingOriginReceipts && { findingOriginReceipts }),

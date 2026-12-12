@@ -255,7 +255,16 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
         || (finding.severity === 'blocking' && ['security', 'data-loss', 'outage'].includes(finding.p0_scope_exception))
       : true)
     : undefined;
+  let receiptFindings;
+  if (pass) for (const finding of scopedFindings ?? session.json.findings) {
+    const anchor = finding.head_evidence;
+    if (finding.status === 'new' && finding.severity === 'blocking' && anchor
+      && anchor.file === finding.file && anchor.line === finding.line && inspected(`review/head/${finding.file}`)) {
+      (receiptFindings ??= new Set()).add(finding);
+    }
+  }
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings,
+    ...(receiptFindings && { receiptFindings }),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && baselineIds.length > 0 && { baselineIds }) };
 }

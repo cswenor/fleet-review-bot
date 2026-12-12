@@ -26,10 +26,12 @@ test('origin receipts preserve the first pinned blocker through retries and same
   await writeFile(join(source, '.github/review-policy.md'), 'Review criteria\n');
   await writeFile(join(source, '.omp/config.yml'), 'modelRoles:\n  review: openai-codex/gpt-6.2-sol:medium\n');
   await writeFile(join(source, '.omp/unadvised-review.yml'), 'modelFallback: false\n');
+  await writeFile(join(source, 'base-only.mjs'), 'before();\nrequiredCheck();\nafter();\nfinish();\n');
   commit('Trusted main');
   git('switch', '-qc', 'feature');
-  const code = 'function originalHandler() {\nenter();\nprocess(input);\nleave();\n}\n';
+  const code = 'function originalHandler() {\nenter();\nprocess(input);\nleave();\nenter();\nprocess(input);\nleave();\n}\n';
   await writeFile(join(source, 'input.mjs'), code);
+  await writeFile(join(source, 'base-only.mjs'), 'before();\nafter();\nfinish();\n');
   const original = commit('Introduces defect');
   await writeFile(join(source, '.gitattributes'), 'input.mjs export-subst\n');
   await writeFile(join(source, 'input.mjs'), `// $Format:%h%n$\n${code}`);
@@ -42,7 +44,8 @@ test('origin receipts preserve the first pinned blocker through retries and same
     file: 'input.mjs', line: 3, title: 'Unlikely retries leave stale input', scenario: 'Two failures leave stale input',
     fingerprint: '0'.repeat(64), findingFingerprints: ['0'.repeat(64)] };
   let clock = 0;
-  const review = async (head_sha, findings) => {
+  const withHeadEvidence = (finding) => ({ ...finding, head_evidence: { file: finding.file, line: finding.line } });
+  const review = async (head_sha, findings, sourceRead = 'review/head/input.mjs') => {
     const run_id = `run-${++clock}`;
     git('update-ref', 'refs/pull/7/head', head_sha);
     const queued = store.enqueue({ pr: 7, base_ref: 'main', head_sha, due: 0, reason: 'rerequested' }, clock);
@@ -51,7 +54,7 @@ test('origin receipts preserve the first pinned blocker through retries and same
     const events = [
       { type: 'model_change', model: 'openai-codex/gpt-6.2-sol' },
       { type: 'thinking_level_change', thinkingLevel: 'medium' },
-      ...['review/diff.patch', 'review/head/input.mjs'].flatMap((read, index) => [
+      ...['review/diff.patch', sourceRead].flatMap((read, index) => [
         { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: `read-${index}`, toolName: 'read', args: { path: read } } },
         { type: 'message', message: { role: 'toolResult', toolCallId: `read-${index}`, toolName: 'read', isError: false } },
       ]),
@@ -77,16 +80,28 @@ test('origin receipts preserve the first pinned blocker through retries and same
   };
   const another = { ...finding, title: 'Replacement scenario', scenario: 'Different failure via the same line' };
   const missing = { ...finding, file: 'missing.mjs' };
-  const outside = { ...finding, file: 'input.mjs', line: 6 };
-  const unanchored = await review(original, [missing, outside]);
+  const outside = { ...finding, file: 'input.mjs', line: 20 };
+  const unanchored = await review(original, [withHeadEvidence(missing), withHeadEvidence(outside)]);
   assert.equal(unanchored.report.findingOriginReceipts, undefined);
   store.update(unanchored.row.id, { status: 'cancelled' });
-  const shifted = await review(transformed, [{ ...finding, line: 5 }]);
+  const deleted = { ...finding, file: 'base-only.mjs', line: 2, title: 'The required base check was deleted' };
+  const baseOnly = await review(original, [deleted, withHeadEvidence(deleted)], 'review/base/base-only.mjs');
+  assert.equal(baseOnly.report.findingOriginReceipts, undefined);
+  assert.equal(baseOnly.report.findings.length, 2);
+  assert.ok(baseOnly.report.findings.every((item) => !Object.hasOwn(item, 'head_evidence')));
+  assert.doesNotMatch(baseOnly.report.reportText, /head_evidence/u);
+  store.update(baseOnly.row.id, { status: 'cancelled' });
+  const shifted = await review(transformed, [withHeadEvidence({ ...finding, line: 5 })]);
   assert.equal((await readFile(join(mirror.workRoot, shifted.row.run_id, 'repo', 'input.mjs'), 'utf8'))
     .split('\n')[4], 'process(input);');
   assert.equal(shifted.report.findingOriginReceipts, undefined);
   store.update(shifted.row.id, { status: 'cancelled' });
-  const first = await review(original, [finding, another]);
+  const repeated = await review(original, [withHeadEvidence(finding), withHeadEvidence({ ...finding, line: 6 })]);
+  const [repeat1, repeat2] = repeated.report.findings.map((item) => repeated.report.findingOriginReceipts.get(item));
+  assert.equal(repeat1.blob, repeat2.blob);
+  assert.notEqual(repeat1.fingerprint, repeat2.fingerprint);
+  store.update(repeated.row.id, { status: 'cancelled' });
+  const first = await review(original, [withHeadEvidence(finding), withHeadEvidence(another)]);
   const [firstFinding, secondFinding] = first.report.findings;
   const originalReceipt = first.report.findingOriginReceipts?.get(firstFinding);
   const originalFingerprint = originalReceipt?.fingerprint;
@@ -107,7 +122,7 @@ test('origin receipts preserve the first pinned blocker through retries and same
 
   const current = (proposal, id) => ({ ...proposal, id, status: 'still_open' });
   const superseded = await review(original, [current(finding, 'F1'), current(another, 'F2'),
-    { ...finding, title: 'New finding in cancelled run' }]);
+    withHeadEvidence({ ...finding, title: 'New finding in cancelled run' })]);
   store.update(superseded.row.id, { status: 'cancelled' });
   assert.throws(() => store.publicationIntent(superseded.row, superseded.report), /Publication cancelled/u);
   assert.equal(stored('F3'), undefined);
@@ -122,12 +137,12 @@ test('origin receipts preserve the first pinned blocker through retries and same
   const third = { ...finding, title: 'Reported from the raw evidence copy' };
   const attributes = join(mirror.gitDir, 'info', 'attributes');
   await writeFile(attributes, 'input.mjs export-ignore\n');
-  const omitted = await review(original, [...prior, third]);
+  const omitted = await review(original, [...prior, withHeadEvidence(third)]);
   await assert.rejects(readFile(join(mirror.workRoot, omitted.row.run_id, 'repo', 'input.mjs')), { code: 'ENOENT' });
   complete(omitted);
   assert.equal(stored('F3'), undefined);
   await rm(attributes);
-  const present = await review(original, [...prior, current(third, 'F3')]);
+  const present = await review(original, [...prior, withHeadEvidence(current(third, 'F3'))]);
   complete(present);
   assert.equal(stored('F3'), undefined, 'today’s restored checkout cannot certify a past report');
 });
