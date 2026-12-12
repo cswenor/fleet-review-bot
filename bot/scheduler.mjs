@@ -304,15 +304,24 @@ export class Scheduler {
     const rerequest = this.store.get('SELECT * FROM rerequests WHERE delivery_id=?', id);
     if (delivery.attempts >= 3 && !rerequest) throw new Error('Delivery retries exhausted');
     let payload;
+    let revocation = false;
     let deferred = false;
+    let charged = false;
+    const charge = () => {
+      if (charged) return;
+      this.store.run('UPDATE deliveries SET attempts=attempts+1,updated_at=? WHERE id=?', this.now(), id);
+      charged = true;
+    };
     try {
       if (!rerequest) {
         payload = JSON.parse(delivery.payload_json);
-        // Dismissals and holds re-read live authority; lifecycle events retain their usual replay.
-        deferred = replay && this.approvalGate?.revocationBackedOff(delivery.event, payload);
+        // Lifecycle events retain their write-ahead attempt accounting.
+        const signed = this.approvalGate?.isSignedRevocation(delivery.event, payload);
+        deferred = signed && replay && this.github.budget?.serverBackoffActive();
+        revocation = signed;
       }
     } finally {
-      if (!deferred) this.store.run('UPDATE deliveries SET attempts=attempts+1,updated_at=? WHERE id=?', this.now(), id);
+      if (!revocation) charge();
     }
     if (deferred) return;
     if (rerequest) {
@@ -322,7 +331,7 @@ export class Scheduler {
     }
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
     this.dirtyDelivery(delivery.event, payload);
-    await this.approvalGate?.delivery(delivery.event, payload);
+    if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined) === false) return;
     const pr = payload.pull_request;
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {

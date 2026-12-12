@@ -23,7 +23,9 @@ export function githubRequestRejected(error, method, path, status) {
 function localAdmission(callback, method, path, attempted = false) {
   try { return callback(); }
   catch (error) {
-    if (error && typeof error === 'object') requestDispatch.set(error, { method, path, notDispatched: !attempted });
+    if (error && typeof error === 'object') requestDispatch.set(error, {
+      method, path, notDispatched: !attempted, localBackoff: error.serverBackoff || error.code === 'github_rate_limited',
+    });
     throw error;
   }
 }
@@ -129,7 +131,7 @@ export class GitHubApp {
       this.log({ event: 'github_budget_accounting_failed', reason: 'settlement_failed' });
     }
   }
-  async send(method, path, body, token, guard = async () => {}, logicalRecorded = false, informational = null) {
+  async send(method, path, body, token, guard = async () => {}, logicalRecorded = false, informational = null, onDispatch) {
     if (!logicalRecorded) recordLogicalRequest({ appId: this.appId, method });
     if (!path.startsWith('/') || path.startsWith('//')) throw new Error('GitHub path must be relative');
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -149,6 +151,7 @@ export class GitHubApp {
       let started = metricTime();
       let latencyMs = 0;
       try {
+        if (attempt === 0) onDispatch?.();
         response = await this.fetch(`https://api.github.com${path}`, options);
       } catch (error) {
         if (error && typeof error === 'object') requestDispatch.delete(error);
@@ -235,11 +238,18 @@ export class GitHubApp {
       try {
         token = await this.token();
       } catch (error) {
-        if (error.code !== 'github_budget_deferred') throw error;
+        // A terminal local refusal during an auth retry is independent of
+        // whether an earlier auth call ran. The target has not reached send().
+        const localBackoff = requestDispatch.get(error)?.localBackoff === true;
+        const localRateLimit = options.onDispatch && localBackoff && error.code === 'github_rate_limited';
+        if (error.code !== 'github_budget_deferred' && !localRateLimit) throw error;
         // The shared auth failure may be reused by several outer requests.
         // Mark this request as unsent without changing the auth error's provenance.
-        const deferred = new GitHubBudgetDeferred(priority, error.retryAt, error.reason);
+        const deferred = localRateLimit
+          ? Object.assign(new Error(error.message), { code: error.code, retryAt: error.retryAt, github: error.github })
+          : new GitHubBudgetDeferred(priority, error.retryAt, error.reason);
         deferred.cause = error;
+        deferred.serverBackoff = localBackoff;
         requestDispatch.set(deferred, { method, path, notDispatched: true });
         throw deferred;
       }
@@ -249,7 +259,7 @@ export class GitHubApp {
         ? informationalRead(this, { appId: this.appId, installationId: this.cachedToken.installationId,
           repo: this.repo, method, path, accept: ACCEPT, apiVersion: API_VERSION,
           headSha: options.headSha, pr: options.pr }) : null;
-      try { return await this.send(method, path, body, token, guard, true, informational); }
+      try { return await this.send(method, path, body, token, guard, true, informational, options.onDispatch); }
       finally { informational?.release(); }
     });
   }

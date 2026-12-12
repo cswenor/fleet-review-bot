@@ -60,7 +60,7 @@ function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository } =
         const ref = `refs/${url.pathname.split('/git/ref/')[1]}`;
         return refs.find((row) => row.ref === ref);
       }
-      throw new Error('Unexpected fixture endpoint');
+      throw new Error(`Unexpected fixture endpoint: ${method} ${path}`);
     },
   };
   const gate = new ApprovalGate({ github, now: () => clock, log: (event) => logs.push(event) });
@@ -412,10 +412,48 @@ async function retrySignedRevocationThroughBackoff(t, event, action) {
   const budget = new GitHubBudget({ store, scope: 'ledger-backoff', now: f.gate.now });
   f.github.budget = budget;
   let upstreamUnavailable = true;
+  let rejectPull = false;
   let dispatched = 0;
+  let pauseLookup;
+  let pauseInstallation;
+  let installationUnavailable = false;
+  const request = f.github.request;
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const app = new GitHubApp({ appId: f.github.appId, privateKey, repo: REPOSITORY, budget, now: f.gate.now,
+    sleep: async () => {}, // The durable clock advances only at explicit test boundaries.
+    fetchImpl: async (url, { method }) => {
+      dispatched++;
+      const { pathname } = new URL(url);
+      if (pathname === '/fixture-backoff') return Response.json({}, { headers: { 'retry-after': '5' } });
+      if (pathname === '/fixture-rate-limit') return Response.json({}, { status: 429, headers: { 'retry-after': '1' } });
+      if (pathname === `/repos/${REPOSITORY}/installation`) {
+        if (installationUnavailable) return Response.json({}, { status: 503, headers: { 'retry-after': '1' } });
+        pauseInstallation.admitted();
+        await pauseInstallation.resume;
+        return Response.json({ id: 1 });
+      }
+      if (upstreamUnavailable) throw new Error('fixture upstream unavailable');
+      if (rejectPull) return Response.json({}, { status: 429, headers: { 'retry-after': '1' } });
+      return Response.json(await request(method, pathname));
+    },
+  });
+  app.cachedToken = { token: 'fixture-token', expiresAt: f.gate.now() + 2_000_000 };
+  const token = app.token.bind(app);
+  app.token = async () => {
+    const pause = pauseLookup;
+    if (pause) {
+      pauseLookup = undefined;
+      pause.admitted();
+      await pause.resume;
+    }
+    return token();
+  };
   for (const key of ['request', 'paginate', 'graphql']) {
     const call = f.github[key];
     f.github[key] = async (...args) => {
+      if (key === 'request' && args[0] === 'GET' && args[1] === `/repos/${REPOSITORY}/pulls/1`) {
+        return app.request(...args);
+      }
       const receipt = budget.reserve();
       try {
         dispatched++;
@@ -425,7 +463,7 @@ async function retrySignedRevocationThroughBackoff(t, event, action) {
     };
   }
   const scheduler = new Scheduler({ store, github: f.github, publisher: new Publisher({ github: f.github, store }),
-    approvalGate: f.gate, now: f.gate.now, mode: 'advisory', mergeLaneEnabled: false });
+    approvalGate: f.gate, now: f.gate.now, mode: 'advisory', mergeLaneEnabled: false, log: (event) => f.logs.push(event) });
   const secret = 'fixture-ledger-webhook';
   const server = createWebhookServer({ store, scheduler, secret, appId: f.github.appId, now: f.gate.now });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -443,12 +481,65 @@ async function retrySignedRevocationThroughBackoff(t, event, action) {
   assert.equal(response.status, 202);
   await scheduler.operations;
   const receipt = () => ({ ...store.get('SELECT state,attempts FROM deliveries WHERE id=?', id) });
-  assert.deepEqual(receipt(), { state: 'received', attempts: 1 });
+  assert.deepEqual(receipt(), { state: 'received', attempts: 1 }, 'a dispatched transport failure consumes an attempt');
   f.advance(20_000);
-  await scheduler.retryReceivedNow();
-  assert.deepEqual(receipt(), { state: 'received', attempts: 2 }, 'ordinary upstream failures consume attempts');
-
   upstreamUnavailable = false;
+  rejectPull = true;
+  await scheduler.retryReceivedNow();
+  assert.deepEqual(receipt(), { state: 'received', attempts: 2 }, 'a dispatched HTTP 429 consumes an attempt');
+  rejectPull = false;
+
+  f.advance(20_000);
+  const updated = () => store.get('SELECT updated_at FROM deliveries WHERE id=?', id).updated_at;
+  const lastAttempt = updated();
+  const beforeRace = dispatched;
+  const admitted = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  pauseLookup = { admitted: admitted.resolve, resume: resume.promise };
+  const retry = scheduler.retryReceivedNow();
+  await admitted.promise;
+  try {
+    await app.request('GET', '/fixture-backoff'); // Another request closes the window before the PR read reserves.
+  } finally {
+    resume.resolve();
+    await retry;
+  }
+  assert.equal(dispatched, beforeRace + 1, 'only the concurrent request reached GitHub');
+  assert.equal(updated(), lastAttempt, 'an admitted but unsent revocation does not update the retry receipt');
+  assert.deepEqual(receipt(), { state: 'received', attempts: 2 });
+  assert.equal(result(f).conclusion, 'success');
+  assert.equal(result(f, head).conclusion, 'success');
+  f.advance(5_000);
+
+  // The PR GET is also unsent when backoff begins during a cold token refresh.
+  const warmToken = app.cachedToken;
+  app.cachedToken = null;
+  const authenticating = Promise.withResolvers();
+  const finishLookup = Promise.withResolvers();
+  pauseInstallation = { admitted: authenticating.resolve, resume: finishLookup.promise };
+  const beforeAuthRace = dispatched;
+  const coldRetry = scheduler.retryReceivedNow();
+  await authenticating.promise;
+  try {
+    await assert.rejects(app.send('GET', '/fixture-rate-limit', undefined, warmToken.token), { code: 'github_rate_limited' });
+  } finally {
+    finishLookup.resolve();
+    await coldRetry;
+  }
+  assert.equal(dispatched, beforeAuthRace + 2, 'only installation lookup and concurrent request dispatched');
+  assert.equal(updated(), lastAttempt, 'local backoff during token refresh must also preserve the retry receipt');
+  assert.deepEqual(receipt(), { state: 'received', attempts: 2 });
+  f.advance(1_000);
+
+  installationUnavailable = true;
+  const beforeAuthRetry = dispatched;
+  await scheduler.retryReceivedNow();
+  assert.equal(dispatched, beforeAuthRetry + 1, '503 sends the auth lookup but no auth retry or PR read');
+  assert.equal(updated(), lastAttempt, 'backoff refusing an auth retry must not charge the unsent PR read');
+  assert.deepEqual(receipt(), { state: 'received', attempts: 2 });
+  app.cachedToken = warmToken;
+  f.advance(1_000);
+
   budget.settle(budget.reserve(), { status: 200, headers: {
     'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '800',
   } });
@@ -491,18 +582,19 @@ async function retrySignedRevocationThroughBackoff(t, event, action) {
 
   f.advance(800_000 - f.gate.now());
   await scheduler.tickNow(); // The sweep is not due, so only delivery replay can revoke the checks.
-  assert.deepEqual(receipt(), { state: 'processed', attempts: 3 });
+  assert.deepEqual(receipt(), { state: 'processed', attempts: 3 },
+    JSON.stringify(f.logs.filter(({ event }) => event === 'delivery_retry_failed')));
   assert.equal(result(f).conclusion, 'failure');
   assert.equal(result(f, head).conclusion, 'failure');
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', retarget).state, 'received',
     'the exhausted stale retarget is not replayed after backoff');
 }
 
-test('ledger-blocked ticks preserve the final signed dismissal retry', async (t) => {
+test('ledger backoff before and after admission preserves the final signed dismissal retry', { timeout: 5000 }, async (t) => {
   await retrySignedRevocationThroughBackoff(t, 'pull_request_review', 'dismissed');
 });
 
-test('ledger-blocked ticks preserve the final signed hold retry', async (t) => {
+test('ledger backoff before and after admission preserves the final signed hold retry', { timeout: 5000 }, async (t) => {
   await retrySignedRevocationThroughBackoff(t, 'pull_request', 'labeled');
 });
 

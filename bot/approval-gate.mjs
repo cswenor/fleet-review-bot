@@ -214,13 +214,12 @@ export class ApprovalGate {
     return pass && !failed;
   }
 
-  revocationBackedOff(event, payload) {
+  isSignedRevocation(event, payload) {
     return payload?.repository?.full_name === this.github.repo
-      && (isDismissal(event, payload) || isHoldAddition(event, payload))
-      && this.github.budget?.serverBackoffActive();
+      && (isDismissal(event, payload) || isHoldAddition(event, payload));
   }
 
-  async delivery(event, payload) {
+  async delivery(event, payload, chargeRevocationAttempt) {
     if (payload.repository?.full_name !== this.github.repo) return;
     let number;
     let head = payload.pull_request?.head?.sha;
@@ -249,7 +248,17 @@ export class ApprovalGate {
         const dismissed = isDismissal(event, payload);
         const held = isHoldAddition(event, payload);
         const nativeAction = event === 'pull_request' && ['converted_to_draft', 'edited'].includes(payload.action);
-        const pr = await this.github.request('GET', `${this.base}/pulls/${number}`);
+        const path = `${this.base}/pulls/${number}`;
+        let pr;
+        try {
+          pr = await this.github.request('GET', path, undefined, undefined, { onDispatch: chargeRevocationAttempt });
+        } catch (error) {
+          // Classify only the first live lookup, before fallback can replace its error.
+          if (chargeRevocationAttempt && githubRequestNotDispatched(error, 'GET', path)
+            && (error.serverBackoff || error.code === 'github_rate_limited')) return false;
+          throw error;
+        }
+        chargeRevocationAttempt?.();
         if (nativeAction && pr?.number !== number) throw new Error('Mismatched approval-gate PR identity');
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
@@ -267,6 +276,7 @@ export class ApprovalGate {
         }
       }
     } catch (error) {
+      chargeRevocationAttempt?.(); // Ordinary failures still count before fallback runs.
       await this.revokeKnown(event === 'merge_group'
         ? [payload.merge_group?.head_sha].filter((sha) => SHA.test(sha))
         : this.affectedPull(number, head));
