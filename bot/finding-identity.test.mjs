@@ -38,6 +38,11 @@ test('pinned blocker fingerprints survive retry and only enroll legacy rows from
   await writeFile(join(source, '.gitattributes'), 'input.mjs export-subst\n');
   await writeFile(join(source, 'input.mjs'), `// $Format:%h%n$\n${code}`);
   const transformed = commit('Archive expands a line before the handler');
+  git('switch', '-qc', 'historical-attributes', original);
+  await writeFile(join(source, '.gitattributes'), 'input.mjs text eol=crlf\n');
+  const converted = commit('Historical checkout conversion');
+  await rm(join(source, '.gitattributes'));
+  const restoredCheckout = commit('Removes checkout conversion without changing the source blob');
   const mirror = new Mirror({ github: { repo: 'example-org/example-project', token: async () => 'fixture-token' },
     stateRoot: root, workRoot: join(root, 'work'), sessionsRoot: join(root, 'sessions'), reviewRound1Thinking: 'medium' });
   await mirror.command(['init', '--bare', mirror.gitDir]);
@@ -126,4 +131,13 @@ test('pinned blocker fingerprints survive retry and only enroll legacy rows from
   store.update(superseded.row.id, { status: 'cancelled' });
   assert.throws(() => store.publicationIntent(superseded.row, superseded.report), /Publication cancelled/u);
   assert.deepEqual(stored(), [originalFingerprint, secondFingerprint]);
+  const existing = [current(finding, 'F1'), current(another, 'F2')];
+  const convertedFinding = { ...finding, title: 'Reported with historical checkout conversion' };
+  const oldExport = await review(converted, [...existing, convertedFinding]);
+  assert.match(await readFile(join(mirror.workRoot, oldExport.row.run_id, 'repo', 'input.mjs'), 'utf8'), /\r\n/u);
+  complete(oldExport);
+  assert.equal(store.findingOrigin(7, 'F3'), undefined);
+  const cleanExport = await review(restoredCheckout, [...existing, current(convertedFinding, 'F3')]);
+  complete(cleanExport);
+  assert.equal(store.findingOrigin(7, 'F3'), undefined, 'a clean current checkout does not certify the converted original');
 });

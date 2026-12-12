@@ -315,14 +315,22 @@ export class Mirror {
             const { stdout } = await this.command([`--git-dir=${this.gitDir}`, '--no-replace-objects',
               'cat-file', 'blob', oid], { encoding: 'buffer', maxBuffer: 1024 * 1024 });
             const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(stdout);
-            // Legacy checkout bytes are not retained. Refuse the archive's
-            // format markers rather than assuming old attributes were identical.
-            if (!text.includes('\0') && !text.includes('$Format:')) {
-              const path = join(checkout, file);
-              const stat = sha === head ? await lstat(path) : null;
-              if (!stat || (stat.isFile() && stat.size === stdout.length && stdout.equals(await readFile(path)))) {
-                source = { mode, oid, lines: normalizeLines(text).replace(/\n$/u, '').split('\n') };
+            // A historical export may use ref-dependent pretty placeholders.
+            if (!text.includes('\0') && (sha === head || !text.includes('$Format:'))) {
+              let exported;
+              if (sha === head) {
+                const path = join(checkout, file);
+                const stat = await lstat(path);
+                if (stat.isFile() && stat.size === stdout.length) exported = await readFile(path);
+              } else {
+                // Older runs no longer have a checkout. Reproduce Git archive's
+                // export for the original pinned commit and this literal path.
+                const { stdout: archive } = await this.command([`--git-dir=${this.gitDir}`, '--no-replace-objects',
+                  '--literal-pathspecs', 'archive', sha, '--', file], { encoding: 'buffer', maxBuffer: 2 * 1024 * 1024 });
+                ({ stdout: exported } = await this.execute('tar', ['--ignore-zeros', '--no-wildcards',
+                  '-xOf', '-', '--', file], { input: archive, encoding: 'buffer', maxBuffer: 1024 * 1024 }));
               }
+              if (exported?.equals(stdout)) source = { mode, oid, lines: normalizeLines(text).replace(/\n$/u, '').split('\n') };
             }
           }
         } catch { /* Missing or non-text Git objects never supply identity evidence. */ }
