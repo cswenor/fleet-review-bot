@@ -324,7 +324,11 @@ export class Scheduler {
     if (this.mode === 'off') return;
     for (const delivery of this.store.all("SELECT id FROM deliveries WHERE state='received' AND attempts<3 AND received_at<=? AND updated_at<=? AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id)",
       this.now() - 15000, this.now() - 15000)) {
-      try { await this.processDeliveryNow(delivery.id); } catch (error) {
+      try {
+        // Another client can activate the shared backoff without setting our retryAt.
+        if (this.github?.budget?.serverBackoffActive()) return;
+        await this.processDeliveryNow(delivery.id);
+      } catch (error) {
         if (this.reconcileCounts) this.reconcileCounts.failed++;
         const clean = (value, limit) => sanitize(value, { secrets: this.publisher?.secrets ?? [], limit });
         this.log({ event: 'delivery_retry_failed', id: delivery.id,

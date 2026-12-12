@@ -219,6 +219,10 @@ export class GitHubBudget {
       this.save(s);
     });
   }
+  serverBackoffActive() {
+    const { blockedUntil, lastNow } = this.load();
+    return blockedUntil > Math.max(this.clock(), lastNow);
+  }
   snapshot() {
     const s = this.load();
     const now = this.prune(s), { classes, total } = this.counts(s);

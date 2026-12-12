@@ -65,7 +65,7 @@ function fixture({ pulls = [pr(1)], queue = [], refs = [] } = {}) {
   const gate = new ApprovalGate({ github, now: () => clock, log: (event) => logs.push(event) });
   const delivery = (event, action, pull = pulls[0]) => gate.delivery(event,
     { action, repository: { full_name: repository }, pull_request: pull });
-  return { gate, github, checks, writes, logs, reviews, pulls, delivery, advance: () => { clock += 300001; } };
+  return { gate, github, checks, writes, logs, reviews, pulls, delivery, advance: (ms = 300001) => { clock += ms; } };
 }
 
 const result = (f, head = sha('a')) => f.checks.filter((check) => check.head_sha === head && check.name === APPROVAL_GATE).at(-1);
@@ -398,7 +398,7 @@ test('a failed receipt cleanup keeps approval sweep health unhealthy after a lat
   assert.equal(store.get('SELECT head_sha FROM approval_gate_heads'), undefined);
 });
 
-test('a due ledger-blocked sweep preserves the final signed dismissal retry', async (t) => {
+test('due and non-due ledger-blocked ticks preserve the final signed dismissal retry', async (t) => {
   const f = queuedFixture();
   const head = sha('e');
   await f.gate.reconcile();
@@ -407,16 +407,18 @@ test('a due ledger-blocked sweep preserves the final signed dismissal retry', as
   f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
   const store = new Store(':memory:');
   const budget = new GitHubBudget({ store, scope: 'ledger-backoff', now: f.gate.now });
-  budget.settle(budget.reserve(), { status: 200, headers: {
-    'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '800',
-  } });
   f.github.budget = budget;
+  let upstreamUnavailable = true;
+  let dispatched = 0;
   for (const key of ['request', 'paginate', 'graphql']) {
     const call = f.github[key];
     f.github[key] = async (...args) => {
       const receipt = budget.reserve();
-      try { return await call(...args); }
-      finally { budget.settle(receipt, { status: 200 }); }
+      try {
+        dispatched++;
+        if (upstreamUnavailable) throw new Error('fixture upstream unavailable');
+        return await call(...args);
+      } finally { budget.settle(receipt, { status: 200 }); }
     };
   }
   const scheduler = new Scheduler({ store, github: f.github, publisher: new Publisher({ github: f.github, store }),
@@ -437,19 +439,34 @@ test('a due ledger-blocked sweep preserves the final signed dismissal retry', as
   } });
   assert.equal(response.status, 202);
   await scheduler.operations;
-  f.advance();
-  await scheduler.retryReceivedNow();
   const receipt = () => ({ ...store.get('SELECT state,attempts FROM deliveries WHERE id=?', id) });
+  assert.deepEqual(receipt(), { state: 'received', attempts: 1 });
+  f.advance(20_000);
+  await scheduler.retryReceivedNow();
+  assert.deepEqual(receipt(), { state: 'received', attempts: 2 }, 'ordinary upstream failures consume attempts');
+
+  upstreamUnavailable = false;
+  budget.settle(budget.reserve(), { status: 200, headers: {
+    'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '800',
+  } });
+  const beforeBackoff = dispatched;
+  f.advance(280_001);
+  await assert.rejects(scheduler.tickNow(), 'the blocked due sweep still exits the tick before replay');
   assert.deepEqual(receipt(), { state: 'received', attempts: 2 });
 
-  f.advance();
-  const blocked = await scheduler.tickNow().catch((error) => error);
-  assert.deepEqual(receipt(), { state: 'received', attempts: 2 });
-  assert.ok(blocked instanceof Error, 'the blocked sweep must exit the tick before replay');
+  for (let tick = 0; tick < 3; tick++) {
+    f.advance(20_000);
+    await scheduler.tickNow();
+    assert.deepEqual(receipt(), { state: 'received', attempts: 2 }, `non-due tick ${tick + 1} must not consume the last retry`);
+  }
+  f.advance(240_000);
+  await assert.rejects(scheduler.tickNow(), 'the next due sweep remains blocked');
+  assert.equal(dispatched, beforeBackoff);
+  assert.equal(result(f).conclusion, 'success');
   assert.equal(result(f, head).conclusion, 'success');
 
-  f.advance();
-  await scheduler.tickNow();
+  f.advance(800_000 - f.gate.now());
+  await scheduler.tickNow(); // The sweep is not due, so only delivery replay can revoke the checks.
   assert.deepEqual(receipt(), { state: 'processed', attempts: 3 });
   assert.equal(result(f).conclusion, 'failure');
   assert.equal(result(f, head).conclusion, 'failure');
