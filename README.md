@@ -140,11 +140,14 @@ Independent review, CI, hold and exact-head App approval requirements still appl
 
 **Exact-head exemptions (native mode).** With `MERGE_LANE_ENABLED=false`, merge
 `.github/review-finding-overrides.json` as a regular file on the target
-repository's protected `main`. A maintainer verifies the existing published
-blocker on the exact PR head, then writes an entry with its original path,
-line, category, title and scenario. Use the actual blocker report, not a
-later rejected closure proposal. For example, to rate PR #42's F10 advisory
-on the listed head:
+repository's protected `main`. A maintainer verifies that an existing open PR
+blocker is advisory on the exact head they intend to authorize. Use the
+original blocker report for its path, line, category, title and scenario,
+not a later rejected closure proposal. When using a bot report for the head
+SHA, copy the full SHA from the report for that head, not the current PR head
+shown in GitHub. The bot does not require a prior completed review on the
+authorized SHA; the fresh review must match the open blocker and the entry.
+For example, to rate PR #42's F10 advisory on the listed head:
 
 ```json
 {
@@ -166,6 +169,10 @@ on the listed head:
   ]
 }
 ```
+
+Published text inserts an invisible U+200B after `@` to prevent mentions.
+Retype the affected mention instead of pasting it into JSON. If the original
+fields are redacted or truncated and you cannot verify them, omit the entry.
 
 Use a repository-local PR number, an existing blocker ID, the full lowercase
 head SHA and `P2` or `P3`. The path, line, category, title and scenario must match
