@@ -102,7 +102,8 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  onPullHeadChanged, settleGroup = (resolve) => resolve(), rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
+  onPullHeadChanged, recordDenials, settleGroup = (resolve) => resolve(), rememberGroup = () => {},
+  isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -156,6 +157,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     reviewer = { id: data.id, login };
   };
   let pullHeadBlocked = false;
+  let deniedBy;
   let unapprovedPull;
   let headChanged = false;
   const noteHeadChange = (number, sha) => {
@@ -174,7 +176,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const inspectAuthorityPull = (candidate, expected) => {
     const checkLiveBase = noteBlockedPullHead && expected.head === target && typeof candidate?.base?.ref === 'string';
     const result = inspectPull(candidate, checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
-    if (!result.pass && result.sha === target) pullHeadBlocked = true;
+    if (!result.pass) {
+      if (result.sha === target) pullHeadBlocked = true;
+      deniedBy = result.number;
+    }
     if (checkLiveBase) requireData(candidate.base.ref === expected.base, 'Live PR base changed');
     return result;
   };
@@ -202,7 +207,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     requireData(complete, 'Review pagination limit exceeded');
     const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha;
-    if (!approved && sha === target) unapprovedPull = number;
+    if (!approved) {
+      if (sha === target) unapprovedPull = number;
+      deniedBy = number;
+    }
     requireData(approved, 'Missing configured Review App exact-head approval');
   };
   let stage = 'setup';
@@ -364,6 +372,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage, reason, group_head: target,
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
+    if (deniedBy !== undefined) recordDenials?.([target], deniedBy);
     await status(target, 'failure', 'Hold gate blocked or live membership could not be verified', diagnostic);
     if (!group && (base || reviewApp)) {
       // Hold-only callers retain conservative base-wide revocation. When App
@@ -375,7 +384,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         // A queue read can omit a still-live group. Report positive evidence after
         // the head write so the caller can revoke receipts after queue invalidation.
         if (pullHeadBlocked || unapprovedPull !== undefined) {
-          noteBlockedPullHead?.(pullHeadBlocked ? undefined : unapprovedPull);
+          noteBlockedPullHead?.(pullHeadBlocked ? undefined : unapprovedPull, deniedBy);
         }
         entries ??= await readQueue(github, repo, reviewApp ? 'main' : base, observeQueuePage);
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
@@ -383,7 +392,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         const affected = entries.filter((entry) => !isUnbuiltQueueEntry(entry) && (!reviewApp
           || groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
             .some((member) => member.pullRequest.number === pull.number || member.pullRequest.headRefOid === target)));
-        for (const sha of new Set(affected.map((entry) => entry?.headCommit?.oid))) {
+        const heads = new Set(affected.map((entry) => entry?.headCommit?.oid));
+        if (deniedBy !== undefined) recordDenials?.(heads, deniedBy);
+        for (const sha of heads) {
           await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required');
         }
       } catch (invalidationError) {

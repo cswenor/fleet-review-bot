@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApprovalGate, APPROVAL_GATE } from './approval-gate.mjs';
-import { REVIEW_BOT } from './identity.mjs';
+import { REPOSITORY as repository, REVIEW_BOT } from './identity.mjs';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -14,7 +14,6 @@ import { Scheduler } from './scheduler.mjs';
 import { createWebhookServer } from './server.mjs';
 
 const sha = (digit) => digit.repeat(40);
-const repository = 'example/project';
 const root = `/repos/${repository}`;
 const bot = { ...REVIEW_BOT, type: 'Bot', html_url: `https://github.com/apps/${REVIEW_BOT.graphqlLogin}` };
 const pr = (number, head = sha('a')) => ({ number, state: 'open', draft: false, body: '', labels: [],
@@ -297,6 +296,102 @@ const queuedFixture = () => {
   } };
   return { ...f, queue, refs, payload };
 };
+
+for (const interruption of ['budget deferral', 'write failure', 'restart mid-plan', 'newer exact approval']) {
+  test(`delivery retains denied groups across ${interruption}`, async (t) => {
+    const f = queuedFixture();
+    const peer = pr(4);
+    f.pulls.push(peer);
+    f.reviews.set(4, approved());
+    const directory = await mkdtemp(join(tmpdir(), 'approval-plan-'));
+    const path = join(directory, 'state.sqlite');
+    let store = new Store(path);
+    t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+    let applied = 0;
+    let receiveReads = true;
+    const start = () => {
+      const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+      const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now,
+        publisher: new Publisher({ github: f.github, store }), mergeLaneEnabled: false });
+      const apply = scheduler.apply.bind(scheduler);
+      scheduler.apply = (...args) => { applied++; return apply(...args); };
+      return { gate, scheduler };
+    };
+    let { gate, scheduler } = start();
+    await gate.reconcile();
+    const first = sha('d');
+    const last = sha('e');
+    f.queue.length = 0;
+    const hold = interruption === 'restart mid-plan';
+    if (hold) peer.labels = [{ name: 'hold' }];
+    else f.reviews.set(4, [{ ...approved()[0], state: 'DISMISSED' }]);
+    const request = f.github.request;
+    const firstId = result(f, first).id;
+    const lastId = result(f, last).id;
+    let interrupt = true;
+    const app = new GitHubApp({
+      appId: f.github.appId, repo: repository, now: f.gate.now,
+      budget: new GitHubBudget({ store, scope: 'plan-fixture', now: f.gate.now,
+        limits: { presentation: { charge: 1 } } }),
+      privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      fetchImpl: async (url, { method, body }) => Response.json(await request(method, new URL(url).pathname, JSON.parse(body))),
+    });
+    app.token = async () => 'fixture';
+    f.github.request = (method, endpoint, body) => {
+      assert.ok(receiveReads || method !== 'GET', 'saved plans must not rediscover PR or review authority');
+      if (interrupt && method === 'PATCH' && (endpoint.endsWith(`/${firstId}`) || endpoint.endsWith(`/${lastId}`))) {
+        if (interruption === 'budget deferral') return app.request(method, endpoint, body);
+        if (endpoint.endsWith(`/${lastId}`)) throw new Error('Group check temporarily unwritable');
+      }
+      return request(method, endpoint, body);
+    };
+    const id = 'dismiss-peer';
+    if (hold) peer.head.repo = { full_name: repository };
+    store.receiveDelivery(id, hold ? 'pull_request' : 'pull_request_review', {
+      action: hold ? 'labeled' : 'dismissed', holdApplied: hold,
+      repository: { full_name: repository }, pull_request: peer,
+    }, f.gate.now());
+    await scheduler.processDelivery(id).catch(() => {});
+    assert.equal(result(f, first).conclusion, 'failure');
+    assert.equal(result(f, last).conclusion, 'success');
+    assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'received');
+    const originalOperations = applied;
+    if (hold) assert.equal(originalOperations, 1, 'native hold operation runs before a receipt retry');
+
+    if (interruption === 'restart mid-plan') {
+      store.close();
+      store = new Store(path);
+      ({ gate, scheduler } = start());
+    }
+    peer.head.sha = sha('9');
+    f.reviews.set(4, approved(peer.head.sha));
+    if (interruption === 'write failure') {
+      receiveReads = false;
+      for (let i = 0; i < 3; i++) {
+        f.advance();
+        await scheduler.retryReceivedNow();
+      }
+      assert.equal(result(f, last).conclusion, 'success', 'the target remains pending while unwritable');
+    }
+    interrupt = false;
+    if (interruption === 'newer exact approval') {
+      f.queue.push(
+        { position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: first }, pullRequest: { number: 1, headRefOid: sha('a') } },
+        { position: 2, baseCommit: { oid: first }, headCommit: { oid: last }, pullRequest: { number: 2, headRefOid: sha('b') } },
+      );
+      await gate.delivery('merge_group', f.payload);
+    }
+    receiveReads = false;
+    const before = f.writes.length;
+    f.advance();
+    await scheduler.retryReceivedNow();
+    assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+    assert.equal(applied, originalOperations, 'prior delivery operations must not replay');
+    assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]),
+      interruption === 'newer exact approval' ? [] : [[last, 'failure']]);
+    assert.equal(result(f, last).conclusion, interruption === 'newer exact approval' ? 'success' : 'failure');
+  });
+}
 
 function unbuiltTailFixture() {
   const f = queuedFixture();

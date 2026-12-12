@@ -99,7 +99,10 @@ export class ApprovalGate {
     // head needs an in-progress check; a temporary failure ejects healthy queues.
     if (pending && existing) return;
     const conclusion = state === 'success' ? 'success' : 'failure';
-    if (!pending && existing?.status === 'completed' && existing.conclusion === conclusion) return;
+    if (!pending && existing?.status === 'completed' && existing.conclusion === conclusion) {
+      this.settleRevocations(sha);
+      return;
+    }
     const body = {
       name: APPROVAL_GATE, external_id: `fleet-app-approval:${sha}`,
       status: pending ? 'in_progress' : 'completed',
@@ -125,8 +128,11 @@ export class ApprovalGate {
         throw new Error('Approval-gate publication unconfirmed');
       }
       this.checks.set(sha, receipt);
-      this.store?.run('UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
-        receipt.id, pending ? null : conclusion, this.github.appId, this.github.repo, sha);
+      this.store?.transaction(() => {
+        this.store.run('UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
+          receipt.id, pending ? null : conclusion, this.github.appId, this.github.repo, sha);
+        if (!pending) this.settleRevocations(sha);
+      });
     } catch (error) {
       if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation'
         && githubRequestNotDispatched(error, method, path)) {
@@ -140,6 +146,43 @@ export class ApprovalGate {
       this.checks.set(sha, undefined); // Reconcile an ambiguous write by reading.
       throw error;
     }
+  }
+
+  recordRevocations(id, heads, member, priority) {
+    const evidence = this.now();
+    this.store.transaction(() => {
+      for (const sha of heads) this.store.run(`INSERT INTO approval_gate_revocations
+        (delivery_id,app_id,repo,head_sha,member_pr,priority,evidence_at) VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(delivery_id,app_id,repo,head_sha) DO UPDATE SET priority=min(priority,excluded.priority)`,
+      id, this.github.appId, this.github.repo, sha, member, priority, evidence);
+    });
+  }
+
+  settleRevocations(sha) {
+    // The scheduler serializes evaluation and drain. A confirmed failure (or
+    // freshly verified success) settles only previously observed exact targets.
+    this.store?.run('DELETE FROM approval_gate_revocations WHERE app_id=? AND repo=? AND head_sha=?',
+      this.github.appId, this.github.repo, sha);
+  }
+
+  async drainRevocations(id) {
+    const targets = this.store.all(`SELECT head_sha,priority FROM approval_gate_revocations
+      WHERE delivery_id=? AND app_id=? AND repo=? ORDER BY priority,rowid`, id, this.github.appId, this.github.repo);
+    let failure;
+    for (const target of targets) {
+      try {
+        const completed = await withGitHubPriority(target.priority === 0 ? 'review' : 'presentation',
+          () => this.publish(target.head_sha, 'failure', 'Previously observed queue or PR authority blocked; re-evaluation required'));
+        if (completed === false) {
+          failure ??= new Error('Pending approval-gate revocation deferred');
+          break;
+        }
+      } catch (error) {
+        failure ??= error;
+        if (error.code === 'github_budget_deferred') break;
+      }
+    }
+    if (failure) throw failure;
   }
 
   remember(sha, members) {
@@ -167,7 +210,7 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload, { noteBlockedPullHead, onPullHeadChanged } = {}) {
+  async evaluate(eventName, payload, { noteBlockedPullHead, onPullHeadChanged, recordDenials } = {}) {
     let failed = false;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
@@ -175,7 +218,7 @@ export class ApprovalGate {
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
-      noteBlockedPullHead, onPullHeadChanged,
+      noteBlockedPullHead, onPullHeadChanged, recordDenials,
       publishStatus: (sha, state, description, diagnostic) => {
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
@@ -209,17 +252,20 @@ export class ApprovalGate {
     return pass && !failed;
   }
 
-  async delivery(event, payload) {
+  async delivery(event, payload, id) {
     if (payload.repository?.full_name !== this.github.repo) return;
+    const plan = this.store && id !== undefined
+      ? (heads, member, priority = 0) => this.recordRevocations(id, heads, member, priority)
+      : undefined;
     let number;
     let head = payload.pull_request?.head?.sha;
-    let blockedPull = false;
+    let blockedMember;
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {
-        await this.evaluate('merge_group', payload);
+        await this.evaluate('merge_group', payload, { recordDenials: plan });
       } else if ((event === 'pull_request_review' && ['submitted', 'edited', 'dismissed'].includes(payload.action))
         || (event === 'pull_request' && ['opened', 'reopened', 'synchronize', 'edited', 'labeled', 'unlabeled',
           'ready_for_review', 'converted_to_draft'].includes(payload.action))) {
@@ -232,11 +278,12 @@ export class ApprovalGate {
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
-            noteBlockedPullHead: dismissed || held ? (reviewedPull) => {
-              blockedPull = true;
+            noteBlockedPullHead: dismissed || held ? (reviewedPull, member) => {
+              blockedMember = member;
               unapprovedPull = reviewedPull;
             } : undefined,
             onPullHeadChanged: (sha) => { changedHead = sha; },
+            recordDenials: plan,
           });
         }
       }
@@ -246,7 +293,7 @@ export class ApprovalGate {
         : this.affectedPull(number, head));
       throw error;
     } finally {
-      if (blockedPull || changedHead) {
+      if (blockedMember !== undefined || changedHead) {
         // Visible groups and queue-error fallback retain their normal priority.
         const listedAtHead = (member) => member.number === number && member.head === head;
         const confirmListed = unapprovedPull !== undefined
@@ -257,8 +304,11 @@ export class ApprovalGate {
               () => this.confirmReceiptPull(unapprovedPull, number, head, (sha) => { changedHead = sha; }));
             if (current?.head.sha === head) unapprovedPull = undefined;
           }
-          if (changedHead && await this.publish(changedHead, 'failure', HEAD_CHANGED) === false) {
-            throw new Error('Changed PR head revocation deferred');
+          if (changedHead) {
+            plan?.([changedHead], number);
+            if (await this.publish(changedHead, 'failure', HEAD_CHANGED) === false) {
+              throw new Error('Changed PR head revocation deferred');
+            }
           }
         } catch (error) {
           receiptRevocationError = error;
@@ -266,23 +316,30 @@ export class ApprovalGate {
         try {
           const listed = (members) => members?.some(changedHead
             ? (member) => member.number === number : listedAtHead);
+          const sharedOnly = (members) => members?.some((member) => member.head === head) && !listed(members);
+          const record = (matches, member = blockedMember ?? number) => plan?.(this.dependencies.entries()
+            .filter(([, members]) => matches(members)).map(([sha]) => sha), member, 1);
+          // Journal each already-confirmed set before the first receipt request.
+          // In particular a listed deferral must not forget a confirmed shared target.
+          if (changedHead || unapprovedPull === undefined) record(listed);
+          if (blockedMember !== undefined && unapprovedPull === undefined) record(sharedOnly);
           await withGitHubPriority('presentation', async () => {
             if (changedHead || unapprovedPull === undefined) {
               const { deferred, error } = await this.revokeReceiptGroups(number, head, listed);
-              receiptRevocationError ??= error;
+              if (!plan) receiptRevocationError ??= error;
               if (deferred) return;
             }
-            if (!blockedPull) return;
+            if (blockedMember === undefined) return;
 
             // Additional reads and writes must not take budget from existing revocations.
-            const sharedOnly = (members) => members?.some((member) => member.head === head) && !listed(members);
             if (unapprovedPull !== undefined) {
               if (confirmListed || !this.dependencies.values().some(sharedOnly)) return;
               const current = await this.confirmReceiptPull(unapprovedPull, number, head);
               if (current?.head.sha !== head) return;
+              record(sharedOnly, unapprovedPull);
             }
             const { error } = await this.revokeReceiptGroups(number, head, sharedOnly);
-            receiptRevocationError ??= error;
+            if (!plan) receiptRevocationError ??= error;
           });
         } catch (error) {
           receiptRevocationError ??= error;
