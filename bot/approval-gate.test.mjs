@@ -414,6 +414,42 @@ test('dismissing a human review leaves groups green when App approval still pass
   for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
 });
 
+test('a held peer on another base revokes groups on the evaluated member head', async () => {
+  const f = queuedFixture();
+  const peer = pr(4);
+  f.pulls.push(peer);
+  f.reviews.set(4, approved());
+  await f.gate.reconcile();
+  peer.base = { ref: 'release' };
+  peer.labels = [{ name: 'hold' }];
+  f.queue.length = 0;
+  await f.delivery('pull_request_review', 'dismissed');
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
+});
+
+test('a live hold revokes stored groups when reviewer identity is unavailable after restart', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'approval-held-restart-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const f = queuedFixture();
+  await new ApprovalGate({ github: f.github, store, now: f.gate.now }).reconcile();
+  store.close();
+  store = new Store(path);
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  f.queue.length = 0;
+  f.pulls[0].labels = [{ name: 'hold' }];
+  const request = f.github.request;
+  f.github.request = async (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith('/users/')) throw new Error('Review App identity unavailable');
+    return request(method, endpoint, body);
+  };
+  await gate.delivery('pull_request', {
+    action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: f.pulls[0],
+  });
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
+});
+
 test('a same-page peer hold revokes member groups despite an earlier review lookup failure', async () => {
   const f = queuedFixture();
   const peer = pr(4);

@@ -144,6 +144,14 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       target_url: `${context.serverUrl ?? 'https://github.com'}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}` });
   };
   let reviewer;
+  const resolveReviewer = async () => {
+    if (!reviewApp || reviewer) return;
+    const login = `${reviewApp}[bot]`;
+    const { data } = await github.rest.users.getByUsername({ username: login });
+    requireData(data?.login === login && data.type === 'Bot' && Number.isSafeInteger(data.id)
+      && data.id > 0 && data.html_url === `https://github.com/apps/${reviewApp}`, 'Unknown Review App identity');
+    reviewer = { id: data.id, login };
+  };
   let pullHeadBlocked = false;
   const inspectAuthorityPull = (candidate, expected) => {
     const result = inspectPull(candidate, expected);
@@ -183,6 +191,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const livePull = async (number, head, base) => {
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
     const result = inspectAuthorityPull(data, { number, head, base });
+    if (reviewApp && !reviewer) await resolveReviewer();
     await requireApproval(number, result.sha);
     if (reviewer && group) {
       const shared = await sharedHeadPulls(head);
@@ -201,18 +210,20 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       const { data } = await github.rest.pulls.list({ ...repo, state: 'open', per_page: 100, page });
       requireData(Array.isArray(data) && data.length <= 100, 'Unknown open PR page');
       const first = results.length;
+      let unsupportedBase = false;
       for (const candidate of data) {
         requireData(Number.isSafeInteger(candidate?.number) && !numbers.has(candidate.number)
           && SHA.test(candidate.head?.sha) && typeof candidate.base?.ref === 'string', 'Unknown open PR membership');
         numbers.add(candidate.number);
         bases.add(candidate.base.ref);
         if (candidate.head.sha === sharedHead) {
-          if (reviewer) requireData(candidate.base.ref === 'main', 'Shared head includes an unsupported App base branch');
+          unsupportedBase ||= Boolean(reviewer) && candidate.base.ref !== 'main';
           results.push(inspectAuthorityPull(candidate,
             { number: candidate.number, head: sharedHead, base: candidate.base.ref }));
         }
       }
-      // A review outage must not hide a hold already returned on this page.
+      // Check the page's hold metadata before rejecting its base or reading reviews.
+      requireData(!unsupportedBase, 'Shared head includes an unsupported App base branch');
       for (let i = first; i < results.length; i++) await requireApproval(results[i].number, sharedHead);
       if (data.length < 100) return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };
     }
@@ -224,13 +235,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     await status(target, 'pending', 'Inspecting live holds and complete queue membership');
     requireData(typeof reviewApp === 'string' && (!reviewApp
       || /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(reviewApp)), 'Invalid Review App slug');
-    if (reviewApp) {
-      const login = `${reviewApp}[bot]`;
-      const { data } = await github.rest.users.getByUsername({ username: login });
-      requireData(data?.login === login && data.type === 'Bot' && Number.isSafeInteger(data.id)
-        && data.id > 0 && data.html_url === `https://github.com/apps/${reviewApp}`, 'Unknown Review App identity');
-      reviewer = { id: data.id, login };
-    }
+    if (!revokeBlockedPullGroups) await resolveReviewer();
     if (group) {
       requireData(context.eventName === 'merge_group' && event.action === 'checks_requested', 'Unsupported merge group event');
       requireData(typeof group.base_ref === 'string' && group.base_ref.startsWith('refs/heads/')
@@ -288,7 +293,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       requireData(context.eventName === 'pull_request_target'
         && Number.isSafeInteger(pull?.number) && typeof pull.base?.ref === 'string', 'Unsupported or incomplete PR event');
       base = pull.base.ref;
-      if (reviewer) requireData(base === 'main', 'Configured App approval supports main only');
+      if (reviewApp) requireData(base === 'main', 'Configured App approval supports main only');
       const result = await livePull(pull.number, target, base);
       requireData(result.pass, 'PR is held, draft, or has an unticked Gate');
       requireData((await livePull(pull.number, target, base)).pass, 'PR changed during evaluation');
