@@ -28,11 +28,13 @@ test('pinned blocker fingerprints survive retry and only enroll legacy rows from
   await writeFile(join(source, '.omp/unadvised-review.yml'), 'modelFallback: false\n');
   commit('Trusted main');
   git('switch', '-qc', 'feature');
-  const code = '// input path\nenter();\nprocess(input);\nleave();\n// end\n';
+  const code = 'function originalHandler() {\nenter();\nprocess(input);\nleave();\n}\n';
   await writeFile(join(source, 'input.mjs'), code);
   const original = commit('Introduces defect');
-  await writeFile(join(source, 'input.mjs'), `// New header\n${code}`);
-  const moved = commit('Moves anchor');
+  await writeFile(join(source, 'unrelated.mjs'), 'export const unrelated = true;\n');
+  const unrelated = commit('Edits an unrelated file');
+  await writeFile(join(source, 'input.mjs'), code.replace('originalHandler', 'replacementHandler'));
+  const replaced = commit('Replaces the handler but reuses the same anchor');
   const mirror = new Mirror({ github: { repo: 'example-org/example-project', token: async () => 'fixture-token' },
     stateRoot: root, workRoot: join(root, 'work'), sessionsRoot: join(root, 'sessions'), reviewRound1Thinking: 'medium' });
   await mirror.command(['init', '--bare', mirror.gitDir]);
@@ -88,11 +90,14 @@ test('pinned blocker fingerprints survive retry and only enroll legacy rows from
   complete(first);
   assert.equal(stored()[0], null);
   const secondFingerprint = stored()[1];
-  const current = (proposal, id) => ({ ...proposal, id, status: 'still_open', line: 4 });
-  const substituted = await review(moved, [current(another, 'F1'), current(finding, 'F2')]);
+  const current = (proposal, id) => ({ ...proposal, id, status: 'still_open' });
+  const relocated = await review(replaced, [current(finding, 'F1'), current(another, 'F2')]);
+  complete(relocated);
+  assert.deepEqual(stored(), [null, secondFingerprint], 'the same unique span in a new blob cannot enroll a legacy blocker');
+  const substituted = await review(unrelated, [current(another, 'F1'), current(finding, 'F2')]);
   complete(substituted);
   assert.deepEqual(stored(), [null, secondFingerprint], 'neither a legacy substitution nor a re-report can replace identity');
-  const restored = await review(moved, [current(finding, 'F1'), current(another, 'F2')]);
+  const restored = await review(unrelated, [current(finding, 'F1'), current(another, 'F2')]);
   store.publicationIntent(restored.row, restored.report);
   store.close(); store = new Store(path);
   const retry = {};
@@ -100,7 +105,7 @@ test('pinned blocker fingerprints survive retry and only enroll legacy rows from
   assert.deepEqual(stored(), [originalFingerprint, secondFingerprint]);
   assert.deepEqual(retry.findings.map(({ id }) => id), ['F1', 'F2']);
   store.completePublication(restored.row, retry, 'failure', clock);
-  const superseded = await review(moved, [current(another, 'F1'), current(finding, 'F2')]);
+  const superseded = await review(unrelated, [current(another, 'F1'), current(finding, 'F2')]);
   store.update(superseded.row.id, { status: 'cancelled' });
   assert.throws(() => store.publicationIntent(superseded.row, superseded.report), /Publication cancelled/u);
   assert.deepEqual(stored(), [originalFingerprint, secondFingerprint]);

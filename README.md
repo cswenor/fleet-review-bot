@@ -135,6 +135,11 @@ the trusted diff. The source reviewer and judge distinguish fixes from downgrade
 the bot does not verify the cited artifact's line contents. A PR's own policy
 edits are not trusted evidence for a downgrade. P2/P3 are visible in reviews and
 checks; they never require a fix, deferral or reply.
+
+The bot records an identity for a blocker when its original file and location can
+be verified. For older blockers without an identity, re-reporting the same
+blocker can establish one only if its file is unchanged. Edits to other files
+don't prevent this. Recording an identity doesn't settle a blocker.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
 Judge request failures produce a `verdict_unavailable` container log event with

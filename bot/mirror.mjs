@@ -50,7 +50,7 @@ export function loadThresholds({ git, mainSha }) {
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 const normalizeLines = (value) => value.replaceAll('\r\n', '\n');
 
-function hashFinding(finding, lines) {
+function hashFinding(finding, { mode, oid, lines }) {
   const { file, line, category, title, scenario } = finding;
   const index = line - 1;
   if (!Number.isSafeInteger(line) || index < 0 || !lines[index]?.trim()
@@ -62,7 +62,7 @@ function hashFinding(finding, lines) {
   for (let other = 0; other <= lines.length - anchor.length; other++) {
     if (other !== start && anchor.every((text, offset) => lines[other + offset] === text)) return null;
   }
-  return sha256(JSON.stringify([1, file, category, normalizeLines(title), normalizeLines(scenario),
+  return sha256(JSON.stringify([1, file, mode, oid, category, normalizeLines(title), normalizeLines(scenario),
     index - start, sha256(anchor.join('\n'))]));
 }
 
@@ -309,20 +309,22 @@ export class Mirror {
       if (!/^[0-9a-f]{40}$/u.test(sha) || !file || file.includes('\0')) return null;
       const key = `${sha}:${file}`;
       if (!cache.has(key)) {
-        let lines = [];
+        let source;
         try {
           const entry = await this.git('--no-replace-objects', '--literal-pathspecs', 'ls-tree', '-l', '-z', sha, '--', file);
-          const blob = /^100(?:644|755) blob ([a-f0-9]{40}) +(\d+)\t/u.exec(entry);
-          if (blob && entry.slice(blob[0].length) === `${file}\0` && Number(blob[2]) <= 1024 * 1024) {
+          const blob = /^(100(?:644|755)) blob ([a-f0-9]{40}) +(\d+)\t/u.exec(entry);
+          if (blob && entry.slice(blob[0].length) === `${file}\0` && Number(blob[3]) <= 1024 * 1024) {
+            const [, mode, oid] = blob;
             const { stdout } = await this.command([`--git-dir=${this.gitDir}`, '--no-replace-objects',
-              'cat-file', 'blob', blob[1]], { encoding: 'buffer', maxBuffer: 1024 * 1024 });
+              'cat-file', 'blob', oid], { encoding: 'buffer', maxBuffer: 1024 * 1024 });
             const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(stdout);
-            if (!text.includes('\0')) lines = normalizeLines(text).replace(/\n$/u, '').split('\n');
+            if (!text.includes('\0')) source = { mode, oid, lines: normalizeLines(text).replace(/\n$/u, '').split('\n') };
           }
         } catch { /* Missing or non-text Git objects never supply identity evidence. */ }
-        cache.set(key, lines);
+        cache.set(key, source);
       }
-      return hashFinding(finding, cache.get(key));
+      const source = cache.get(key);
+      return source ? hashFinding(finding, source) : null;
     };
     let fingerprints;
     for (const finding of findings) {
