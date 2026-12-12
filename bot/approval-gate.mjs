@@ -106,7 +106,7 @@ export class ApprovalGate {
     if (pending && existing) return;
     const conclusion = state === 'success' ? 'success' : 'failure';
     if (!pending && existing?.status === 'completed' && existing.conclusion === conclusion) {
-      this.settleRevocations(sha);
+      if (state === 'failure') this.settleRevocations(sha);
       return;
     }
     const body = {
@@ -137,7 +137,7 @@ export class ApprovalGate {
       this.store?.transaction(() => {
         this.store.run('UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
           receipt.id, pending ? null : conclusion, this.github.appId, this.github.repo, sha);
-        if (!pending) this.settleRevocations(sha);
+        if (state === 'failure') this.settleRevocations(sha);
       });
     } catch (error) {
       if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation'
@@ -276,6 +276,9 @@ export class ApprovalGate {
       noteBlockedPullHead, onPullHeadChanged, onDirectHeadChanged, onLiveSelectionComplete, recordDenials,
       publishStatus: (sha, state, description, diagnostic) => {
         assertJournal?.();
+        // Full live verification supersedes exact debt before any check read
+        // or success write the process could lose the response to.
+        if (state === 'success') this.settleRevocations(sha);
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
             // Keep the receipt live without changing the existing check.
@@ -538,12 +541,13 @@ export class ApprovalGate {
           }
           // The conditional read above may confirm groups sharing the original
           // head. Commit that evidence before dispatching the drifted-head write.
-          // Live denial uses main's last observation; replay needs a direct GET for that SHA.
-          const liveDrift = changedHead && !confirmationDeferred;
+          // A deferred peer lookup cannot replace the primary PR's live target.
+          // Keep the unresolved intake boundary even when that live write runs.
+          const liveDrift = changedHead && (!confirmationDeferred || unapprovedPull !== number);
           observeDenial({ kind: 'receipts', member: blockedMember ?? number,
             listed: Boolean(changedHead) || unapprovedPull === undefined,
             shared: blockedMember !== undefined && unapprovedPull === undefined,
-            sealDrift: liveDrift && !sealBeforeDrain });
+            sealDrift: liveDrift && !confirmationDeferred && !sealBeforeDrain });
           if (liveDrift && !attempted.has(changedHead) && await publish(changedHead, 'failure', HEAD_CHANGED) === false) {
             throw new Error('Changed PR head revocation deferred');
           }

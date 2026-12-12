@@ -1668,6 +1668,70 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
   });
 });
 
+test('restart pays old-green debt but cannot replay debt superseded by newer exact verification', async (t) => {
+  for (const situation of ['old green', 'accepted success without local receipt', 'unaccepted success']) {
+    await t.test(situation, async (t) => {
+      const f = queuedFixture();
+      const directory = await mkdtemp(join(tmpdir(), 'approval-newer-exact-'));
+      const database = join(directory, 'state.sqlite');
+      let store = new Store(database);
+      t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+      const newGate = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
+      let gate = newGate();
+      await gate.reconcile();
+      const group = f.payload.merge_group.head_sha;
+      const path = `${root}/check-runs/${result(f, group).id}`;
+      const id = 'older-group-denial';
+      store.receiveDelivery(id, 'merge_group', f.payload, f.gate.now());
+      const pull = f.pulls[0];
+      const request = f.github.request;
+      f.github.request = (method, endpoint, body) => {
+        if (method === 'PATCH' && endpoint === path && body.conclusion === 'failure') {
+          throw new Error('Failure publication refused');
+        }
+        return request(method, endpoint, body);
+      };
+      pull.labels = [{ name: 'hold' }];
+      await assert.rejects(gate.delivery('merge_group', f.payload, id), /Failure publication refused/u);
+      assert.equal(store.hasPendingRevocations(id), true);
+      assert.equal(result(f, group).conclusion, 'success');
+
+      f.github.request = request;
+      if (situation !== 'old green') {
+        // Start from red so a complete live verification has to write success.
+        await request('PATCH', path, { conclusion: 'failure' });
+        pull.labels = [];
+        gate = newGate();
+        const { promise: atSuccess, resolve, reject } = Promise.withResolvers();
+        f.github.request = async (method, endpoint, body) => {
+          if (method === 'PATCH' && endpoint === path && body.conclusion === 'success') {
+            if (situation === 'accepted success without local receipt') await request(method, endpoint, body);
+            resolve();
+            // The old process never consumes the response or updates SQLite.
+            return new Promise(() => {});
+          }
+          return request(method, endpoint, body);
+        };
+        void gate.delivery('merge_group', f.payload, id).then(
+          () => reject(new Error('Verification did not reach success publication')), reject);
+        await atSuccess;
+      }
+
+      f.github.request = request;
+      store.close();
+      store = new Store(database);
+      gate = newGate();
+      assert.equal(store.hasPendingRevocations(id), situation === 'old green', 'only fresh exact verification supersedes debt');
+      const writesBefore = f.writes.length;
+      await gate.drainRevocations(id, { recoveryOnly: true });
+      assert.deepEqual(f.writes.slice(writesBefore).map(({ conclusion }) => conclusion),
+        situation === 'old green' ? ['failure'] : []);
+      assert.equal(result(f, group).conclusion,
+        situation === 'accepted success without local receipt' ? 'success' : 'failure');
+    });
+  }
+});
+
 test('group review denial from a stale shared-head listing is live-only', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
@@ -2053,14 +2117,15 @@ test(`deferred peer confirmation never binds unfinished drift (exhausted: ${exha
   if (exhausted) store.run('UPDATE deliveries SET attempts=2 WHERE id=?', id);
   await assert.rejects(scheduler.processDelivery(id), /Peer confirmation deferred/u);
   assert.equal(deferrals, 1);
-  assert.equal(result(f, next), undefined);
+  assert.equal(result(f, next)?.conclusion, 'failure', 'peer-budget refusal does not suppress the legacy live denial');
   assert.equal(store.get('SELECT pending_native_json FROM deliveries WHERE id=?', id).pending_native_json, null);
   f.github.request = request;
   pull.head.sha = sha('9');
   f.reviews.set(pull.number, approved(pull.head.sha));
+  const liveWrites = f.writes.filter(({ head_sha }) => head_sha === next).length;
   f.advance();
   await scheduler.retryReceivedNow();
-  assert.equal(result(f, next), undefined);
+  assert.equal(f.writes.filter(({ head_sha }) => head_sha === next).length, liveWrites, 'no replay for the live-only SHA');
   if (exhausted) {
     await scheduler.recover({ waitForPublications: false });
     await scheduler.operations;
