@@ -1,4 +1,6 @@
 import { REVIEW_BOT } from './identity.mjs';
+import { githubPriority, withGitHubPriority } from './github-budget.mjs';
+import { githubRequestNotDispatched } from './github-app.mjs';
 import { isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -102,13 +104,14 @@ export class ApprovalGate {
       body.conclusion = conclusion;
       body.completed_at = new Date(this.now()).toISOString();
     }
+    const method = existing ? 'PATCH' : 'POST';
+    const path = existing ? `${this.base}/check-runs/${existing.id}` : `${this.base}/check-runs`;
     try {
       // The remote write may succeed without a response, or outlive this process.
       // A restart must read GitHub, never trust the previous local conclusion.
       this.store?.run('UPDATE approval_gate_heads SET check_run_id=NULL,conclusion=NULL WHERE app_id=? AND repo=? AND head_sha=?',
         this.github.appId, this.github.repo, sha);
-      const receipt = await this.github.request(existing ? 'PATCH' : 'POST',
-        existing ? `${this.base}/check-runs/${existing.id}` : `${this.base}/check-runs`, body);
+      const receipt = await this.github.request(method, path, body);
       if (!Number.isSafeInteger(receipt?.id) || receipt.head_sha !== sha
         || receipt.app?.id !== Number(this.github.appId) || receipt.name !== APPROVAL_GATE
         || receipt.status !== body.status || (!pending && receipt.conclusion !== conclusion)) {
@@ -118,7 +121,16 @@ export class ApprovalGate {
       this.store?.run('UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
         receipt.id, pending ? null : conclusion, this.github.appId, this.github.repo, sha);
     } catch (error) {
-      this.checks.set(sha, undefined); // Keep the head known; reconcile an ambiguous write by reading.
+      if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation'
+        && githubRequestNotDispatched(error, method, path)) {
+        // An unsent receipt-only write must not force a higher-priority read later.
+        if (existing) this.store?.run(
+          'UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
+          existing.id, ['success', 'failure'].includes(existing.conclusion) ? existing.conclusion : null,
+          this.github.appId, this.github.repo, sha);
+      } else {
+        this.checks.set(sha, undefined); // Reconcile an ambiguous write by reading.
+      }
       throw error;
     }
   }
@@ -221,19 +233,32 @@ export class ApprovalGate {
       throw error;
     } finally {
       if (blockedPull) {
-        // Give visible groups and the existing queue-error fallback first use of the request budget.
-        const groups = [];
-        for (const [sha, members] of this.dependencies) {
-          if (members?.some((member) => member.number === number)) groups.push(sha);
-        }
+        // Visible groups and queue-error fallback retain their normal priority.
         try {
-          await this.revokeKnown(groups, 'Member approval or hold blocked; re-evaluation required');
+          await withGitHubPriority('presentation', () => this.revokeReceiptGroups(number, head));
         } catch (error) {
           receiptRevocationError = error;
         }
       }
     }
     if (receiptRevocationError) throw receiptRevocationError;
+  }
+
+  async revokeReceiptGroups(number, head) {
+    let failed = false;
+    for (const [sha, members] of this.dependencies) {
+      if (!members?.some((member) => member.number === number)) continue;
+      try {
+        await this.publish(sha, 'failure', 'Member approval or hold blocked; re-evaluation required');
+      } catch (error) {
+        if (error.code === 'github_budget_deferred') {
+          this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });
+          break;
+        }
+        failed = true;
+      }
+    }
+    if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
   }
 
   async revokeKnown(heads = this.checks.keys(), summary = 'Live approval membership unavailable; prior authority revoked') {

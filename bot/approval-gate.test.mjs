@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApprovalGate, APPROVAL_GATE } from './approval-gate.mjs';
 import { REVIEW_BOT } from './identity.mjs';
-import { createHmac } from 'node:crypto';
+import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from './store.mjs';
+import { GitHubBudget, githubPriority } from './github-budget.mjs';
+import { GitHubApp } from './github-app.mjs';
 import { Publisher } from './publish.mjs';
 import { Scheduler } from './scheduler.mjs';
 import { createWebhookServer } from './server.mjs';
@@ -589,6 +591,51 @@ test('the visible affected group gets the remaining budget before historical rec
   assert.equal(result(f, sha('a')).conclusion, 'failure');
   assert.equal(result(f, currentHead).conclusion, 'failure');
   for (const head of [sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
+});
+
+test('a deferred historical group write preserves headroom for the next visible group', async (t) => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const currentHead = sha('9');
+  f.queue.shift();
+  Object.assign(f.queue[0], { position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: currentHead } });
+  f.refs[1].object = { sha: currentHead };
+  await f.gate.delivery('merge_group', { ...f.payload, merge_group: {
+    ...f.payload.merge_group, head_sha: currentHead, base_sha: sha('c'),
+  } });
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const budget = new GitHubBudget({
+    store, scope: 'approval-budget', now: f.gate.now,
+    limits: { presentation: { charge: 5 }, review: { charge: 11 } },
+  });
+  const meter = (operation) => (...args) => {
+    const receipt = budget.reserve(githubPriority() ?? 'review');
+    budget.settle(receipt, { status: 200 });
+    return operation(...args);
+  };
+  const request = f.github.request;
+  const app = new GitHubApp({
+    appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => Response.json(await request(method, new URL(url).pathname, JSON.parse(body))),
+  });
+  app.token = async () => 'fixture';
+  const get = meter(request);
+  f.github.request = (method, endpoint, body) => method === 'PATCH'
+    ? app.request(method, endpoint, body)
+    : get(method, endpoint, body);
+  f.github.graphql = meter(f.github.graphql);
+  f.github.paginate = meter(f.github.paginate);
+  f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+  f.reviews.set(2, [{ ...approved(sha('b'))[0], state: 'DISMISSED' }]);
+  await f.delivery('pull_request_review', 'dismissed');
+  assert.equal(result(f, sha('d')).conclusion, 'success');
+  assert.equal(result(f, currentHead).conclusion, 'success');
+  assert.ok(f.logs.some(({ event, pr }) => event === 'app_approval_receipt_revocation_deferred' && pr === 1));
+  await f.delivery('pull_request_review', 'dismissed', f.pulls[1]);
+  assert.equal(result(f, sha('b')).conclusion, 'failure');
+  assert.equal(result(f, currentHead).conclusion, 'failure');
 });
 
 test('a failed group write follows the held PR head failure without revoking an unrelated legacy group', async () => {
