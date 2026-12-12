@@ -2360,6 +2360,32 @@ function completedApprovalRow(f) {
   return { row: f.store.update(row.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(report) }), report };
 }
 
+test('an unadmitted green review cannot replace temporary approval after a newer failed episode', async (t) => {
+  const f = await fixture(t);
+  const { reviews } = nativeApprovalFixture(f);
+  const initial = completedApprovalRow(f);
+  initial.report.result.freshPolicyReclassifiedIds = ['F1'];
+  f.store.update(initial.row.id, { result_json: JSON.stringify(initial.report) });
+  await f.scheduler.approveCompleted(initial.row, initial.report);
+  assert.equal(reviews.length, 1);
+
+  const advisory = completedApprovalRow(f);
+  const later = f.store.enqueue({ pr: initial.row.pr, head_sha: initial.row.head_sha, base_ref: 'main',
+    due: 0, reason: 'rerequested' }, 1000000);
+  assert.equal(f.store.inconclusiveReviewConclusion(later), 'failure', 'unadmitted green cannot turn a subsequent loss neutral');
+  f.store.update(later.id, { status: 'failed', conclusion: 'failure', reason: 'workspace_export_failed' });
+  await assert.rejects(f.scheduler.approveCompleted(advisory.row, advisory.report), /publication_cancelled/u);
+  assert.equal(reviews.length, 1, 'delayed admission cannot reach GitHub');
+  assert.equal(f.store.approvalForReview(advisory.row.id), undefined);
+
+  const replacement = completedApprovalRow(f);
+  await f.scheduler.approveCompleted(replacement.row, replacement.report);
+  assert.equal(reviews.length, 2, 'replacement posts instead of adopting the invalidated native approval');
+  assert.equal(f.store.approvalForReview(replacement.row.id).github_review_id, reviews[1].id);
+  await f.scheduler.approveCompleted(replacement.row, replacement.report);
+  assert.equal(reviews.length, 2, 'reconciling the exact replacement does not post again');
+});
+
 for (const reserved of [false, true]) test(`a changed PR queues fresh review after approval veto (reserved=${reserved})`, async (t) => {
   const f = await fixture(t);
   const { pr, reviews } = nativeApprovalFixture(f);

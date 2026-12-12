@@ -11,11 +11,11 @@ function settlementInputs(review) {
   return { priors, fixIds, policyIds, baselineIds };
 }
 
-function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines }) {
+function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines, carry }) {
   return scoreVerdict({ answers: response.answers, thresholds, model: response.model, structuredFindings: review.findings,
     fixIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines,
-    freshPolicyReclassifiedIds: review.result.freshPolicyReclassifiedIds,
-    freshPolicyFallbackIds: review.result.freshPolicyFallbackIds });
+    freshPolicyReclassifiedIds: carry ? undefined : review.result.freshPolicyReclassifiedIds,
+    freshPolicyFallbackIds: carry ? undefined : review.result.freshPolicyFallbackIds });
 }
 
 function redactJudgeState(value, clean) {
@@ -96,7 +96,7 @@ export class VerdictService {
       const thresholds = await this.mirror.thresholds(review.carry.main_sha);
       const { validatedPolicyReclassifiedIds, validatedCodeFixIds, validatedBaselineIds, ...verdict } = review.verdict;
       const rescored = score(review, verdict, thresholds, settlementInputs(review),
-        { eligibleFixIds: validatedCodeFixIds ?? [], policy: validatedPolicyReclassifiedIds });
+        { eligibleFixIds: validatedCodeFixIds ?? [], policy: validatedPolicyReclassifiedIds, carry: true });
       // Do not change finding history by carrying a verdict under stricter thresholds.
       if (validatedPolicyReclassifiedIds?.some((id) => !rescored.validatedPolicyReclassifiedIds?.includes(id))
         || validatedCodeFixIds?.some((id) => !rescored.validatedCodeFixIds?.includes(id))

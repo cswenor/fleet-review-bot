@@ -104,6 +104,7 @@ export class Approval {
       await this.live(row, guard, review);
     };
     const marker = `<!-- codex-review approval ${row.publication_id} -->`;
+    const replacing = this.store.temporaryApprovalNeedsReplacement(row.pr, row.head_sha, row.id);
     let existing = this.store.approval(row.publication_id);
     // Disabling the lane freezes legacy merge authority, including uncertain
     // armed intents. Only the enabled lane/operator may reconcile those rows.
@@ -181,7 +182,7 @@ export class Approval {
       // Approval owns no merge request. Legacy owned requests are disarmed by disable().
       await this.live(row, guard, review);
       stage = 'approval_unconfirmed';
-      let approved = await this.find(row, null, guard);
+      let approved = replacing ? undefined : await this.find(row, null, guard);
       if (!approved) {
         await this.live(row, guard, review);
         try {
@@ -202,7 +203,8 @@ export class Approval {
           if (!approved) throw error;
         }
       }
-      if (!ownUser(approved.user) || approved.commit_id !== row.head_sha || approved.state !== 'APPROVED') {
+      if (!ownUser(approved.user) || approved.commit_id !== row.head_sha || approved.state !== 'APPROVED'
+        || (replacing && approved.body?.split('\n', 1)[0] !== marker)) {
         throw new Error('approval_receipt_invalid');
       }
       this.store.updateApproval(row.publication_id, { github_review_id: approved.id, outcome: 'approved' }, this.now());

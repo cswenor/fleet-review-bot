@@ -1234,7 +1234,9 @@ export class Scheduler {
     if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
       || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(persisted)
       || persisted.status !== 'completed' || this.store.active(row.pr)
-      || this.store.latest(row.pr)?.id !== row.id) throw new Error('publication_cancelled');
+      || this.store.latest(row.pr)?.id !== row.id || this.store.temporaryApprovalSuperseded(row)) {
+      throw new Error('publication_cancelled');
+    }
   }
   async approveCompleted(row, review) {
     if (this.mode !== 'approve' || review.verdict?.decision !== 'approve') return;

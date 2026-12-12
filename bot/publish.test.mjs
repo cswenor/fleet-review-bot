@@ -205,9 +205,14 @@ test('an inconclusive re-review fails the required check while same-head tempora
   assert.equal(rerequest().satisfied_by_review_id, null, 'a human decision is not a verdict');
   assert.equal(rerequest().parked, 1, 'human parking is independent of check color');
   assert.equal(await publish({ pass: false, headSha: 'c'.repeat(40) }), 'neutral');
-  assert.equal(await publish({ pass: true }), 'success', 'the head can independently regain authority');
+  assert.equal(await publish({ pass: true }), 'success');
   assert.equal(rerequest().satisfied_by_review_id, store.latest(review.pr, head).id);
-  assert.equal(await publish({ pass: false }), 'neutral');
+  assert.equal(await publish({ pass: false }), 'failure', 'a green verdict alone cannot replace the temporary approval');
+  assert.equal(await publish({ pass: true }), 'success');
+  const replacement = store.latest(review.pr, head);
+  store.reserveApproval({ ...replacement, publication_id: replacement.id }, 'PR_fixture', 4);
+  store.updateApproval(replacement.id, { outcome: 'approved', github_review_id: 7 }, 4);
+  assert.equal(await publish({ pass: false }), 'neutral', 'the prior temporary approval was replaced by ordinary authority');
 });
 
 test('diff parser does not credit headers as source lines', () => {

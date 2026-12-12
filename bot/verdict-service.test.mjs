@@ -271,6 +271,14 @@ test('a rejected legacy criterion claim can use a separately eligible temporary 
     assert.deepEqual(store.findings(1, true).map(({ id }) => id), temporary ? [blocker.id] : []);
     assert.deepEqual(JSON.parse(store.review(row.id).result_json).result.freshPolicyReclassifiedIds,
       temporary ? [blocker.id] : undefined);
+    if (!temporary) {
+      next.verdict.answers = { ...answers, policy_reclassified_F1: { noul: 0.99 } };
+      next.carry = { main_sha: revision };
+      service.mirror.thresholds = async () => ({ ...thresholds, priorResolvedMin: 1 });
+      const carried = await service.carry(next);
+      assert.equal(carried.decision, 'ambiguous', 'stricter thresholds cannot activate temporary eligibility on a carried head');
+      assert.deepEqual(carried.validatedPolicyReclassifiedIds, []);
+    }
   }
 });
 
