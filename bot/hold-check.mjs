@@ -104,7 +104,7 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  onPullHeadChanged, onDirectHeadChanged, onLiveSelectionComplete, recordDenials,
+  onPullHeadChanged, onDirectHeadChanged, onLiveSelectionComplete, onFinalListedHead, recordDenials,
   settleGroup = (resolve) => resolve(), rememberGroup = () => {},
   isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
@@ -249,10 +249,11 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     return result;
   };
-  const sharedHeadPulls = async (sharedHead = target, member) => {
+  const sharedHeadPulls = async (sharedHead = target, member, onListedHead) => {
     const results = [];
     const numbers = new Set();
     const bases = new Set();
+    let listedHead;
     for (let page = 1; page <= MAX_PAGES; page++) {
       const { data } = await github.rest.pulls.list({ ...repo, state: 'open', per_page: 100, page });
       requireData(Array.isArray(data) && data.length <= 100, 'Unknown open PR page');
@@ -265,6 +266,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
           && SHA.test(candidate.head?.sha) && typeof candidate.base?.ref === 'string', 'Unknown open PR membership');
         numbers.add(candidate.number);
         bases.add(candidate.base.ref);
+        if (onListedHead && candidate.number === pull.number && candidate.state === 'open') listedHead = candidate.head.sha;
         if (candidate.head.sha === sharedHead) {
           unsupportedBase ||= Boolean(reviewer) && candidate.base.ref !== 'main';
           results.push(inspectAuthorityPull(candidate,
@@ -278,7 +280,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // Check the page's hold metadata before rejecting its base or reading reviews.
       requireData(!unsupportedBase, 'Shared head includes an unsupported App base branch');
       for (let i = first; i < results.length; i++) await requireApproval(results[i].number, sharedHead);
-      if (data.length < 100) return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };
+      if (data.length < 100) {
+        if (listedHead !== undefined) onListedHead(listedHead);
+        return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };
+      }
     }
     throw new Error('Open PR pagination limit exceeded');
   };
@@ -419,7 +424,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       }
     }
     // Preserve the final live read and its normal failure path, even after queue drift.
-    requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
+    requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls(target, undefined, onFinalListedHead)),
+      'Shared-head PR authority changed');
     // A missing built entry does not prove that the known queue ref is gone.
     // Leave its existing check alone; only a group evaluation can grant success.
     if (!group && isKnownSyntheticHead(target)) {

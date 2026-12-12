@@ -263,7 +263,7 @@ export class ApprovalGate {
   }
 
   async evaluate(eventName, payload, { noteBlockedPullHead, onPullHeadChanged, onDirectHeadChanged, onLiveSelectionComplete,
-    recordDenials, assertJournal, beforeFallback,
+    onFinalListedHead, recordDenials, assertJournal, beforeFallback,
     publish = this.publish.bind(this), attempted } = {}) {
     let failed = false;
     const incomplete = [];
@@ -272,7 +272,7 @@ export class ApprovalGate {
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
-      noteBlockedPullHead, onPullHeadChanged, onDirectHeadChanged, onLiveSelectionComplete, recordDenials,
+      noteBlockedPullHead, onPullHeadChanged, onDirectHeadChanged, onLiveSelectionComplete, onFinalListedHead, recordDenials,
       publishStatus: (sha, state, description, diagnostic) => {
         assertJournal?.();
         if (eventName !== 'merge_group') {
@@ -326,6 +326,7 @@ export class ApprovalGate {
     const transportRetry = new Set();
     const fallbackRetried = new Set();
     let liveSelectionComplete = false;
+    let finalListedHead;
     const directDriftHeads = new Set();
     let dispatchFailed = false;
     let deferred;
@@ -482,6 +483,7 @@ export class ApprovalGate {
             onPullHeadChanged: observeDrift,
             onDirectHeadChanged: observeDirectDrift,
             onLiveSelectionComplete: () => { liveSelectionComplete = true; },
+            onFinalListedHead: (sha) => { finalListedHead = sha; },
             assertJournal,
             beforeFallback,
             recordDenials: durable ? recordDenials : undefined, publish, attempted,
@@ -520,7 +522,8 @@ export class ApprovalGate {
           // A completed fallback permits the legacy live write, but only
           // a direct GET confirming the selected SHA creates recovery debt.
           const driftProven = !confirmationDeferred && directDriftHeads.has(changedHead);
-          const driftReady = Boolean(changedHead) && !confirmationDeferred && (driftProven || liveSelectionComplete);
+          const driftReady = Boolean(changedHead) && !confirmationDeferred
+            && (driftProven || liveSelectionComplete || changedHead === finalListedHead);
           observeDenial({ kind: 'receipts', member: blockedMember ?? number,
             listed: Boolean(changedHead) || unapprovedPull === undefined,
             shared: blockedMember !== undefined && unapprovedPull === undefined, driftProven, driftReady });

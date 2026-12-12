@@ -1551,6 +1551,48 @@ test(`recovery cannot fail a provisional peer head (${scenario})`, async (t) => 
 });
 }
 
+test('final PR list drift keeps its live write after fallback queue failure without authorizing replay', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const drift = sha('8');
+  f.pulls.push(pr(4, drift));
+  f.reviews.set(4, approved(drift));
+  await gate.reconcile();
+  const pull = f.pulls[0];
+  const original = pull.head.sha;
+  const driftCheck = `${root}/check-runs/${result(f, drift).id}`;
+  const request = f.github.request;
+  const graphql = f.github.graphql;
+  let queueReads = 0, lists = 0, driftWrites = 0;
+  f.github.graphql = (query, variables) => {
+    if (++queueReads === 2) throw new Error('Fallback queue unavailable');
+    return graphql(query, variables);
+  };
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`) && ++lists === 2) pull.head.sha = drift;
+    if (method === 'PATCH' && endpoint === driftCheck && body.conclusion === 'failure') {
+      driftWrites++;
+      throw new Error('Drift PATCH unavailable before recovery');
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'final-list-drift-before-queue-failure';
+  const event = 'pull_request_review';
+  const payload = { action: 'submitted', repository: { full_name: repository }, pull_request: structuredClone(pull) };
+  store.receiveDelivery(id, event, payload, f.gate.now());
+  await assert.rejects(gate.delivery(event, payload, id));
+  assert.equal(queueReads, 2);
+  assert.equal(result(f, original).conclusion, 'failure');
+  assert.equal(driftWrites, 1, 'a completed final list permits the legacy live write');
+
+  pull.head.sha = sha('9');
+  f.github.request = request;
+  await gate.drainRevocations(id, { recoveryOnly: true });
+  assert.equal(result(f, drift).conclusion, 'success', 'the failed live write cannot be replayed automatically');
+});
+
 test('direct GET drift survives queue failure and a failed live revocation', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
