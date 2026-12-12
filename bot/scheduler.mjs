@@ -325,7 +325,7 @@ export class Scheduler {
     this.dirtyDelivery(delivery.event, payload);
     const retryPlan = delivery.attempts > 0 && this.store.hasPendingRevocations(id);
     try {
-      await this.approvalGate?.delivery(delivery.event, payload, id);
+      await this.approvalGate?.delivery(delivery.event, payload, id, delivery.attempts + 1);
     } catch (error) {
       // Preserve legacy fail-before-operation behavior. A later discovery
       // failure cannot prevent an earlier exact target from being revoked.

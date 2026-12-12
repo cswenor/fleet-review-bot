@@ -512,6 +512,95 @@ test(`restart during the ${interrupted[0]} head write retains observed drift and
 });
 }
 
+test('restart during the drift write retains a confirmed shared-only omitted group', async (t) => {
+  const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-shared-drift-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const start = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  let gate = start();
+  const pull = f.pulls[0];
+  const peer = pr(4);
+  f.pulls.push(peer);
+  f.reviews.set(4, approved());
+  await gate.reconcile();
+  const shared = sha('7');
+  const ref = 'refs/heads/gh-readonly-queue/main/pr-4-shared';
+  f.queue.splice(0, f.queue.length, {
+    position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: shared },
+    pullRequest: { number: 4, headRefOid: sha('a') },
+  });
+  f.refs.push({ ref, object: { sha: shared } });
+  await gate.delivery('merge_group', { ...f.payload, merge_group: {
+    ...f.payload.merge_group, head_sha: shared, base_sha: sha('c'), head_ref: ref,
+  } });
+  f.queue.length = 0;
+  f.reviews.set(4, []);
+  const next = sha('8');
+  const reached = Promise.withResolvers();
+  let confirmed = false;
+  const request = f.github.request;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`)) pull.head.sha = next;
+    if (method === 'GET' && endpoint === `${root}/pulls/4`) confirmed = true;
+    if (method === 'POST' && body?.head_sha === next && body.conclusion === 'failure') {
+      reached.resolve();
+      return new Promise(() => {}); // Stop during B's write, after confirming the blocking peer.
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'shared-confirmation-before-drift';
+  const payload = { action: 'dismissed', repository: { full_name: repository }, pull_request: pull };
+  store.receiveDelivery(id, 'pull_request_review', payload, f.gate.now());
+  void gate.delivery('pull_request_review', payload, id).catch(() => {});
+  await reached.promise;
+  assert.equal(confirmed, true);
+  assert.equal(result(f, shared).conclusion, 'success');
+  store.close();
+
+  f.github.request = request;
+  pull.head.sha = sha('9');
+  peer.state = 'closed';
+  store = new Store(path);
+  gate = start();
+  await gate.drainRevocations(id);
+  assert.equal(result(f, shared).conclusion, 'failure');
+});
+
+test('one evaluation revokes only the last observed changed head on retry', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const first = sha('8');
+  const last = sha('9');
+  const peer = pr(4, first);
+  f.pulls.push(peer);
+  f.reviews.set(4, approved(first));
+  await gate.delivery('pull_request_review', {
+    action: 'submitted', repository: { full_name: repository }, pull_request: peer,
+  });
+  const pull = f.pulls[0];
+  const request = f.github.request;
+  let liveReads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) pull.head.sha = first;
+    return request(method, endpoint, body);
+  };
+  f.queue.splice(0, f.queue.length, {
+    position: 1, state: 'QUEUED', headCommit: null, pullRequest: { number: 1, headRefOid: last },
+  });
+  const id = 'last-observed-head';
+  const payload = { action: 'dismissed', repository: { full_name: repository }, pull_request: pull };
+  store.receiveDelivery(id, 'pull_request_review', payload, f.gate.now());
+  await gate.delivery('pull_request_review', payload, id);
+  assert.equal(result(f, last)?.conclusion, 'failure');
+  assert.equal(result(f, first)?.conclusion, 'success');
+  await gate.drainRevocations(id);
+  assert.equal(result(f, first)?.conclusion, 'success', 'the valid peer must not lose its check on replay');
+});
+
 test('restart after a durable cancellation cannot cancel a replacement review', async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-cancel-plan-'));
