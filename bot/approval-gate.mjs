@@ -136,6 +136,11 @@ export class ApprovalGate {
     this.dependencies.set(sha, dependencies);
   }
 
+  isKnownSyntheticHead(sha) {
+    // PR receipts have no members; a group receipt has a verified nonempty prefix.
+    return Boolean(this.dependencies.get(sha)?.length);
+  }
+
   affectedPull(number, head) {
     return new Set([...this.checks.keys()].filter((sha) => {
       const members = this.dependencies.get(sha);
@@ -150,8 +155,16 @@ export class ApprovalGate {
     const pass = await runHoldCheck({ github: this.adapter,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
+      isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
       publishStatus: (sha, state, description, diagnostic) => {
-        if (state === 'success' && eventName !== 'merge_group') this.remember(sha, []);
+        if (eventName !== 'merge_group') {
+          if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
+            // Keep the receipt live without changing the existing check.
+            this.observed?.add(sha);
+            return;
+          }
+          if (state === 'success') this.remember(sha, []);
+        }
         return this.publish(sha, state, description, diagnostic);
       },
       rememberGroup: (sha, members) => this.remember(sha,
@@ -215,9 +228,9 @@ export class ApprovalGate {
     this.nextAt = this.now() + this.intervalMs;
     this.observed = new Set();
     let complete = false;
+    let entries;
     const failures = [];
     try {
-      let entries;
       let refs = [];
       try {
         try { await this.evaluate('approval_reconcile', { action: 'reconcile' }); }
@@ -272,7 +285,9 @@ export class ApprovalGate {
       complete = failures.length === 0;
       if (failures.length) throw new AggregateError(failures, 'Approval-gate reconciliation incomplete');
     } finally {
-      if (complete) for (const sha of this.checks.keys()) if (!this.observed.has(sha)) {
+      if (complete) for (const sha of this.checks.keys()) {
+        // An empty queue skipped ref discovery, so it cannot retire a known group.
+        if (this.observed.has(sha) || (!entries.length && this.isKnownSyntheticHead(sha))) continue;
         this.checks.delete(sha);
         this.dependencies.delete(sha);
         this.store?.run('DELETE FROM approval_gate_heads WHERE app_id=? AND repo=? AND head_sha=?',
