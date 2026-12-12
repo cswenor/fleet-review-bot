@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, verify } from 'node:crypto';
-import { GitHubApp, githubRequestNotDispatched } from './github-app.mjs';
+import { GitHubApp, githubRequestNotDispatched, githubRequestRejected } from './github-app.mjs';
 import { performance } from 'node:perf_hooks';
 import { withReconcileMetrics, withRequestPhase, withoutRequestMetrics } from './request-metrics.mjs';
 import { GitHubBudget, withGitHubPriority } from './github-budget.mjs';
@@ -232,21 +232,28 @@ test('metrics count timed out fetch and body once without retries', async () => 
         signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       });
       if (calls === 1) return failOnAbort();
-      return { ok: true, status: 200, json: failOnAbort };
+      if (calls === 2) return { ok: true, status: 200, json: failOnAbort };
+      return { ok: false, status: 422, text: failOnAbort };
     } });
   const hold = setTimeout(() => {}, 1000);
   try {
     await withReconcileMetrics((row) => rows.push(row), async () => {
       await assert.rejects(app.send('POST', '/private', {}, 'secret'), /^Error: github_timeout$/u);
       await assert.rejects(app.send('GET', '/private', undefined, 'secret'), /^Error: github_timeout$/u);
+      await assert.rejects(app.send('PATCH', '/check-runs/91', {}, 'secret'), error => {
+        assert.equal(error.message, 'github_timeout');
+        assert.equal(githubRequestRejected(error, 'PATCH', '/check-runs/91', 422), true);
+        assert.equal(githubRequestRejected(error, 'PATCH', '/check-runs/92', 422), false);
+        return true;
+      });
     });
   } finally { clearTimeout(hold); }
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
   const summary = rows.find((row) => row.event === 'reconcile_request_summary');
-  assert.equal(summary.attempts, 2);
+  assert.equal(summary.attempts, 3);
   assert.equal(summary.retries, 0);
-  assert.deepEqual(summary.statusCounts, { none: 1, 200: 1 });
-  assert.deepEqual(summary.outcomeCounts, { timeout: 2 });
+  assert.deepEqual(summary.statusCounts, { none: 1, 200: 1, 422: 1 });
+  assert.deepEqual(summary.outcomeCounts, { timeout: 3 });
 });
 
 test('overlapping app requests isolate PR roots and exclude independent background requests', async () => {

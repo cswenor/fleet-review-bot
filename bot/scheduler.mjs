@@ -15,6 +15,7 @@ import { withReconcileMetrics, withRequestPhase, withoutRequestMetrics } from '.
 import { invalidateInformational } from './informational-cache.mjs';
 import { prepareInOrder } from './read-preparation.mjs';
 import { withGitHubPriority } from './github-budget.mjs';
+import { githubRequestRejected } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
@@ -513,7 +514,7 @@ export class Scheduler {
       await this.finishCancellationTerminal(this.store.review(row.id));
     } finally { await this.disarm(pr); }
   }
-  async finishCancellationTerminal(row) {
+  async finishCancellationTerminal(row, { historical = false } = {}) {
     if (this.frozenCarrier(row.pr)) return;
     const result = JSON.parse(row.result_json ?? '{}');
     const intent = result.cancellation_terminal_pending;
@@ -532,6 +533,7 @@ export class Scheduler {
     row = this.store.review(row.id);
     let check;
     let failure;
+    let rejected = false;
     try {
       if (!row.check_run_id && this.publisher.findCheck) check = await this.publisher.findCheck(row);
     } catch (error) { failure = error; }
@@ -539,16 +541,23 @@ export class Scheduler {
     if (check) row = this.store.update(row.id, { check_run_id: check.id });
     if (!failure) {
       try { await this.publisher.terminal(row, 'cancelled', row.reason); }
-      catch (error) { failure = error; }
+      catch (error) {
+        failure = error;
+        // Only the historical sweep may skip this exact check, not an auth failure or a live cancellation.
+        rejected = historical && row.check_run_id && this.github && !this.github.budgetFailure
+          && githubRequestRejected(error, 'PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, 422);
+      }
     }
     if (failure) {
-      if (!(['github_rate_limited', 'github_budget_deferred'].includes(failure.code) && Number.isSafeInteger(failure.retryAt))
+      if (!rejected && !(['github_rate_limited', 'github_budget_deferred'].includes(failure.code) && Number.isSafeInteger(failure.retryAt))
         && failure.message !== 'github_timeout' && !(failure.github?.status >= 500 && failure.github.status <= 599)) throw failure;
       const result = JSON.parse(this.store.review(row.id).result_json);
-      result.cancellation_terminal_pending.retry_at = Math.max(this.now() + 1000,
+      const pending = result.cancellation_terminal_pending;
+      pending.retry_at = Math.max(this.now() + 1000,
         Number.isSafeInteger(failure.retryAt) ? failure.retryAt : this.now() + 60000);
+      if (rejected) pending.rejected_status = 422;
       this.store.update(row.id, { result_json: JSON.stringify(result) });
-      this.log({ event: 'cancellation_terminal_deferred', review: row.id });
+      this.log({ event: rejected ? 'cancellation_terminal_rejected' : 'cancellation_terminal_deferred', review: row.id });
       return;
     }
     const completed = JSON.parse(this.store.review(row.id).result_json);
@@ -559,7 +568,7 @@ export class Scheduler {
     for (const row of this.store.all(`SELECT * FROM reviews WHERE status='cancelled'
       AND json_extract(result_json,'$.cancellation_terminal_pending') IS NOT NULL
       ${pr === undefined ? '' : 'AND pr=?'} ORDER BY id`, ...(pr === undefined ? [] : [pr]))) {
-      await this.finishCancellationTerminal(row);
+      await this.finishCancellationTerminal(row, { historical: pr === undefined });
     }
   }
   async recover({ waitForPublications = true } = {}) {

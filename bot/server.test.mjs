@@ -22,12 +22,13 @@ const invoke = (server, method, url, body, headers = {}) => new Promise((done) =
   server.emit('request', req, { writeHead: (value) => { status = value; }, end: (value) => done({ status, body: JSON.parse(value) }) });
 });
 
-test('production CLI off startup drains canonical cancellation without execution dependencies', { timeout: 20000 }, async () => {
+for (const truncatedRejection of [false, true])
+test(`production CLI isolates a rejected historical cancellation (truncated body: ${truncatedRejection})`, { timeout: 20000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'review-off-cli-'));
   const clock = join(root, 'clock'), preload = join(root, 'preload.mjs');
-  const initialNow = 1000000, retryAt = initialNow + 2000;
+  const initialNow = 1000000, retryAt = initialNow + 60000;
   const revision = 'ef5989423242b25789384ea1899d32a86f4c654f';
-  let dependenciesDown = false;
+  let dependenciesDown = false, rejectFirstCheck = true;
   const requests = [], patches = [], unexpected = [];
   let child, output = '', exited = false;
   const setClock = async (now) => {
@@ -44,10 +45,10 @@ test('production CLI off startup drains canonical cancellation without execution
   };
   const store = new Store(join(root, 'bot.sqlite'));
   const enqueue = (pr, head) => store.enqueue({ pr, head_sha: head.repeat(40), base_ref: 'main', due: initialNow, reason: 'opened' }, initialNow);
-  const immediate = enqueue(1, 'c'), delayed = enqueue(2, 'd');
-  for (const [row, check, due] of [[immediate, 901, 0], [delayed, 902, retryAt]]) {
+  const rejected = enqueue(1, 'c'), independent = enqueue(2, 'd');
+  for (const [row, check] of [[rejected, 901], [independent, 902]]) {
     store.update(row.id, { status: 'cancelled', reason: 'closed', conclusion: 'cancelled', finished_at: initialNow,
-      check_run_id: check, result_json: JSON.stringify({ cancellation_terminal_pending: { retry_at: due } }) });
+      check_run_id: check, result_json: JSON.stringify({ cancellation_terminal_pending: { retry_at: 0 } }) });
   }
   const newer = enqueue(1, 'e');
   store.update(newer.id, { check_run_id: 903 });
@@ -66,7 +67,18 @@ test('production CLI off startup drains canonical cancellation without execution
     }
     const check = /^\/repos\/example-org\/example-project\/check-runs\/(901|902)$/.exec(path);
     if (req.method === 'PATCH' && check) {
-      patches.push({ id: Number(check[1]), ...JSON.parse(text) }); res.end(JSON.stringify({ id: Number(check[1]) })); return;
+      const id = Number(check[1]);
+      patches.push({ id, ...JSON.parse(text) });
+      if (id === 901 && rejectFirstCheck) {
+        if (truncatedRejection) {
+          res.writeHead(422, { 'Content-Length': '256', Connection: 'close' });
+          res.end('{"message":');
+        } else {
+          res.writeHead(422); res.end('{"message":"fixture validation failed"}');
+        }
+        return;
+      }
+      res.end(JSON.stringify({ id })); return;
     }
     unexpected.push(`${req.method} ${path}`); res.writeHead(500); res.end('{"message":"unexpected fixture request"}');
   });
@@ -136,15 +148,16 @@ test('production CLI off startup drains canonical cancellation without execution
       catch { return false; }
     }, 'production entrypoint ready 200');
     assert.deepEqual(await ready.json(), { ok: true, revision });
-    let health;
-    await waitFor(async () => {
-      try { health = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(500) }); return health.status === 200; }
-      catch { return false; }
-    }, 'listening health 200');
-    const initialHealth = await health.json();
+    const health = () => fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) });
+    const degraded = await health();
+    assert.equal(degraded.status, 503);
+    const initialHealth = await degraded.json();
     assert.equal(initialHealth.mode, 'off');
+    assert.equal(initialHealth.runner, 'up');
+    assert.equal(initialHealth.gateway, 'up');
+    assert.deepEqual(initialHealth.cancellationTerminalRejections, [{ review: rejected.id, pr: 1, checkRunId: 901 }]);
     assert.equal(initialHealth.githubBudget.state, 'ok', 'actual CLI supplies durable budget to ReviewApp');
-    assert.ok(initialHealth.githubBudget.total.wireAttempts >= 3, 'auth and canonical PATCH are metered');
+    assert.equal(initialHealth.githubBudget.total.wireAttempts, 4, 'auth and both canonical PATCHes are metered');
     dependenciesDown = true;
     const unhealthy = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) });
     assert.equal(unhealthy.status, 503);
@@ -154,24 +167,25 @@ test('production CLI off startup drains canonical cancellation without execution
     assert.equal(stillReady.status, 200);
     assert.deepEqual(await stillReady.json(), { ok: true, revision });
     dependenciesDown = false;
-    assert.deepEqual(patches.map(patch => patch.id), [901], 'already-due canonical terminal must settle during actual CLI recovery');
+    assert.deepEqual(patches.map(patch => patch.id), [901, 902], 'independent terminal is published before the listener starts');
     await setClock(retryAt - 1);
-    // Observe several real production timer callbacks at the still-frozen clock.
-    await new Promise(resolve => setTimeout(resolve, 100));
-    assert.deepEqual(patches.map(patch => patch.id), [901], 'persisted deadline must prevent early HTTP');
-    await setClock(retryAt + 1);
-    await waitFor(() => patches.length === 2, 'off-mode timer terminal settlement');
-    assert.deepEqual(patches.map(patch => patch.id), [901, 902]);
+    await waitFor(async () => (await (await health()).json()).lastTickCompletedAt === retryAt - 1,
+      'production timer before the rejection retry deadline');
+    assert.deepEqual(patches.map(patch => patch.id), [901, 902], 'no early HTTP');
+    rejectFirstCheck = false;
+    await setClock(retryAt);
+    await waitFor(async () => {
+      const settled = await health();
+      const body = await settled.json();
+      return settled.status === 200 && body.lastTickCompletedAt === retryAt && body.cancellationTerminalRejections.length === 0;
+    }, 'production timer retried the rejected check and restored health');
+    assert.deepEqual(patches.map(patch => patch.id), [901, 902, 901]);
     for (const patch of patches) {
       assert.equal(patch.status, 'completed'); assert.equal(patch.conclusion, 'cancelled');
       assert.equal(patch.output.summary, 'closed');
     }
     assert.deepEqual(unexpected, [], 'no execution/model/approval or newer-check requests');
     assert.equal(output.includes('Forbidden nonfixture or execution fetch'), false, output);
-    await waitFor(async () => {
-      const settled = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) });
-      return (await settled.json()).lastTickCompletedAt === retryAt + 1;
-    }, 'production timer committed terminal settlement');
     await setClock(retryAt + 2);
     await waitFor(() => output.includes('"scheduler_tick_failed"'), 'production timer safe failure diagnostic');
     const diagnostics = output.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))
@@ -189,8 +203,10 @@ test('production CLI off startup drains canonical cancellation without execution
     await stopChild();
     const reopened = new Store(join(root, 'bot.sqlite'));
     try {
-      assert.equal(reopened.review(immediate.id).check_run_id, 901);
-      assert.equal(reopened.review(delayed.id).check_run_id, 902);
+      assert.equal(reopened.review(rejected.id).check_run_id, 901);
+      assert.equal(reopened.review(rejected.id).result_json, null);
+      assert.equal(reopened.review(independent.id).check_run_id, 902);
+      assert.equal(reopened.review(independent.id).result_json, null);
       assert.equal(reopened.review(newer.id).check_run_id, 903);
       assert.equal(reopened.review(newer.id).status, 'queued');
       assert.equal(reopened.all('SELECT id FROM reviews').length, 3);

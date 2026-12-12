@@ -8,11 +8,16 @@ import { GitHubBudgetDeferred, githubPriority, withGitHubPriority } from './gith
 const ACCEPT = 'application/vnd.github+json';
 const API_VERSION = '2026-03-10';
 
-// Private provenance: error codes alone cannot prove that a mutation was unsent.
+// Private provenance distinguishes local admission and nested auth from a target response.
 const requestDispatch = new WeakMap();
 export function githubRequestNotDispatched(error, method, path) {
   const request = error && typeof error === 'object' ? requestDispatch.get(error) : null;
   return Boolean(request && request.method === method && request.path === path && request.notDispatched === true);
+}
+
+export function githubRequestRejected(error, method, path, status) {
+  const request = requestDispatch.get(error);
+  return request?.method === method && request.path === path && request.status === status;
 }
 
 function localAdmission(callback, method, path, attempted = false) {
@@ -92,6 +97,7 @@ export class GitHubApp {
       .map((key) => [key, response.headers.get(key) === null ? null : diagnosticText(response.headers.get(key), token, 128)]));
     const github = { status: response.status, headers, message };
     const error = Object.assign(new Error(`GitHub request failed: ${method} ${path} HTTP ${response.status}`), { github });
+    requestDispatch.set(error, { method, path, status: response.status });
     const limited = response.status === 429 || (response.status === 403
       && (headers['retry-after'] !== null || headers['x-ratelimit-remaining'] === '0'
         || /(?:secondary|API) rate limit/iu.test(detail)));
@@ -184,7 +190,15 @@ export class GitHubApp {
         finish({ status: response.status, latencyMs: latencyMs + Math.max(0, metricTime() - started),
           outcome: signal.aborted ? 'timeout' : 'body_error' });
         if (!['GET', 'PATCH'].includes(method) && response.status >= 400 && response.status < 500) detail = '';
-        else { if (signal.aborted) throw new Error('github_timeout'); throw error; }
+        else {
+          const cause = signal.aborted ? new Error('github_timeout') : error;
+          // The received PATCH rejection is independent of its diagnostic body.
+          // Preserve the original error contract for callers that don't opt in.
+          if (method === 'PATCH' && response.status === 422 && cause && typeof cause === 'object') {
+            requestDispatch.set(cause, { method, path, status: 422 });
+          }
+          throw cause;
+        }
       }
       latencyMs += Math.max(0, metricTime() - started);
       finish({ status: response.status, latencyMs, outcome: 'http_error' });
