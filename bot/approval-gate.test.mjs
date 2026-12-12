@@ -1207,7 +1207,7 @@ test('a pre-checkpoint retry pays the saved normal phase before new presentation
     .map(({ head_sha }) => head_sha), [original, receipt]);
 });
 
-test('restart after a queue-error fallback dispatch retains the linked dismissal', async (t) => {
+test('restart after a review-only queue-error fallback does not replay the linked denial', async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-dismissal-fallback-'));
   const path = join(directory, 'state.sqlite');
@@ -1247,7 +1247,48 @@ test('restart after a queue-error fallback dispatch retains the linked dismissal
   store = new Store(path);
   gate = start();
   await gate.drainRevocations(id);
-  assert.equal(result(f, omitted).conclusion, 'failure');
+  assert.equal(result(f, omitted).conclusion, 'success');
+});
+
+test('a stale shared list cannot persist a fallback denial of another merge group', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const pull = f.pulls[0];
+  const peer = pr(4, pull.head.sha);
+  f.pulls.push(peer);
+  f.reviews.set(4, approved(peer.head.sha));
+  await gate.reconcile();
+  const group = sha('e');
+  assert.equal(result(f, group).conclusion, 'success');
+  const groupCheck = `${root}/check-runs/${result(f, group).id}`;
+  const request = f.github.request;
+  let liveAttempts = 0;
+  f.github.graphql = async () => { throw new Error('Queue unavailable'); };
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls/4/reviews?`)) {
+      peer.head.sha = sha('8');
+      f.reviews.set(4, approved(peer.head.sha));
+    }
+    if (method === 'PATCH' && endpoint === groupCheck && body.conclusion === 'failure') {
+      liveAttempts++;
+      throw new Error('Legacy fallback did not reach GitHub');
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'unconfirmed-shared-head-fallback';
+  const event = 'pull_request_review';
+  const payload = { action: 'dismissed', repository: { full_name: repository }, pull_request: pull };
+  store.receiveDelivery(id, event, payload, f.gate.now());
+  await assert.rejects(gate.delivery(event, payload, id));
+  assert.equal(peer.head.sha, sha('8'));
+  assert.equal(liveAttempts, 1, 'keep the legacy live fallback');
+  assert.equal(result(f, group).conclusion, 'success');
+
+  f.github.request = request;
+  await gate.drainRevocations(id, { recoveryOnly: true });
+  assert.equal(result(f, group).conclusion, 'success');
 });
 
 for (const visibleBeforeDrift of [false, true]) {

@@ -362,7 +362,7 @@ export class ApprovalGate {
     let number;
     let head = payload.pull_request?.head?.sha;
     let blockedMember;
-    let deniedMember;
+    let directHoldMember;
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
@@ -400,8 +400,8 @@ export class ApprovalGate {
         this.store.transaction(() => {
           switch (observation.kind) {
             case 'primary': {
-              const { heads, member, confirmedHold, confirmedDenial, visibleHeads } = observation;
-              if (confirmedDenial) deniedMember = member;
+              const { heads, member, confirmedHold, directHold, visibleHeads } = observation;
+              if (directHold) directHoldMember = member;
               record(heads, member);
               if (visibleHeads) record(visibleHeads, member);
               if (confirmedHold && (dismissed || held)) {
@@ -420,8 +420,8 @@ export class ApprovalGate {
             case 'fallback':
               for (const sha of observation.heads) {
                 const members = this.dependencies.get(sha);
-                if ((deniedMember !== undefined && members?.some((member) => member.head === head))
-                  || (changedHead && members?.some(listedByNumber))) record([sha], deniedMember ?? number);
+                if ((directHoldMember !== undefined && members?.some((member) => member.head === head))
+                  || (changedHead && members?.some(listedByNumber))) record([sha], directHoldMember ?? number);
               }
               break;
             case 'receipts':
@@ -434,12 +434,13 @@ export class ApprovalGate {
         });
       } catch (error) { journalError = error; throw error; }
     };
-    const recordDenials = (heads, member, confirmedHold, confirmedDenial, visibleHeads) =>
-      observeDenial({ kind: 'primary', heads, member, confirmedHold, confirmedDenial, visibleHeads });
+    const recordDenials = (heads, member, confirmedHold, directHold, visibleHeads) =>
+      observeDenial({ kind: 'primary', heads, member, confirmedHold, directHold, visibleHeads });
     const observeDrift = (sha, heads) => observeDenial({ kind: 'drift', sha, heads });
     const observeDirectDrift = (sha) => directDriftHeads.add(sha);
     const beforeFallback = (heads) => {
-      if (deniedMember !== undefined || changedHead) observeDenial({ kind: 'fallback', heads });
+      // Review-only denial does not prove that the reviewer still shares this SHA.
+      if (directHoldMember !== undefined || changedHead) observeDenial({ kind: 'fallback', heads });
       // Restore the evaluator's immediate same-SHA retry without changing
       // either the durable debt or the maintenance pass's deduplication.
       for (const sha of heads) {

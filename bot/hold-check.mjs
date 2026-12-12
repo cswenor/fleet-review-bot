@@ -181,10 +181,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const matchesMemberHead = (number, expected, actual) => {
     if (expected === actual) return true;
     // A validated mismatch denies the synthetic check, never the member SHA.
-    recordDenials?.([target], number, false, true);
+    recordDenials?.([target], number);
     return false;
   };
-  const inspectAuthorityPull = (candidate, expected) => {
+  const inspectAuthorityPull = (candidate, expected, direct = false) => {
     const checkLiveBase = noteBlockedPullHead && expected.head === target && typeof candidate?.base?.ref === 'string';
     const driftedMember = group && expected.head && candidate?.head?.sha !== expected.head;
     const result = inspectPull(candidate, driftedMember ? { ...expected, head: undefined }
@@ -194,7 +194,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       deniedBy = result.number;
       const firstHeadVeto = result.sha === target && !pullHeadBlocked;
       pullHeadBlocked ||= result.sha === target;
-      if (group || firstHeadVeto) recordDenials?.([target], result.number, firstHeadVeto, true, takeVisibleHeads());
+      if (group || firstHeadVeto) {
+        recordDenials?.([target], result.number, firstHeadVeto, direct && firstHeadVeto, takeVisibleHeads());
+      }
     }
     if (checkLiveBase) requireData(candidate.base.ref === expected.base, 'Live PR base changed');
     return result;
@@ -226,7 +228,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (!approved) {
       if (sha === target) unapprovedPull = number;
       deniedBy = number;
-      recordDenials?.([target], number, false, true, takeVisibleHeads());
+      recordDenials?.([target], number, false, false, takeVisibleHeads());
     }
     requireData(approved, 'Missing configured Review App exact-head approval');
   };
@@ -236,7 +238,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const livePull = async (number, head, base) => {
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
     if (onPullHeadChanged && data?.number === number) observeLiveHead(data, true);
-    const result = inspectAuthorityPull(data, { number, head, base });
+    const result = inspectAuthorityPull(data, { number, head, base }, true);
     await requireApproval(number, result.sha);
     if (reviewer && group) {
       const shared = await sharedHeadPulls(head, { number, base });
@@ -318,7 +320,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // any pending-check I/O, but keep the pending/failure publication order.
       requireData(context.eventName === 'pull_request_target' && Number.isSafeInteger(pull?.number)
         && typeof pull.base?.ref === 'string', 'Unsupported or incomplete PR event');
-      requireData(inspectAuthorityPull(pull, { number: pull.number, head: target, base: pull.base.ref }).pass,
+      requireData(inspectAuthorityPull(pull, { number: pull.number, head: target, base: pull.base.ref }, true).pass,
         'PR is held, draft, or has an unticked Gate');
     }
   } catch (error) { preflightError = error; }
@@ -440,7 +442,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
     if (deniedBy !== undefined || (headChanged && !isKnownSyntheticHead(target))) {
-      recordDenials?.([target], deniedBy ?? pull.number, pullHeadBlocked, deniedBy !== undefined);
+      recordDenials?.([target], deniedBy ?? pull.number, pullHeadBlocked);
     }
     await status(target, 'failure', 'Hold gate blocked or live membership could not be verified', diagnostic);
     if (!group && (base || reviewApp)) {
