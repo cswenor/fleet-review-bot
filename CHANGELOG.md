@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Moving a PR to draft or unticking a `Gate:` checkbox now revokes `app-approval` on affected known merge groups, even if GitHub's queue view temporarily omits them. The bot uses current PR metadata, not the webhook's snapshot.
 - If an approval event observes that its PR moved during evaluation, fail `app-approval` on the last observed head other than the one under evaluation, and revoke known merge groups containing that PR. An incomplete queue scan can provide evidence of drift, but cannot grant approval.
 - When a review dismissal or hold label uncovers a confirmed block, fail the evaluated PR head and affected visible merge groups. Also revoke known groups omitted from GitHub's queue view if a member shares the blocked commit, even if the blocked PR is not queued. Receipt-only revocation uses the low-priority request budget. Retries evaluate the PR again.
 - `/health` reports when the approval sweep last returned without throwing. It becomes unhealthy if a sweep throws or the scheduler skips a due sweep because the GitHub client is already rate limited.

@@ -2,6 +2,7 @@ import { REVIEW_BOT } from './identity.mjs';
 import { githubPriority, withGitHubPriority } from './github-budget.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
 import { isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
+import { mergeGate } from './merge-gate.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const APPROVAL_GATE = 'app-approval';
@@ -217,9 +218,18 @@ export class ApprovalGate {
     let number;
     let head = payload.pull_request?.head?.sha;
     let blockedPull = false;
+    let nativeDenial = false;
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
+    const recordReceiptError = (error, supplemental) => {
+      if (!error) return;
+      if (supplemental) {
+        this.log({ event: 'app_approval_receipt_revocation_incomplete', pr: number, head });
+      } else {
+        receiptRevocationError ??= error;
+      }
+    };
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {
         await this.evaluate('merge_group', payload);
@@ -231,11 +241,17 @@ export class ApprovalGate {
         if (!Number.isSafeInteger(number) || number < 1) throw new Error('Missing approval-gate PR identity');
         const dismissed = event === 'pull_request_review' && payload.action === 'dismissed';
         const held = event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
+        const nativeAction = event === 'pull_request' && ['converted_to_draft', 'edited'].includes(payload.action);
         const pr = await this.github.request('GET', `${this.base}/pulls/${number}`);
+        if (nativeAction && pr?.number !== number) throw new Error('Mismatched approval-gate PR identity');
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
+          if (nativeAction) {
+            nativeDenial = payload.action === 'converted_to_draft' ? pr.draft === true
+              : typeof pr.body === 'string' && !mergeGate({ body: pr.body }).pass;
+          }
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
-            noteBlockedPullHead: dismissed || held ? (reviewedPull) => {
+            noteBlockedPullHead: dismissed || held || nativeDenial ? (reviewedPull) => {
               blockedPull = true;
               unapprovedPull = reviewedPull;
             } : undefined,
@@ -272,7 +288,8 @@ export class ApprovalGate {
           await withGitHubPriority('presentation', async () => {
             if (changedHead || unapprovedPull === undefined) {
               const { deferred, error } = await this.revokeReceiptGroups(number, head, listed);
-              receiptRevocationError ??= error;
+              // Native receipt-only misses belong to the live sweep, not delivery replay.
+              recordReceiptError(error, nativeDenial && !changedHead);
               if (deferred) return;
             }
             if (!blockedPull) return;
@@ -285,7 +302,7 @@ export class ApprovalGate {
               if (current?.head.sha !== head) return;
             }
             const { error } = await this.revokeReceiptGroups(number, head, sharedOnly);
-            receiptRevocationError ??= error;
+            recordReceiptError(error, nativeDenial);
           });
         } catch (error) {
           receiptRevocationError ??= error;
