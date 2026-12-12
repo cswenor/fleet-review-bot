@@ -127,18 +127,25 @@ export function* resolutionCitations(text) {
   }
 }
 
-function hasFileLineReference(text, files, allowSourceAliases = true) {
-  for (const { path } of resolutionCitations(text)) {
+function hasFileLineReference(text, files, allowSourceAliases = true, maxLine) {
+  for (const { path, lines } of resolutionCitations(text)) {
     const alias = allowSourceAliases ? path.replace(/^review\/(?:head|base)\//u, '') : path;
-    if (files.has(path) || files.has(alias)) return true;
+    if ((files.has(path) || files.has(alias))
+      && (maxLine === undefined || lines.split(/[,-]/u).every((line) => Number(line) <= maxLine))) return true;
   }
   return false;
 }
 
 const policyCitation = new Set(['.github/review-policy.md']);
 
+function lineCount(text) {
+  let count = text.endsWith('\n') ? 0 : 1;
+  for (let offset = text.indexOf('\n'); offset !== -1; offset = text.indexOf('\n', offset + 1)) count++;
+  return count;
+}
+
 function completePriorFindings(report, priors, entries, inspected, reviewPolicyHash, priorPolicies,
-  policyReclassifiedIds, baselineIds, freshDowngrades, freshPolicyReclassifiedIds) {
+  policyReclassifiedIds, baselineIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
   for (const entry of entries) {
@@ -153,6 +160,8 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     if (byId.has(finding.id)) return false;
     byId.set(finding.id, finding);
   }
+  const freshDowngrades = freshDowngradeSeverities(trustedFullReviewPolicy);
+  const policyLines = freshDowngrades.length ? lineCount(trustedFullReviewPolicy) : 0;
   return priors.every((prior) => {
     const { id, severity } = prior;
     const finding = byId.get(id);
@@ -174,14 +183,14 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     }
     if (finding?.status !== 'still_open') return false;
     if (severity !== 'blocking' || finding.severity === 'blocking') return true;
-    if (!hasFileLineReference(finding.resolution_reason, policyCitation, false)) return false;
     if (freshDowngrades.includes(finding.severity) && finding.file === prior.file && finding.category === prior.category
-      && finding.title === prior.title && finding.scenario === prior.scenario) {
+      && finding.title === prior.title && finding.scenario === prior.scenario
+      && hasFileLineReference(finding.resolution_reason, policyCitation, false, policyLines)) {
       freshPolicyReclassifiedIds.push(id);
     } else {
       const priorHash = priorPolicies[id]?.sha256;
       if (!/^[0-9a-f]{64}$/u.test(priorHash ?? '') || !/^[0-9a-f]{64}$/u.test(reviewPolicyHash ?? '')
-        || priorHash === reviewPolicyHash) return false;
+        || priorHash === reviewPolicyHash || !hasFileLineReference(finding.resolution_reason, policyCitation, false)) return false;
     }
     policyReclassifiedIds.push(id);
     return true;
@@ -239,7 +248,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   if (session.json?.prior_findings_checked === false
       || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries, inspected,
         reviewPolicyHash, priorPolicies, policyReclassifiedIds, baselineIds,
-        freshDowngradeSeverities(inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined),
+        inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined,
         freshPolicyReclassifiedIds))) {
     reasons.push('prior_findings_incomplete');
   }
