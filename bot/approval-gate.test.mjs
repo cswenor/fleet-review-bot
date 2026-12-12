@@ -641,7 +641,7 @@ for (const interruption of ['shared hold before review', 'synthetic snapshot mis
   });
 }
 
-for (const interruption of ['final live read', 'next branch queue']) {
+for (const interruption of ['final live read', 'next branch queue', 'failure after first drift in final live read']) {
 test(`complete drift evidence survives interruption at the ${interruption}`, async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-visible-drift-'));
@@ -660,7 +660,9 @@ test(`complete drift evidence survives interruption at the ${interruption}`, asy
   });
   await gate.delivery('merge_group', { ...f.payload, merge_group: { ...f.payload.merge_group, base_sha: sha('c') } });
   assert.equal(result(f, group).conclusion, 'success');
-  f.queue.push({ position: 2, state: 'QUEUED', headCommit: null,
+  const lateDrift = interruption === 'failure after first drift in final live read';
+  const original = pull.head.sha;
+  if (!lateDrift) f.queue.push({ position: 2, state: 'QUEUED', headCommit: null,
     pullRequest: { number: pull.number, headRefOid: sha('8') } });
   const request = f.github.request;
   const graphql = f.github.graphql;
@@ -675,8 +677,15 @@ test(`complete drift evidence survives interruption at the ${interruption}`, asy
       ? stopped() : graphql(query, variables);
   } else {
     let snapshots = 0;
-    f.github.request = (method, endpoint, body) => method === 'GET'
-      && endpoint.startsWith(`${root}/pulls?`) && ++snapshots === 2 ? stopped() : request(method, endpoint, body);
+    f.github.request = (method, endpoint, body) => {
+      if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`) && ++snapshots === 2) {
+        if (!lateDrift) return stopped();
+        pull.head.sha = sha('8');
+      }
+      const head = body?.head_sha ?? f.checks.find(({ id }) => endpoint.endsWith(`/${id}`))?.head_sha;
+      if (lateDrift && body?.conclusion === 'failure' && head === original) return stopped();
+      return request(method, endpoint, body);
+    };
   }
   const id = 'observed-built-drift';
   const event = 'pull_request_review';
@@ -698,6 +707,37 @@ test(`complete drift evidence survives interruption at the ${interruption}`, asy
 });
 
 }
+
+test('an invalid built prefix does not suppress the final live drift observation', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const [pull] = f.pulls;
+  const actual = sha('9');
+  await gate.publish(actual, 'success', 'Prior exact approval');
+  f.queue[0].pullRequest.headRefOid = sha('8');
+  f.queue[1].position = f.queue[0].position;
+  const request = f.github.request;
+  const graphql = f.github.graphql;
+  let queueReads = 0;
+  let snapshots = 0;
+  f.github.graphql = (query, variables) => {
+    if (++queueReads > 1) f.queue.length = 0;
+    return graphql(query, variables);
+  };
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith(`${root}/pulls?`) && ++snapshots === 2) pull.head.sha = actual;
+    return request(method, endpoint, body);
+  };
+  const id = 'unverified-prefix';
+  const event = 'pull_request_review';
+  const payload = { action: 'submitted', repository: { full_name: repository }, pull_request: pull };
+  store.receiveDelivery(id, event, payload, f.gate.now());
+  await gate.delivery(event, payload, id);
+  assert.equal(result(f, actual).conclusion, 'failure');
+});
+
 for (const recover of [false, true]) {
 test(`promotion preserves receipt-map order with one presentation slot (retry: ${recover})`, async (t) => {
   const f = queuedFixture();

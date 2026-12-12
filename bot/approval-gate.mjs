@@ -326,7 +326,7 @@ export class ApprovalGate {
     };
     const observeDenial = (observation) => {
       if (observation.kind === 'drift') {
-        if (changedHead === observation.sha) return;
+        if (changedHead === observation.sha && !observation.heads) return;
         observation.first = changedHead === undefined;
         changedHead = observation.sha;
       }
@@ -350,6 +350,7 @@ export class ApprovalGate {
               // check that only a group evaluation can establish as invalid.
               if (observation.first && !this.isKnownSyntheticHead(head)) record([head], number);
               recordDrift(observation.sha);
+              if (observation.heads) record(observation.heads, number);
               break;
             case 'fallback':
               for (const sha of observation.heads) {
@@ -374,7 +375,7 @@ export class ApprovalGate {
     };
     const recordDenials = (heads, member, confirmedHold, confirmedDenial) =>
       observeDenial({ kind: 'primary', heads, member, confirmedHold, confirmedDenial });
-    const observeDrift = (sha) => observeDenial({ kind: 'drift', sha });
+    const observeDrift = (sha, heads) => observeDenial({ kind: 'drift', sha, heads });
     const beforeFallback = (heads) => {
       if (deniedMember !== undefined || changedHead) observeDenial({ kind: 'fallback', heads });
     };

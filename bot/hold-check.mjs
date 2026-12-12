@@ -163,7 +163,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const noteHeadChange = (number, sha) => {
     if (!onPullHeadChanged || number !== pull.number || !SHA.test(sha) || sha === target) return;
     headChanged = true;
-    onPullHeadChanged(sha);
+    onPullHeadChanged(sha, takeVisibleHeads());
   };
   const observeLiveHead = (candidate) => {
     if (candidate?.state === 'open' || candidate?.state === 'closed') {
@@ -274,9 +274,22 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     return heads;
   };
   let visibleHeads;
+  let checkedVisiblePrefix = false;
   let useDriftSnapshot = false;
   let mainEntries;
   let base;
+  const takeVisibleHeads = () => {
+    if (checkedVisiblePrefix || !headChanged || !mainEntries || isKnownSyntheticHead(target) || !recordDenials) return;
+    checkedVisiblePrefix = true;
+    try {
+      visibleHeads = affectedHeads(mainEntries);
+    } catch {
+      // The completed read may still contain an inconsistent built prefix.
+      // It proves no affected group set. Keep the final live read and let the
+      // ordinary failure path report validation failures in its own snapshot.
+    }
+    return visibleHeads;
+  };
   let preflightError;
   try {
     requireData(typeof reviewApp === 'string' && (!reviewApp
@@ -369,11 +382,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         const queued = await readQueue(github, repo, branch, observeQueuePage);
         if (branch === 'main') mainEntries = queued;
         requireData(!queued.some((entry) => entry.headCommit?.oid === target), 'PR head aliases a synthetic queue head');
-        if (!visibleHeads && headChanged && mainEntries && !isKnownSyntheticHead(target) && recordDenials) {
-          // Commit affected built targets before another queue or live read.
-          visibleHeads = affectedHeads(mainEntries);
-          recordDenials(visibleHeads, pull.number);
-        }
+        // The snapshot or the drift can arrive first. Commit the intersection
+        // synchronously when the second observation arrives.
+        const heads = takeVisibleHeads();
+        if (heads) recordDenials(heads, pull.number);
       }
     }
     // Preserve the final live read and its normal failure path, even after queue drift.
