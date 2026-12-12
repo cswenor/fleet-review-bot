@@ -441,6 +441,23 @@ test('a hold on a retargeted member revokes its omitted groups', async () => {
   for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
 });
 
+test('a same-head hold observed during a base change revokes omitted groups', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  const request = f.github.request;
+  let liveReads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) {
+      f.pulls[0].base = { ref: 'release' };
+      f.pulls[0].labels = [{ name: 'hold' }];
+    }
+    return request(method, endpoint, body);
+  };
+  await f.delivery('pull_request_review', 'dismissed');
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
+});
+
 test('a live hold revokes stored groups when reviewer identity is unavailable after restart', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'approval-held-restart-'));
   const path = join(directory, 'state.sqlite');
@@ -636,6 +653,37 @@ test('a deferred historical group write preserves headroom for the next visible 
   await f.delivery('pull_request_review', 'dismissed', f.pulls[1]);
   assert.equal(result(f, sha('b')).conclusion, 'failure');
   assert.equal(result(f, currentHead).conclusion, 'failure');
+});
+
+test('a dispatched historical write whose retry is deferred surfaces the failed revocation', async (t) => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const budget = new GitHubBudget({
+    store, scope: 'approval-budget', now: f.gate.now,
+    limits: { presentation: { charge: 2 } },
+  });
+  const request = f.github.request;
+  const blockedId = result(f, sha('d')).id;
+  const app = new GitHubApp({
+    appId: f.github.appId, repo: repository, budget, now: f.gate.now, sleep: async () => {},
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      const endpoint = new URL(url).pathname;
+      if (endpoint === `${root}/check-runs/${blockedId}`) return new Response('Temporary failure', { status: 500 });
+      return Response.json(await request(method, endpoint, JSON.parse(body)));
+    },
+  });
+  app.token = async () => 'fixture';
+  f.github.request = (method, endpoint, body) => method === 'PATCH'
+    ? app.request(method, endpoint, body)
+    : request(method, endpoint, body);
+  f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+  await assert.rejects(f.delivery('pull_request_review', 'dismissed'), /could not be fully revoked/);
+  assert.equal(result(f, sha('a')).conclusion, 'failure');
+  assert.equal(result(f, sha('d')).conclusion, 'success');
 });
 
 test('a failed group write follows the held PR head failure without revoking an unrelated legacy group', async () => {

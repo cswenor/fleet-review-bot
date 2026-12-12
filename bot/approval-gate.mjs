@@ -77,7 +77,13 @@ export class ApprovalGate {
       this.store?.run('INSERT OR IGNORE INTO approval_gate_heads(app_id,repo,head_sha) VALUES(?,?,?)',
         this.github.appId, this.github.repo, sha);
       const path = `${this.base}/commits/${sha}/check-runs?check_name=${APPROVAL_GATE}&filter=all`;
-      const checks = await this.github.paginate(path, 'check_runs');
+      let checks;
+      try {
+        checks = await this.github.paginate(path, 'check_runs');
+      } catch (error) {
+        if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation') return false;
+        throw error;
+      }
       const own = checks.filter((check) => check.name === APPROVAL_GATE && check.head_sha === sha
         && check.app?.id === Number(this.github.appId) && Number.isSafeInteger(check.id));
       existing = own.sort((a, b) => b.id - a.id)[0] ?? null;
@@ -128,9 +134,9 @@ export class ApprovalGate {
           'UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
           existing.id, ['success', 'failure'].includes(existing.conclusion) ? existing.conclusion : null,
           this.github.appId, this.github.repo, sha);
-      } else {
-        this.checks.set(sha, undefined); // Reconcile an ambiguous write by reading.
+        return false;
       }
+      this.checks.set(sha, undefined); // Reconcile an ambiguous write by reading.
       throw error;
     }
   }
@@ -249,12 +255,11 @@ export class ApprovalGate {
     for (const [sha, members] of this.dependencies) {
       if (!members?.some((member) => member.number === number)) continue;
       try {
-        await this.publish(sha, 'failure', 'Member approval or hold blocked; re-evaluation required');
-      } catch (error) {
-        if (error.code === 'github_budget_deferred') {
+        if (await this.publish(sha, 'failure', 'Member approval or hold blocked; re-evaluation required') === false) {
           this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });
           break;
         }
+      } catch {
         failed = true;
       }
     }

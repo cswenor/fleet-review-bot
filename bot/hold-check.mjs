@@ -154,8 +154,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   };
   let pullHeadBlocked = false;
   const inspectAuthorityPull = (candidate, expected) => {
-    const result = inspectPull(candidate, expected);
+    const checkLiveBase = noteBlockedPullHead && expected.head === target && typeof candidate?.base?.ref === 'string';
+    const result = inspectPull(candidate, checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
     if (!result.pass && result.sha === target) pullHeadBlocked = true;
+    if (checkLiveBase) requireData(candidate.base.ref === expected.base, 'Live PR base changed');
     return result;
   };
   const requireApproval = async (number, sha) => {
