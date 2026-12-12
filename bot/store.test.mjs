@@ -316,7 +316,7 @@ test('durable rerequest IDs and review watermarks require completed same-PR pass
   const head = 'a'.repeat(40), payload = { repository: { full_name: 'example-org/example-project' },
     action: 'rerequested', check_run: { app: { id: 1001 }, name: 'codex-review', head_sha: head } };
   const old = store.enqueue({ base_ref: 'main', pr: 1, head_sha: head, due: 0, reason: 'opened' }, 1);
-  store.update(old.id, { status: 'completed', conclusion: 'success', result_json: '{"result":{"pass":true},"verdict":{"decision":"approve"}}' });
+  store.update(old.id, { status: 'completed', conclusion: 'success', result_json: '{"result":{"pass":true}}' });
   store.receiveDelivery('R1', 'check_run', payload, 1);
   const first = store.get("SELECT * FROM rerequests WHERE delivery_id='R1'");
   assert.equal(old.rerequest_watermark, 0); assert.equal(first.satisfied_by_review_id, null);
@@ -325,11 +325,11 @@ test('durable rerequest IDs and review watermarks require completed same-PR pass
   store.receiveDelivery('R2', 'check_run', payload, 1);
   const second = store.get("SELECT * FROM rerequests WHERE delivery_id='R2'");
   store.bindRerequest(first.id, 1); store.bindRerequest(second.id, 1);
-  store.update(fresh.id, { status: 'completed', conclusion: 'success', result_json: '{"result":{"pass":true},"verdict":{"decision":"approve"}}' });
+  store.update(fresh.id, { status: 'completed', conclusion: 'success', result_json: '{"result":{"pass":true}}' });
   assert.equal(store.get('SELECT satisfied_by_review_id FROM rerequests WHERE id=?', first.id).satisfied_by_review_id, fresh.id);
   assert.equal(store.get('SELECT satisfied_by_review_id FROM rerequests WHERE id=?', second.id).satisfied_by_review_id, null);
   const wrongPr = store.enqueue({ base_ref: 'main', pr: 2, head_sha: head, due: 0, reason: 'rerequested' }, 1);
-  store.update(wrongPr.id, { status: 'completed', conclusion: 'failure', result_json: '{"result":{"pass":true},"verdict":{"decision":"block"}}' });
+  store.update(wrongPr.id, { status: 'completed', conclusion: 'failure', result_json: '{"result":{"pass":true}}' });
   for (const status of ['queued', 'failed', 'cancelled']) {
     const row = store.enqueue({ base_ref: 'main', pr: 1, head_sha: head, due: 0, reason: 'rerequested' }, 1);
     assert.equal(store.get('SELECT satisfied_by_review_id FROM rerequests WHERE id=?', second.id).satisfied_by_review_id, null);
@@ -338,7 +338,7 @@ test('durable rerequest IDs and review watermarks require completed same-PR pass
   const fulfilled = store.enqueue({ base_ref: 'main', pr: 1, head_sha: head, due: 0, reason: 'rerequested' }, 1);
   store.update(fulfilled.id, { status: 'completed', conclusion: 'neutral', result_json: '{"result":{"pass":false}}' });
   assert.equal(store.get('SELECT satisfied_by_review_id FROM rerequests WHERE id=?', second.id).satisfied_by_review_id, null);
-  store.update(fulfilled.id, { conclusion: 'failure', result_json: '{"result":{"pass":true},"verdict":{"decision":"block"}}' });
+  store.update(fulfilled.id, { conclusion: 'failure', result_json: '{"result":{"pass":true}}' });
   assert.equal(store.get('SELECT satisfied_by_review_id FROM rerequests WHERE id=?', second.id).satisfied_by_review_id, fulfilled.id);
   store.receiveDelivery('R2', 'check_run', payload, 2);
   assert.equal(store.get('SELECT COUNT(*) AS n FROM rerequests').n, 2);

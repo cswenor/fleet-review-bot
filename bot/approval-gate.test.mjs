@@ -22,7 +22,7 @@ const pr = (number, head = sha('a')) => ({ number, state: 'open', draft: false, 
 const approved = (head = sha('a')) => [{ id: 1, user: bot, state: 'APPROVED', commit_id: head,
   submitted_at: '2026-11-12T12:00:00Z' }];
 
-function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository, store = null } = {}) {
+function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository } = {}) {
   const root = `/repos/${repo}`;
   const checks = [];
   const writes = [];
@@ -63,7 +63,7 @@ function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository, st
       throw new Error(`Unexpected fixture endpoint: ${method} ${path}`);
     },
   };
-  const gate = new ApprovalGate({ github, store, now: () => clock, log: (event) => logs.push(event) });
+  const gate = new ApprovalGate({ github, now: () => clock, log: (event) => logs.push(event) });
   const delivery = (event, action, pull = pulls[0]) => gate.delivery(event,
     { action, repository: { full_name: repo }, pull_request: pull });
   return { gate, github, checks, writes, logs, reviews, pulls, delivery, advance: (ms = 300001) => { clock += ms; } };
@@ -80,68 +80,6 @@ test('App-owned exact-head authority revokes a dismissed approval independently 
   await f.delivery('pull_request_review', 'dismissed');
   assert.equal(result(f).conclusion, 'failure');
   assert.ok(f.writes.every((write) => write.name === APPROVAL_GATE && write.head_sha === sha('a')));
-});
-
-test('a later report for one PR cannot clear a sibling temporary-approval veto on a shared head', async (t) => {
-  const store = new Store(':memory:');
-  t.after(() => store.close());
-  const head_sha = sha('a');
-  const f = fixture({ store, pulls: [pr(1), pr(2)] });
-  const a = { pr: 1, head_sha, base_ref: 'main', due: 0, reason: 'rerequested' };
-  const publish = (request, pass, fresh = false) => {
-    const row = store.enqueue(request, 1);
-    const review = { result: { pass, ...(fresh && { freshPolicyReclassifiedIds: ['F1'] }) },
-      verdict: pass ? { decision: 'approve' } : { decision: 'ambiguous' } };
-    store.update(row.id, { status: 'running' });
-    store.publicationIntent(row, { ...review, findings: [] });
-    store.completePublication(row, { ...review, findings: [] }, pass ? 'success' : 'failure', 2);
-    return row;
-  };
-  const admit = ({ id }, github_review_id) => {
-    store.reserveApproval({ ...a, id, publication_id: id }, 'PR_A', 3);
-    store.updateApproval(id, { outcome: 'approved', github_review_id }, 3);
-  };
-  admit(publish(a, true, true), 1);
-  await f.delivery('pull_request_review', 'submitted');
-  assert.equal(result(f).conclusion, 'success');
-  admit(publish(a, true), 1); // A later green publication adopted the same native receipt.
-  const failed = publish(a, false);
-  const healthyGroupHead = sha('e');
-  f.gate.remember(healthyGroupHead, [{ number: 2, head: head_sha }]);
-  await f.gate.publish(healthyGroupHead, 'success', 'B group approved');
-  for (const [state, head] of [['closed', head_sha], ['open', sha('d')]]) {
-    Object.assign(f.pulls[0], { state, head: { sha: head } });
-    const writes = f.writes.length;
-    await f.gate.refreshTemporaryApproval(failed);
-    assert.equal(f.writes.length, writes, 'a stale failed review cannot eject a sibling after the affected PR leaves the shared head');
-    assert.equal(result(f, healthyGroupHead).conclusion, 'success');
-  }
-  Object.assign(f.pulls[0], { state: 'open', head: { sha: head_sha } });
-  await f.gate.refreshTemporaryApproval(failed);
-  assert.equal(result(f, healthyGroupHead).conclusion, 'failure', 'live shared authority still invalidates dependent groups');
-  assert.equal(result(f).conclusion, 'failure');
-  const writes = f.writes.length;
-  await f.gate.refreshTemporaryApproval(failed);
-  assert.equal(f.writes.length, writes, 'recomputation is idempotent');
-  await f.delivery('pull_request_review', 'submitted', f.pulls[1]);
-  assert.equal(result(f).conclusion, 'failure', 'the sibling event cannot clear A’s veto');
-  await f.gate.reconcile();
-  assert.equal(result(f).conclusion, 'failure', 'reconciliation cannot clear A’s veto');
-  assert.deepEqual([...f.reviews.values()], [approved(), approved()], 'neither native approval was mutated');
-  const green = publish(a, true);
-  await f.gate.refreshTemporaryApproval(green);
-  assert.equal(result(f).conclusion, 'failure', 'green verdict without admitted approval cannot restore authority');
-  f.pulls[0].state = 'closed';
-  f.pulls.shift(); // Only B remains open with the shared head.
-  await f.delivery('pull_request_review', 'submitted');
-  assert.equal(result(f).conclusion, 'success', 'the temporary veto does not belong to B');
-  f.pulls.unshift(pr(1));
-  await f.delivery('pull_request_review', 'submitted');
-  assert.equal(result(f).conclusion, 'failure');
-  admit(green, 2);
-  f.reviews.set(1, [{ ...approved()[0], id: 2 }]);
-  await f.gate.refreshTemporaryApproval(green);
-  assert.equal(result(f).conclusion, 'success');
 });
 
 test('delayed events cannot authorize a new head using an older approved review', async () => {

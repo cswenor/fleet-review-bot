@@ -221,23 +221,6 @@ for (const fence of ['head', 'human', 'publication']) test(`unsent budget retry 
   assert.equal(posts(f).length, 0);
 });
 
-test('ordinary completion cannot adopt the unknown native receipt of a temporary publication', async (t) => {
-  const f = await fixture(t);
-  const request = { pr: f.row.pr, head_sha: HEAD, base_ref: 'main', due: 0, reason: 'rerequested' };
-  const rated = f.store.enqueue(request, 1);
-  f.store.update(rated.id, { status: 'completed', conclusion: 'success',
-    result_json: JSON.stringify({ result: { pass: true, freshPolicyReclassifiedIds: ['F1'] } }) });
-  f.store.reserveApproval({ ...rated, publication_id: rated.id }, f.pr.node_id, 2);
-  f.store.updateApproval(rated.id, { outcome: 'failed:approval_unconfirmed' }, 2);
-  f.reviews.push({ id: 1, user: BOT, state: 'APPROVED', commit_id: HEAD,
-    body: `<!-- codex-review approval ${rated.id} -->\nInitial approval response was lost.` });
-  const next = f.store.enqueue(request, 3);
-  f.store.update(next.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(f.report) });
-  const receipt = await f.approval.run({ ...next, publication_id: next.id }, f.report);
-  assert.equal(receipt.github_review_id, 2);
-  assert.match(posts(f)[0].body.body, new RegExp(`^<!-- codex-review approval ${next.id} -->`));
-});
-
 test('run posts exactly one exact-head approval and never arms or merges', async (t) => {
   const f = await fixture(t);
   const receipt = await approve(f);

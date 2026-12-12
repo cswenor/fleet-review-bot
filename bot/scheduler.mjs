@@ -629,8 +629,7 @@ export class Scheduler {
         await this.fail(row, 'review_evidence_failed');
         continue;
       }
-      this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending',
-        conclusion: this.store.inconclusiveReviewConclusion(row), finished_at: this.now() });
+      this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion: 'neutral', finished_at: this.now() });
       if (row.run_id) { try { await this.runner('DELETE', row.run_id); } catch { /* Runner may also have restarted. */ } }
     }
     await this.resumeRestartTerminals();
@@ -658,8 +657,7 @@ export class Scheduler {
         continue;
       }
       try {
-        if (row.conclusion === 'failure') await this.approvalGate?.refreshTemporaryApproval(row);
-        await this.publisher.terminal(row, row.conclusion, 'restart');
+        await this.publisher.terminal(row, 'neutral', 'restart');
         const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
         const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
         if (row.attempt < 2 && retryAllowed() && !replaced()) {
@@ -822,8 +820,7 @@ export class Scheduler {
       const branchUpdate = CARRY_REASONS.includes(row.reason) && previous?.head_sha !== row.head_sha;
       const explicitCheckRerequest = ['rerequested', 'rerequest_recovered'].includes(row.reason);
       const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
-      const reusable = previousReport?.carry?.kind !== 'deferral_settlement'
-        && !this.store.temporaryApprovalNeedsReplacement(row.pr, row.head_sha);
+      const reusable = previousReport?.carry?.kind !== 'deferral_settlement';
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
         && !explicitCheckRerequest && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr, settledBaseline) : null;
@@ -941,23 +938,15 @@ export class Scheduler {
     const current = this.store.review(row.id);
     if (!['queued', 'running', 'publishing'].includes(current.status)) return;
     if (this.pendingCancels.has(row.id)) return this.cancel(row.pr, this.pendingCancels.get(row.id));
-    const conclusion = this.store.inconclusiveReviewConclusion(current);
     if ((current.result_json || current.execution_exit_json) && ['github_timeout', 'mirror_timeout'].includes(reason)) {
       // An unavailable publisher does not erase its durable identity or rerun the reviewer.
-      this.store.update(row.id, { reason, conclusion });
-      try {
-        if (conclusion === 'failure') await this.approvalGate?.refreshTemporaryApproval(row);
-        await this.publisher.terminal(row, conclusion, reason);
-      }
+      this.store.update(row.id, { reason, conclusion: 'neutral' });
+      try { await this.publisher.terminal(row, 'neutral', reason); }
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
       return;
     }
-    this.store.update(row.id, { status: 'failed', reason, conclusion, finished_at: this.now() });
-    if (conclusion === 'failure') {
-      try { await this.approvalGate?.refreshTemporaryApproval(row); }
-      catch (error) { this.recordPollFailure(row, error, 'approval_reconcile_pending'); }
-    }
-    await this.publisher.terminal(row, conclusion, reason);
+    this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now() });
+    await this.publisher.terminal(row, 'neutral', reason);
     if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),
       reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) });
   }
@@ -1231,16 +1220,11 @@ export class Scheduler {
   approvalCheckpoint(row) {
     if (this.frozenCarrier(row.pr)) throw new Error('publication_cancelled');
     const persisted = this.store.review(row.id);
-    const report = persisted?.result_json && JSON.parse(persisted.result_json);
-    if (!report || !this.reviewRouteMatches(report) || this.partialTemporaryReplacement(row, report)) {
-      throw new Error('publication_cancelled');
-    }
+    if (!persisted?.result_json || !this.reviewRouteMatches(JSON.parse(persisted.result_json))) throw new Error('publication_cancelled');
     if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
       || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(persisted)
       || persisted.status !== 'completed' || this.store.active(row.pr)
-      || this.store.latest(row.pr)?.id !== row.id || this.store.temporaryApprovalSuperseded(row)) {
-      throw new Error('publication_cancelled');
-    }
+      || this.store.latest(row.pr)?.id !== row.id) throw new Error('publication_cancelled');
   }
   async approveCompleted(row, review) {
     if (this.mode !== 'approve' || review.verdict?.decision !== 'approve') return;
@@ -1278,10 +1262,6 @@ export class Scheduler {
     review.approval = { ...receipt, branch_update: this.mergeLaneEnabled
       ? this.store.failedUpdate(row.pr, row.head_sha)?.outcome ?? null : null };
     this.store.update(row.id, { result_json: JSON.stringify(review) });
-    if (['approved', 'merged_direct'].includes(receipt.outcome) && receipt.github_review_id !== null
-      && this.store.temporaryApprovalNeedsReplacement(row.pr, row.head_sha, row.id)) {
-      await this.approvalGate?.refreshTemporaryApproval(row);
-    }
     // A completed review/approval is lane work, not a request to wait behind
     // informational status updates and an unrelated full-repository sweep.
     if (this.mergeLaneEnabled && !alreadyApproved && receipt.outcome === 'approved' && this.shepherd) {
@@ -1330,18 +1310,12 @@ export class Scheduler {
       if (this.shepherd) this.statusDue.add(row.pr);
     });
   }
-  partialTemporaryReplacement(row, review) {
-    return (review.carried_forward_from || review.review_route?.scope === 'delta')
-      && this.store.temporaryApprovalNeedsReplacement(row.pr, row.head_sha, row.id);
-  }
   async #publishNow(row, review) {
     const guard = () => this.checkpoint(row, review);
     await guard();
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();
-    if (review.carry?.kind === 'deferral_settlement' || this.partialTemporaryReplacement(row, review)) {
-      return this.fail(row, 'review_policy_changed', true);
-    }
+    if (review.carry?.kind === 'deferral_settlement') return this.fail(row, 'review_policy_changed', true);
     if (review.result.pass && this.revision !== null && row.bot_revision !== this.revision) {
       // Old pending results may omit or relabel restored blockers without a policy proposal.
       const priorBlockers = new Set((review.priorFindings ?? [])
@@ -1363,11 +1337,6 @@ export class Scheduler {
     }
     await guard();
     this.store.recordVerdict(row, review);
-    if ((!review.result.pass || review.verdict?.decision !== 'approve')
-      && this.store.inconclusiveReviewConclusion(row) === 'failure') {
-      await this.approvalGate?.refreshTemporaryApproval(row);
-      await guard();
-    }
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
     await guard();
     if (this.pendingCancels.has(row.id)) {

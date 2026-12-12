@@ -8,6 +8,7 @@ import { loadReviewPolicy, loadThresholds, Mirror } from './mirror.mjs';
 import { createHash } from 'node:crypto';
 import { buildCheckOutput, prContextDigest } from './evidence.mjs';
 import { Store } from './store.mjs';
+import { Publisher } from './publish.mjs';
 import { scoreVerdict } from './verdict.mjs';
 const mainSha = 'a'.repeat(40);
 const headSha = 'b'.repeat(40);
@@ -384,10 +385,30 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal(trusted.findings[0].severity, 'P2');
   trusted.verdict = scoreRating(trusted);
   assert.equal(trusted.verdict.decision, 'approve');
-  const optedInRow = queueRating();
-  ratingStore.publicationIntent(optedInRow, trusted);
-  ratingStore.completePublication(optedInRow, trusted, 'success', 3);
-  assert.deepEqual(ratingStore.findings(optedInRow.pr, true).map(({ id }) => id), [blockerId]);
+  const writes = [];
+  const publisher = new Publisher({ store: ratingStore, now: () => 3, github: {
+    repo: trusted.repo,
+    paginate: async () => [],
+    request: async (method, path, body) => {
+      writes.push({ method, path, body });
+      return { id: writes.length };
+    },
+  } });
+  const publishRating = async (review) => {
+    const current = queueRating();
+    const row = ratingStore.update(current.id, { check_run_id: 100 + current.id });
+    ratingStore.publicationIntent(row, review);
+    ratingStore.recordVerdict(row, review);
+    const conclusion = await publisher.completed(row, review, review.diff);
+    ratingStore.completePublication(row, review, conclusion, 3);
+    return writes.at(-1).body;
+  };
+  const advisory = await publishRating(trusted);
+  assert.equal(advisory.conclusion, 'success');
+  assert.match(advisory.output.summary, /\|\s*P2\s*\|/u);
+  assert.equal(writes[0].body.commit_id, missing);
+  assert.equal(writes[0].body.event, 'COMMENT', 'advisory findings use the ordinary findings review');
+  assert.deepEqual(ratingStore.findings(trusted.pr, true).map(({ id }) => id), [blockerId]);
   const oldStore = new Store(':memory:');
   t.after(() => oldStore.close());
   const oldPolicy = { ...trusted.policy };
@@ -407,6 +428,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.notEqual(rejected.policy.review_policy_sha256, trusted.policy.review_policy_sha256, 'the policy receipt still pins exact content');
   assert.equal(rejected.policy.review_policy_criteria_sha256, trusted.policy.review_policy_criteria_sha256, 'removing only the directive leaves criteria unchanged');
   assert.ok(rejected.result.reasons.includes('prior_findings_incomplete'), 'withdrawal applies to the next review of the same head');
+  assert.equal((await publishRating(rejected)).conclusion, 'neutral', 'incomplete evidence uses the ordinary re-review outcome');
   const oldReceiptChanged = await rerate('old-receipt-changed-full-hash', { ledger: oldStore,
     resolution_reason: 'See .github/review-policy.md:1.' });
   assert.deepEqual(oldReceiptChanged.result.policyReclassifiedIds, [oldBlockerId],
@@ -414,7 +436,12 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal(oldReceiptChanged.result.freshPolicyReclassifiedIds, undefined);
   const blocking = await rerate('main-opt-in-withdrawn-blocked', { severity: 'blocking' });
   assert.equal(blocking.result.pass, true);
-  assert.equal(scoreRating(blocking).decision, 'block');
+  blocking.verdict = scoreRating(blocking);
+  assert.equal(blocking.verdict.decision, 'block');
+  const blocked = await publishRating(blocking);
+  assert.equal(blocked.conclusion, 'failure');
+  assert.match(blocked.output.summary, /\|\s*blocking\s*\|/u);
+  assert.deepEqual(ratingStore.findings(blocking.pr, true).map(({ id }) => id), [blockerId]);
   await writeFile(join(source, '.github/review-policy.md'), `${directive}Uncommon retries are advisory.\n`);
   commit('Change both the opt-in and substantive trusted criteria');
   const switchCitation = await rerate('mixed-edit-switch-citation', { resolution_reason: 'Opted in under .github/review-policy.md:1-1.' });

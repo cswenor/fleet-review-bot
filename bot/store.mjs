@@ -253,15 +253,14 @@ export class Store {
     const review = JSON.parse(row.result_json);
     // Delta evidence cannot fulfill an explicit request for a full review.
     if (review.review_route?.scope === 'delta') return;
-    // A failing check can fence stale same-head approval without deciding the review.
-    const decision = review.verdict?.decision;
-    if (decision === 'ambiguous' && review.waitingForHuman === true) {
+    // A human decision gate keeps the fence but terminates automatic recovery.
+    if (row.conclusion === 'neutral' && review.waitingForHuman === true) {
       if (gated) return;
       this.run(`UPDATE rerequests SET parked=1 WHERE pr=? AND head_sha=? AND id<=?
         AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.pr, row.head_sha, row.rerequest_watermark);
       return;
     }
-    if ((decision !== 'approve' && decision !== 'block') || review.result?.pass !== true || review.verdict.reason) return;
+    if (!['success', 'failure'].includes(row.conclusion) || review.result?.pass !== true) return;
     this.run(`UPDATE rerequests SET satisfied_by_review_id=? WHERE pr=? AND head_sha=? AND id<=?
       AND (?=0 OR parked=1) AND satisfied_by_review_id IS NULL AND moot_at IS NULL`,
     row.id, row.pr, row.head_sha, row.rerequest_watermark, gated);
@@ -400,49 +399,6 @@ export class Store {
   latest(pr, head = null) {
     return head ? this.get("SELECT * FROM reviews WHERE pr=? AND head_sha=? AND status='completed' ORDER BY id DESC LIMIT 1", pr, head)
       : this.get("SELECT * FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
-  }
-  inconclusiveReviewConclusion({ id, pr, head_sha }) {
-    // A neutral required check can leave an earlier same-head advisory approval usable.
-    // A passing advisory-mode verdict does not replace older native authority.
-    return this.temporaryApprovalRemains(pr, head_sha, id) ? 'failure' : 'neutral';
-  }
-  #latestAdmittedApproval(pr, head_sha, before) {
-    // Several local publications may adopt the same native approval. Reuse
-    // does not move the boundary past a temporary rating on that receipt.
-    return this.get(`WITH receipts AS (
-      SELECT a.review_id, a.github_review_id FROM approvals a JOIN reviews r ON r.id=a.review_id
-      WHERE a.pr=? AND a.head_sha=? AND a.review_id<? AND r.base_ref='main'
-      AND r.status='completed' AND r.conclusion='success'
-      AND a.outcome IN ('approved','merged_direct') AND a.github_review_id IS NOT NULL
-    ) SELECT MIN(review_id) AS review_id FROM receipts
-      WHERE github_review_id=(SELECT github_review_id FROM receipts ORDER BY review_id DESC LIMIT 1)`,
-    pr, head_sha, before);
-  }
-  temporaryApprovalRemains(pr, head_sha, before) {
-    const approval = this.#latestAdmittedApproval(pr, head_sha, before);
-    return Boolean(this.get(`SELECT 1 FROM reviews WHERE pr=? AND head_sha=? AND id>=? AND id<?
-      AND base_ref='main' AND status='completed' AND conclusion='success'
-      AND json_array_length(result_json, '$.result.freshPolicyReclassifiedIds')>0 LIMIT 1`,
-    pr, head_sha, approval?.review_id ?? 0, before));
-  }
-  temporaryApprovalNeedsReplacement(pr, head_sha, before = Number.MAX_SAFE_INTEGER) {
-    const approval = this.#latestAdmittedApproval(pr, head_sha, before);
-    return Boolean(this.get(`SELECT 1 FROM reviews rated JOIN reviews later
-      ON later.pr=rated.pr AND later.head_sha=rated.head_sha AND later.id>rated.id
-      WHERE rated.pr=? AND rated.head_sha=? AND rated.id>=? AND later.id<?
-      AND rated.base_ref='main' AND rated.status='completed' AND rated.conclusion='success'
-      AND json_array_length(rated.result_json, '$.result.freshPolicyReclassifiedIds')>0
-      AND later.base_ref='main' AND (
-        later.status='failed' OR (later.status='completed' AND later.conclusion IS NOT 'success')
-        OR (later.status='publishing' AND (later.conclusion='failure'
-          OR json_extract(later.result_json, '$.result.pass')=0
-          OR json_extract(later.result_json, '$.verdict.decision') IN ('block','ambiguous')))
-      ) LIMIT 1`, pr, head_sha, approval?.review_id ?? 0, before));
-  }
-  temporaryApprovalSuperseded({ id, pr, head_sha }) {
-    return this.temporaryApprovalRemains(pr, head_sha, id + 1)
-      && Boolean(this.get(`SELECT 1 FROM reviews WHERE pr=? AND head_sha=? AND id>?
-        AND base_ref='main' AND status='failed' LIMIT 1`, pr, head_sha, id));
   }
   exhaustedFailure(pr, head) {
     return this.get(`SELECT id, reason FROM reviews WHERE pr=? AND head_sha=? AND status='failed'

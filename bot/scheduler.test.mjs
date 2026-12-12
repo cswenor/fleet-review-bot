@@ -9,7 +9,6 @@ import { Publisher } from './publish.mjs';
 import { Mirror } from './mirror.mjs';
 import { prContextDigest } from './evidence.mjs';
 import { Approval } from './approval.mjs';
-import { ApprovalGate } from './approval-gate.mjs';
 import { Shepherd } from './shepherd.mjs';
 import { minimalPayload } from './webhook.mjs';
 import { readSelectionDrainRequest } from './merge-drain.mjs';
@@ -1322,57 +1321,6 @@ test('lost runner is neutral and re-enqueued only once', async (t) => {
   assert.equal(f.store.active(1).attempt, 2);
 });
 
-test('losing or restarting a same-head re-review cannot restore the temporary approval', async (t) => {
-  for (const reason of ['runner_lost', 'restart']) {
-    await t.test(reason, async (t) => {
-      const f = await fixture(t);
-      const request = { base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'rerequested' };
-      const prior = f.store.enqueue(request, 1);
-      f.store.update(prior.id, { status: 'completed', conclusion: 'success',
-        result_json: JSON.stringify({ result: { pass: true, freshPolicyReclassifiedIds: ['F1'] } }) });
-      const row = f.store.enqueue(request, 2);
-      const running = f.store.update(row.id, { status: 'running', check_run_id: 101, run_id: '1-aaaaaaaaaaaa-12345678' });
-      if (reason === 'restart') await f.scheduler.recover();
-      else {
-        f.scheduler.fetch = async () => ({ status: 404 });
-        await f.scheduler.poll(running);
-      }
-      assert.equal(f.store.review(row.id).conclusion, 'failure');
-      assert.ok(f.calls.some(([kind, id, conclusion, summary]) =>
-        kind === 'check' && id === row.id && conclusion === 'failure' && summary === reason));
-    });
-  }
-});
-
-test('temporary approval revocation backoff leaves restart recovery pending without aborting startup', async (t) => {
-  const f = await fixture(t);
-  const request = { base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'rerequested' };
-  const prior = f.store.enqueue(request, 1);
-  f.store.update(prior.id, { status: 'completed', conclusion: 'success',
-    result_json: JSON.stringify({ result: { pass: true, freshPolicyReclassifiedIds: ['F1'] } }) });
-  const row = f.store.enqueue(request, 2);
-  f.store.update(row.id, { status: 'running', check_run_id: 101, run_id: '1-aaaaaaaaaaaa-12345678' });
-  let limited = true;
-  const gate = new ApprovalGate({ store: f.store, github: {
-    ...f.github,
-    paginate: async () => {
-      if (limited) throw Object.assign(new Error('Backoff'), { code: 'github_rate_limited', retryAt: 2000000 });
-      return [];
-    },
-    request: async (method, _path, body) => method === 'GET'
-      ? { number: 1, state: 'open', head: { sha: request.head_sha } }
-      : { ...body, id: 102, app: { id: Number(f.github.appId) } },
-  } });
-  f.scheduler.approvalGate = gate;
-  await f.scheduler.recover({ waitForPublications: false });
-  assert.equal(f.store.review(row.id).reason, 'restart_terminal_pending');
-  assert.equal(f.calls.some(([kind, id, conclusion]) => kind === 'check' && id === row.id && conclusion === 'failure'), false);
-  limited = false;
-  await f.scheduler.resumeRestartTerminals();
-  assert.equal(f.store.review(row.id).reason, 'restart');
-  assert.ok(f.calls.some(([kind, id, conclusion]) => kind === 'check' && id === row.id && conclusion === 'failure'));
-});
-
 test('completed execution re-checks head, persists findings and publishes once after transient check failure', async (t) => {
   const f = await fixture(t);
   const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });
@@ -2042,24 +1990,6 @@ test('recovery cannot publish a legacy deferral settlement as a fresh review', a
   assert.equal(f.store.active(1)?.reason, 'review_policy_changed');
 });
 
-for (const scope of ['carry', 'delta']) test(`recovery cannot use a ${scope} report to restore a vetoed head`, async (t) => {
-  const f = await fixture(t);
-  const initial = publicationRow(f);
-  f.store.update(initial.id, { status: 'completed', conclusion: 'success',
-    result_json: JSON.stringify({ result: { pass: true, freshPolicyReclassifiedIds: ['F1'] } }) });
-  const loss = publicationRow(f);
-  f.store.update(loss.id, { status: 'failed', conclusion: 'failure', reason: 'runner_lost' });
-  const row = publicationRow(f);
-  const report = { ...verdictReport(f), verdict: { decision: 'approve' }, pr_context_sha256: prContextDigest({}) };
-  if (scope === 'carry') report.carried_forward_from = sha('b');
-  else report.review_route.scope = 'delta';
-  f.store.publicationIntent(row, report);
-  f.scheduler.publisher.completed = () => assert.fail('a non-full report must not publish success over the veto');
-  await f.scheduler.recover();
-  assert.equal(f.store.review(row.id).conclusion, 'failure');
-  assert.equal(f.store.active(1)?.reason, 'review_policy_changed');
-});
-
 test('recovery cannot publish a legacy report that did not check a restored blocker', async (t) => {
   const f = await fixture(t);
   const { target } = sameHeadPrior(f);
@@ -2379,36 +2309,6 @@ function completedApprovalRow(f) {
   f.store.publicationIntent(row, report);
   return { row: f.store.update(row.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(report) }), report };
 }
-
-test('an unadmitted green review cannot replace temporary approval after a newer failed episode', async (t) => {
-  const f = await fixture(t);
-  const { reviews } = nativeApprovalFixture(f);
-  const initial = completedApprovalRow(f);
-  initial.report.result.freshPolicyReclassifiedIds = ['F1'];
-  f.store.update(initial.row.id, { result_json: JSON.stringify(initial.report) });
-  await f.scheduler.approveCompleted(initial.row, initial.report);
-  assert.equal(reviews.length, 1);
-
-  const advisory = completedApprovalRow(f);
-  const later = f.store.enqueue({ pr: initial.row.pr, head_sha: initial.row.head_sha, base_ref: 'main',
-    due: 0, reason: 'rerequested' }, 1000000);
-  assert.equal(f.store.inconclusiveReviewConclusion(later), 'failure', 'unadmitted green cannot turn a subsequent loss neutral');
-  f.store.update(later.id, { status: 'failed', conclusion: 'failure', reason: 'workspace_export_failed' });
-  await assert.rejects(f.scheduler.approveCompleted(advisory.row, advisory.report), /publication_cancelled/u);
-  assert.equal(reviews.length, 1, 'delayed admission cannot reach GitHub');
-  assert.equal(f.store.approvalForReview(advisory.row.id), undefined);
-
-  const replacement = completedApprovalRow(f);
-  await f.scheduler.approveCompleted(replacement.row, replacement.report);
-  assert.equal(reviews.length, 2, 'replacement posts instead of adopting the invalidated native approval');
-  assert.equal(f.store.approvalForReview(replacement.row.id).github_review_id, reviews[1].id);
-  await f.scheduler.approveCompleted(replacement.row, replacement.report);
-  assert.equal(reviews.length, 2, 'reconciling the exact replacement does not post again');
-  const after = completedApprovalRow(f);
-  await f.scheduler.approveCompleted(after.row, after.report);
-  assert.equal(reviews.length, 2, 'ordinary later review can reuse the effective replacement');
-  assert.equal(f.store.approvalForReview(after.row.id).github_review_id, reviews[1].id, 'never re-adopt the older approval');
-});
 
 for (const reserved of [false, true]) test(`a changed PR queues fresh review after approval veto (reserved=${reserved})`, async (t) => {
   const f = await fixture(t);

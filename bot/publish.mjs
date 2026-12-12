@@ -183,9 +183,8 @@ export class Publisher {
     }
   }
   async completed(row, review, diff, guard = async () => {}) {
-    const decision = review.result.pass ? review.verdict?.decision : undefined;
-    const conclusion = decision === 'approve' ? 'success' : decision === 'block' ? 'failure'
-      : this.store.inconclusiveReviewConclusion(row);
+    const conclusion = !review.result.pass ? 'neutral'
+      : review.verdict?.decision === 'approve' ? 'success' : review.verdict?.decision === 'block' ? 'failure' : 'neutral';
     review.outcome = conclusion;
     await this.guarded(guard, () => this.postReview(review, diff, row, guard));
     const output = buildCheckOutput(review, { secrets: this.secrets });

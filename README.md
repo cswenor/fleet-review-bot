@@ -156,13 +156,11 @@ from the next review: after withdrawing the opt-in, a maintainer can re-request
 review of the same head. The overall judge and publication gates still apply, and
 a claim that the defect is fixed still goes to the judge. The advisory rating
 applies only to this review's publication. The blocker stays in the ledger, and
-each later review must account for it again. An inconclusive re-review of the
-same head after an opted-in success fails the required review check and prevents
-the App approval gate from accepting that PR's prior approval. This remains true
-when another PR shares the same head. A later fresh passing review must also get
-App approval before the gate restores authority. A citation of a changed trusted
-criterion can settle the blocker durably if the judge verifies it; if it does
-not, an independently eligible temporary rating can still apply. The judge does
+each later review must account for it again. The bot uses the ordinary check
+and App approval lifecycle: a decisive re-review that finds a blocker fails
+the review check; an inconclusive re-review is neutral. A citation of a changed
+trusted criterion can settle the blocker durably if the judge verifies it; if it
+does not, an independently eligible advisory rating can still apply. The judge does
 not receive the opt-in directive as trusted criteria. Adding or removing
 only the opt-in bullet does not change the review criteria when both receipts
 have a criteria fingerprint. Older blocker receipts track only the full policy
