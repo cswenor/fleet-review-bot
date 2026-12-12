@@ -98,7 +98,7 @@ function snapshot(members) {
   return JSON.stringify(members, (key, value) => key === 'state' ? undefined : value);
 }
 
-export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus,
+export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, revokeBlockedPullGroups,
   settleGroup = (resolve) => resolve(), rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
@@ -173,6 +173,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let stage = 'setup';
   let reason = 'evaluation_failed';
   let memberHead;
+  let pullAuthorityVerified = false;
   const livePull = async (number, head, base) => {
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
     await requireApproval(number, data?.head?.sha);
@@ -199,9 +200,12 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         bases.add(candidate.base.ref);
         if (candidate.head.sha === sharedHead) {
           if (reviewer) requireData(candidate.base.ref === 'main', 'Shared head includes an unsupported App base branch');
+          const eventPull = !group && candidate.number === pull.number;
+          if (eventPull) pullAuthorityVerified = false;
           await requireApproval(candidate.number, sharedHead);
-          results.push(inspectPull(candidate,
-            { number: candidate.number, head: sharedHead, base: candidate.base.ref }));
+          const result = inspectPull(candidate, { number: candidate.number, head: sharedHead, base: candidate.base.ref });
+          if (eventPull) pullAuthorityVerified = result.pass;
+          results.push(result);
         }
       }
       if (data.length < 100) return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };
@@ -282,6 +286,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       const result = await livePull(pull.number, target, base);
       requireData(result.pass, 'PR is held, draft, or has an unticked Gate');
       requireData((await livePull(pull.number, target, base)).pass, 'PR changed during evaluation');
+      pullAuthorityVerified = true;
     }
     // Commit statuses are SHA-scoped, not PR-scoped: another branch with this
     // head must not clear a held PR's failure. Reconcile all matching open PRs.
@@ -319,6 +324,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // GitHub has no atomic read/check/merge API; this is not a race-free
       // guarantee. A revoked group requires a fresh group evaluation.
       try {
+        // A queue read can omit a still-live group. Revoke known dependencies
+        // after failing the current PR head, not merely on receipt of a webhook.
+        if (!pullAuthorityVerified) await revokeBlockedPullGroups?.();
         entries = await readQueue(github, repo, reviewApp ? 'main' : base);
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
         // revokes unmatched known refs when it reads a nonempty queue.

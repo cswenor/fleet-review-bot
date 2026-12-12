@@ -386,6 +386,7 @@ for (const [trigger, observation] of [
         const url = `http://127.0.0.1:${server.address().port}/github`;
         assert.equal((await fetch(url, { method: 'POST', headers, body })).status, 202);
         await scheduler.operations;
+        assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', 'hold-fixture').state, 'processed');
       } finally {
         await new Promise((resolve) => server.close(resolve));
       }
@@ -402,6 +403,57 @@ for (const [trigger, observation] of [
     assert.equal(result(f, f.pulls[2].head.sha).conclusion, 'success');
   });
 }
+
+test('dismissing a human review leaves groups green when App approval still passes', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  f.reviews.get(1).push({ id: 2, state: 'DISMISSED', user: { id: bot.id + 1, login: 'maintainer' },
+    commit_id: sha('a'), submitted_at: '2026-11-12T13:00:00Z' });
+  await f.delivery('pull_request_review', 'dismissed');
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
+});
+
+test('dismissal observed on the final approval read still revokes a known group', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 0;
+  const graphql = f.github.graphql;
+  f.github.graphql = async (...args) => {
+    f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+    return graphql(...args);
+  };
+  await f.delivery('pull_request_review', 'dismissed');
+  for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
+});
+
+test('a failed group check write cannot skip revoking the held PR’s current head', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const old = structuredClone(f.pulls[0]);
+  const currentHead = f.pulls[2].head.sha;
+  f.pulls[0].head.sha = currentHead;
+  f.reviews.set(1, approved(currentHead));
+  f.pulls[0].labels = [{ name: 'hold' }];
+  f.queue.length = 0;
+  assert.equal(result(f, currentHead).conclusion, 'success');
+  const before = f.writes.length;
+  const request = f.github.request;
+  let lostResponse = false;
+  f.github.request = async (method, endpoint, body) => {
+    const response = await request(method, endpoint, body);
+    if (!lostResponse && method === 'PATCH' && response.head_sha === sha('d') && body.conclusion === 'failure') {
+      lostResponse = true;
+      throw new Error('Group check write accepted but response lost');
+    }
+    return response;
+  };
+  await assert.rejects(f.gate.delivery('pull_request', {
+    action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: old,
+  }));
+  assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]),
+    [currentHead, sha('d'), sha('e')].map((head) => [head, 'failure']));
+});
 
 test('an open PR keeps its synthetic receipt observed even when publication is deferred', async () => {
   const f = queuedFixture();

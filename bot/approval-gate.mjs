@@ -148,7 +148,7 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload) {
+  async evaluate(eventName, payload, revokeBlockedPullGroups) {
     let failed = false;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
@@ -156,6 +156,7 @@ export class ApprovalGate {
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
+      revokeBlockedPullGroups,
       publishStatus: (sha, state, description, diagnostic) => {
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
@@ -204,17 +205,18 @@ export class ApprovalGate {
         if (!Number.isSafeInteger(number) || number < 1) throw new Error('Missing approval-gate PR identity');
         const dismissed = event === 'pull_request_review' && payload.action === 'dismissed';
         const held = event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
-        if (dismissed || held) {
-          // A queue read can omit a still-live group. Revoke known member authority before live discovery.
-          const groups = [];
-          for (const [sha, members] of this.dependencies) {
-            if (members?.some((member) => member.number === number)) groups.push(sha);
-          }
-          await this.revokeKnown(groups, 'Member review dismissed or hold applied; re-evaluation required');
-        }
         const pr = await this.github.request('GET', `${this.base}/pulls/${number}`);
         head = pr?.head?.sha ?? head;
-        if (pr.state === 'open') await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr });
+        if (pr.state === 'open') {
+          await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr },
+            dismissed || held ? () => {
+              const groups = [];
+              for (const [sha, members] of this.dependencies) {
+                if (members?.some((member) => member.number === number)) groups.push(sha);
+              }
+              return this.revokeKnown(groups, 'Member approval or hold blocked; re-evaluation required');
+            } : undefined);
+        }
       }
     } catch (error) {
       await this.revokeKnown(event === 'merge_group'
