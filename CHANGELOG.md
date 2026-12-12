@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Retargeted pull requests cancel local reviews using the current GitHub target and head. Retrying an old retarget no longer stops a newer review that still matches the pull request.
 - Signed review dismissals and `hold` label additions preserve their retry attempts when GitHub rate-limit backoff prevents the first live PR read, including when it starts after replay admission. After backoff, the bot rechecks live GitHub state before revoking affected approvals.
 
 ## 0.2.9

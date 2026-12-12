@@ -331,6 +331,15 @@ export class Scheduler {
     }
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
     this.dirtyDelivery(delivery.event, payload);
+    if (this.mode !== 'off' && delivery.event === 'pull_request' && payload.action === 'edited' && payload.changes?.base) {
+      const operations = this.deliveryOperations(delivery.event, payload, { now: this.now() });
+      if (operations[0]?.type === 'cancel') {
+        await withRequestPhase('deliveries', operations[0].pr,
+          () => this.processRetarget(payload, operations[0].pr, operations[1]));
+        this.store.processedDelivery(id, this.now());
+        return;
+      }
+    }
     if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined) === false) return;
     const pr = payload.pull_request;
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
@@ -338,6 +347,30 @@ export class Scheduler {
       appId: this.github.appId, now: this.now(), completed,
     })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
     this.store.processedDelivery(id, this.now());
+  }
+  async processRetarget(payload, number, enqueueOperation) {
+    let current, cancelled;
+    const observe = (pr) => {
+      current = pr;
+      if (this.frozenCarrier(number)) return;
+      const row = this.store.active(number);
+      const reason = pr.state !== 'open' ? 'closed'
+        : pr.base?.ref !== 'main' ? 'target_changed'
+        : row && (row.head_sha !== pr.head.sha || row.base_ref !== pr.base.ref) ? 'superseded' : null;
+      if (!reason) return;
+      // Record the exact cancellation before native approval can interrupt the
+      // delivery. Its cleanup must not select a review again by PR number.
+      this.markCancelled(row, reason);
+      cancelled = row ?? null;
+    };
+    try {
+      if (this.approvalGate) await this.approvalGate.delivery('pull_request', payload, undefined, observe);
+      else observe(await this.github.request('GET', `/repos/${this.github.repo}/pulls/${number}`));
+    } finally {
+      if (cancelled !== undefined) await this.finishCancellation(number, cancelled);
+    }
+    if (enqueueOperation && current.state === 'open' && current.base?.ref === 'main'
+      && current.head.sha === enqueueOperation.head_sha && !this.store.active(number)) await this.apply(enqueueOperation);
   }
   async retryReceivedNow() {
     if (this.mode === 'off') return;
@@ -522,8 +555,14 @@ export class Scheduler {
   async cancel(pr, reason) {
     if (this.frozenCarrier(pr)) return;
     const row = this.store.active(pr);
+    this.markCancelled(row, reason);
+    return this.finishCancellation(pr, row);
+  }
+  markCancelled(row, reason) {
     if (row) this.store.update(row.id, { status: 'cancelled', reason, conclusion: 'cancelled', finished_at: this.now(),
       result_json: JSON.stringify({ ...JSON.parse(row.result_json ?? '{}'), cancellation_terminal_pending: { retry_at: 0 } }) });
+  }
+  async finishCancellation(pr, row) {
     try {
       if (!row) { await this.resumeCancellationTerminals(pr); return; }
       if (['running', 'publishing'].includes(row.status) && row.run_id) {

@@ -9,6 +9,7 @@ import { Publisher } from './publish.mjs';
 import { Mirror } from './mirror.mjs';
 import { prContextDigest } from './evidence.mjs';
 import { Approval } from './approval.mjs';
+import { ApprovalGate } from './approval-gate.mjs';
 import { Shepherd } from './shepherd.mjs';
 import { minimalPayload } from './webhook.mjs';
 import { readSelectionDrainRequest } from './merge-drain.mjs';
@@ -2971,6 +2972,139 @@ test('edited target cancels and disarms same-head work; retargeting main starts 
   await f.scheduler.start(fresh);
   assert.equal(prepared, true);
   assert.equal(f.store.review(fresh.id).status, 'running');
+});
+
+for (const interruption of ['lookup', 'evaluation']) {
+  test(`retarget retry after interrupted ${interruption} preserves a replacement review`, async (t) => {
+    const f = await fixture(t), native = nativeApprovalFixture(f);
+    const gate = f.scheduler.approvalGate = new ApprovalGate({ github: f.github });
+    gate.publish = async () => true; // Allow approval's failure fallback to finish without masking the injected error.
+    const first = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' });
+    f.store.update(first.id, { status: 'running', run_id: '1-cccccccccccc-12345678' });
+    native.pr.base.ref = 'release';
+    const edit = () => ({ repository: { full_name: f.github.repo }, action: 'edited', changes: { base: true },
+      pull_request: structuredClone(native.pr) });
+    const request = f.github.request;
+    const failure = new Error(`interrupted ${interruption}`);
+    let statusAtEvaluation;
+    if (interruption === 'lookup') f.github.request = async () => { throw failure; };
+    gate.evaluate = async () => {
+      statusAtEvaluation = f.store.review(first.id).status;
+      throw failure;
+    };
+    f.store.receiveDelivery('retarget-out', 'pull_request', edit(), f.scheduler.now());
+    await assert.rejects(f.scheduler.processDelivery('retarget-out'), error => error === failure);
+    if (interruption === 'evaluation') {
+      assert.equal(statusAtEvaluation, 'cancelled');
+      assert.ok(f.calls.some(([kind, id, result]) => kind === 'check' && id === first.id && result === 'cancelled'));
+    }
+
+    f.github.request = request;
+    gate.evaluate = async () => {};
+    // In the lookup case, a separate current delivery handles the old row
+    // while the first delivery is still waiting for its retry.
+    if (interruption === 'lookup') {
+      f.store.receiveDelivery('retarget-out-newer', 'pull_request', edit(), f.scheduler.now());
+      await f.scheduler.processDelivery('retarget-out-newer');
+    }
+    native.pr.base.ref = 'main';
+    native.pr.base.sha = sha('e');
+    f.store.receiveDelivery('retarget-back', 'pull_request', edit(), f.scheduler.now());
+    await f.scheduler.processDelivery('retarget-back');
+    const active = f.store.active(1);
+    assert.notEqual(active.id, first.id);
+    // The local review base is the merge base, not the current main tip.
+    const replacement = f.store.update(active.id, { status: 'running', base_sha: sha('d'),
+      run_id: '1-cccccccccccc-87654321' });
+    f.calls.length = 0;
+    f.setNow(f.scheduler.now() + 15_001);
+    await f.scheduler.retryReceivedNow();
+    assert.equal(f.store.get('SELECT state FROM deliveries WHERE id=?', 'retarget-out').state, 'processed');
+    assert.equal(f.store.active(1)?.id, replacement.id);
+    assert.equal(f.store.review(replacement.id).status, 'running');
+    assert.equal(f.store.review(replacement.id).check_run_id, replacement.check_run_id);
+    assert.deepEqual(f.calls, [], 'replay must neither delete the runner nor cancel the check');
+  });
+}
+
+test('retarget intake keeps the existing in-flight native merge fence', async (t) => {
+  const f = await fixture(t), native = nativeApprovalFixture(f);
+  const { row } = completedApprovalRow(f);
+  const readStarted = Promise.withResolvers(), resume = Promise.withResolvers();
+  const merging = f.scheduler.serialize(async () => {
+    f.scheduler.approvalCheckpoint(row);
+    readStarted.resolve();
+    await resume.promise; // The final main-ref read does not observe the PR base.
+    f.scheduler.approvalCheckpoint(row);
+    await f.github.request('PUT', `/repos/${f.github.repo}/pulls/1/merge`, { sha: row.head_sha });
+  });
+  await readStarted.promise;
+  native.pr.base.ref = 'release';
+  f.store.receiveDelivery('retarget-during-merge', 'pull_request', { repository: { full_name: f.github.repo },
+    action: 'edited', changes: { base: true }, pull_request: structuredClone(native.pr) }, f.scheduler.now());
+  const delivery = f.scheduler.processDelivery('retarget-during-merge');
+  native.pr.base.ref = 'main';
+  resume.resolve();
+  await assert.rejects(merging, /publication_cancelled/u);
+  await delivery;
+  assert.equal(native.calls.some(({ method }) => method === 'PUT'), false);
+  assert.equal(f.store.review(row.id).status, 'completed');
+  f.scheduler.approvalCheckpoint(row);
+});
+
+test('retarget intake keeps the publication fence after a stale final PR read', async (t) => {
+  const f = await publicationFixture(t);
+  f.review.findings = [];
+  const pr = { number: 1, state: 'open', draft: false, base: { ref: 'main' },
+    head: { sha: f.row.head_sha, repo: { full_name: f.github.repo } } };
+  const finalReadStarted = Promise.withResolvers(), resume = Promise.withResolvers();
+  const conclusions = [];
+  let finalRead = false;
+  const completed = f.scheduler.publisher.completed.bind(f.scheduler.publisher);
+  f.scheduler.publisher.completed = async (...args) => {
+    const conclusion = await completed(...args);
+    finalRead = true;
+    return conclusion;
+  };
+  f.github.request = async (method, path, body) => {
+    if (method === 'GET' && path.endsWith('/pulls/1')) {
+      const observed = structuredClone(pr);
+      if (finalRead) {
+        finalRead = false;
+        finalReadStarted.resolve();
+        await resume.promise;
+      }
+      return observed;
+    }
+    if (method === 'POST' && path.endsWith('/reviews')) return { id: 1 };
+    if (method === 'PATCH' && path.endsWith('/check-runs/10')) {
+      conclusions.push(body.conclusion);
+      return {};
+    }
+    assert.fail(`unexpected ${method} ${path}`);
+  };
+  const publication = f.scheduler.serialize(() => f.scheduler.publishNow(f.row, f.review));
+  await Promise.race([finalReadStarted.promise, publication.then(() => assert.fail('publication never reached its final PR read'))]);
+  pr.base.ref = 'release';
+  f.store.receiveDelivery('retarget-before-final-publication', 'pull_request', { repository: { full_name: f.github.repo },
+    action: 'edited', changes: { base: true }, pull_request: structuredClone(pr) }, f.scheduler.now());
+  const delivery = f.scheduler.processDelivery('retarget-before-final-publication');
+  resume.resolve();
+  await Promise.all([assert.rejects(publication, /publication_cancelled/u), delivery]);
+  assert.equal(f.store.review(f.row.id).status, 'cancelled');
+  assert.deepEqual(conclusions, ['success', 'cancelled']);
+});
+
+test('retarget back to main replaces a review for a different live head', async (t) => {
+  const f = await fixture(t), native = nativeApprovalFixture(f);
+  const old = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' });
+  native.pr.head.sha = sha('e');
+  f.store.receiveDelivery('retarget-back', 'pull_request', { repository: { full_name: f.github.repo },
+    action: 'edited', changes: { base: true }, pull_request: native.pr }, f.scheduler.now());
+  await f.scheduler.processDelivery('retarget-back');
+  assert.equal(f.store.review(old.id).status, 'cancelled');
+  assert.ok(f.calls.some(([kind, id, result]) => kind === 'check' && id === old.id && result === 'cancelled'));
+  assert.equal(f.store.active(1)?.head_sha, sha('e'));
 });
 
 for (const stage of ['start', 'publish']) {
