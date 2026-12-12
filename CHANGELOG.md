@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A protected-main review policy can opt in to accepting a P2/P3 downgrade of a prior blocker from a fresh full review of the exact PR head without a per-finding judge question. Fix claims and the overall review and approval gates are unchanged.
+
 - Signed review dismissals and `hold` label additions preserve their retry attempts when GitHub rate-limit backoff prevents the first live PR read, including when it starts after replay admission. After backoff, the bot rechecks live GitHub state before revoking affected approvals.
 
 ## 0.2.9

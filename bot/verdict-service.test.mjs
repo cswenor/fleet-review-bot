@@ -198,6 +198,90 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
   assert.equal(calls, 2, 'missing trusted policy evidence never reaches the judge');
 });
 
+test('fresh advisory ratings require a valid verdict but only verified fixes settle durably', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const queue = () => store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha, due: 0, reason: 'rerequested' }, 1);
+  const first = store.update(queue().id, { status: 'running' });
+  const blockers = store.saveFindings(first, ['retry gap', 'broken guard'].map((title) => ({
+    title, severity: 'blocking', status: 'new', file: 'a.mjs', line: 4, scenario: 'Supported path fails',
+  })));
+  store.update(first.id, { status: 'completed' });
+
+  for (const model of ['jev-2.0.0', thresholds.model]) {
+    const { service, review } = fixture();
+    review.priorFindings = store.findings(1, true);
+    review.findings = [{ ...blockers[0], severity: 'P2', status: 'still_open' },
+    { ...blockers[1], status: 'resolved', resolution_reason: 'Guarded at a.mjs:4.' }];
+    review.result.policyReclassifiedIds = review.result.freshPolicyReclassifiedIds = [blockers[0].id];
+    service.judgeImpl = async ({ body }) => {
+      assert.deepEqual(Object.keys(body.questions), ['blocking_defect', 'most_severe', 'prior_resolved_F2']);
+      return { model, answers: { ...answers, prior_resolved_F2: { noul: 0.97 } } };
+    };
+    const current = store.update(queue().id, { status: 'running' });
+    store.publicationIntent(current, review);
+    if (model === thresholds.model) {
+      const acceptedFix = service.judgeImpl;
+      service.judgeImpl = async (request) => ({ ...await acceptedFix(request),
+        answers: { ...answers, prior_resolved_F2: { noul: 0.1 } } });
+      assert.equal((await service.evaluate(review)).decision, 'ambiguous', 'fresh rating cannot clear a separate unverified fix');
+      service.judgeImpl = acceptedFix;
+    }
+    review.verdict = await service.evaluate(review);
+    store.recordVerdict(current, review);
+    const valid = model === thresholds.model;
+    assert.equal(review.verdict.decision, valid ? 'approve' : 'ambiguous');
+    const [rated, fixed] = findingsForPublication(review);
+    assert.equal(rated.severity, valid ? 'P2' : 'blocking');
+    assert.equal(rated.status, 'still_open');
+    assert.equal(fixed.status, valid ? 'resolved' : 'still_open');
+    assert.equal(store.findings(1, true).length, 2, 'before publication both blockers are still open');
+    store.completePublication(current, review, valid ? 'success' : 'neutral', 2);
+    assert.deepEqual(store.findings(1, true).map(({ id }) => id), valid ? [blockers[0].id] : blockers.map(({ id }) => id));
+  }
+});
+
+test('a rejected legacy criterion claim can use a separately eligible temporary rating without settling the blocker', async (t) => {
+  const { service, review } = fixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const request = { base_ref: 'main', pr: 1, head_sha: sha, due: 0, reason: 'rerequested' };
+  const first = store.enqueue(request, 1);
+  const [blocker] = store.saveFindings(first, [{ severity: 'blocking', status: 'new', file: 'a.mjs',
+    line: 4, title: 'Retry gap', scenario: 'Supported path fails' }]);
+  store.update(first.id, { status: 'completed' });
+  review.priorFindings = store.findings(1, true);
+  review.findings = [{ ...blocker, severity: 'P2', status: 'still_open',
+    resolution_reason: 'Current criterion at .github/review-policy.md:2.' }];
+  review.result.policyReclassifiedIds = review.result.freshPolicyFallbackIds = [blocker.id];
+  service.mirror.policyChanges = async () => ({ F1: '-Old criterion\n+New criterion' });
+  for (const confidence of [0.01, 1]) {
+    service.judgeImpl = async ({ body }) => {
+      assert.ok(body.questions.policy_reclassified_F1);
+      return { model: thresholds.model, answers: { ...answers, policy_reclassified_F1: { noul: confidence } } };
+    };
+    const next = structuredClone(review);
+    const row = store.update(store.enqueue(request, 1).id, { status: 'running' });
+    store.publicationIntent(row, next);
+    next.verdict = await service.evaluate(next);
+    assert.equal(next.verdict.decision, 'approve');
+    store.recordVerdict(row, next);
+    store.completePublication(row, next, 'success', 2);
+    const temporary = confidence < 1;
+    assert.deepEqual(store.findings(1, true).map(({ id }) => id), temporary ? [blocker.id] : []);
+    assert.deepEqual(JSON.parse(store.review(row.id).result_json).result.freshPolicyReclassifiedIds,
+      temporary ? [blocker.id] : undefined);
+    if (!temporary) {
+      next.verdict.answers = { ...answers, policy_reclassified_F1: { noul: 0.99 } };
+      next.carry = { main_sha: revision };
+      service.mirror.thresholds = async () => ({ ...thresholds, priorResolvedMin: 1 });
+      const carried = await service.carry(next);
+      assert.equal(carried.decision, 'ambiguous', 'stricter thresholds cannot activate temporary eligibility on a carried head');
+      assert.deepEqual(carried.validatedPolicyReclassifiedIds, []);
+    }
+  }
+});
+
 test('a blocked round settles only the verified fixes and keeps them settled on the next review', async (t) => {
   const { service, review } = fixture();
   const store = new Store(':memory:');
@@ -243,11 +327,12 @@ test('baseline proposals need intact policy and independent judge acceptance bef
   review.result.baselineIds = [blocker.id];
   review.findings = [{ ...blocker, status: 'resolved', introduced_by_pr: false, baseline_base_line: 3,
     resolution_reason: 'Same trigger at review/base/a.mjs:3 and review/head/a.mjs:4 under .github/review-policy.md:1.' }];
-  for (const [policy, confidence, accepted, eligible = false] of [
+  for (const [policy, confidence, accepted, eligible = false, judgePolicy = policy] of [
     [undefined, 1, false],
     [' \n', 1, false],
     ['Only regressions block. fixture-token', 1, false],
     ['Only regressions block.', 0.1, false, true],
+    ['- Fresh full-review prior blocker downgrades: P2\nOnly regressions block.', 0.1, false, true, '\nOnly regressions block.'],
     ['Only regressions block.', 0.99, true, true],
   ]) {
     const current = store.update(queue().id, { status: 'running' });
@@ -255,7 +340,7 @@ test('baseline proposals need intact policy and independent judge acceptance bef
     store.publicationIntent(current, review);
     review.policy.review_policy_text = policy;
     service.judgeImpl = async ({ body }) => {
-      assert.equal(body.state.trusted_policy, eligible ? policy : undefined);
+      assert.equal(body.state.trusted_policy, eligible ? judgePolicy : undefined);
       assert.equal(Boolean(body.questions.baseline_unchanged_F1), eligible);
       assert.equal(body.questions.prior_resolved_F1, undefined);
       return { model: thresholds.model, answers: { ...answers, baseline_unchanged_F1: { noul: confidence } } };

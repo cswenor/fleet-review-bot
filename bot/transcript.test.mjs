@@ -370,6 +370,53 @@ test('only changed trusted policy with a policy citation can propose a prior blo
   assert.equal(fixed.policyReclassifiedIds, undefined, 'real code fixes use the independent prior-fix score');
 });
 
+test('an opted-in fresh exact-head review can re-rate a prior blocker without a trusted policy change', () => {
+  const directive = '- Fresh full-review prior blocker downgrades:';
+  const finding = { id: 'F10', severity: 'P2', category: 'correctness', file: 'src/example.mjs', line: 12,
+    title: 'Retry gap', scenario: 'An uncommon retry can lose a receipt', status: 'still_open' };
+  const { inspectionTargets, exportedEntries } = inspectionFixture(['src/example.mjs']);
+  const check = ({ policy = `${directive} P2, P3`, patch = 'review/diff.patch', changes = {},
+    disposition = {}, legacy = false, headDirectory = false, origin = { matches_current: true } } = {}) => classify(
+    parseSession(fixture({ result: { ...report, ...changes, findings: [{ ...finding, ...disposition }] } })
+      .replace('review/diff.patch', patch)
+      .replace('review/head/src/example.mjs:1-40', `review/head/src/example.mjs${headDirectory ? '' : ':1-40'}`)),
+    { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch',
+      ...(headDirectory ? ['review/head/src/example.mjs/', 'review/head/src/example.mjs/index.mjs'] : [])],
+      inspectionPatch: patch, trustedFullReviewPolicy: policy,
+      priorFindings: [{ ...finding, severity: 'blocking', blocker_origin: origin }], reviewPolicyHash: 'c'.repeat(64),
+      priorPolicies: { F10: { sha256: (legacy ? 'b' : 'c').repeat(64) } } });
+  for (const [policy, severity] of [[`${directive} P2, P3`, 'P2'], [`\r\n \r\n${directive} P2\r\n# Policy`, 'P2'],
+    [`${directive} P3`, 'P3']]) {
+    const result = check({ policy, disposition: { severity, line: 42 } });
+    assert.equal(result.pass, true);
+    assert.deepEqual(result.policyReclassifiedIds, ['F10']);
+    assert.deepEqual(result.freshPolicyReclassifiedIds, ['F10']);
+  }
+  for (const input of [{ policy: '' }, { policy: `${directive} P3` }, { policy: `${directive} P2, P1` },
+    { policy: `# Policy\n${directive} P2` }, { policy: `<pre>\n${directive} P2\n</pre>` },
+    { policy: `\`\`\`markdown\n${directive} P2\n\`\`\`` }, { policy: `<!--\n${directive} P2\n-->` },
+    { disposition: { file: 'src/neighbor.mjs' } }, { disposition: { category: 'test' } },
+    { disposition: { title: 'Another retry' } }, { disposition: { scenario: 'An unrelated call needs merging' } },
+    { headDirectory: true }, { origin: null },
+    { patch: 'review/delta.patch' }, { changes: { reviewed_sha: 'f'.repeat(40) } },
+    { changes: { inputs_sufficient: false } }, { changes: { prior_findings_checked: false } }]) {
+    const result = check(input);
+    assert.equal(result.pass, false, JSON.stringify(input));
+    assert.equal(result.freshPolicyReclassifiedIds, undefined);
+  }
+  const resolution_reason = 'Advisory under .github/review-policy.md:2.';
+  for (const legacy of [check({ legacy: true, disposition: { resolution_reason } }),
+    check({ patch: 'review/delta.patch', legacy: true, disposition: { resolution_reason } }),
+    check({ disposition: { scenario: 'An unrelated call needs merging', resolution_reason }, legacy: true })]) {
+    assert.equal(legacy.pass, true);
+    assert.deepEqual(legacy.policyReclassifiedIds, ['F10']);
+    assert.equal(legacy.freshPolicyReclassifiedIds, undefined);
+  }
+  const fixed = check({ disposition: { status: 'resolved', resolution_reason: 'Fixed in src/example.mjs:12.' } });
+  assert.equal(fixed.pass, true);
+  assert.equal(fixed.policyReclassifiedIds, undefined);
+});
+
 test('simplicity requires a replacement and introduction flag; open existing code is P3 only', () => {
   const finding = { id: null, severity: 'blocking', category: 'simplicity', file: 'src/example.mjs', line: 1,
     title: 'Custom fence', scenario: 'New lease duplicates the existing transaction', status: 'new',

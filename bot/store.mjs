@@ -345,7 +345,9 @@ export class Store {
     if (!review.result.pass || review.carried_forward_from) return { accepted, unverified };
     const { verdict, result } = review;
     const proposed = new Set(result.policyReclassifiedIds);
-    const candidates = review.findings.filter(({ id, status }) => status === 'resolved' || proposed.has(id));
+    // Fresh re-ratings govern this publication, not the next review's blocker ledger.
+    const candidates = review.findings.filter(({ id, status }) =>
+      (status === 'resolved' || proposed.has(id)) && !result.freshPolicyReclassifiedIds?.includes(id));
     if (!candidates.length) return { accepted, unverified };
     const blockers = new Set(this.findings(pr, true).map(({ id }) => id));
     const validated = new Set(verdict?.reason ? undefined : verdict?.validatedPolicyReclassifiedIds);
@@ -364,6 +366,11 @@ export class Store {
   }
   recordVerdict(row, review) {
     this.#publishingReview(row);
+    if (review.verdict?.temporaryPolicyIds?.length) {
+      review.result.freshPolicyReclassifiedIds = [...new Set([
+        ...(review.result.freshPolicyReclassifiedIds ?? []), ...review.verdict.temporaryPolicyIds,
+      ])];
+    }
     if (!review.carried_forward_from) {
       const { unverified } = this.#priorSettlements(review, row.pr);
       if (unverified.length) review.unverifiedResolvedIds = unverified;
@@ -708,7 +715,9 @@ export class Store {
       if (!review.result?.pass || !review.findings?.some((finding) =>
         finding.id === findingId && finding.severity === 'blocking' && finding.status !== 'resolved')) break;
       if (review.policy?.revision && review.policy.review_policy_sha256) {
-        receipt = { revision: review.policy.revision, sha256: review.policy.review_policy_sha256 };
+        const criteria = review.policy.review_policy_criteria_sha256;
+        receipt = { revision: review.policy.revision, sha256: review.policy.review_policy_sha256,
+          ...(criteria && { criteria_sha256: criteria }) };
       }
       const prior = review.priorFindings?.find((finding) => finding.id === findingId);
       if (prior?.severity !== 'blocking' || prior.status === 'resolved' || !(prior.last_review_id < id)) break;
@@ -743,12 +752,15 @@ export class Store {
   hasSettledBaseline(pr) {
     return Boolean(this.get('SELECT 1 FROM findings WHERE pr=? AND baseline_settled=1 LIMIT 1', pr));
   }
-  #blockerOrigin(pr, reviewId, id) {
-    const first = this.get('SELECT head_sha, result_json FROM reviews WHERE pr=? AND id=?', pr, reviewId);
+  #blockerOrigin(row) {
+    const first = this.get('SELECT head_sha, result_json FROM reviews WHERE pr=? AND id=?', row.pr, row.first_review_id);
     if (!first?.result_json) return null;
     const original = JSON.parse(first.result_json).findings?.find((finding) =>
-      finding.id === id && finding.severity === 'blocking' && finding.status === 'new');
-    return original ? { sha: first.head_sha, file: original.file } : null;
+      finding.id === row.finding_id && finding.severity === 'blocking' && finding.status === 'new');
+    if (!original) return null;
+    return { sha: first.head_sha, file: original.file,
+      matches_current: original.file === row.file && original.category === row.category
+        && original.title === row.title && original.scenario === row.scenario };
   }
   findings(pr, blockersOnly = false) {
     return this.all('SELECT * FROM findings WHERE pr=? ORDER BY first_review_id,finding_id', pr)
@@ -757,7 +769,7 @@ export class Store {
       .map((row) => ({ ...row, id: row.finding_id,
         ...(blockersOnly && { blocker_policy: row.blocker_policy
           ?? this.blockerPolicyReceipt(row.last_review_id, row.finding_id),
-        blocker_origin: this.#blockerOrigin(pr, row.first_review_id, row.finding_id) }),
+        blocker_origin: this.#blockerOrigin(row) }),
         introduced_by_pr: row.introduced_by_pr === null ? null : Boolean(row.introduced_by_pr) }));
   }
   saveFindings(row, findings) {

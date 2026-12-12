@@ -1,8 +1,11 @@
+import { freshDowngradeSeverities } from './review-policy.mjs';
+
 export function buildPrompt({ repo, pr, baseSha, headSha, commits, priorFindings, replies, mainSha,
   reviewPolicy, delta = false, deltaContext = false }) {
   if (typeof reviewPolicy !== 'string' || !reviewPolicy.trim()) throw new Error('policy_unavailable');
+  const freshDowngrades = delta ? [] : freshDowngradeSeverities(reviewPolicy);
   const untrusted = JSON.stringify({ repo, pr, commits, priorFindings, replies }, null, 2)
-    .replace(/@/gu, '@\u200B');
+    .replace(/@/gu, freshDowngrades.length ? '\\u0040' : '@\u200B');
   const scope = delta ? `Read review/delta.patch first. Verify prior P0/P1 findings and inspect new regressions
 introduced by this delta. Code untouched by the delta is closed to new findings unless
 you discover an unambiguous P0 security, data-loss, or outage defect. Use review/diff.patch,
@@ -45,7 +48,15 @@ Report contract; a report that breaks it cannot pass review:
   \`still_open\` or \`resolved\`. Use \`id: null\` for new findings. Do not relabel an unresolved
   blocker to avoid fixing it. If the trusted policy changed the applicable criterion,
   report the reclassified advisory as \`still_open\` and explain the change in
-  \`resolution_reason\`, citing \`.github/review-policy.md:line\` in the trusted policy above.
+  \`resolution_reason\`, citing the substantive criterion at \`.github/review-policy.md:line\`
+  in the trusted policy above. The opt-in directive is not a criterion.${freshDowngrades.length ? `
+  This full review may also re-rate a prior blocker as ${freshDowngrades.join(' or ')}
+  under the trusted policy even if the policy did not change. Read the finding's
+  current file under \`review/head/\` to confirm it is the same still-open defect,
+  then repeat its exact ID, file, category, title and scenario from the prior
+  JSON. Preserve JSON escapes such as \`\\u0040\` for a literal at sign. Update
+  the line if it moved. Do not report the defect as fixed. This opt-in does not
+  require a citation.` : ''}
   Set \`prior_findings_checked\` to true only after checking every supplied prior.
 - If a prior blocker is confirmed unchanged baseline and the trusted policy says it does
   not block this PR, report the same ID as \`severity: "blocking", status: "resolved",

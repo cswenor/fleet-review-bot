@@ -130,11 +130,46 @@ trusted policy, not the raw PR diff or source excerpts. Missing or redaction-alt
 trusted policy prevents baseline settlement but does not stop evaluation of proposed fixes.
 A repair to the review-policy artifact can fix a defect in that artifact.
 Changing whether the same defect counts as blocking is instead a downgrade,
-which requires a trusted policy citation and separate judge validation against
+which normally requires a trusted policy citation and separate judge validation against
 the trusted diff. The source reviewer and judge distinguish fixes from downgrades;
 the bot does not verify the cited artifact's line contents. A PR's own policy
 edits are not trusted evidence for a downgrade. P2/P3 are visible in reviews and
 checks; they never require a fix, deferral or reply.
+
+To let a fresh full review re-rate a prior blocker as advisory without a separate
+per-finding judge question, put this exact bullet on the first nonblank line of
+`.github/review-policy.md` on protected `main`:
+
+```markdown
+- Fresh full-review prior blocker downgrades: P2, P3
+```
+
+Use `P2` or `P3` in place of `P2, P3` to opt in to only that severity.
+A missing or malformed first-line bullet leaves normal downgrade handling unchanged.
+The full review must cover the exact current head, account for every prior blocker,
+read the finding's current file under `review/head/`, and report the same finding as
+`still_open` with a severity listed in the opt-in. The finding's ID, file, category,
+title and failure scenario must match both the current blocker and its first
+recorded blocking report; its line number may change. Missing or conflicting
+history leaves the ordinary downgrade path available. The policy on protected
+`main` pinned at dispatch governs the entire
+review, not a finding's citation or text in the PR checkout. Policy changes apply
+from the next review: after withdrawing the opt-in, a maintainer can re-request
+review of the same head. The overall judge and publication gates still apply, and
+a claim that the defect is fixed still goes to the judge. The advisory rating
+applies only to this review's publication. The blocker stays in the ledger, and
+each later review must account for it again. The bot uses the ordinary check
+and App approval lifecycle: a decisive re-review that finds a blocker fails
+the review check; an inconclusive re-review is neutral. A citation of a changed
+trusted criterion can settle the blocker durably if the judge verifies it; if it
+does not, an independently eligible advisory rating can still apply. The judge does
+not receive the opt-in directive as trusted criteria. Adding or removing
+only the opt-in bullet does not change the review criteria when both receipts
+have a criteria fingerprint. Older blocker receipts track only the full policy
+hash, so a switch-only edit can still qualify as a legacy proposal. The judge
+does not receive a per-finding question without a substantive criteria diff.
+A review that uses this opt-in cannot be carried forward or become the baseline
+for a partial review.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
 Judge request failures produce a `verdict_unavailable` container log event with

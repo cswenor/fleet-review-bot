@@ -8,8 +8,9 @@ import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs'
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
 import { validJob } from './runner.mjs';
+import { freshDowngradeDirectiveLine, omitDirectiveFromPolicyDiff, reviewCriteriaHash } from './review-policy.mjs';
 
-async function loadTrustedSource({ git, mainSha, path, reason }) {
+async function loadTrustedSource({ git, mainSha, path, reason, criteriaHash = false }) {
   try {
     const mode = (await git('ls-tree', '--full-tree', '--format=%(objectmode)', mainSha, '--', path)).trim();
     if (mode !== '100644' && mode !== '100755') throw new Error(reason);
@@ -17,7 +18,8 @@ async function loadTrustedSource({ git, mainSha, path, reason }) {
     const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content);
     const text = bytes.toString('utf8');
     if (!text.trim()) throw new Error('Empty trusted policy');
-    return { text, source: `main@${mainSha}`, sha256: createHash('sha256').update(bytes).digest('hex') };
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    return { text, source: `main@${mainSha}`, sha256, ...(criteriaHash && { criteriaSha256: reviewCriteriaHash(text, bytes, sha256) }) };
   } catch { throw new Error(reason); }
 }
 
@@ -32,7 +34,7 @@ async function loadTrustedJson(options) {
 
 export async function loadReviewPolicy({ git, mainSha }) {
   const receipt = await loadTrustedSource({ git, mainSha,
-    path: '.github/review-policy.md', reason: 'policy_unavailable' });
+    path: '.github/review-policy.md', reason: 'policy_unavailable', criteriaHash: true });
   return receipt;
 }
 
@@ -142,6 +144,7 @@ export class Mirror {
     if (!role) throw new Error('policy_unavailable');
     return { revision: mainSha, source: reviewPolicy.source, review_role: role,
       review_policy_path: '.github/review-policy.md', review_policy_sha256: reviewPolicy.sha256,
+      review_policy_criteria_sha256: reviewPolicy.criteriaSha256,
       review_policy_source: reviewPolicy.source, review_policy_text: reviewPolicy.text,
       review_config_sha256: configReceipt.sha256, review_overlay_sha256: overlay.sha256 };
   }
@@ -155,6 +158,7 @@ export class Mirror {
       || previous.bot_revision !== row.bot_revision || !pr) return null;
     const prior = JSON.parse(previous.result_json);
     if (!prior.result?.pass || !['approve', 'block'].includes(prior.verdict?.decision) || prior.verdict.reason
+      || prior.result.freshPolicyReclassifiedIds?.length
       || prior.pr_context_sha256 !== prContextDigest(pr)
       || !matchesReviewRoute(prior, this.reviewModel, this.reviewThinking, this.reviewRound1Thinking)) return null;
     return prior;
@@ -254,27 +258,34 @@ export class Mirror {
   thresholds(mainSha) {
     return loadThresholds({ git: (...args) => this.git(...args), mainSha });
   }
-  async policyChanges(review) {
+  async policyChanges(review, policyIds) {
     const load = async ({ revision, sha256 }) => {
       if (!/^[0-9a-f]{40}$/u.test(revision ?? '')) throw new Error('policy_unavailable');
       const policy = await loadReviewPolicy({ git: (...args) => this.git(...args), mainSha: revision });
       if (policy.sha256 !== sha256) throw new Error('policy_unavailable');
+      return policy;
     };
     const { revision, review_policy_sha256: sha256 } = review.policy;
-    await load({ revision, sha256 });
+    const current = await load({ revision, sha256 });
+    const newDirective = freshDowngradeDirectiveLine(current.text);
     const diffs = new Map(), changes = {};
-    for (const id of review.result.policyReclassifiedIds) {
+    for (const id of policyIds) {
       const receipt = review.priorPolicies?.[id];
       if (!receipt || receipt.sha256 === sha256) throw new Error('policy_unavailable');
       const key = `${receipt.revision}:${receipt.sha256}`;
       if (!diffs.has(key)) {
-        await load(receipt);
-        const diff = await this.git('diff', '--no-color', '--no-ext-diff', '--no-textconv', receipt.revision, revision,
-          '--', '.github/review-policy.md');
-        if (!diff.trim()) throw new Error('policy_unavailable');
-        diffs.set(key, diff);
+        const prior = await load(receipt);
+        if (prior.criteriaSha256 === current.criteriaSha256) {
+          diffs.set(key, null); // An old full-hash receipt can admit a switch-only edit.
+        } else {
+          const diff = await this.git('diff', '--text', '--no-color', '--no-ext-diff', '--no-textconv', receipt.revision, revision,
+            '--', '.github/review-policy.md');
+          if (!diff.trim()) throw new Error('policy_unavailable');
+          diffs.set(key, omitDirectiveFromPolicyDiff(diff, freshDowngradeDirectiveLine(prior.text), newDirective));
+        }
       }
-      changes[id] = diffs.get(key);
+      const diff = diffs.get(key);
+      if (diff !== null) changes[id] = diff;
     }
     return changes;
   }
@@ -302,7 +313,10 @@ export class Mirror {
       ? { ...read, path: read.path.slice(prefix.length) } : read);
     const { scopedFindings, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
-      reviewPolicyHash: metadata.policy.review_policy_sha256, priorPolicies: metadata.priorPolicies,
+      reviewPolicyHash: metadata.policy.review_policy_sha256,
+      reviewCriteriaHash: metadata.policy.review_policy_criteria_sha256, priorPolicies: metadata.priorPolicies,
+      policyDirectiveLine: freshDowngradeDirectiveLine(metadata.policy.review_policy_text),
+      trustedFullReviewPolicy: metadata.review_route.scope === 'full' ? metadata.policy.review_policy_text : undefined,
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
       allowModelFallback: false,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });
