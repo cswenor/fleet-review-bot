@@ -408,6 +408,26 @@ test('an empty queue recovers a legacy synthetic receipt’s ref when it is stil
   assert.ok(receipt(sha('d')), 'no exact lookup is possible for the other legacy receipt');
 });
 
+test('retirement lookups do not spend the last API request before revoking a known stale ref', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const retired = f.refs.pop();
+  f.queue.pop();
+  Object.assign(f.queue[0], { state: 'QUEUED', headCommit: null, baseCommit: null });
+
+  let remaining = 1;
+  const request = f.github.request;
+  f.github.request = async (method, path, body) => {
+    if (method === 'PATCH' || path === `${root}/git/ref/${retired.ref.slice('refs/'.length)}`) {
+      if (remaining-- <= 0) throw new Error('Review API budget exhausted');
+    }
+    return request(method, path, body);
+  };
+  f.advance();
+  await f.gate.reconcile();
+  assert.equal(result(f, sha('d')).conclusion, 'failure');
+});
+
 test('a known synthetic ref that outlives its queue head loses approval during reconciliation', async () => {
   const f = queuedFixture();
   await f.gate.reconcile();

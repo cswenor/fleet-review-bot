@@ -231,6 +231,11 @@ export class ApprovalGate {
     try {
       let entries;
       let refs = [];
+      const readRefs = async () => {
+        const data = await this.github.request('GET', `${this.base}/git/matching-refs/${QUEUE_REF.slice('refs/'.length)}`);
+        if (!Array.isArray(data)) throw new Error('Unknown approval-gate queue refs');
+        return data;
+      };
       try {
         try { await this.evaluate('approval_reconcile', { action: 'reconcile' }); }
         catch (error) {
@@ -238,14 +243,17 @@ export class ApprovalGate {
           failures.push(error);
         }
         entries = await readQueue(this.adapter, this.repo, 'main');
-        if (entries.length || this.checks.keys().some((sha) =>
-          !this.observed.has(sha) && !this.queueRefs.has(sha) && this.dependencies.get(sha)?.length !== 0)) {
-          refs = await this.github.request('GET', `${this.base}/git/matching-refs/${QUEUE_REF.slice('refs/'.length)}`);
-          if (!Array.isArray(refs)) throw new Error('Unknown approval-gate queue refs');
-        }
+        if (entries.length) refs = await readRefs();
       } catch (error) {
         await this.revokeKnown();
         throw error;
+      }
+      if (!entries.length && this.checks.keys().some((sha) =>
+        !this.observed.has(sha) && !this.queueRefs.has(sha) && this.dependencies.get(sha)?.length !== 0)) {
+        // Discover ref names for legacy receipts without making this optional
+        // lookup a prerequisite for approvals already verified above.
+        try { refs = await readRefs(); }
+        catch (error) { failures.push(error); }
       }
       // One group's failed publication must not skip validation of later heads.
       const built = new Set();
@@ -280,8 +288,14 @@ export class ApprovalGate {
           unmatched.add(sha);
         }
       }
+      if (unmatched.size) {
+        try { await this.revokeKnown(unmatched); }
+        catch (error) { failures.push(error); }
+      }
+      // Spend the request budget on known live revocations before probing
+      // receipt retirement.
       for (const sha of this.checks.keys()) {
-        if (this.observed.has(sha) || unmatched.has(sha)) continue;
+        if (this.observed.has(sha)) continue;
         const ref = this.queueRefs.get(sha);
         if (!ref) {
           // A legacy receipt without ref provenance cannot prove absence.
@@ -291,12 +305,10 @@ export class ApprovalGate {
         try {
           await this.adapter.rest.git.getRef({ ...this.repo, ref: ref.slice('refs/'.length) });
         } catch (error) {
-          if (error.github?.status === 404) continue;
+          if (error.github?.status !== 404) this.observed.add(sha);
+          continue;
         }
-        unmatched.add(sha);
-      }
-      if (unmatched.size) {
-        try { await this.revokeKnown(unmatched); }
+        try { await this.revokeKnown([sha]); }
         catch (error) { failures.push(error); }
       }
       complete = failures.length === 0;
