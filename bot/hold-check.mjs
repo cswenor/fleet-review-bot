@@ -1,4 +1,4 @@
-import { mergeGate } from './merge-gate.mjs';
+import { hasHoldLabel, mergeGate } from './merge-gate.mjs';
 
 const SHA = /^[0-9a-f]{40}$/u;
 const MAX_PAGES = 100;
@@ -46,6 +46,10 @@ const isLivePull = (pr, { number, base }) => pr?.number === number && pr.state =
   && SHA.test(pr.head?.sha) && typeof pr.draft === 'boolean'
   && (pr.body === null || typeof pr.body === 'string')
   && Array.isArray(pr.labels) && pr.labels.every((label) => typeof label?.name === 'string');
+
+export function hasLiveHold(pr, authority) {
+  return isLivePull(pr, authority) && hasHoldLabel(pr);
+}
 
 export function inspectPull(pr, { number, head, base }) {
   requireData(isLivePull(pr, { number, base }), 'Unknown live PR data');

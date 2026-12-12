@@ -11,8 +11,12 @@ export const HOLD_LABEL = "hold";
 const GATE_ITEM =
   /^[ \t]*(?:(?:>|[-*+][ \t]|\d{1,9}[.)][ \t])[ \t]*)*(?:[-*+]|\d{1,9}[.)])[ \t]+\[([ xX])\](?:[ \t]+|[ \t]*\r?\n[ \t>]*)gate:([^\r\n]*)/gimu;
 
+export function hasHoldLabel(pr) {
+  return (pr?.labels ?? []).some((label) => label?.name?.toLowerCase() === HOLD_LABEL);
+}
+
 export function mergeGate(pr) {
-  const held = (pr?.labels ?? []).some((label) => label?.name?.toLowerCase() === HOLD_LABEL);
+  const held = hasHoldLabel(pr);
   const gates = [...(pr?.body ?? "").matchAll(GATE_ITEM)].map((match) => ({
     ticked: match[1] !== " ",
     condition: match[2].trim(),

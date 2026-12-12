@@ -1090,6 +1090,79 @@ test('a cold pending check cannot outrun the journal for a fetched hold', async 
   assert.equal(result(f, group).conclusion, 'failure');
 });
 
+test('synchronize preserves fetched direct hold evidence across a cold pending lookup and restart', async (t) => {
+  const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-cold-sync-hold-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const start = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await f.gate.delivery('merge_group', f.payload);
+  const pull = f.pulls[0];
+  const head = pull.head.sha;
+  await f.gate.publish(head, 'success', 'Prior exact verification');
+  await f.gate.publish(sha('e'), 'success', 'Prior group verification');
+  let gate = start();
+  gate.remember(sha('e'), [{ number: pull.number, head }]);
+  pull.labels = [{ name: 'HoLd' }];
+  const paginate = f.github.paginate;
+  const reached = Promise.withResolvers();
+  f.github.paginate = (endpoint, key) => {
+    if (endpoint.startsWith(`${root}/commits/${head}/check-runs?`)) {
+      reached.resolve();
+      return new Promise(() => {}); // Crashed before the cold pending lookup returned.
+    }
+    return paginate(endpoint, key);
+  };
+  const id = 'synchronize-hold-before-pending';
+  const payload = { action: 'synchronize', repository: { full_name: repository }, pull_request: pull };
+  store.receiveDelivery(id, 'pull_request', payload, f.gate.now());
+  void gate.delivery('pull_request', payload, id).catch(() => {});
+  await reached.promise;
+  assert.equal(result(f, head).conclusion, 'success');
+  store.close();
+
+  f.github.paginate = paginate;
+  pull.head.sha = sha('9');
+  pull.labels = [];
+  f.reviews.set(1, approved(pull.head.sha));
+  store = new Store(path);
+  gate = start();
+  await gate.drainRevocations(id);
+  assert.equal(result(f, head).conclusion, 'failure', 'autonomous recovery revokes the already-observed A');
+  assert.equal(result(f, sha('e')).conclusion, 'success', 'direct preflight does not create receipt or group debt');
+});
+
+test('synchronize cold lookup does not journal mismatched or malformed hold observations', async (t) => {
+  for (const [kind, override] of [
+    ['mismatched PR', { number: 4, labels: [{ name: 'hold' }] }],
+    ['wrong base', { base: { ref: 'release' }, labels: [{ name: 'hold' }] }],
+    ['malformed labels', { labels: [{ name: 'hold' }, { name: 7 }] }],
+    ['body-only hold', { body: '- [ ] Gate: later' }],
+    ['draft-only', { draft: true }],
+  ]) await t.test(kind, async (t) => {
+    const f = queuedFixture();
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    const pull = f.pulls[0];
+    const request = f.github.request;
+    f.github.request = (method, endpoint, body) => method === 'GET' && endpoint === `${root}/pulls/1`
+      ? Promise.resolve({ ...pull, ...override }) : request(method, endpoint, body);
+    const reached = Promise.withResolvers();
+    f.github.paginate = () => {
+      reached.resolve();
+      return new Promise(() => {});
+    };
+    const id = 'unproven-synchronize-hold';
+    const payload = { action: 'synchronize', repository: { full_name: repository }, pull_request: pull };
+    store.receiveDelivery(id, 'pull_request', payload, f.gate.now());
+    void gate.delivery('pull_request', payload, id).catch(() => {});
+    await reached.promise;
+    assert.equal(store.hasPendingRevocations(id), false);
+  });
+});
+
 test('a saved listed receipt takes the last presentation slot before a fresh shared receipt', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');

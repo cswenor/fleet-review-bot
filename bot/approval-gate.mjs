@@ -1,7 +1,7 @@
 import { REVIEW_BOT } from './identity.mjs';
 import { githubPriority, withGitHubPriority } from './github-budget.mjs';
 import { githubRequestNotDispatched, githubRequestRejected } from './github-app.mjs';
-import { isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
+import { hasLiveHold, isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const APPROVAL_GATE = 'app-approval';
@@ -550,6 +550,12 @@ export class ApprovalGate {
         const pr = await this.github.request('GET', `${this.base}/pulls/${number}`);
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
+          if (durable && event === 'pull_request' && payload.action === 'synchronize'
+            && hasLiveHold(pr, { number, base: 'main' }) && !this.isKnownSyntheticHead(head)) {
+            // Preserve only the directly observed ordinary head; leave the
+            // evaluator's live reads, publications, and receipt policy intact.
+            recordDenials([head], number);
+          }
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
             noteBlockedPullHead: dismissed || held ? (reviewedPull, member) => {
               blockedMember = member;
