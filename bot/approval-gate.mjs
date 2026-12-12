@@ -210,7 +210,7 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload, { noteBlockedPullHead, onPullHeadChanged, recordDenials, assertJournal } = {}) {
+  async evaluate(eventName, payload, { noteBlockedPullHead, onPullHeadChanged, recordDenials, assertJournal, beforeFallback } = {}) {
     let failed = false;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
@@ -246,6 +246,7 @@ export class ApprovalGate {
     if (incomplete.length) {
       const heads = new Set(incomplete.flatMap((pull) => pull
         ? [...this.affectedPull(pull.number, pull.head)] : [...this.checks.keys()]));
+      beforeFallback?.(heads);
       await this.revokeKnown(heads);
       const error = new Error('Approval-gate membership or revocation incomplete');
       error.scopedApproval = incomplete.every(Boolean);
@@ -270,6 +271,7 @@ export class ApprovalGate {
     let number;
     let head = payload.pull_request?.head?.sha;
     let blockedMember;
+    let deniedMember;
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
@@ -297,6 +299,16 @@ export class ApprovalGate {
       changedHead = sha;
       persist(() => recordDrift(sha));
     };
+    const beforeFallback = (heads) => {
+      if (deniedMember === undefined && !changedHead) return;
+      persist(() => {
+        for (const sha of heads) {
+          const members = this.dependencies.get(sha);
+          if ((deniedMember !== undefined && members?.some((member) => member.head === head))
+            || (changedHead && members?.some(listedByNumber))) record([sha], deniedMember ?? number);
+        }
+      });
+    };
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {
         await this.evaluate('merge_group', payload, {
@@ -320,7 +332,9 @@ export class ApprovalGate {
             } : undefined,
             onPullHeadChanged: observeDrift,
             assertJournal,
-            recordDenials: durable ? (heads, member, confirmedHold) => persist(() => {
+            beforeFallback,
+            recordDenials: durable ? (heads, member, confirmedHold, confirmedDenial) => persist(() => {
+              if (confirmedDenial) deniedMember = member;
               record(heads, member);
               if (changedHead) recordDrift(changedHead);
               if (confirmedHold && (dismissed || held)) {
@@ -335,9 +349,10 @@ export class ApprovalGate {
       }
     } catch (error) {
       assertJournal();
-      await this.revokeKnown(event === 'merge_group'
-        ? [payload.merge_group?.head_sha].filter((sha) => SHA.test(sha))
-        : this.affectedPull(number, head));
+      const heads = event === 'merge_group' ? [payload.merge_group?.head_sha].filter((sha) => SHA.test(sha))
+        : this.affectedPull(number, head);
+      beforeFallback(heads);
+      await this.revokeKnown(heads);
       throw error;
     } finally {
       if (!journalError && (blockedMember !== undefined || changedHead)) {
@@ -377,7 +392,7 @@ export class ApprovalGate {
           await withGitHubPriority('presentation', async () => {
             if (changedHead || unapprovedPull === undefined) {
               const { deferred, error } = await this.revokeReceiptGroups(number, head, listed);
-              if (!durable) receiptRevocationError ??= error;
+              receiptRevocationError ??= error;
               if (deferred) return;
             }
             if (blockedMember === undefined) return;
@@ -390,7 +405,7 @@ export class ApprovalGate {
               persist(() => recordGroups(sharedOnly, unapprovedPull, REVOCATION_ORDER.shared));
             }
             const { error } = await this.revokeReceiptGroups(number, head, sharedOnly);
-            if (!durable) receiptRevocationError ??= error;
+            receiptRevocationError ??= error;
           });
         } catch (error) {
           receiptRevocationError ??= error;

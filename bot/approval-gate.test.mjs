@@ -297,6 +297,14 @@ const queuedFixture = () => {
   return { ...f, queue, refs, payload };
 };
 
+const exhaustedPresentationApp = (f, store) => new GitHubApp({
+  appId: f.github.appId, repo: repository, now: f.gate.now,
+  budget: new GitHubBudget({ store, scope: 'unsent-receipt-write', now: f.gate.now,
+    limits: { presentation: { charge: 0 } } }),
+  privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+  fetchImpl: async () => assert.fail('Exhausted presentation write must not dispatch'),
+});
+
 for (const interruption of ['budget deferral', 'write failure', 'restart mid-plan', 'newer exact approval',
   'off-mode redelivery', 'PR-head write failure']) {
   test(`delivery retains denied groups across ${interruption}`, async (t) => {
@@ -330,6 +338,7 @@ for (const interruption of ['budget deferral', 'write failure', 'restart mid-pla
     const firstId = result(f, first).id;
     const lastId = result(f, last).id;
     let interrupt = true;
+    let initialDelivery = true;
     const app = new GitHubApp({
       appId: f.github.appId, repo: repository, now: f.gate.now,
       budget: new GitHubBudget({ store, scope: 'plan-fixture', now: f.gate.now,
@@ -342,7 +351,7 @@ for (const interruption of ['budget deferral', 'write failure', 'restart mid-pla
       assert.ok(receiveReads || method !== 'GET', 'saved plans must not rediscover PR or review authority');
       if (interrupt && method === 'PATCH' && interruption === 'PR-head write failure') throw new Error('Checks unavailable');
       if (interrupt && method === 'PATCH' && (endpoint.endsWith(`/${firstId}`) || endpoint.endsWith(`/${lastId}`))) {
-        if (interruption === 'budget deferral') return app.request(method, endpoint, body);
+        if (initialDelivery) return app.request(method, endpoint, body);
         if (endpoint.endsWith(`/${lastId}`)) throw new Error('Group check temporarily unwritable');
       }
       return request(method, endpoint, body);
@@ -354,6 +363,7 @@ for (const interruption of ['budget deferral', 'write failure', 'restart mid-pla
       repository: { full_name: repository }, pull_request: peer };
     store.receiveDelivery(id, event, payload, f.gate.now());
     await scheduler.processDelivery(id).catch(() => {});
+    initialDelivery = false;
     assert.equal(result(f, first).conclusion, interruption === 'PR-head write failure' ? 'success' : 'failure');
     assert.equal(result(f, last).conclusion, 'success');
     assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'received');
@@ -435,11 +445,12 @@ test('a later retarget operation failure does not replay an already-completed ca
   const id = 'retarget-with-group-plan';
   const keepGreen = result(f, sha('e')).id;
   const request = f.github.request;
+  const app = exhaustedPresentationApp(f, store);
   let liveReads = 0;
   let interrupt = true;
   f.github.request = (method, endpoint, body) => {
     if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) pull.head.sha = sha('9');
-    if (interrupt && method === 'PATCH' && endpoint.endsWith(`/${keepGreen}`)) throw new Error('Group check temporarily unwritable');
+    if (interrupt && method === 'PATCH' && endpoint.endsWith(`/${keepGreen}`)) return app.request(method, endpoint, body);
     return request(method, endpoint, body);
   };
   const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now,
@@ -511,6 +522,92 @@ test(`restart during the ${interrupted[0]} head write retains observed drift and
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
 });
 }
+
+test('restart after a queue-error fallback dispatch retains the linked dismissal', async (t) => {
+  const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-dismissal-fallback-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const start = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  let gate = start();
+  await gate.reconcile();
+  const pull = f.pulls[0];
+  const omitted = sha('e');
+  const groupId = result(f, omitted).id;
+  f.queue.length = 0;
+  f.reviews.set(1, []);
+  const request = f.github.request;
+  const graphql = f.github.graphql;
+  f.github.graphql = async () => { throw new Error('Queue unavailable'); };
+  const reached = Promise.withResolvers();
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'PATCH' && endpoint.endsWith(`/${groupId}`) && body?.conclusion === 'failure') {
+      reached.resolve();
+      return new Promise(() => {}); // The fallback write never reaches GitHub.
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'dismissal-fallback';
+  const payload = { action: 'dismissed', repository: { full_name: repository }, pull_request: pull };
+  store.receiveDelivery(id, 'pull_request_review', payload, f.gate.now());
+  void gate.delivery('pull_request_review', payload, id).catch(() => {});
+  await reached.promise;
+  assert.equal(result(f, omitted).conclusion, 'success');
+  store.close();
+
+  f.github.request = request;
+  f.github.graphql = graphql;
+  pull.head.sha = sha('9');
+  f.reviews.set(1, approved(pull.head.sha));
+  store = new Store(path);
+  gate = start();
+  await gate.drainRevocations(id);
+  assert.equal(result(f, omitted).conclusion, 'failure');
+});
+
+test('a hard receipt write error stops a stale retarget before it can cancel the current review', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await gate.reconcile();
+  f.queue.length = 0;
+  const pull = f.pulls[0];
+  const old = structuredClone(pull);
+  old.head.repo = { full_name: repository };
+  old.base.ref = 'earlier-target';
+  const freshHead = sha('9');
+  const row = store.enqueue({ pr: 1, head_sha: freshHead, base_ref: 'main', reason: 'synchronize', due: 0 }, f.gate.now());
+  store.update(row.id, { status: 'running', run_id: 'current-run' });
+  const groupId = result(f, sha('e')).id;
+  const request = f.github.request;
+  let liveReads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) pull.head.sha = freshHead;
+    if (method === 'PATCH' && endpoint.endsWith(`/${groupId}`)) throw new Error('Hard receipt write failure');
+    return request(method, endpoint, body);
+  };
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now,
+    mergeLaneEnabled: false, publisher: { terminal: async () => {} } });
+  const released = [];
+  scheduler.runner = async (method, run) => {
+    released.push([method, run]);
+    return new Response(null, { status: 204 });
+  };
+  const id = 'stale-retarget-with-hard-receipt-error';
+  store.receiveDelivery(id, 'pull_request', { action: 'edited', changes: { base: {} },
+    repository: { full_name: repository }, pull_request: old }, f.gate.now());
+  await assert.rejects(scheduler.processDelivery(id));
+  assert.equal(store.active(1)?.id, row.id);
+  assert.deepEqual(released, []);
+  assert.equal(result(f, sha('e')).conclusion, 'success');
+
+  f.github.request = request;
+  await gate.drainRevocations(id);
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+  assert.equal(store.active(1)?.id, row.id);
+});
 
 test('restart during the drift write retains a confirmed shared-only omitted group', async (t) => {
   const f = queuedFixture();
@@ -637,10 +734,11 @@ test('restart after a durable cancellation cannot cancel a replacement review', 
   store.update(old.id, { status: 'running', run_id: 'old-run' });
   const groupId = result(f, sha('e')).id;
   const request = f.github.request;
+  const app = exhaustedPresentationApp(f, store);
   let liveReads = 0;
   f.github.request = (method, endpoint, body) => {
     if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) pull.head.sha = sha('9');
-    if (interrupt && method === 'PATCH' && endpoint.endsWith(`/${groupId}`)) throw new Error('Group check temporarily unwritable');
+    if (interrupt && method === 'PATCH' && endpoint.endsWith(`/${groupId}`)) return app.request(method, endpoint, body);
     return request(method, endpoint, body);
   };
   const id = 'cancel-before-restart';
@@ -1261,7 +1359,7 @@ for (const interruption of ['journal abort', 'one presentation request on retry'
       assert.equal(store.hasPendingRevocations(id), false, 'there must be no partial committed deny set');
       assert.equal(attemptedDenials, 0, 'no denial may use a journal that failed to commit');
     } else {
-      await gate.delivery('pull_request', payload, id);
+      await assert.rejects(gate.delivery('pull_request', payload, id), /authority could not be fully revoked/u);
       groupWrites = 1;
       await assert.rejects(gate.drainRevocations(id), { code: 'github_budget_deferred' });
       assert.equal(result(f, listed).conclusion, 'failure', 'the directly listed group gets the last write');
