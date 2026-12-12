@@ -191,7 +191,6 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const livePull = async (number, head, base) => {
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
     const result = inspectAuthorityPull(data, { number, head, base });
-    if (reviewApp && !reviewer) await resolveReviewer();
     await requireApproval(number, result.sha);
     if (reviewer && group) {
       const shared = await sharedHeadPulls(head);
@@ -235,7 +234,13 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     await status(target, 'pending', 'Inspecting live holds and complete queue membership');
     requireData(typeof reviewApp === 'string' && (!reviewApp
       || /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(reviewApp)), 'Invalid Review App slug');
-    if (!noteBlockedPullHead) await resolveReviewer();
+    if (noteBlockedPullHead && !group) {
+      // The App delivery passes its live PR read, not the webhook snapshot.
+      // A confirmed denial needs neither a reviewer lookup nor another PR read.
+      requireData(inspectAuthorityPull(pull, { number: pull.number, head: target, base: 'main' }).pass,
+        'PR is held, draft, or has an unticked Gate');
+    }
+    await resolveReviewer();
     if (group) {
       requireData(context.eventName === 'merge_group' && event.action === 'checks_requested', 'Unsupported merge group event');
       requireData(typeof group.base_ref === 'string' && group.base_ref.startsWith('refs/heads/')
@@ -293,7 +298,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       requireData(context.eventName === 'pull_request_target'
         && Number.isSafeInteger(pull?.number) && typeof pull.base?.ref === 'string', 'Unsupported or incomplete PR event');
       base = pull.base.ref;
-      if (reviewApp) requireData(base === 'main', 'Configured App approval supports main only');
+      if (reviewer) requireData(base === 'main', 'Configured App approval supports main only');
       const result = await livePull(pull.number, target, base);
       requireData(result.pass, 'PR is held, draft, or has an unticked Gate');
       requireData((await livePull(pull.number, target, base)).pass, 'PR changed during evaluation');

@@ -450,6 +450,36 @@ test('a live hold revokes stored groups when reviewer identity is unavailable af
   for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
 });
 
+test('a cold held delivery revokes the visible group within the remaining request budget', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  f.queue.length = 1;
+  f.pulls[0].labels = [{ name: 'hold' }];
+  const gate = new ApprovalGate({ github: f.github, now: f.gate.now });
+  await gate.publish(sha('a'), 'success', 'Prior live approval');
+  await gate.publish(sha('d'), 'success', 'Prior live approval');
+  const request = f.github.request;
+  const graphql = f.github.graphql;
+  let remaining = 5;
+  const reserve = () => {
+    if (remaining-- <= 0) throw new Error('Review request budget exhausted');
+  };
+  f.github.request = (method, endpoint, body) => {
+    reserve();
+    if (method === 'GET' && endpoint.startsWith('/users/')) throw new Error('Review App identity unavailable');
+    return request(method, endpoint, body);
+  };
+  f.github.graphql = (...args) => {
+    reserve();
+    return graphql(...args);
+  };
+  await gate.delivery('pull_request', {
+    action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: f.pulls[0],
+  });
+  assert.equal(result(f, sha('a')).conclusion, 'failure');
+  assert.equal(result(f, sha('d')).conclusion, 'failure');
+});
+
 test('a same-page peer hold revokes member groups despite an earlier review lookup failure', async () => {
   const f = queuedFixture();
   const peer = pr(4);
