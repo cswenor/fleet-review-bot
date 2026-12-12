@@ -250,7 +250,7 @@ export class ApprovalGate {
         // Visible groups and queue-error fallback retain their normal priority.
         try {
           if (unapprovedPull !== undefined && this.dependencies.values().some((members) =>
-            members?.some((member) => member.number === number && member.head === head))) {
+            members?.some((member) => member.head === head))) {
             const current = await withGitHubPriority('presentation',
               () => this.confirmReceiptPull(unapprovedPull, number, head, (sha) => { changedHead = sha; }));
             if (current?.head.sha === head) unapprovedPull = undefined;
@@ -262,8 +262,9 @@ export class ApprovalGate {
           receiptRevocationError = error;
         }
         try {
-          if (changedHead || unapprovedPull === undefined) {
-            await withGitHubPriority('presentation', () => this.revokeReceiptGroups(number, head, changedHead));
+          const deniedHead = blockedPull && unapprovedPull === undefined ? head : undefined;
+          if (changedHead || deniedHead) {
+            await withGitHubPriority('presentation', () => this.revokeReceiptGroups(number, head, deniedHead, changedHead));
           }
         } catch (error) {
           receiptRevocationError ??= error;
@@ -288,12 +289,13 @@ export class ApprovalGate {
     }
   }
 
-  async revokeReceiptGroups(number, head, changedHead) {
+  async revokeReceiptGroups(number, head, deniedHead, changedHead) {
     let failed = false;
     for (const [sha, members] of this.dependencies) {
-      if (!members?.some((member) => member.number === number && (changedHead || member.head === head))) continue;
+      // Denial applies to the shared SHA; drift alone applies only to the changing PR.
+      if (!members?.some((member) => member.head === deniedHead || (changedHead && member.number === number))) continue;
       try {
-        if (await this.publish(sha, 'failure', 'Member approval or hold blocked; re-evaluation required') === false) {
+        if (await this.publish(sha, 'failure', 'Queue approval or hold authority blocked; re-evaluation required') === false) {
           this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });
           break;
         }

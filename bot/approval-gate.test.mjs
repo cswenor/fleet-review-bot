@@ -587,6 +587,64 @@ test('a held peer on another base revokes groups on the evaluated member head', 
   for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
 });
 
+for (const denial of ['dismissal', 'hold', 'draft', 'Gate', 'dismissal after head drift']) {
+  test(`nonmember ${denial} affects only omitted groups with a member at the denied head`, async () => {
+    const f = queuedFixture();
+    const head = sha('b');
+    const peer = pr(4, head);
+    f.pulls.push(peer);
+    f.reviews.set(peer.number, approved(head));
+    await f.gate.reconcile();
+    for (const group of [head, sha('d'), sha('e')]) assert.equal(result(f, group).conclusion, 'success');
+
+    // Keep the synthetic refs live, but omit both built entries from the queue read.
+    f.queue.length = 0;
+    const reviewDenied = denial.startsWith('dismissal');
+    if (reviewDenied) f.reviews.set(peer.number, [{ ...approved(head)[0], state: 'DISMISSED' }]);
+    if (denial === 'hold') peer.labels = [{ name: 'hold' }];
+    if (denial === 'draft') peer.draft = true;
+    if (denial === 'Gate') peer.body = '- [ ] Gate: owner sign-off';
+    const drift = denial === 'dismissal after head drift';
+    const before = f.writes.length;
+    const sharedGroupCheck = result(f, sha('e')).id;
+    const request = f.github.request;
+    let queueReads = 0;
+    let receiptReads = 0;
+    const graphql = f.github.graphql;
+    f.github.graphql = (...args) => { queueReads++; return graphql(...args); };
+    f.github.request = async (method, endpoint, body) => {
+      if (method === 'GET' && githubPriority() === 'presentation') {
+        assert.equal(endpoint, `${root}/pulls/4`);
+        assert.equal(queueReads, 1, 'visible queue invalidation runs first');
+        receiptReads++;
+      }
+      if (drift && method === 'GET' && endpoint.startsWith(`${root}/pulls/4/reviews?`)) {
+        peer.head = { sha: sha('9') };
+      }
+      if (method === 'PATCH' && endpoint === `${root}/check-runs/${sharedGroupCheck}`) {
+        assert.equal(githubPriority(), 'presentation');
+        assert.equal(queueReads, 1, 'visible queue invalidation runs first');
+      }
+      return request(method, endpoint, body);
+    };
+
+    if (denial === 'hold') {
+      await f.gate.delivery('pull_request', {
+        action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: peer,
+      });
+    } else {
+      await f.delivery('pull_request_review', 'dismissed', peer);
+    }
+
+    assert.equal(result(f, head).conclusion, 'failure');
+    assert.equal(result(f, sha('d')).conclusion, 'success');
+    assert.equal(result(f, sha('e')).conclusion, drift ? 'success' : 'failure');
+    assert.equal(queueReads, 1, 'no extra queue discovery');
+    assert.equal(receiptReads, reviewDenied ? 1 : 0);
+    assert.ok(f.writes.slice(before).every((write) => write.conclusion === 'failure'));
+  });
+}
+
 test('a hold on a retargeted member revokes its omitted groups', async () => {
   const f = queuedFixture();
   await f.gate.reconcile();
