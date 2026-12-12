@@ -409,6 +409,18 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal(writes[0].body.commit_id, missing);
   assert.equal(writes[0].body.event, 'COMMENT', 'advisory findings use the ordinary findings review');
   assert.deepEqual(ratingStore.findings(trusted.pr, true).map(({ id }) => id), [blockerId]);
+  const rewriteStore = new Store(':memory:');
+  t.after(() => rewriteStore.close());
+  const rewrittenId = publishBlocker(rewriteStore, recovered.policy);
+  const [rewriteSeed] = rewriteStore.findings(trusted.pr, true);
+  const interrupted = queueRating(rewriteStore);
+  rewriteStore.publicationIntent(interrupted, { result: { pass: true }, policy: trusted.policy,
+    priorFindings: [rewriteSeed], findings: [{ ...rewriteSeed, status: 'still_open', file: 'feature.txt',
+      title: 'Unrelated defect', scenario: 'Another path fails' }] });
+  rewriteStore.update(interrupted.id, { status: 'cancelled' });
+  assert.equal(rewriteStore.findings(trusted.pr, true)[0].file, 'feature.txt', 'replay the existing ledger rewrite');
+  const substituted = await rerate('cancelled-rewrite', { ledger: rewriteStore, findingPath: 'review/head/feature.txt' });
+  assert.ok(substituted.result.reasons.includes('prior_findings_incomplete'), 'the rewritten ID cannot use the opt-in');
   const oldStore = new Store(':memory:');
   t.after(() => oldStore.close());
   const oldPolicy = { ...trusted.policy };
@@ -450,6 +462,11 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.deepEqual(criteriaChange.result.policyReclassifiedIds, [blockerId]);
   assert.equal(criteriaChange.result.freshPolicyReclassifiedIds, undefined, 'a substantive change retains legacy precedence');
   assert.deepEqual(criteriaChange.result.freshPolicyFallbackIds, [blockerId], 'an unverified criterion change cannot foreclose the temporary route');
+  const legacyRewrite = await rerate('cancelled-rewrite-with-criteria-change', {
+    ledger: rewriteStore, findingPath: 'review/head/feature.txt',
+    resolution_reason: 'Criterion changed at .github/review-policy.md:2.' });
+  assert.deepEqual(legacyRewrite.result.policyReclassifiedIds, [rewrittenId], 'the ordinary policy judge path remains available');
+  assert.equal(legacyRewrite.result.freshPolicyFallbackIds, undefined);
   const [change] = Object.values(await mirror.policyChanges(criteriaChange, [blockerId]));
   assert.match(change, /^\+Uncommon retries are advisory\.$/mu, 'judge still gets the verified policy diff');
   assert.doesNotMatch(change, /Fresh full-review prior blocker downgrades/u, 'judge cannot use the switch as a criterion');

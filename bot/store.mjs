@@ -752,12 +752,15 @@ export class Store {
   hasSettledBaseline(pr) {
     return Boolean(this.get('SELECT 1 FROM findings WHERE pr=? AND baseline_settled=1 LIMIT 1', pr));
   }
-  #blockerOrigin(pr, reviewId, id) {
-    const first = this.get('SELECT head_sha, result_json FROM reviews WHERE pr=? AND id=?', pr, reviewId);
+  #blockerOrigin(row) {
+    const first = this.get('SELECT head_sha, result_json FROM reviews WHERE pr=? AND id=?', row.pr, row.first_review_id);
     if (!first?.result_json) return null;
     const original = JSON.parse(first.result_json).findings?.find((finding) =>
-      finding.id === id && finding.severity === 'blocking' && finding.status === 'new');
-    return original ? { sha: first.head_sha, file: original.file } : null;
+      finding.id === row.finding_id && finding.severity === 'blocking' && finding.status === 'new');
+    if (!original) return null;
+    return { sha: first.head_sha, file: original.file,
+      matches_current: original.file === row.file && original.category === row.category
+        && original.title === row.title && original.scenario === row.scenario };
   }
   findings(pr, blockersOnly = false) {
     return this.all('SELECT * FROM findings WHERE pr=? ORDER BY first_review_id,finding_id', pr)
@@ -766,7 +769,7 @@ export class Store {
       .map((row) => ({ ...row, id: row.finding_id,
         ...(blockersOnly && { blocker_policy: row.blocker_policy
           ?? this.blockerPolicyReceipt(row.last_review_id, row.finding_id),
-        blocker_origin: this.#blockerOrigin(pr, row.first_review_id, row.finding_id) }),
+        blocker_origin: this.#blockerOrigin(row) }),
         introduced_by_pr: row.introduced_by_pr === null ? null : Boolean(row.introduced_by_pr) }));
   }
   saveFindings(row, findings) {

@@ -184,8 +184,9 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     const legacy = /^[0-9a-f]{64}$/u.test(priorHash ?? '') && /^[0-9a-f]{64}$/u.test(currentHash ?? '')
       && priorHash !== currentHash && citesPolicyCriterion(finding.resolution_reason, policyDirectiveLine);
     const headPath = `review/head/${prior.file}`;
-    const fresh = freshDowngrades.includes(finding.severity) && finding.file === prior.file && finding.category === prior.category
-      && finding.title === prior.title && finding.scenario === prior.scenario && files.has(headPath) && inspected(headPath);
+    const fresh = freshDowngrades.includes(finding.severity) && prior.blocker_origin?.matches_current === true
+      && finding.file === prior.file && finding.category === prior.category && finding.title === prior.title
+      && finding.scenario === prior.scenario && files.has(headPath) && inspected(headPath);
     if (!legacy && !fresh) return false;
     if (fresh) (legacy ? freshPolicyFallbackIds : freshPolicyReclassifiedIds).push(id);
     policyReclassifiedIds.push(id);

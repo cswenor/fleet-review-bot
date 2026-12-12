@@ -149,8 +149,10 @@ A missing or malformed first-line bullet leaves normal downgrade handling unchan
 The full review must cover the exact current head, account for every prior blocker,
 read the finding's current file under `review/head/`, and report the same finding as
 `still_open` with a severity listed in the opt-in. The finding's ID, file, category,
-title and failure scenario must match the prior blocker exactly; its line number
-may change. The policy on protected `main` pinned at dispatch governs the entire
+title and failure scenario must match both the current blocker and its first
+recorded blocking report; its line number may change. Missing or conflicting
+history leaves the ordinary downgrade path available. The policy on protected
+`main` pinned at dispatch governs the entire
 review, not a finding's citation or text in the PR checkout. Policy changes apply
 from the next review: after withdrawing the opt-in, a maintainer can re-request
 review of the same head. The overall judge and publication gates still apply, and
