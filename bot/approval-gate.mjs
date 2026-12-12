@@ -68,7 +68,7 @@ export class ApprovalGate {
     };
   }
 
-  async publish(sha, state, description, diagnostic) {
+  async publish(sha, state, description, diagnostic, onUnsent) {
     if (diagnostic) {
       const { stage, reason, group_head, member_head } = diagnostic;
       this.log({ event: 'app_approval_group_failed', stage, reason, group_head, ...(member_head ? { member_head } : {}) });
@@ -85,7 +85,10 @@ export class ApprovalGate {
       try {
         checks = await this.github.paginate(path, 'check_runs');
       } catch (error) {
-        if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation') return false;
+        if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation') {
+          onUnsent?.(error);
+          return false;
+        }
         throw error;
       }
       const own = checks.filter((check) => check.name === APPROVAL_GATE && check.head_sha === sha
@@ -144,6 +147,7 @@ export class ApprovalGate {
           'UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
           existing.id, ['success', 'failure'].includes(existing.conclusion) ? existing.conclusion : null,
           this.github.appId, this.github.repo, sha);
+        onUnsent?.(error);
         return false;
       }
       this.checks.set(sha, undefined); // Reconcile an ambiguous write by reading.
@@ -219,7 +223,8 @@ export class ApprovalGate {
       attempted?.add(target.head_sha);
       try {
         const completed = await withGitHubPriority(normal ? 'review' : 'presentation',
-          () => this.publish(target.head_sha, 'failure', 'Previously observed queue or PR authority blocked; re-evaluation required'));
+          () => this.publish(target.head_sha, 'failure', 'Previously observed queue or PR authority blocked; re-evaluation required',
+            undefined, (error) => { throw error; }));
         if (completed === false) {
           throw Object.assign(new Error('Pending approval-gate revocation deferred'), { code: 'github_budget_deferred' });
         }
@@ -317,6 +322,7 @@ export class ApprovalGate {
       }
     }
     const attempted = new Set();
+    const uncertainTransport = new Set();
     let dispatchFailed = false;
     let deferred = false;
     let confirmationDeferred;
@@ -335,6 +341,9 @@ export class ApprovalGate {
       } catch (error) {
         dispatchFailed = true;
         if (revocationDeferred(error)) deferred = true;
+        else if (state === 'failure' && (error instanceof TypeError || error.message === 'github_timeout')) {
+          uncertainTransport.add(sha);
+        }
         throw error;
       }
     };
@@ -426,6 +435,13 @@ export class ApprovalGate {
     const observeDrift = (sha, heads) => observeDenial({ kind: 'drift', sha, heads });
     const beforeFallback = (heads) => {
       if (deniedMember !== undefined || changedHead) observeDenial({ kind: 'fallback', heads });
+      for (const sha of heads) {
+        if (!uncertainTransport.delete(sha)) continue;
+        if (!durable || !this.store.get(`SELECT 1 FROM approval_gate_revocations WHERE delivery_id=? AND app_id=?
+          AND repo=? AND head_sha=? AND drift_attempt=0`, id, this.github.appId, this.github.repo, sha)) {
+          attempted.delete(sha);
+        }
+      }
     };
     function* presentationTargets(matches, priority, eligible = true) {
       if (!durable) {

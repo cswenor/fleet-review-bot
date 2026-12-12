@@ -374,7 +374,9 @@ export class Scheduler {
           await this.finishBoundCancellation(operation.reviewId);
         } else if (operation.latestReviewId === undefined
           || this.deliveryReviewBoundary(operation.pr) === operation.latestReviewId) {
-          const cancelActive = operation.latestReviewId === undefined ? undefined
+          const predecessor = operation.latestReviewId;
+          if (predecessor != null) await this.finishBoundCancellation(predecessor);
+          const cancelActive = predecessor === undefined ? undefined
             : (active, reason) => this.cancelDeliveryReview(id, [operation, ...rest], operation.pr, reason, active.id);
           await this.apply(operation, cancelActive);
         }
@@ -385,6 +387,9 @@ export class Scheduler {
   async cancelDeliveryReview(id, remaining, pr, reason, reviewId) {
     const row = this.store.active(pr);
     if (this.frozenCarrier(pr) || (row?.id ?? null) !== reviewId) {
+      if (!row && reviewId !== null && this.deliveryReviewBoundary(pr) === reviewId) {
+        await this.finishBoundCancellation(reviewId);
+      }
       this.checkpointDeliveryOperations(id, remaining);
       return;
     }
@@ -402,7 +407,9 @@ export class Scheduler {
     this.checkpointDeliveryOperations(id, remaining);
   }
   async finishBoundCancellation(reviewId) {
-    await this.finishCancellationTerminal(this.store.review(reviewId));
+    const row = this.store.review(reviewId);
+    if (row.status !== 'cancelled') return;
+    await this.finishCancellationTerminal(row);
     const marker = JSON.parse(this.store.review(reviewId).result_json ?? '{}').cancellation_terminal_pending;
     if (marker && !marker.check_done) throw new Error('Bound cancellation terminal publication pending');
   }
@@ -433,6 +440,8 @@ export class Scheduler {
         this.log({ event: 'approval_gate_revocation_retry_failed', cause: safeErrorCause(error) });
         if (error.code === 'github_budget_deferred' || error.code === 'github_rate_limited' || /^(ERR_)?SQLITE/u.test(error.code ?? '')) {
           pass.blocked = true;
+          pass.allowLiveGate = error.priority === 'presentation'
+            && ['github_core_reserve', 'github_hourly_budget'].includes(error.reason);
           break;
         }
       }
@@ -2072,8 +2081,9 @@ export class Scheduler {
       const pass = await this.#recoverExactRevocations();
       await this.resumeCancellationTerminals();
       if (this.mode === 'off') { await this.reconcileArmed(); return; }
-      if (pass?.blocked || this.now() < this.github?.retryAt) return;
+      if ((pass?.blocked && !pass.allowLiveGate) || this.now() < this.github?.retryAt) return;
       await this.approvalGate?.reconcile();
+      if (pass?.blocked) return;
       await this.resumeRestartTerminals();
       await this.reconcileRerequests();
       const sweepDue = this.now() - this.lastReconcileAt >= 300000

@@ -1389,6 +1389,56 @@ test('one evaluation revokes only the last observed changed head on retry', asyn
   assert.equal(result(f, first)?.conclusion, 'success', 'the valid peer must not lose its check on replay');
 });
 
+test('unknown synthetic authority retries the same failed transport write without journaling it', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now, wait: async () => {} });
+  await gate.reconcile();
+  const target = sha('e');
+  const path = `${root}/check-runs/${result(f, target).id}`;
+  const request = f.github.request;
+  let attempts = 0;
+  f.queue.length = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'PATCH' && endpoint === path && body.conclusion === 'failure' && ++attempts === 1) {
+      throw new TypeError('fetch failed');
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'incomplete-group-transport';
+  store.receiveDelivery(id, 'merge_group', f.payload, f.gate.now());
+  await assert.rejects(gate.delivery('merge_group', f.payload, id));
+  assert.equal(attempts, 2);
+  assert.equal(result(f, target).conclusion, 'failure');
+  assert.equal(store.hasPendingRevocations(id), false);
+});
+
+test('exhausted receipt presentation does not stop the independent periodic live sweep', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await gate.reconcile();
+  const target = sha('e');
+  const path = `${root}/check-runs/${result(f, target).id}`;
+  const app = exhaustedPresentationApp(f, store);
+  const request = f.github.request;
+  f.github.request = (method, endpoint, body) => method === 'PATCH' && endpoint === path && githubPriority() === 'presentation'
+    ? app.request(method, endpoint, body) : request(method, endpoint, body);
+  f.queue.length = 0;
+  f.pulls[0].labels = [{ name: 'hold' }];
+  const id = 'blocked-presentation';
+  store.receiveDelivery(id, 'pull_request', {}, f.gate.now());
+  gate.recordRevocations(id, [target], 1, 2);
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
+  f.advance();
+  await scheduler.tick();
+  assert.equal(result(f, sha('a')).conclusion, 'failure');
+  assert.equal(result(f, target).conclusion, 'success');
+  assert.equal(store.hasPendingRevocations(id), true);
+});
+
 test('a later live hold revokes a same-pass verified success after journal replay', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
@@ -1481,7 +1531,8 @@ test(`deferred peer confirmation never binds unfinished drift (exhausted: ${exha
 }
 
 for (const action of ['edited', 'synchronize']) {
-test(`journal recovery holds terminal and native suffix (pull request ${action})`, async (t) => {
+for (const external of [false, true]) {
+test(`journal recovery holds terminal and native suffix (${action}, external cancellation: ${external})`, async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-cancel-plan-'));
   const path = join(directory, 'state.sqlite');
@@ -1531,11 +1582,16 @@ test(`journal recovery holds terminal and native suffix (pull request ${action})
   assert.equal(store.active(1)?.id, existing.id);
   assert.equal(result(f, target).conclusion, 'success');
 
+  if (external) {
+    boundTerminalStatus = 503;
+    await scheduler.cancel(1, 'stale_head');
+    assert.equal(store.review(existing.id).status, 'cancelled');
+  }
   terminalStatus = 503;
   await scheduler.tick();
   assert.equal(denyAttempts, 2, 'one App attempt per maintenance pass despite the unrelated native failure');
-  assert.deepEqual(terminal, [unrelated.id, unrelated.id]);
-  assert.equal(store.active(1)?.id, existing.id);
+  assert.deepEqual(terminal, [unrelated.id, ...(external ? [existing.id] : []), unrelated.id]);
+  assert.equal(store.active(1)?.id, external ? undefined : existing.id);
   assert.deepEqual(queued, []);
   const server = createWebhookServer({ store, scheduler, secret: 'fixture-secret', now: f.gate.now,
     fetchImpl: async () => ({ ok: true }) });
@@ -1552,8 +1608,9 @@ test(`journal recovery holds terminal and native suffix (pull request ${action})
   await scheduler.operations;
   assert.equal(denyAttempts, 3);
   assert.equal(result(f, target).conclusion, 'failure');
-  assert.equal(store.active(1)?.id, existing.id, 'startup pays the denial without dispatching the held suffix');
-  assert.deepEqual(terminal, [unrelated.id, unrelated.id], 'startup did not retry the independent check inside its saved backoff');
+  assert.equal(store.active(1)?.id, external ? undefined : existing.id, 'startup pays the denial without dispatching the held suffix');
+  assert.deepEqual(terminal, [unrelated.id, ...(external ? [existing.id] : []), unrelated.id],
+    'startup did not retry checks inside their saved backoff');
 
   const aged = f.gate.now() - 8 * 86400000;
   store.run('UPDATE deliveries SET received_at=?,updated_at=? WHERE id=?', aged, aged, id);
@@ -1563,6 +1620,11 @@ test(`journal recovery holds terminal and native suffix (pull request ${action})
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'received');
 
   terminalStatus = 200;
+  if (external) {
+    await assert.rejects(scheduler.processDelivery(id), /Bound cancellation terminal publication pending/u);
+    assert.deepEqual(queued, []);
+    f.advance();
+  }
   boundTerminalStatus = 422;
   for (let redelivery = 0; redelivery < 2; redelivery++) {
     await assert.rejects(scheduler.processDelivery(id), /Native terminal HTTP 422/u);
@@ -1602,6 +1664,7 @@ test(`journal recovery holds terminal and native suffix (pull request ${action})
   assert.equal(queued.length, 1);
   assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
 });
+}
 }
 
 for (const restart of [false, true]) {
