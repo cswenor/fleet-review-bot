@@ -236,10 +236,7 @@ export class ApprovalGate {
               blockedPull = true;
               unapprovedPull = reviewedPull;
             } : undefined,
-            onPullHeadChanged: (sha) => {
-              changedHead = sha;
-              return this.publish(sha, 'failure', HEAD_CHANGED);
-            },
+            onPullHeadChanged: (sha) => { changedHead = sha; },
           });
         }
       }
@@ -257,10 +254,10 @@ export class ApprovalGate {
             const current = await withGitHubPriority('presentation',
               () => this.confirmReceiptPull(unapprovedPull, number, head));
             if (current?.head.sha === head) unapprovedPull = undefined;
-            else if (current?.number === number) {
-              changedHead = current.head.sha;
-              await this.publish(changedHead, 'failure', HEAD_CHANGED);
-            }
+            else if (current?.number === number) changedHead = current.head.sha;
+          }
+          if (changedHead && await this.publish(changedHead, 'failure', HEAD_CHANGED) === false) {
+            throw new Error('Changed PR head revocation deferred');
           }
         } catch (error) {
           receiptRevocationError = error;

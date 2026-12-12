@@ -406,16 +406,20 @@ for (const [trigger, observation] of [
   });
 }
 
-for (const observation of ['final PR list', 'hold live PR read', 'dismissal receipt confirmation']) {
+for (const observation of [
+  'final PR list', 'hold live PR read', 'dismissal receipt confirmation', 'hold failure queue read', 'healthy-path queue read',
+]) {
   test(`head drift observed in ${observation} fails the new head and stored groups`, async () => {
     const f = queuedFixture();
     const pull = f.pulls[0];
     const next = sha('9');
+    const entries = f.queue.splice(0);
     pull.head = { sha: next };
     f.reviews.set(1, approved(next));
     await f.delivery('pull_request_review', 'submitted');
     assert.equal(result(f, next).conclusion, 'success');
 
+    f.queue.push(...entries);
     pull.head = { sha: sha('a') };
     f.reviews.set(1, approved());
     await f.gate.reconcile();
@@ -423,13 +427,25 @@ for (const observation of ['final PR list', 'hold live PR read', 'dismissal rece
     for (const group of [sha('d'), sha('e')]) assert.equal(result(f, group).conclusion, 'success');
 
     const before = f.writes.length;
+    const graphql = f.github.graphql;
+    let queueReads = 0;
     const move = () => {
       pull.head = { sha: next };
-      if (observation === 'hold live PR read') pull.labels = [{ name: 'hold' }];
+      if (observation.startsWith('hold')) pull.labels = [{ name: 'hold' }];
     };
     if (observation === 'final PR list') {
-      const graphql = f.github.graphql;
       f.github.graphql = (...args) => { move(); return graphql(...args); };
+    } else if (observation.endsWith('queue read')) {
+      // A hold on H1 skips further live PR reads; only the queue reports H2.
+      if (observation.startsWith('hold')) pull.labels = [{ name: 'hold' }];
+      f.github.graphql = (...args) => {
+        queueReads++;
+        move();
+        f.queue.splice(0, f.queue.length, {
+          position: 1, state: 'QUEUED', headCommit: null, pullRequest: { number: 1, headRefOid: next },
+        });
+        return graphql(...args);
+      };
     } else {
       if (observation === 'dismissal receipt confirmation') f.reviews.set(1, []);
       const request = f.github.request;
@@ -440,7 +456,7 @@ for (const observation of ['final PR list', 'hold live PR read', 'dismissal rece
       };
     }
 
-    if (observation === 'hold live PR read') {
+    if (observation.startsWith('hold')) {
       await f.gate.delivery('pull_request', {
         action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: pull,
       });
@@ -453,13 +469,53 @@ for (const observation of ['final PR list', 'hold live PR read', 'dismissal rece
       .map((check) => check.conclusion), ['failure']);
     for (const group of [sha('d'), sha('e')]) assert.equal(result(f, group).conclusion, 'failure');
     assert.equal(result(f, sha('f')).conclusion, 'success');
+    if (observation.endsWith('queue read')) assert.equal(queueReads, 1, 'reuse the queue read for invalidation');
 
+    f.github.graphql = graphql;
     pull.labels = [];
     f.reviews.set(1, approved(next));
     await f.delivery('pull_request_review', 'submitted');
     assert.equal(result(f, next).conclusion, 'success');
   });
 }
+
+test('a budget-blocked changed-head write cannot starve the visible group invalidation', async () => {
+  const f = queuedFixture();
+  const next = sha('9');
+  const entries = f.queue.splice(0);
+  f.pulls[0].head = { sha: next };
+  f.reviews.set(1, approved(next));
+  await f.delivery('pull_request_review', 'submitted');
+  f.queue.push(...entries);
+  f.pulls[0].head = { sha: sha('a') };
+  f.reviews.set(1, approved());
+  await f.gate.reconcile();
+  f.queue.length = 1;
+  const group = f.queue[0].headCommit.oid;
+  for (const head of [sha('a'), next, group]) assert.equal(result(f, head).conclusion, 'success');
+
+  let remaining = 3; // Fail H1, read the queue, fail the visible group.
+  const reserve = () => {
+    if (remaining-- <= 0) throw new Error('Review request budget exhausted');
+  };
+  const request = f.github.request;
+  const graphql = f.github.graphql;
+  let liveReads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) {
+      f.pulls[0].head = { sha: next };
+    }
+    if (method === 'PATCH') reserve();
+    return request(method, endpoint, body);
+  };
+  f.github.graphql = (...args) => { reserve(); return graphql(...args); };
+
+  const delivery = f.delivery('pull_request_review', 'dismissed');
+  await assert.rejects(delivery);
+  assert.equal(result(f, group).conclusion, 'failure');
+  assert.equal(result(f).conclusion, 'failure');
+  await assert.rejects(delivery, /budget exhausted/u);
+});
 
 test('dismissing a human review leaves groups green when App approval still passes', async () => {
   const f = queuedFixture();

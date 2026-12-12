@@ -155,11 +155,22 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let pullHeadBlocked = false;
   let unapprovedPull;
   let changedHead;
+  const noteHeadChange = (number, sha) => {
+    if (!onPullHeadChanged || number !== pull.number || !SHA.test(sha) || sha === target) return false;
+    if (!changedHead) {
+      changedHead = sha;
+      onPullHeadChanged(sha);
+    }
+    return true;
+  };
   const checkEventHead = (candidate) => {
-    if (onPullHeadChanged && candidate?.number === pull.number && candidate.state === 'open'
-      && SHA.test(candidate.head?.sha) && candidate.head.sha !== target) {
-      changedHead = candidate.head.sha;
+    if (candidate?.state === 'open' && noteHeadChange(candidate.number, candidate.head?.sha)) {
       throw new Error('PR head changed during evaluation');
+    }
+  };
+  const noteQueueHeadChange = (queued) => {
+    if (onPullHeadChanged && !changedHead) {
+      queued.some(({ pullRequest }) => noteHeadChange(pullRequest?.number, pullRequest?.headRefOid));
     }
   };
   const inspectAuthorityPull = (candidate, expected) => {
@@ -327,8 +338,16 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (!group) {
       // A PR branch may point directly at a synthetic queue commit. Its PR
       // event cannot grant that SHA authority without checking group members.
+      let mainEntries;
       for (const branch of shared.bases) {
         const queued = await readQueue(github, repo, branch);
+        if (branch === 'main') mainEntries = queued;
+        noteQueueHeadChange(queued);
+        if (changedHead && mainEntries) {
+          // Reuse the read that exposed drift for visible-group invalidation.
+          entries = mainEntries;
+          throw new Error('PR head changed during evaluation');
+        }
         requireData(!queued.some((entry) => entry.headCommit?.oid === target), 'PR head aliases a synthetic queue head');
       }
     }
@@ -346,7 +365,6 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage, reason, group_head: target,
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
-    if (changedHead) await onPullHeadChanged(changedHead);
     await status(target, 'failure', 'Hold gate blocked or live membership could not be verified', diagnostic);
     if (!group && (base || reviewApp)) {
       // Hold-only callers retain conservative base-wide revocation. When App
@@ -360,7 +378,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         if (pullHeadBlocked || unapprovedPull !== undefined) {
           noteBlockedPullHead?.(pullHeadBlocked ? undefined : unapprovedPull);
         }
-        entries = await readQueue(github, repo, reviewApp ? 'main' : base);
+        entries ??= await readQueue(github, repo, reviewApp ? 'main' : base);
+        noteQueueHeadChange(entries);
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
         // revokes unmatched known refs when it reads a nonempty queue.
         const affected = entries.filter((entry) => !isUnbuiltQueueEntry(entry) && (!reviewApp
