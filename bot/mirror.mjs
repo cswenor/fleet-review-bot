@@ -59,12 +59,12 @@ export class Mirror {
   constructor({ github, stateRoot = '/state', workRoot = '/work', sessionsRoot = '/sessions', secrets = [],
     reviewModel = 'openai-codex/gpt-6.2-sol', reviewThinking = 'medium',
     reviewRound1Thinking = reviewThinking === 'medium' ? 'high' : reviewThinking,
-    executeImpl = executeProcess, timeouts = { fetch: 120000, git: 30000 } }) {
+    mergeLaneEnabled = false, executeImpl = executeProcess, timeouts = { fetch: 120000, git: 30000 } }) {
     if (![reviewThinking, reviewRound1Thinking].every((thinking) => validJob({
       model: reviewModel, thinking, maxTime: 600,
     }))) throw new Error('Invalid review model or thinking');
     Object.assign(this, { github, stateRoot, workRoot, sessionsRoot, secrets, reviewModel, reviewThinking, reviewRound1Thinking,
-      execute: executeImpl, timeouts });
+      mergeLaneEnabled, execute: executeImpl, timeouts });
     this.gitDir = join(stateRoot, 'mirror.git');
     this.chain = Promise.resolve();
   }
@@ -147,7 +147,8 @@ export class Mirror {
       ? (await this.command([`--git-dir=${this.gitDir}`, ...args], { encoding: 'buffer', maxBuffer: 1024 * 1024 })).stdout
       : this.git(...args));
     return { revision: mainSha, source: reviewPolicy.source, review_role: role,
-      ...(exemptions && { operator_exemptions: exemptions }),
+      ...(exemptions && { operator_exemptions: this.mergeLaneEnabled
+        ? { sha256: exemptions.sha256, invalid: exemptions.invalid, unsupported: true } : exemptions }),
       review_policy_path: '.github/review-policy.md', review_policy_sha256: reviewPolicy.sha256,
       review_policy_source: reviewPolicy.source, review_policy_text: reviewPolicy.text,
       review_config_sha256: configReceipt.sha256, review_overlay_sha256: overlay.sha256 };

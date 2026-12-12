@@ -37,6 +37,7 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
       ['policy.operator_exemptions_path', OPERATOR_EXEMPTIONS_PATH],
       ['policy.operator_exemptions_sha256', policy.operator_exemptions.sha256],
       ['policy.operator_exemptions_valid', policy.operator_exemptions.invalid !== true],
+      ...(policy.operator_exemptions.unsupported ? [['policy.operator_exemptions_supported', false]] : []),
     ] : []),
     ['policy.review_role', policy.review_role],
     ['policy.source', policy.source],
