@@ -329,7 +329,7 @@ export class Scheduler {
     } catch (error) {
       // Preserve legacy fail-before-operation behavior. A later discovery
       // failure cannot prevent an earlier exact target from being revoked.
-      if (retryPlan) await this.drainDeliveryRevocations(id);
+      if (retryPlan && error.code !== 'approval_gate_normal_retry_pending') await this.drainDeliveryRevocations(id);
       throw error;
     }
     const pr = payload.pull_request;

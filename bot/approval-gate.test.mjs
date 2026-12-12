@@ -415,7 +415,7 @@ for (const interruption of ['budget deferral', 'write failure', 'restart mid-pla
       });
       f.advance();
       await scheduler.retryReceivedNow();
-      assert.equal(result(f, last).conclusion, 'success', 'the original write stage does not replay presentation work');
+      assert.equal(result(f, last).conclusion, 'failure', 'the saved normal fallback was paid before native work');
     }
     receiveReads = false;
     const before = f.writes.length;
@@ -424,8 +424,7 @@ for (const interruption of ['budget deferral', 'write failure', 'restart mid-pla
     assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
     assert.equal(applied, originalOperations + Number(interruption === 'PR-head write failure'),
       'prior delivery operations must not replay');
-    const writtenHeads = interruption === 'newer exact approval' ? []
-      : interruption === 'PR-head write failure' ? [first, last] : [last];
+    const writtenHeads = ['newer exact approval', 'PR-head write failure'].includes(interruption) ? [] : [last];
     assert.deepEqual(f.writes.slice(before).map(({ head_sha, conclusion }) => [head_sha, conclusion]),
       writtenHeads.map((head) => [head, 'failure']));
     assert.equal(result(f, last).conclusion, interruption === 'newer exact approval' ? 'success' : 'failure');
@@ -583,6 +582,120 @@ for (const synthetic of [false, true]) {
     assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
   });
 }
+
+for (const interruption of ['shared hold before review', 'synthetic snapshot mismatch']) {
+  test(`restart preserves only established denials after ${interruption}`, async (t) => {
+    const f = queuedFixture();
+    const directory = await mkdtemp(join(tmpdir(), 'approval-established-denials-'));
+    const path = join(directory, 'state.sqlite');
+    let store = new Store(path);
+    t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+    const start = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    let gate = start();
+    const group = sha('e');
+    const changed = sha('8');
+    const hold = interruption === 'shared hold before review';
+    const pull = f.pulls[hold ? 0 : 2];
+    const peer = pr(4);
+    if (hold) {
+      f.pulls.push(peer);
+      f.reviews.set(4, approved());
+    }
+    await gate.reconcile();
+    const groupId = result(f, group).id;
+    f.queue.length = 0;
+    if (hold) peer.labels = [{ name: 'hold' }];
+    else {
+      pull.head.sha = group;
+      f.reviews.set(pull.number, approved(group));
+    }
+
+    const request = f.github.request;
+    const reached = Promise.withResolvers();
+    let sharedReads = 0;
+    f.github.request = (method, endpoint, body) => {
+      if (!hold && method === 'GET' && endpoint.startsWith(`${root}/pulls?`) && ++sharedReads === 2) {
+        pull.head.sha = changed;
+      }
+      if (hold ? method === 'GET' && endpoint.startsWith(`${root}/pulls/4/reviews?`)
+        : method === 'PATCH' && endpoint.endsWith(`/${groupId}`) && body?.conclusion === 'failure') {
+        reached.resolve();
+        return new Promise(() => {}); // The next operation never returns.
+      }
+      return request(method, endpoint, body);
+    };
+    const id = 'observed-denial';
+    const payload = { action: 'dismissed', repository: { full_name: repository }, pull_request: pull };
+    store.receiveDelivery(id, 'pull_request_review', payload, f.gate.now());
+    void gate.delivery('pull_request_review', payload, id).catch(() => {});
+    await reached.promise;
+    assert.equal(result(f, group).conclusion, 'success');
+    store.close();
+
+    f.github.request = request;
+    if (hold) peer.head.sha = changed;
+    store = new Store(path);
+    gate = start();
+    await gate.drainRevocations(id);
+    assert.equal(result(f, group).conclusion, hold ? 'failure' : 'success');
+  });
+}
+
+test('a pre-checkpoint retry pays the saved normal phase before new presentation work', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await gate.reconcile();
+  const original = sha('a');
+  const current = sha('8');
+  const receipt = sha('7');
+  const peer = pr(4, current);
+  const member = pr(5, current);
+  peer.head.repo = { full_name: repository };
+  f.pulls.push(peer, member);
+  f.reviews.set(peer.number, approved(current));
+  f.reviews.set(member.number, approved(current));
+  const ref = 'refs/heads/gh-readonly-queue/main/pr-5-previous';
+  f.queue.splice(0, f.queue.length, {
+    position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: receipt },
+    pullRequest: { number: member.number, headRefOid: current },
+  });
+  f.refs.push({ ref, object: { sha: receipt } });
+  await gate.delivery('merge_group', { ...f.payload, merge_group: {
+    ...f.payload.merge_group, head_sha: receipt, base_sha: sha('c'), head_ref: ref,
+  } });
+  f.queue.length = 0;
+  peer.head.sha = original;
+  peer.labels = [{ name: 'hold' }];
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
+  const request = f.github.request;
+  let primaryWritable = false;
+  f.github.request = (method, endpoint, body) => {
+    const head = body?.head_sha ?? f.checks.find(({ id }) => endpoint.endsWith(`/${id}`))?.head_sha;
+    if (!primaryWritable && method !== 'GET' && body?.conclusion === 'failure' && head === original) {
+      throw new Error('Normal check unwritable');
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'pre-checkpoint-priority';
+  const payload = { action: 'labeled', holdApplied: true, repository: { full_name: repository }, pull_request: peer };
+  store.receiveDelivery(id, 'pull_request', payload, f.gate.now());
+  await assert.rejects(scheduler.processDelivery(id));
+  peer.head.sha = current;
+  assert.equal(result(f, receipt).conclusion, 'success');
+
+  f.advance();
+  await scheduler.retryReceivedNow();
+  assert.equal(result(f, receipt).conclusion, 'success', 'normal failure must leave new presentation work untouched');
+
+  primaryWritable = true;
+  f.advance();
+  const before = f.writes.length;
+  await scheduler.retryReceivedNow();
+  assert.deepEqual(f.writes.slice(before).filter(({ conclusion }) => conclusion === 'failure')
+    .map(({ head_sha }) => head_sha), [original, receipt]);
+});
 
 test('restart after a queue-error fallback dispatch retains the linked dismissal', async (t) => {
   const f = queuedFixture();

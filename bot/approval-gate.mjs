@@ -164,14 +164,18 @@ export class ApprovalGate {
       this.github.appId, this.github.repo, sha);
   }
 
-  async drainRevocations(id) {
+  async drainRevocations(id, onlyHeads) {
     const targets = this.store.all(`SELECT head_sha,MIN(priority) AS priority FROM approval_gate_revocations
       WHERE delivery_id=? AND app_id=? AND repo=? GROUP BY head_sha ORDER BY MIN(priority),MIN(rowid)`,
     id, this.github.appId, this.github.repo);
     let failure;
+    let normalFailed = false;
     for (const target of targets) {
+      if (onlyHeads && !onlyHeads.has(target.head_sha)) continue;
+      const normal = target.priority < REVOCATION_ORDER.listed;
+      if (!normal && normalFailed) break;
       try {
-        const completed = await withGitHubPriority(target.priority < REVOCATION_ORDER.listed ? 'review' : 'presentation',
+        const completed = await withGitHubPriority(normal ? 'review' : 'presentation',
           () => this.publish(target.head_sha, 'failure', 'Previously observed queue or PR authority blocked; re-evaluation required'));
         if (completed === false) {
           failure ??= new Error('Pending approval-gate revocation deferred');
@@ -179,6 +183,7 @@ export class ApprovalGate {
         }
       } catch (error) {
         failure ??= error;
+        normalFailed ||= normal;
         if (error.code === 'github_budget_deferred') break;
       }
     }
@@ -258,6 +263,11 @@ export class ApprovalGate {
   async delivery(event, payload, id, attempt = 1) {
     if (payload.repository?.full_name !== this.github.repo) return;
     const durable = this.store && id !== undefined;
+    // Snapshot the earlier normal work. Do not dispatch a new provisional
+    // drift target early, before this attempt has finished selecting it.
+    const savedNormal = durable && attempt > 1 ? new Set(this.store.all(`SELECT DISTINCT head_sha
+      FROM approval_gate_revocations WHERE delivery_id=? AND app_id=? AND repo=? AND priority<?`,
+    id, this.github.appId, this.github.repo, REVOCATION_ORDER.listed).map(({ head_sha }) => head_sha)) : undefined;
     let journalError;
     const assertJournal = () => { if (journalError) throw journalError; };
     const persist = (capture) => {
@@ -361,6 +371,13 @@ export class ApprovalGate {
       await this.revokeKnown(heads);
       throw error;
     } finally {
+      if (!journalError && savedNormal?.size) {
+        try { await this.drainRevocations(id, savedNormal); }
+        catch (cause) {
+          throw Object.assign(new Error('Saved normal approval revocations pending', { cause }),
+            { code: 'approval_gate_normal_retry_pending' });
+        }
+      }
       if (!journalError && (blockedMember !== undefined || changedHead)) {
         // Visible groups and queue-error fallback retain their normal priority.
         const confirmListed = unapprovedPull !== undefined

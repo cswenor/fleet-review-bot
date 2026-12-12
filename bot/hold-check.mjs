@@ -177,8 +177,11 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     const checkLiveBase = noteBlockedPullHead && expected.head === target && typeof candidate?.base?.ref === 'string';
     const result = inspectPull(candidate, checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
     if (!result.pass) {
-      if (result.sha === target) pullHeadBlocked = true;
       deniedBy = result.number;
+      if (result.sha === target && !pullHeadBlocked) {
+        pullHeadBlocked = true;
+        if (noteBlockedPullHead) recordDenials?.([target], result.number, true, true);
+      }
     }
     if (checkLiveBase) requireData(candidate.base.ref === expected.base, 'Live PR base changed');
     return result;
@@ -372,7 +375,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage, reason, group_head: target,
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
-    if (deniedBy !== undefined || headChanged) {
+    if (deniedBy !== undefined || (headChanged && !isKnownSyntheticHead(target))) {
       recordDenials?.([target], deniedBy ?? pull.number, pullHeadBlocked, deniedBy !== undefined);
     }
     await status(target, 'failure', 'Hold gate blocked or live membership could not be verified', diagnostic);
