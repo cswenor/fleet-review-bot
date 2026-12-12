@@ -62,7 +62,7 @@ test('closure retains conversation evidence before a later review finished, but 
 test('absent, empty, unreadable and invalid main thresholds fail closed', async () => {
   for (const text of ['', ' \n', '{', JSON.stringify({ ...thresholds, block: 2 }), JSON.stringify({ ...thresholds, calibratedModel: '' }),
     JSON.stringify({ ...thresholds, model: 'jev-latest' }), JSON.stringify({ ...thresholds, calibratedModel: 'jev-1.14.0' })]) {
-    await assert.rejects(loadThresholds({ git: async () => text, mainSha }), /verdict_unavailable/u);
+    await assert.rejects(loadThresholds({ git: async (cmd) => cmd === 'ls-tree' ? '100644\n' : text, mainSha }), /verdict_unavailable/u);
   }
   for (const message of ['path absent', 'unreadable', 'mirror_timeout']) {
     await assert.rejects(loadThresholds({ git: async () => { throw new Error(message); }, mainSha }), /verdict_unavailable/u);
@@ -70,8 +70,8 @@ test('absent, empty, unreadable and invalid main thresholds fail closed', async 
 });
 
 test('optional baseline threshold accepts only finite numbers greater than zero and at most one', async () => {
-  const load = (field = '') => new Mirror({ github: {}, executeImpl: async () => ({
-    stdout: `${JSON.stringify(thresholds).slice(0, -1)}${field}}`,
+  const load = (field = '') => new Mirror({ github: {}, executeImpl: async (_command, args) => ({
+    stdout: args[1] === 'ls-tree' ? '100644\n' : `${JSON.stringify(thresholds).slice(0, -1)}${field}}`,
   }) }).thresholds(mainSha);
   assert.equal((await load()).baselineUnchangedMin, undefined);
   for (const value of [0.70, 1]) {
@@ -85,7 +85,8 @@ test('optional baseline threshold accepts only finite numbers greater than zero 
 test('thresholds hash binds raw git-show bytes rather than parsed JSON serialization', async () => {
   const bytes = Buffer.from(`{\r\n  ${JSON.stringify(thresholds).slice(1, -1)}, "note": "é"\r\n}\r\n`);
   let encoding;
-  const mirror = new Mirror({ github: {}, executeImpl: async (_command, _args, options) => {
+  const mirror = new Mirror({ github: {}, executeImpl: async (_command, args, options) => {
+    if (args[1] === 'ls-tree') return { stdout: '100644\n' };
     encoding = options.encoding;
     return { stdout: bytes };
   } });
@@ -344,14 +345,40 @@ test('unavailable prior Git object declines carry so the current head can receiv
   assert.equal(await mirror.carry({ pr: 1, head_sha: headSha, base_ref: 'main' }, prior, pr), null);
 });
 
+test('trusted review criteria require a regular Git file', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'trusted-policy-mode-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const mirror = new Mirror({ github: {}, stateRoot: root });
+  await mirror.command(['init', '--bare', mirror.gitDir]);
+  const git = (...args) => mirror.git(...args);
+  const object = (args, input = '') => execFileSync('git', [`--git-dir=${mirror.gitDir}`, ...args],
+    { input, encoding: 'utf8' }).trim();
+  const text = 'Review criteria\n';
+  const blob = object(['hash-object', '-w', '--stdin'], text);
+  const link = object(['hash-object', '-w', '--stdin'], 'criteria.md');
+  const tree = object(['mktree']);
+  const submodule = '1'.repeat(40);
+  for (const [mode, type, oid] of [['100644', 'blob', blob], ['100755', 'blob', blob],
+    ['120000', 'blob', link], ['160000', 'commit', submodule], ['040000', 'tree', tree]]) {
+    await t.test(mode, async () => {
+      const github = object(['mktree'], `${mode} ${type} ${oid}\treview-policy.md\n100644 blob ${blob}\tcriteria.md\n`);
+      const mainSha = object(['mktree'], `040000 tree ${github}\t.github\n`);
+      const policy = loadReviewPolicy({ git, mainSha });
+      if (mode === '100644' || mode === '100755') assert.equal((await policy).text, text);
+      else await assert.rejects(policy, { message: 'policy_unavailable' });
+    });
+  }
+});
+
 test('review criteria load only main and fail closed when absent, empty or unreadable', async () => {
   const calls = [];
-  const git = async (...args) => { calls.push(args); return 'Main criteria'; };
+  const git = async (...args) => { calls.push(args); return args[0] === 'ls-tree' ? '100644\n' : 'Main criteria'; };
   assert.deepEqual(await loadReviewPolicy({ git, mainSha }),
     { text: 'Main criteria', source: `main@${mainSha}`, sha256: createHash('sha256').update('Main criteria').digest('hex') });
-  assert.deepEqual(calls, [['show', `${mainSha}:.github/review-policy.md`]]);
+  assert.deepEqual(calls, [['ls-tree', '--full-tree', '--format=%(objectmode)', mainSha, '--', '.github/review-policy.md'],
+    ['show', `${mainSha}:.github/review-policy.md`]]);
   for (const text of ['', ' \n']) {
-    await assert.rejects(loadReviewPolicy({ git: async () => text, mainSha }), /policy_unavailable/u);
+    await assert.rejects(loadReviewPolicy({ git: async (cmd) => cmd === 'ls-tree' ? '100644\n' : text, mainSha }), /policy_unavailable/u);
   }
   for (const message of ['path absent', 'unreadable', 'mirror_timeout']) {
     await assert.rejects(loadReviewPolicy({ git: async () => { throw new Error(message); }, mainSha }), /policy_unavailable/u);
@@ -366,6 +393,7 @@ test('policy diffs use pinned main blobs, not policy text or revision claims fro
   let priorReadable = true;
   let diffCalls = 0;
   mirror.git = async (...args) => {
+    if (args[0] === 'ls-tree') return '100644\n';
     if (args[0] === 'diff') {
       diffCalls++;
       assert.deepEqual(args.slice(-4), [former, mainSha, '--', path]);
@@ -396,6 +424,7 @@ test('policy receipt and check evidence bind the exact trusted criteria bytes', 
   const text = 'Main simplicity criteria\n';
   const mirror = new Mirror({ github: {} });
   mirror.git = async (command, ...args) => {
+    if (command === 'ls-tree') return '100644\n';
     const path = args[0].slice(mainSha.length + 1);
     return path === '.github/review-policy.md' ? text
       : path === '.omp/config.yml' ? 'modelRoles:\n  review: openai-codex/gpt-6.2-sol:medium\n' : 'unexpected';

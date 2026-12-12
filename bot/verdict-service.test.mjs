@@ -74,17 +74,18 @@ test('carried verdict is re-scored against current trusted thresholds without a 
 test('thresholds load only the exact main revision', async () => {
   const calls = [];
   const result = await loadThresholds({ git: async (...args) => {
-    calls.push(args); return JSON.stringify(thresholds);
+    calls.push(args); return args[0] === 'ls-tree' ? '100644\n' : JSON.stringify(thresholds);
   }, mainSha: sha });
   assert.equal(result.source, 'main@' + sha);
-  assert.deepEqual(calls, [['show', sha + ':bot/verdict-thresholds.json']]);
+  assert.deepEqual(calls, [['ls-tree', '--full-tree', '--format=%(objectmode)', sha, '--', 'bot/verdict-thresholds.json'],
+    ['show', sha + ':bot/verdict-thresholds.json']]);
 });
 
 test('verdict and check evidence retain the raw main thresholds digest', async () => {
   const bytes = Buffer.from(JSON.stringify(thresholds, null, 2) + '\r\n');
   const expected = createHash('sha256').update(bytes).digest('hex');
   const f = fixture();
-  f.service.mirror.thresholds = (mainSha) => loadThresholds({ git: async () => bytes, mainSha });
+  f.service.mirror.thresholds = (mainSha) => loadThresholds({ git: async (cmd) => cmd === 'ls-tree' ? '100644\n' : bytes, mainSha });
   const verdict = await f.service.evaluate(f.review);
   assert.equal(verdict.thresholds.sha256, expected);
   assert.notEqual(expected, createHash('sha256').update(JSON.stringify(thresholds)).digest('hex'));
@@ -93,7 +94,7 @@ test('verdict and check evidence retain the raw main thresholds digest', async (
 });
 test('absent, empty, unreadable and invalid main thresholds fail closed before calling the judge', async () => {
   for (const text of ['', ' \n', '{', JSON.stringify({ ...thresholds, block: 2 })]) {
-    await assert.rejects(loadThresholds({ git: async () => text, mainSha: sha }), /verdict_unavailable/u);
+    await assert.rejects(loadThresholds({ git: async (cmd) => cmd === 'ls-tree' ? '100644\n' : text, mainSha: sha }), /verdict_unavailable/u);
   }
   for (const message of ['path absent', 'unreadable', 'mirror_timeout']) {
     await assert.rejects(loadThresholds({ git: async () => { throw new Error(message); }, mainSha: sha }), /verdict_unavailable/u);

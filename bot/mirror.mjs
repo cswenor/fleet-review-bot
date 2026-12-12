@@ -11,6 +11,8 @@ import { validJob } from './runner.mjs';
 
 async function loadTrustedSource({ git, mainSha, path, reason }) {
   try {
+    const mode = (await git('ls-tree', '--full-tree', '--format=%(objectmode)', mainSha, '--', path)).trim();
+    if (mode !== '100644' && mode !== '100755') throw new Error(reason);
     const content = await git('show', `${mainSha}:${path}`);
     const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content);
     const text = bytes.toString('utf8');
