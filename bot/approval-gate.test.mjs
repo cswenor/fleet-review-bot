@@ -1668,6 +1668,53 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
   });
 });
 
+test('visible group acknowledgement is not re-journaled as a receipt before native work', async (t) => {
+  for (const acknowledges of [true, false]) await t.test(acknowledges ? 'acknowledged failure' : 'failed write', async (t) => {
+    const f = queuedFixture();
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    await gate.reconcile();
+    const pull = f.pulls[0];
+    const group = sha('e');
+    const changedHead = sha('9');
+    const groupCheck = `${root}/check-runs/${result(f, group).id}`;
+    const graphql = f.github.graphql;
+    f.github.graphql = (...args) => {
+      pull.head.sha = changedHead;
+      return graphql(...args);
+    };
+    const request = f.github.request;
+    let groupWrites = 0;
+    f.github.request = (method, endpoint, body) => {
+      if (method === 'PATCH' && endpoint === groupCheck && body.conclusion === 'failure') {
+        groupWrites++;
+        if (!acknowledges) throw new Error('Group check write refused');
+      }
+      return request(method, endpoint, body);
+    };
+    const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
+    const native = [];
+    const apply = scheduler.apply.bind(scheduler);
+    scheduler.apply = async (operation, ...args) => {
+      native.push(operation.type);
+      return apply(operation, ...args);
+    };
+    const id = 'receipt-after-visible-denial';
+    store.receiveDelivery(id, 'pull_request', { action: 'edited', repository: { full_name: repository },
+      pull_request: { ...pull, head: { ...pull.head, repo: { full_name: repository } } } }, f.gate.now());
+    if (acknowledges) await scheduler.processDelivery(id);
+    else await assert.rejects(scheduler.processDelivery(id), /Approval-gate membership or revocation incomplete/u);
+
+    assert.equal(groupWrites, 1, 'same group is not written twice');
+    assert.equal(result(f, group).conclusion, acknowledges ? 'failure' : 'success');
+    assert.deepEqual(store.all('SELECT head_sha FROM approval_gate_revocations WHERE delivery_id=?', id)
+      .map(({ head_sha }) => head_sha), acknowledges ? [] : [group]);
+    assert.deepEqual(native, acknowledges ? ['mergeChanged'] : []);
+    if (acknowledges) assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+  });
+});
+
 test('a deferred receipt write cannot bind native work to unfinished drift from prior intake', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');

@@ -213,7 +213,7 @@ export class ApprovalGate {
     yield* pending.values();
   }
 
-  async drainRevocations(id, { onlyHeads, attempted, recoveryOnly = false } = {}) {
+  async drainRevocations(id, { onlyHeads, attempted, acknowledged, recoveryOnly = false } = {}) {
     let failure;
     let normalFailed = false;
     for (const target of this.orderedRevocations(id)) {
@@ -228,6 +228,7 @@ export class ApprovalGate {
         if (completed === false) {
           throw Object.assign(new Error('Pending approval-gate revocation deferred'), { code: 'github_budget_deferred' });
         }
+        acknowledged?.add(target.head_sha);
       } catch (error) {
         if (revocationDeferred(error)) throw error;
         failure ??= error;
@@ -323,6 +324,7 @@ export class ApprovalGate {
       }
     }
     const attempted = new Set();
+    const acknowledged = new Set();
     const transportRetry = new Set();
     const fallbackRetried = new Set();
     let liveSelectionComplete = false;
@@ -340,7 +342,13 @@ export class ApprovalGate {
       }
       try {
         const result = await this.publish(sha, state, description, diagnostic, deferPublication);
-        if (result !== false && state === 'success') attempted.delete(sha);
+        if (result !== false) {
+          if (state === 'failure') acknowledged.add(sha);
+          if (state === 'success') {
+            attempted.delete(sha);
+            acknowledged.delete(sha);
+          }
+        }
         return result;
       } catch (error) {
         dispatchFailed = true;
@@ -355,8 +363,12 @@ export class ApprovalGate {
     };
     let journalError;
     const assertJournal = () => { if (journalError) throw journalError; };
+    function* unpaid(heads) {
+      // A later receipt can rediscover a SHA whose failure is already confirmed.
+      for (const sha of heads) if (!acknowledged.has(sha)) yield sha;
+    }
     const record = (heads, member, priority = REVOCATION_ORDER.primary) =>
-      this.recordRevocations(id, heads, member, priority);
+      this.recordRevocations(id, unpaid(heads), member, priority);
     const clearProvisional = () => this.store.run(`DELETE FROM approval_gate_revocations
       WHERE delivery_id=? AND app_id=? AND repo=? AND drift_attempt>0`, id, this.github.appId, this.github.repo);
     let number;
@@ -511,7 +523,7 @@ export class ApprovalGate {
       const sealBeforeDrain = savedNormal.size && !confirmListed && directDriftHeads.has(changedHead);
       if (!journalError && !deferred && savedNormal.size) {
         if (sealBeforeDrain) observeDenial({ kind: 'selectedDrift' });
-        await this.drainRevocations(id, { onlyHeads: savedNormal, attempted });
+        await this.drainRevocations(id, { onlyHeads: savedNormal, attempted, acknowledged });
       }
       if (!journalError && !deferred && (blockedMember !== undefined || changedHead)) {
         // Visible groups and queue-error fallback retain their normal priority.
@@ -576,7 +588,7 @@ export class ApprovalGate {
     }
     if (evaluationError) {
       if (!dispatchFailed && !deferred && !confirmationDeferred && saved.size) {
-        await this.drainRevocations(id, { onlyHeads: saved, attempted });
+        await this.drainRevocations(id, { onlyHeads: saved, attempted, acknowledged });
       }
       throw evaluationError;
     }
