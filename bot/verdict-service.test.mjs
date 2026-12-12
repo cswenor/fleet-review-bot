@@ -198,7 +198,7 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
   assert.equal(calls, 2, 'missing trusted policy evidence never reaches the judge');
 });
 
-test('fresh cited ratings settle only after a valid overall verdict; fixed claims still require judging', async (t) => {
+test('fresh advisory ratings settle only after a valid overall verdict; fixed claims still require judging', async (t) => {
   const store = new Store(':memory:');
   t.after(() => store.close());
   const queue = () => store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha, due: 0, reason: 'rerequested' }, 1);
@@ -211,8 +211,7 @@ test('fresh cited ratings settle only after a valid overall verdict; fixed claim
   for (const model of ['jev-2.0.0', thresholds.model]) {
     const { service, review } = fixture();
     review.priorFindings = store.findings(1, true);
-    review.findings = [{ ...blockers[0], severity: 'P2', status: 'still_open',
-      resolution_reason: 'P2 under .github/review-policy.md:32.' },
+    review.findings = [{ ...blockers[0], severity: 'P2', status: 'still_open' },
     { ...blockers[1], status: 'resolved', resolution_reason: 'Guarded at a.mjs:4.' }];
     review.result.policyReclassifiedIds = review.result.freshPolicyReclassifiedIds = [blockers[0].id];
     service.judgeImpl = async ({ body }) => {

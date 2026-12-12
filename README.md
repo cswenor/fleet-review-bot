@@ -147,13 +147,13 @@ per-finding judge question, put this exact bullet on the first nonblank line of
 Use `P2` or `P3` in place of `P2, P3` to opt in to only that severity.
 A missing or malformed first-line bullet leaves normal downgrade handling unchanged.
 The full review must cover the exact current head, account for every prior blocker,
-and report the same finding as `still_open` with an eligible severity and a
-`.github/review-policy.md:line` citation in its rationale. The cited line or range
-must exist in the pinned trusted policy. The finding's ID, file, category, title
-and failure scenario must match the prior blocker exactly; its line number may
-change. The overall judge and publication gates still apply, and a
-claim that the defect is fixed still goes to the judge. A review that uses this
-opt-in cannot be carried forward or become the baseline for a partial review.
+and report the same finding as `still_open` with a severity listed in the opt-in.
+The finding's ID, file, category, title and failure scenario must match the prior
+blocker exactly; its line number may change. The opt-in on protected `main`, not a
+finding's citation or text in the PR checkout, authorizes this path. The overall
+judge and publication gates still apply, and a claim that the defect is fixed
+still goes to the judge. A review that uses this opt-in cannot be carried forward
+or become the baseline for a partial review.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
 Judge request failures produce a `verdict_unavailable` container log event with

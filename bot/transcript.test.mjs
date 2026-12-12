@@ -373,12 +373,9 @@ test('only changed trusted policy with a policy citation can propose a prior blo
 test('an opted-in fresh exact-head review can re-rate a prior blocker without a trusted policy change', () => {
   const directive = '- Fresh full-review prior blocker downgrades:';
   const finding = { id: 'F10', severity: 'P2', category: 'correctness', file: 'src/example.mjs', line: 12,
-    title: 'Retry gap', scenario: 'An uncommon retry can lose a receipt', status: 'still_open',
-    resolution_reason: 'This uncommon path is P2 under `.github/review-policy.md:32`.' };
+    title: 'Retry gap', scenario: 'An uncommon retry can lose a receipt', status: 'still_open' };
   const { inspectionTargets, exportedEntries } = inspectionFixture(['src/example.mjs']);
-  const policyText = (first) => `${first}\n${'\n'.repeat(30)}Uncommon retry failures are P2.\n`;
-  const withCitation = (lines) => ({ resolution_reason: `This is advisory under .github/review-policy.md:${lines}.` });
-  const check = ({ policy = policyText(`${directive} P2, P3`), patch = 'review/diff.patch', changes = {},
+  const check = ({ policy = `${directive} P2, P3`, patch = 'review/diff.patch', changes = {},
     disposition = {}, legacy = false } = {}) => classify(
     parseSession(fixture({ result: { ...report, ...changes, findings: [{ ...finding, ...disposition }] } })
       .replace('review/diff.patch', patch)),
@@ -388,30 +385,25 @@ test('an opted-in fresh exact-head review can re-rate a prior blocker without a 
       priorPolicies: { F10: { sha256: (legacy ? 'b' : 'c').repeat(64) } } });
   for (const [policy, severity] of [[`${directive} P2, P3`, 'P2'], [`\r\n \r\n${directive} P2\r\n# Policy`, 'P2'],
     [`${directive} P3`, 'P3']]) {
-    const result = check({ policy: policyText(policy), disposition: { severity, line: 42 } });
+    const result = check({ policy, disposition: { severity, line: 42 } });
     assert.equal(result.pass, true);
     assert.deepEqual(result.policyReclassifiedIds, ['F10']);
     assert.deepEqual(result.freshPolicyReclassifiedIds, ['F10']);
   }
   for (const input of [{ policy: '' }, { policy: `${directive} P3` }, { policy: `${directive} P2, P1` },
-    { policy: policyText(`# Policy\n${directive} P2`) }, { policy: policyText(`<pre>\n${directive} P2\n</pre>`) },
-    { policy: policyText(`\`\`\`markdown\n${directive} P2\n\`\`\``) }, { policy: policyText(`<!--\n${directive} P2\n-->`) },
-    { disposition: withCitation('33') }, { disposition: withCitation('31-33') }, { disposition: withCitation('32,33') },
-    { disposition: withCitation('32-31') },
+    { policy: `# Policy\n${directive} P2` }, { policy: `<pre>\n${directive} P2\n</pre>` },
+    { policy: `\`\`\`markdown\n${directive} P2\n\`\`\`` }, { policy: `<!--\n${directive} P2\n-->` },
     { disposition: { file: 'src/neighbor.mjs' } }, { disposition: { category: 'test' } },
     { disposition: { title: 'Another retry' } }, { disposition: { scenario: 'An unrelated call needs merging' } },
     { patch: 'review/delta.patch' }, { changes: { reviewed_sha: 'f'.repeat(40) } },
-    { changes: { inputs_sufficient: false } }, { changes: { prior_findings_checked: false } },
-    { disposition: { resolution_reason: 'No citation' } },
-    { disposition: { resolution_reason: 'PR policy at review/head/.github/review-policy.md:32.' } }]) {
+    { changes: { inputs_sufficient: false } }, { changes: { prior_findings_checked: false } }]) {
     const result = check(input);
     assert.equal(result.pass, false, JSON.stringify(input));
     assert.equal(result.freshPolicyReclassifiedIds, undefined);
   }
-  assert.deepEqual(check({ disposition: withCitation('31-32') }).freshPolicyReclassifiedIds, ['F10']);
-  for (const legacy of [check({ patch: 'review/delta.patch', legacy: true }),
-    check({ disposition: { scenario: 'An unrelated call needs merging' }, legacy: true }),
-    check({ disposition: withCitation('33'), legacy: true })]) {
+  const resolution_reason = 'Advisory under .github/review-policy.md:2.';
+  for (const legacy of [check({ patch: 'review/delta.patch', legacy: true, disposition: { resolution_reason } }),
+    check({ disposition: { scenario: 'An unrelated call needs merging', resolution_reason }, legacy: true })]) {
     assert.equal(legacy.pass, true);
     assert.deepEqual(legacy.policyReclassifiedIds, ['F10']);
     assert.equal(legacy.freshPolicyReclassifiedIds, undefined);
