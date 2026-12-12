@@ -523,6 +523,67 @@ test(`restart during the ${interrupted[0]} head write retains observed drift and
 });
 }
 
+for (const synthetic of [false, true]) {
+  test(`restart during queue pagination preserves the drift decision (synthetic: ${synthetic})`, async (t) => {
+    const f = queuedFixture();
+    const directory = await mkdtemp(join(tmpdir(), 'approval-paginated-drift-'));
+    const path = join(directory, 'state.sqlite');
+    let store = new Store(path);
+    t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+    const start = () => {
+      const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+      return { gate, scheduler: new Scheduler({ store, github: f.github, approvalGate: gate,
+        now: f.gate.now, mergeLaneEnabled: false }) };
+    };
+    let { gate, scheduler } = start();
+    await gate.reconcile();
+    const pull = f.pulls[synthetic ? 2 : 0];
+    const original = synthetic ? sha('e') : pull.head.sha;
+    pull.head.sha = original;
+    f.reviews.set(pull.number, approved(original));
+    f.queue.length = 0;
+    const event = 'pull_request_review';
+    const payload = { action: 'submitted', repository: { full_name: repository }, pull_request: pull };
+    await gate.delivery(event, payload);
+    assert.equal(result(f, original).conclusion, 'success');
+
+    const drift = sha('8');
+    const graphql = f.github.graphql;
+    const nextPage = Promise.withResolvers();
+    f.github.graphql = async (_query, { after }) => {
+      if (after === 'next') {
+        nextPage.resolve();
+        return new Promise(() => {}); // The process stops while reading the next page.
+      }
+      return { repository: { mergeQueue: { entries: {
+        nodes: [{ position: 1, state: 'QUEUED', headCommit: null,
+          pullRequest: { number: pull.number, headRefOid: drift } }],
+        totalCount: 2, pageInfo: { hasNextPage: true, endCursor: 'next' },
+      } } } };
+    };
+    const id = 'interrupted-queue-pagination';
+    store.receiveDelivery(id, event, payload, f.gate.now());
+    void scheduler.processDelivery(id).catch(() => {});
+    await nextPage.promise;
+    assert.equal(result(f, original).conclusion, 'success', 'the original write has not dispatched');
+    store.close();
+
+    f.github.graphql = graphql;
+    pull.head.sha = sha('9');
+    f.reviews.set(pull.number, approved(pull.head.sha));
+    store = new Store(path);
+    ({ scheduler } = start());
+    for (let i = 0; i < 2; i++) {
+      f.advance();
+      await scheduler.retryReceivedNow();
+    }
+    assert.equal(result(f, original).conclusion, synthetic ? 'success' : 'failure');
+    assert.equal(result(f, drift).conclusion, 'failure');
+    assert.equal(result(f, pull.head.sha).conclusion, 'success');
+    assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+  });
+}
+
 test('restart after a queue-error fallback dispatch retains the linked dismissal', async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-dismissal-fallback-'));

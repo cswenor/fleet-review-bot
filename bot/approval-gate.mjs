@@ -296,8 +296,14 @@ export class ApprovalGate {
     };
     const observeDrift = (sha) => {
       if (changedHead === sha) return;
+      const first = changedHead === undefined;
       changedHead = sha;
-      persist(() => recordDrift(sha));
+      persist(() => {
+        // Drift already decides the original ordinary check. A PR event at a
+        // known synthetic head cannot deny that group's check from drift alone.
+        if (first && !this.isKnownSyntheticHead(head)) record([head], number);
+        recordDrift(sha);
+      });
     };
     const beforeFallback = (heads) => {
       if (deniedMember === undefined && !changedHead) return;
