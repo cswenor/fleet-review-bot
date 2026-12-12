@@ -336,7 +336,13 @@ export class ApprovalGate {
     let deferred;
     const deferPublication = (error) => { deferred ??= error; };
     let confirmationDeferred;
-    const deferConfirmation = (error) => { confirmationDeferred ??= error; };
+    let localConfirmationRefusal = false;
+    const deferConfirmation = (error, path) => {
+      confirmationDeferred ??= error;
+      localConfirmationRefusal = error.code === 'github_budget_deferred' && error.priority === 'presentation'
+        && ['github_core_reserve', 'github_hourly_budget'].includes(error.reason)
+        && githubRequestNotDispatched(error, 'GET', path);
+    };
     let evaluationError;
     const publish = async (sha, state, description, diagnostic) => {
       if (state === 'failure') {
@@ -554,7 +560,7 @@ export class ApprovalGate {
             shared: blockedMember !== undefined && unapprovedPull === undefined,
             sealDrift: changedHead && !confirmationDeferred && !sealBeforeDrain });
           if (changedHead && !attempted.has(changedHead)
-            && (!savedNormalError || (!confirmationDeferred && !directDriftHeads.has(changedHead)))
+            && (!savedNormalError || (!directDriftHeads.has(changedHead) && (!confirmationDeferred || localConfirmationRefusal)))
             && await publish(changedHead, 'failure', HEAD_CHANGED) === false) {
             throw new Error('Changed PR head revocation deferred');
           }
@@ -614,13 +620,14 @@ export class ApprovalGate {
 
   async confirmReceiptPull(reviewedPull, number, head, observeDrift, onDeferred) {
     let current;
+    const path = `${this.base}/pulls/${reviewedPull}`;
     try {
       // A complete review list does not prove that the PR still shares this head.
-      current = await this.github.request('GET', `${this.base}/pulls/${reviewedPull}`);
+      current = await this.github.request('GET', path);
     } catch (error) {
       this.log({ event: error.code === 'github_budget_deferred'
         ? 'app_approval_receipt_revocation_deferred' : 'app_approval_receipt_review_head_unverified', pr: number, head });
-      if (revocationDeferred(error)) onDeferred?.(error);
+      if (revocationDeferred(error)) onDeferred?.(error, path);
       return;
     }
     if (current?.number !== reviewedPull || !SHA.test(current.head?.sha)) return;

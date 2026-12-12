@@ -1576,6 +1576,10 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
       list: 'terminal', saved: true, confirm: 'peer', main: 'b' },
     { name: 'saved normal hard failure delays C selected by existing receipt lookup',
       queue: 'complete', saved: true, confirm: 'primary', main: 'c', debt: 'c' },
+    { name: 'saved hard failure and local presentation refusal still deny live-only B',
+      list: 'terminal', saved: true, confirm: 'peer', confirmRefusal: 'local', main: 'b' },
+    { name: 'saved hard failure and shared throttle do not dispatch B',
+      list: 'terminal', saved: true, confirm: 'peer', confirmRefusal: 'shared', main: 'b' },
   ];
   for (const row of cases) await t.test(row.name, async (t) => {
     const f = queuedFixture();
@@ -1602,6 +1606,7 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
     const attempts = [], wire = [];
     const savedError = Object.assign(new Error('Saved normal write unavailable'),
       row.budget ? { code: 'github_budget_deferred' } : {});
+    const presentation = row.confirmRefusal === 'local' ? exhaustedPresentationApp(f, store) : undefined;
     let blocked = true;
     const code = (head) => head === b ? 'b' : 'c';
     const requestUnderTest = (method, endpoint, body) => {
@@ -1609,6 +1614,8 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
         && endpoint === `${root}/pulls/${row.confirm === 'peer' ? peer.number : pull.number}`) {
         wire.push('confirm');
         if (row.confirm === 'primary') pull.head.sha = c;
+        if (presentation) return presentation.request(method, endpoint, body);
+        if (row.confirmRefusal === 'shared') throw Object.assign(new Error('Shared GitHub throttle'), { code: 'github_rate_limited' });
       }
       if (method === 'GET' && endpoint === `${root}/pulls/1` && ++prReads === 2 && row.direct && (!row.saved || attempt > 1)) {
         if (row.direct === 'fail') throw new Error('Direct PR lookup unavailable');
@@ -1691,10 +1698,11 @@ test('ordinary drift selection keeps legacy live targets and journals only direc
     f.github.graphql = graphqlUnderTest;
     if (row.saved) await assert.rejects(gate.delivery(event, payload, id, attempt), (error) => error === savedError);
     else await assert.rejects(gate.delivery(event, payload, id, attempt));
-    assert.deepEqual(attempts, row.main && !row.budget && !(row.saved && row.debt) ? [row.main] : [],
+    const liveWrite = row.main && !row.budget && row.confirmRefusal !== 'shared' && !(row.saved && row.debt);
+    assert.deepEqual(attempts, liveWrite ? [row.main] : [],
       'legacy live write, except when saved normal debt delays a durable drift');
     if (row.saved) assert.deepEqual(wire, ['saved', ...(row.confirm ? ['confirm'] : []),
-      ...(!row.debt && !row.budget ? [row.main] : [])], 'A is attempted before any selected live write');
+      ...(liveWrite ? [row.main] : [])], 'A is attempted before any selected live write');
     const debt = store.all('SELECT head_sha FROM approval_gate_revocations WHERE delivery_id=? AND drift_attempt=0', id)
       .map(({ head_sha }) => head_sha).filter((head) => head === b || head === c).map(code);
     assert.deepEqual(debt, row.debt ? [row.debt] : [], 'only direct exact evidence can become recovery debt');
@@ -2258,6 +2266,92 @@ test(`deferred ${confirmation} confirmation preserves live denial without bindin
   }
 });
 }
+}
+
+for (const startup of [false, true]) {
+test(`an unrelated historical 422 does not strand a newly paid native suffix (startup: ${startup})`, async (t) => {
+  const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-paid-suffix-'));
+  const store = new Store(':memory:');
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await gate.reconcile();
+  f.queue.length = 0;
+  const pull = f.pulls[0];
+  const eventPull = structuredClone(pull);
+  eventPull.head.repo = { full_name: repository };
+  const predecessor = store.enqueue({ pr: pull.number, head_sha: sha('6'), base_ref: 'main', reason: 'synchronize',
+    due: f.gate.now() + 3600000 }, f.gate.now());
+  const unrelated = store.enqueue({ pr: 3, head_sha: sha('f'), base_ref: 'main', reason: 'synchronize', due: 0 }, f.gate.now());
+  const later = store.enqueue({ pr: 4, head_sha: sha('a'), base_ref: 'main', reason: 'synchronize', due: 0 }, f.gate.now());
+  const paginate = f.github.paginate;
+  f.github.paginate = (endpoint) => endpoint === `${root}/pulls?state=open` ? f.pulls : paginate(endpoint);
+  const queued = [];
+  let rejectLater = true, rejectUnrelated = true;
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false, concurrency: 0,
+    workRoot: directory, sessionsRoot: directory, publisher: {
+      queued: async (row) => queued.push(row.id),
+      terminal: async (row) => {
+        if ((row.id === unrelated.id && rejectUnrelated) || (row.id === later.id && rejectLater)) {
+          throw Object.assign(new Error('Historical terminal HTTP 422'), { github: { status: 422 } });
+        }
+      },
+    } });
+  store.update(unrelated.id, { check_run_id: 321 });
+  await assert.rejects(scheduler.cancel(3, 'retargeted'), /Historical terminal HTTP 422/u);
+  await assert.rejects(scheduler.cancel(4, 'retargeted'), /Historical terminal HTTP 422/u);
+  rejectLater = false;
+
+  const group = sha('e');
+  const groupCheck = `${root}/check-runs/${result(f, group).id}`;
+  const request = f.github.request;
+  const presentation = exhaustedPresentationApp(f, store);
+  let liveReads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/${pull.number}` && ++liveReads === 2) pull.head.sha = sha('9');
+    if (method === 'PATCH' && endpoint === groupCheck && body.conclusion === 'failure') {
+      return presentation.request(method, endpoint, body);
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'paid-beside-historical-422';
+  store.receiveDelivery(id, 'pull_request', { action: 'synchronize',
+    repository: { full_name: repository }, pull_request: eventPull }, f.gate.now());
+  await assert.rejects(scheduler.processDelivery(id), /revocations pending/u);
+  assert.equal(store.active(pull.number)?.id, predecessor.id);
+  assert.equal(result(f, group).conclusion, 'success');
+
+  f.github.request = request;
+  f.advance();
+  await (startup ? scheduler.recover({ waitForPublications: false }) : scheduler.tick());
+  await scheduler.operations;
+  assert.equal(result(f, group).conclusion, 'failure', 'the exact denial was paid');
+  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'received',
+    'the journal walk does not replay intake from the same pass');
+  f.advance();
+  await scheduler.tick();
+  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', id).state, 'processed');
+  assert.equal(store.review(predecessor.id).status, 'cancelled');
+  assert.deepEqual(queued, [store.active(pull.number).id], 'only the bound replacement was queued');
+  assert.equal(store.review(later.id).result_json, null, 'maintenance continued to the next terminal row');
+  assert.equal(JSON.parse(store.review(unrelated.id).result_json).cancellation_terminal_pending.rejected_status, 422);
+  const server = createWebhookServer({ store, scheduler, secret: 'fixture-secret', now: f.gate.now,
+    revision: sha('1'), fetchImpl: async () => ({ ok: true }) });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  assert.equal((await fetch(`${base}/ready`)).status, 200);
+  const failed = await fetch(`${base}/health`);
+  assert.equal(failed.status, 503);
+  assert.deepEqual((await failed.json()).cancellationTerminalRejections, [{ review: unrelated.id, pr: 3, checkRunId: 321 }]);
+
+  rejectUnrelated = false;
+  f.advance();
+  await scheduler.tick();
+  const healthy = await fetch(`${base}/health`);
+  assert.equal(healthy.status, 200);
+  assert.deepEqual((await healthy.json()).cancellationTerminalRejections, []);
+});
 }
 
 for (const action of ['edited', 'synchronize']) {

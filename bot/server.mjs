@@ -140,8 +140,12 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
         const revocationsPending = Boolean(store.get('SELECT 1 FROM approval_gate_revocations LIMIT 1'));
         const nativeSuffixPending = Boolean(store.get(`SELECT 1 FROM deliveries WHERE state='received'
           AND pending_native_json IS NOT NULL AND pending_native_json!='[]' LIMIT 1`));
+        const cancellationTerminalRejections = store.all(`SELECT id AS review, pr, check_run_id AS checkRunId
+          FROM reviews WHERE status='cancelled'
+          AND json_extract(result_json,'$.cancellation_terminal_pending.rejected_status')=422 ORDER BY id`);
         const ok = !runtime.modeDegraded && runner === 'up' && gateway === 'up' && alive && reconciled
-          && !revocationsPending && !nativeSuffixPending && publicationFailures.length === 0 && mergeFailures.length === 0 && budgetHealthy;
+          && !revocationsPending && !nativeSuffixPending && cancellationTerminalRejections.length === 0
+          && publicationFailures.length === 0 && mergeFailures.length === 0 && budgetHealthy;
         const failures = [
           ...(runtime.modeDegraded ? ['admission_degraded'] : []),
           ...(runner !== 'up' ? ['runner_unavailable'] : []),
@@ -149,6 +153,7 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
           ...(!alive ? ['tick_stale'] : []), ...(!reconciled ? ['reconcile_stale'] : []),
           ...(revocationsPending ? ['approval_gate_revocations_pending'] : []),
           ...(nativeSuffixPending ? ['delivery_native_suffix_pending'] : []),
+          ...(cancellationTerminalRejections.length ? ['cancellation_terminal_rejected'] : []),
           ...(publicationFailures.length ? ['publication_pending'] : []),
           ...(mergeFailures.length ? ['merge_pending'] : []),
           ...(!budgetHealthy ? ['github_budget_accounting_unavailable'] : []),
@@ -161,7 +166,8 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
         return send(res, ok ? 200 : 503, { ok, revision, mode: runtime.mode, mode_degraded: runtime.modeDegraded,
           ...store.counts({ includeMergeLane: scheduler.mergeLaneEnabled !== false }), lastWebhookAt, lastTickCompletedAt,
           lastReconcileAt: scheduler.lastReconcileAt || null, lastReconcileOkAt,
-          lastReconcileCounts: scheduler.lastReconcileCounts ?? null, publicationFailures, mergeFailures, runner, gateway,
+          lastReconcileCounts: scheduler.lastReconcileCounts ?? null, publicationFailures, cancellationTerminalRejections,
+          mergeFailures, runner, gateway,
           mergeLaneEnabled: scheduler.mergeLaneEnabled ?? true, mergeDrain: scheduler.mergeDrain ?? null, githubBudget });
       }
       if (req.method !== 'POST' || req.url !== '/github') return send(res, 404, { error: 'not_found' });

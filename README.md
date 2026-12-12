@@ -44,6 +44,8 @@ Fleet's planned `fleet review-bot` commands will drive this contract; those comm
 
 The current protocol targets the `main` base branch. Each instance is single-repository; webhook repository identity and installation grants must match it. Approval mode degrades to advisory if gateway/judge readiness is unavailable; inspect `/health` rather than assuming requested mode became effective. `/health` includes image revision and merge-lane state. Verify the deployed image digest separately.
 
+A GitHub 422 on a historical cancellation check does not stop startup or unrelated maintenance. `/health` returns 503 and lists the affected review, PR, and check under `cancellationTerminalRejections` until publication succeeds; `/ready` still reports whether the listener can accept traffic.
+
 Finding replies are read as evidence, not treated as review requests. For a
 blocker, push a fix or post an explicit `/rereview` PR comment. You can also
 re-run a `codex-review` check whose receipt identifies the PR. Only the check
