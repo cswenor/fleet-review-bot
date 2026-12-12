@@ -832,6 +832,50 @@ for (const [action, deny] of [
   });
 }
 
+test('a Gate edit still observes a head move after the first native PR read', async () => {
+  const nextHead = sha('b');
+  const f = fixture({ pulls: [pr(1), pr(2, nextHead)] });
+  await f.gate.reconcile();
+  assert.equal(result(f, nextHead).conclusion, 'success');
+  const pull = f.pulls[0];
+  pull.body = '- [ ] Gate: owner sign-off';
+  const snapshot = structuredClone(pull);
+  const request = f.github.request;
+  let reads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++reads === 2) {
+      pull.head.sha = nextHead;
+    }
+    return request(method, endpoint, body);
+  };
+  await f.delivery('pull_request', 'edited', snapshot);
+  assert.equal(result(f, snapshot.head.sha).conclusion, 'failure');
+  assert.equal(result(f, nextHead).conclusion, 'failure');
+});
+
+test('a Gate cleared before the evaluation read leaves an exact queued group green', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const head = f.queue[0].headCommit.oid;
+  assert.equal(result(f, head).conclusion, 'success');
+  const pull = f.pulls[0];
+  pull.body = '- [ ] Gate: owner sign-off';
+  const snapshot = structuredClone(pull);
+  const request = f.github.request;
+  let reads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++reads === 2) {
+      pull.body = '- [x] Gate: owner sign-off';
+    }
+    return request(method, endpoint, body);
+  };
+  const before = f.writes.length;
+  await f.delivery('pull_request', 'edited', snapshot);
+  assert.equal(result(f).conclusion, 'success');
+  assert.equal(result(f, head).conclusion, 'success');
+  assert.ok(f.writes.slice(before).every((write) => write.conclusion !== 'failure'));
+});
+
 test('signed native draft completes without replay when an omitted group write fails', async (t) => {
   const f = queuedFixture();
   await f.gate.reconcile();

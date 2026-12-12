@@ -2,7 +2,6 @@ import { REVIEW_BOT } from './identity.mjs';
 import { githubPriority, withGitHubPriority } from './github-budget.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
 import { isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
-import { mergeGate } from './merge-gate.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const APPROVAL_GATE = 'app-approval';
@@ -171,7 +170,7 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload, { noteBlockedPullHead, onPullHeadChanged } = {}) {
+  async evaluate(eventName, payload, { noteBlockedPullHead, nativeBlock, onPullHeadChanged } = {}) {
     let failed = false;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
@@ -179,7 +178,7 @@ export class ApprovalGate {
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
-      noteBlockedPullHead, onPullHeadChanged,
+      noteBlockedPullHead, nativeBlock, onPullHeadChanged,
       publishStatus: (sha, state, description, diagnostic) => {
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
@@ -246,15 +245,15 @@ export class ApprovalGate {
         if (nativeAction && pr?.number !== number) throw new Error('Mismatched approval-gate PR identity');
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
-          if (nativeAction) {
-            nativeDenial = payload.action === 'converted_to_draft' ? pr.draft === true
-              : typeof pr.body === 'string' && !mergeGate({ body: pr.body }).pass;
-          }
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
-            noteBlockedPullHead: dismissed || held || nativeDenial ? (reviewedPull) => {
+            noteBlockedPullHead: dismissed || held ? (reviewedPull) => {
               blockedPull = true;
               unapprovedPull = reviewedPull;
             } : undefined,
+            nativeBlock: nativeAction ? { action: payload.action, notify: () => {
+              nativeDenial = true;
+              blockedPull = true;
+            } } : undefined,
             onPullHeadChanged: (sha) => { changedHead = sha; },
           });
         }

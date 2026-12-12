@@ -102,7 +102,7 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  onPullHeadChanged, settleGroup = (resolve) => resolve(), rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
+  nativeBlock, onPullHeadChanged, settleGroup = (resolve) => resolve(), rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -156,6 +156,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     reviewer = { id: data.id, login };
   };
   let pullHeadBlocked = false;
+  let nativePullBlocked = false;
   let unapprovedPull;
   let headChanged = false;
   const noteHeadChange = (number, sha) => {
@@ -174,7 +175,13 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const inspectAuthorityPull = (candidate, expected) => {
     const checkLiveBase = noteBlockedPullHead && expected.head === target && typeof candidate?.base?.ref === 'string';
     const result = inspectPull(candidate, checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
-    if (!result.pass && result.sha === target) pullHeadBlocked = true;
+    if (!result.pass && result.sha === target) {
+      pullHeadBlocked = true;
+      if (nativeBlock && result.number === pull.number) {
+        nativePullBlocked ||= nativeBlock.action === 'converted_to_draft' ? candidate.draft
+          : result.gate.gates.some((gate) => !gate.ticked);
+      }
+    }
     if (checkLiveBase) requireData(candidate.base.ref === expected.base, 'Live PR base changed');
     return result;
   };
@@ -377,6 +384,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         if (pullHeadBlocked || unapprovedPull !== undefined) {
           noteBlockedPullHead?.(pullHeadBlocked ? undefined : unapprovedPull);
         }
+        if (nativePullBlocked) nativeBlock.notify();
         entries ??= await readQueue(github, repo, reviewApp ? 'main' : base, observeQueuePage);
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
         // revokes unmatched known refs when it reads a nonempty queue.
