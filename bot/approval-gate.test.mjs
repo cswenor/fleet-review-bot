@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApprovalGate, APPROVAL_GATE } from './approval-gate.mjs';
-import { REVIEW_BOT } from './identity.mjs';
+import { REPOSITORY, REVIEW_BOT } from './identity.mjs';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -454,7 +454,19 @@ test('due and non-due ledger-blocked ticks preserve the final signed dismissal r
   await assert.rejects(scheduler.tickNow(), 'the blocked due sweep still exits the tick before replay');
   assert.deepEqual(receipt(), { state: 'received', attempts: 2 });
 
-  for (let tick = 0; tick < 3; tick++) {
+  // Simulate a restart between durable receipt of a close and its first dispatch.
+  const closed = f.pulls[1];
+  const review = store.enqueue({ pr: closed.number, head_sha: closed.head.sha, base_ref: 'main',
+    due: f.gate.now(), reason: 'opened' }, f.gate.now());
+  store.receiveDelivery('close-before-dispatch', 'pull_request', {
+    action: 'closed', repository: { full_name: REPOSITORY },
+    pull_request: { ...closed, state: 'closed', merged: false, head: { ...closed.head, repo: { full_name: REPOSITORY } } },
+  }, f.gate.now());
+  f.advance(20_000);
+  await scheduler.tickNow();
+  assert.equal(store.review(review.id).status, 'cancelled', 'local close replay must not wait behind GitHub backoff');
+  assert.deepEqual(receipt(), { state: 'received', attempts: 2 }, 'a blocked dismissal does not stop local replay');
+  for (let tick = 1; tick < 3; tick++) {
     f.advance(20_000);
     await scheduler.tickNow();
     assert.deepEqual(receipt(), { state: 'received', attempts: 2 }, `non-due tick ${tick + 1} must not consume the last retry`);
