@@ -137,7 +137,8 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
           }
         }
         const budgetHealthy = githubBudget === null || githubBudget.state !== 'fault';
-        const approvalGateSweep = runtime.mode === 'off' ? null : scheduler.approvalGate?.sweep ?? null;
+        const gate = runtime.mode === 'off' ? null : scheduler.approvalGate;
+        const approvalGateSweep = gate ? { ...gate.sweep, emptyQueueDiscovery: gate.emptyQueueDiscovery } : null;
         const ok = !runtime.modeDegraded && runner === 'up' && gateway === 'up' && alive && reconciled
           && publicationFailures.length === 0 && mergeFailures.length === 0 && budgetHealthy && !approvalGateSweep?.failure;
         const failures = [

@@ -6,8 +6,9 @@ import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Store } from './store.mjs';
-import { GitHubBudget, githubPriority, withGitHubPriority } from './github-budget.mjs';
+import { GitHubBudget, githubPriority } from './github-budget.mjs';
 import { GitHubApp } from './github-app.mjs';
 import { Publisher } from './publish.mjs';
 import { Scheduler } from './scheduler.mjs';
@@ -310,199 +311,98 @@ function unbuiltTailFixture() {
   return f;
 }
 
-test('an empty queue fails live synthetic checks and preserves their group receipts', async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), 'approval-empty-queue-'));
-  const path = join(directory, 'state.sqlite');
-  let store = new Store(path);
-  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+test('empty-queue discovery reports only current exact green checks without writing', async (t) => {
   const f = queuedFixture();
-  let gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
-  await gate.reconcile();
-  assert.equal(result(f, sha('e')).conclusion, 'success');
-
-  f.queue.length = 0;
-  let refReads = 0;
-  const request = f.github.request;
-  f.github.request = async (method, endpoint, body) => {
-    if (method === 'GET' && endpoint.includes('/git/')) refReads++;
-    return request(method, endpoint, body);
-  };
-  f.advance();
-  await gate.reconcile();
-  assert.equal(refReads, 1);
-  assert.equal(result(f, sha('e')).conclusion, 'failure');
-
-  store.close();
-  store = new Store(path);
-  gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
-  assert.equal(gate.isKnownSyntheticHead(sha('e')), true);
-});
-
-test('restart denies only the current exact App check on unmatched live refs', async (t) => {
-  const f = queuedFixture();
-  const [, orphan] = f.queue;
-  const orphanHead = orphan.headCommit.oid;
   await f.gate.reconcile();
-  f.queue.pop();
-  const check = result(f, orphanHead);
-  f.checks.push({ ...check, id: 100 }, { ...check, id: 200, app: { id: f.github.appId + 1 } });
-  // A formerly green check on another live ref is no longer canonical.
-  const neutral = sha('8');
-  f.refs.push({ ref: `${f.refs[1].ref}-neutral`, object: { sha: neutral } },
-    { ref: `${f.refs[1].ref}-foreign`, object: { sha: sha('9') } },
-    { ref: `${f.refs[1].ref}-missing`, object: { sha: sha('7') } });
-  f.checks.push({ ...check, id: 101, head_sha: neutral },
-    { ...check, id: 102, head_sha: neutral, conclusion: 'neutral' },
-    { ...check, id: 103, head_sha: sha('9'), app: { id: f.github.appId + 1 } });
+  const old = result(f, sha('e'));
+  f.queue.length = 0;
+  f.checks.push({ ...old, id: 100, head_sha: sha('d'), conclusion: 'neutral' });
+  f.refs.push({ ref: `${f.refs[1].ref}-wrong-app`, object: { sha: sha('8') } },
+    { ref: `${f.refs[1].ref}-missing`, object: { sha: sha('9') } });
+  f.checks.push({ ...old, id: 101, head_sha: sha('8'), app: { id: f.github.appId + 1 } });
+  const emitted = Promise.withResolvers();
   const store = new Store(':memory:');
   t.after(() => store.close());
-  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now, log: emitted.resolve });
   const before = f.writes.length;
   await gate.reconcile();
-  assert.deepEqual(f.writes.slice(before).map(({ id, head_sha, conclusion }) => [id, head_sha, conclusion]),
-    [[100, orphanHead, 'failure']]);
-  assert.equal(result(f, sha('d')).conclusion, 'success', 'the valid built prefix must stay green');
+  const event = await Promise.race([emitted.promise, delay(1000, null, { ref: false })]);
+  assert.deepEqual(event, { event: 'app_approval_empty_queue_green_refs', head_shas: [sha('e')] });
+  assert.deepEqual(gate.emptyQueueDiscovery, { lastCompleteAt: f.gate.now(), failure: null, greenHeads: [sha('e')] });
+  assert.equal(f.writes.length, before, 'a cold observation must not change any check');
+  assert.equal(store.get('SELECT count(*) AS n FROM approval_gate_heads WHERE head_sha=?', sha('e')).n, 0);
 });
 
-test('a known omitted ref keeps review capacity when presentation is exhausted', async (t) => {
-  const f = queuedFixture();
-  const omitted = sha('e');
-  const unknown = sha('8');
-  await f.gate.reconcile();
-  f.queue.pop();
-  f.refs.push({ ref: `${f.refs[1].ref}-unknown`, object: { sha: unknown } });
-  f.checks.push({ ...result(f, omitted), id: 100, head_sha: unknown });
-  const store = new Store(':memory:');
-  t.after(() => store.close());
-  const budget = new GitHubBudget({ store, scope: 'ref-tier-parity', now: f.gate.now,
-    limits: { presentation: { charge: 1 } } });
+test('a stalled empty-queue discovery does not hold a signed review dismissal', async (t) => {
+  const f = fixture();
+  await f.gate.delivery('pull_request_review', { action: 'submitted', repository: { full_name: repository }, pull_request: f.pulls[0] });
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
   const request = f.github.request;
-  const paginate = f.github.paginate;
-  const app = new GitHubApp({
-    appId: f.github.appId, repo: repository, budget, now: f.gate.now,
-    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
-    fetchImpl: async (url, { method, body }) => {
-      const path = new URL(url).pathname;
-      if (path === '/prime') return Response.json({});
-      if (method === 'GET') return Response.json({ check_runs: await paginate(path) });
-      return Response.json(await request(method, path, JSON.parse(body)));
-    },
-  });
-  app.token = async () => 'fixture';
-  f.github.paginate = (path, key) => app.paginate(path, key);
-  f.github.request = (method, endpoint, body) => method === 'PATCH'
-    ? app.request(method, endpoint, body)
-    : request(method, endpoint, body);
-  f.advance();
-  await withGitHubPriority('presentation', () => app.request('GET', '/prime'));
-  await f.gate.reconcile();
-  assert.equal(result(f, omitted).conclusion, 'failure');
-  assert.equal(result(f, sha('d')).conclusion, 'success');
-  assert.equal(result(f, unknown).conclusion, 'success');
-  assert.equal(f.gate.sweep.failure, 'deferred');
-});
-
-test('a group built during the queue read is verified against the later ref snapshot', async () => {
-  const f = queuedFixture();
-  const last = f.queue.pop();
-  const ref = f.refs.pop();
-  const graphql = f.github.graphql;
-  let building = true;
-  f.github.graphql = async (...args) => {
-    if (building) {
-      building = false;
-      f.queue.push(last);
-      f.refs.push(ref);
+  f.github.request = (method, endpoint, body) => {
+    if (endpoint.includes('/git/matching-refs/')) {
+      assert.equal(githubPriority(), 'presentation');
+      started.resolve();
+      return release.promise;
     }
-    return graphql(...args);
+    return request(method, endpoint, body);
   };
-  await f.gate.reconcile();
-  const head = last.headCommit.oid;
-  assert.equal(result(f, head).conclusion, 'success');
-  assert.ok(f.writes.filter((write) => write.head_sha === head).every((write) => write.conclusion !== 'failure'));
+  const store = new Store(':memory:');
+  const scheduler = new Scheduler({ store, github: f.github, publisher: new Publisher({ github: f.github, store }),
+    approvalGate: f.gate, mode: 'advisory', mergeLaneEnabled: false });
+  const secret = 'fixture-webhook-secret';
+  const server = createWebhookServer({ store, scheduler, secret, appId: f.github.appId });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    release.resolve([]);
+    await scheduler.operations;
+    await new Promise((resolve) => server.close(resolve));
+    store.close();
+  });
+  const pass = scheduler.serialize(() => f.gate.reconcile());
+  await Promise.race([started.promise, delay(1000, null, { ref: false })]);
+  f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+  const body = JSON.stringify({ action: 'dismissed', repository: { full_name: repository }, pull_request: f.pulls[0] });
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body, headers: {
+    'x-github-event': 'pull_request_review', 'x-github-delivery': 'dismiss-while-observing',
+    'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`,
+  } });
+  assert.equal(response.status, 202);
+  await Promise.race([scheduler.operations, delay(1000, null, { ref: false })]);
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', 'dismiss-while-observing').state, 'processed');
+  release.resolve([]);
+  await pass;
 });
 
-test('a late empty-queue ref outage leaves ordinary PR results intact and retries the ref', async () => {
+test('a due approval sweep skipped for shared backoff makes health fail without GitHub I/O', async (t) => {
   const f = queuedFixture();
   await f.gate.reconcile();
   const lastCompleteAt = f.gate.now();
-  f.queue.length = 0;
-  const added = pr(4, sha('8'));
-  f.pulls.push(added);
-  f.reviews.set(4, approved(added.head.sha));
-  const request = f.github.request;
-  let unavailable = true;
-  f.github.request = (method, path, body) => {
-    if (unavailable && path.includes('/git/matching-refs/')) throw new Error('Temporary ref enumeration failure');
-    return request(method, path, body);
-  };
+  const store = new Store(':memory:');
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: f.gate, now: f.gate.now,
+    mode: 'advisory', mergeLaneEnabled: false });
+  const server = createWebhookServer({ store, scheduler, secret: 'fixture', now: f.gate.now, revision: sha('a'),
+    fetchImpl: async () => ({ ok: true }) });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise((resolve) => server.close(resolve)); store.close(); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  let outbound = 0;
+  f.github.request = f.github.graphql = async () => { outbound++; throw new Error('Pending GitHub throttle'); };
+  f.github.retryAt = f.gate.now() + 600000;
+  await scheduler.tickNow();
+  assert.equal((await fetch(`${base}/health`)).status, 200);
   f.advance();
-  await f.gate.reconcile();
-  assert.equal(result(f, sha('a')).conclusion, 'success');
-  assert.equal(result(f, added.head.sha).conclusion, 'success');
-  assert.equal(result(f, sha('e')).conclusion, 'success');
-  assert.deepEqual(f.gate.sweep, { lastCompleteAt, failure: 'error' });
-
-  unavailable = false;
-  f.advance();
-  await f.gate.reconcile();
-  assert.equal(result(f, sha('e')).conclusion, 'failure');
-  assert.equal(result(f, added.head.sha).conclusion, 'success');
-  assert.deepEqual(f.gate.sweep, { lastCompleteAt: f.gate.now(), failure: null });
+  await scheduler.tickNow();
+  scheduler.lastTickCompletedAt = f.gate.now();
+  const response = await fetch(`${base}/health`);
+  assert.equal(response.status, 503);
+  const { approvalGateSweep } = await response.json();
+  assert.equal(approvalGateSweep.failure, 'deferred');
+  assert.equal(approvalGateSweep.lastCompleteAt, lastCompleteAt);
+  assert.equal((await fetch(`${base}/ready`)).status, 200);
+  assert.equal(outbound, 0);
 });
-
-for (const fault of ['lost before write', 'lost after write', 'presentation budget']) {
-  test(`unmatched ref recovery after ${fault} leaves ordinary work and other eligible refs alone`, async (t) => {
-    const f = queuedFixture();
-    await f.gate.reconcile();
-    f.queue.length = 0;
-    f.pulls[0].labels = [{ name: 'hold' }];
-    const first = sha('d');
-    const second = sha('e');
-    const path = `${root}/check-runs/${result(f, first).id}`;
-    const request = f.github.request;
-    const store = new Store(':memory:');
-    t.after(() => store.close());
-    const budget = new GitHubBudget({
-      store, scope: 'ref-sweep-budget', now: f.gate.now,
-      limits: { presentation: { charge: 1 } },
-    });
-    const app = new GitHubApp({
-      appId: f.github.appId, repo: repository, budget, now: f.gate.now,
-      privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
-      fetchImpl: async (url, { method, body }) => Response.json(await request(method, new URL(url).pathname, JSON.parse(body))),
-    });
-    app.token = async () => 'fixture';
-    let faultActive = true;
-    f.github.request = async (method, endpoint, body) => {
-      if (method !== 'PATCH' || ![path, `${root}/check-runs/${result(f, second).id}`].includes(endpoint)) {
-        return request(method, endpoint, body);
-      }
-      assert.equal(githubPriority(), 'presentation');
-      if (!faultActive) return request(method, endpoint, body);
-      if (fault === 'presentation budget') return app.request(method, endpoint, body);
-      if (endpoint !== path) return request(method, endpoint, body);
-      if (fault === 'lost after write') await request(method, endpoint, body);
-      throw new Error('Lost PATCH response');
-    };
-    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
-    await gate.reconcile();
-    assert.equal(result(f, sha('a')).conclusion, 'failure', 'normal work precedes supplemental refs');
-    assert.equal(result(f, first).conclusion, fault === 'lost before write' ? 'success' : 'failure');
-    assert.equal(result(f, second).conclusion, fault === 'presentation budget' ? 'success' : 'failure');
-    assert.deepEqual(gate.sweep, { lastCompleteAt: null, failure: fault === 'presentation budget' ? 'deferred' : 'error' });
-
-    faultActive = false;
-    const before = f.writes.length;
-    f.advance();
-    await gate.reconcile();
-    assert.deepEqual(f.writes.slice(before).map(({ head_sha }) => head_sha),
-      fault === 'lost before write' ? [first] : fault === 'presentation budget' ? [second] : []);
-    assert.deepEqual(gate.sweep, { lastCompleteAt: f.gate.now(), failure: null });
-    assert.equal(result(f, first).conclusion, 'failure');
-    assert.equal(result(f, second).conclusion, 'failure');
-  });
-}
 
 for (const [trigger, observation] of [
   ['dismissal', 'empty'],

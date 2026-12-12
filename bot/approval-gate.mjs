@@ -13,6 +13,8 @@ const deferredSweep = (error) => ['github_budget_deferred', 'github_rate_limited
 // Only the deployed App's installation token publishes this check. Actions
 // callers retain the generic hold-only status; no PR workflow is authority.
 export class ApprovalGate {
+  #discovery;
+
   constructor({ github, store = null, now = Date.now, intervalMs = 300000, reviewer = REVIEW_BOT, wait = sleep, log = () => {} }) {
     this.github = github;
     this.store = store;
@@ -20,6 +22,7 @@ export class ApprovalGate {
     this.intervalMs = intervalMs;
     this.nextAt = 0;
     this.sweep = { lastCompleteAt: null, failure: null };
+    this.emptyQueueDiscovery = { lastCompleteAt: null, failure: null, greenHeads: [] };
     this.reviewer = reviewer;
     this.wait = wait;
     this.log = log;
@@ -74,7 +77,7 @@ export class ApprovalGate {
     let newest = null;
     for (const check of checks) {
       if (check.name === APPROVAL_GATE && check.head_sha === sha && check.app?.id === Number(this.github.appId)
-        && Number.isSafeInteger(check.id) && check.id > (newest?.id ?? 0)) newest = check;
+        && Number.isSafeInteger(check.id) && (!newest || check.id > newest.id)) newest = check;
     }
     return newest;
   }
@@ -109,12 +112,6 @@ export class ApprovalGate {
     if (pending && existing) return;
     const conclusion = state === 'success' ? 'success' : 'failure';
     if (!pending && existing?.status === 'completed' && existing.conclusion === conclusion) return;
-    return this.#writeCheck(sha, state, description, existing, true);
-  }
-
-  async #writeCheck(sha, state, description, existing, track) {
-    const pending = state === 'pending';
-    const conclusion = state === 'success' ? 'success' : 'failure';
     const body = {
       name: APPROVAL_GATE, external_id: `fleet-app-approval:${sha}`,
       status: pending ? 'in_progress' : 'completed',
@@ -131,7 +128,7 @@ export class ApprovalGate {
     try {
       // The remote write may succeed without a response, or outlive this process.
       // A restart must read GitHub, never trust the previous local conclusion.
-      if (track) this.store?.run('UPDATE approval_gate_heads SET check_run_id=NULL,conclusion=NULL WHERE app_id=? AND repo=? AND head_sha=?',
+      this.store?.run('UPDATE approval_gate_heads SET check_run_id=NULL,conclusion=NULL WHERE app_id=? AND repo=? AND head_sha=?',
         this.github.appId, this.github.repo, sha);
       const receipt = await this.github.request(method, path, body);
       if (!Number.isSafeInteger(receipt?.id) || receipt.head_sha !== sha
@@ -139,22 +136,20 @@ export class ApprovalGate {
         || receipt.status !== body.status || (!pending && receipt.conclusion !== conclusion)) {
         throw new Error('Approval-gate publication unconfirmed');
       }
-      if (track) {
-        this.checks.set(sha, receipt);
-        this.store?.run('UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
-          receipt.id, pending ? null : conclusion, this.github.appId, this.github.repo, sha);
-      }
+      this.checks.set(sha, receipt);
+      this.store?.run('UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
+        receipt.id, pending ? null : conclusion, this.github.appId, this.github.repo, sha);
     } catch (error) {
       if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation'
         && githubRequestNotDispatched(error, method, path)) {
         // An unsent receipt-only write must not force a higher-priority read later.
-        if (track && existing) this.store?.run(
+        if (existing) this.store?.run(
           'UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
           existing.id, ['success', 'failure'].includes(existing.conclusion) ? existing.conclusion : null,
           this.github.appId, this.github.repo, sha);
         return false;
       }
-      if (track) this.checks.set(sha, undefined); // Reconcile an ambiguous write by reading.
+      this.checks.set(sha, undefined); // Reconcile an ambiguous write by reading.
       throw error;
     }
   }
@@ -354,55 +349,47 @@ export class ApprovalGate {
     if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
   }
 
-  async #queueRefs() {
-    // Matching references returns the full prefix, independently of queue membership.
-    const refs = await this.github.request('GET', `${this.base}/git/matching-refs/${QUEUE_REFS.slice('refs/'.length)}`);
-    if (!Array.isArray(refs)) throw new Error('Unknown approval-gate queue refs');
-    const byHead = new Map();
-    for (const ref of refs) {
-      const sha = ref?.object?.sha;
-      if (!ref?.ref?.startsWith(QUEUE_REFS) || !SHA.test(sha)) throw new Error('Invalid approval-gate queue ref');
-      byHead.set(sha, byHead.has(sha) ? null : ref.ref);
-    }
-    return byHead;
+  deferSweep() {
+    if (this.now() >= this.nextAt) this.sweep = { ...this.sweep, failure: 'deferred' };
   }
 
-  async #reconcileUnmatched(heads, priority) {
-    return withGitHubPriority(priority, async () => {
-      let failure = null;
-      for (const sha of heads) {
-        let reason;
-        try {
-          // Re-read the canonical check, never create one here, and don't
-          // turn newly discovered refs into review-priority receipts on retry.
+  #observeEmptyQueue() {
+    // Diagnostic reads must not occupy the scheduler's signed-delivery chain
+    // or mutate the check and dependency caches used by its writer.
+    this.#discovery ??= withGitHubPriority('presentation', async () => {
+      try {
+        const refs = await this.github.request('GET', `${this.base}/git/matching-refs/${QUEUE_REFS.slice('refs/'.length)}`);
+        if (!Array.isArray(refs)) throw new Error('Unknown approval-gate queue refs');
+        const heads = new Set();
+        for (const ref of refs) {
+          const sha = ref?.object?.sha;
+          if (!ref?.ref?.startsWith(QUEUE_REFS) || !SHA.test(sha)) throw new Error('Invalid approval-gate queue ref');
+          heads.add(sha);
+        }
+        const greenHeads = [];
+        for (const sha of heads) {
           const check = await this.#liveCheck(sha);
-          const track = this.checks.has(sha);
-          if (track) this.checks.set(sha, check);
-          if (check?.status !== 'completed' || check.conclusion !== 'success') continue;
-          if (await this.#writeCheck(sha, 'failure', 'Current synthetic queue membership could not be verified', check, track) === false) {
-            reason = 'deferred';
-          }
-        } catch (error) {
-          reason = deferredSweep(error) ? 'deferred' : 'error';
+          if (check?.status === 'completed' && check.conclusion === 'success') greenHeads.push(sha);
         }
-        if (reason) {
-          this.log({ event: 'app_approval_unmatched_ref_failed', head_sha: sha, reason });
-          if (reason === 'deferred') return reason;
-          failure = reason;
-        }
+        this.emptyQueueDiscovery = { lastCompleteAt: this.now(), failure: null, greenHeads };
+        if (greenHeads.length) this.log({ event: 'app_approval_empty_queue_green_refs', head_shas: greenHeads });
+      } catch (error) {
+        const failure = deferredSweep(error) ? 'deferred' : 'error';
+        this.emptyQueueDiscovery = { ...this.emptyQueueDiscovery, failure };
+        this.log({ event: 'app_approval_empty_queue_ref_scan_failed', reason: failure });
       }
-      return failure;
-    });
+    }).finally(() => { this.#discovery = undefined; });
   }
 
   async reconcile() {
     if (this.now() < this.nextAt) return;
     this.nextAt = this.now() + this.intervalMs;
-    const failures = [];
     this.observed = new Set();
+    let complete = false;
+    let entries;
+    const failures = [];
     try {
-      let entries;
-      let refs;
+      let refs = [];
       try {
         try { await this.evaluate('approval_reconcile', { action: 'reconcile' }); }
         catch (error) {
@@ -410,19 +397,13 @@ export class ApprovalGate {
           failures.push(error);
         }
         entries = await readQueue(this.adapter, this.repo, 'main');
-        if (entries.length) refs = await this.#queueRefs();
-      } catch (error) {
-        if (!deferredSweep(error)) await this.revokeKnown();
-        throw error;
-      }
-      if (!entries.length) {
-        try { refs = await withGitHubPriority('presentation', () => this.#queueRefs()); }
-        catch (error) {
-          this.sweep = { ...this.sweep, failure: deferredSweep(error) ? 'deferred' : 'error' };
-          this.log({ event: 'app_approval_empty_queue_ref_scan_failed', reason: this.sweep.failure });
-          if (failures.length) throw new AggregateError(failures, 'Approval-gate reconciliation incomplete');
-          return;
+        if (entries.length) {
+          refs = await this.github.request('GET', `${this.base}/git/matching-refs/heads/gh-readonly-queue/main/`);
+          if (!Array.isArray(refs)) throw new Error('Unknown approval-gate queue refs');
         }
+      } catch (error) {
+        await this.revokeKnown();
+        throw error;
       }
       // One group's failed publication must not skip validation of later heads.
       const built = new Set();
@@ -431,15 +412,15 @@ export class ApprovalGate {
         const sha = entry?.headCommit?.oid;
         built.add(sha);
         try {
-          const ref = refs.get(sha);
-          if (ref === null) continue; // Ambiguous refs use the existing-check-only path.
-          if (ref === undefined) {
+          const matches = refs.filter((ref) => ref.object?.sha === sha
+            && ref.ref?.startsWith('refs/heads/gh-readonly-queue/main/'));
+          if (matches.length !== 1) {
             await this.publish(sha, 'failure', 'Current synthetic queue ref could not be verified',
               typeof sha === 'string' && SHA.test(sha) ? { stage: 'resolve', reason: 'ref_unverified', group_head: sha } : undefined);
             continue;
           }
           await this.evaluate('merge_group', { action: 'checks_requested', merge_group: {
-            head_sha: sha, base_sha: entry?.baseCommit?.oid, base_ref: 'refs/heads/main', head_ref: ref,
+            head_sha: sha, base_sha: entry?.baseCommit?.oid, base_ref: 'refs/heads/main', head_ref: matches[0].ref,
           } });
         } catch (error) {
           try { await this.revokeKnown([sha]); }
@@ -447,35 +428,35 @@ export class ApprovalGate {
           failures.push(error);
         }
       }
-      const legacy = [];
-      const supplemental = [];
-      for (const [sha, ref] of refs) {
-        if (!built.has(sha)) {
-          (entries.length && this.checks.has(sha) ? legacy : supplemental).push(sha);
-        } else if (ref === null) supplemental.push(sha);
+      // Queue data and refs are read separately. A known ref without a built
+      // entry is unverified, not retired. Revoke it and keep its receipt.
+      const unmatched = new Set();
+      for (const ref of refs) {
+        const sha = ref.object?.sha;
+        if (ref.ref?.startsWith('refs/heads/gh-readonly-queue/main/')
+          && this.checks.has(sha) && !built.has(sha)) unmatched.add(sha);
       }
-      const reviewFailure = await this.#reconcileUnmatched(legacy, 'review');
-      const failure = reviewFailure === 'deferred' ? reviewFailure
-        : await this.#reconcileUnmatched(supplemental, 'presentation') ?? reviewFailure;
+      if (unmatched.size) {
+        try { await this.revokeKnown(unmatched); }
+        catch (error) { failures.push(error); }
+      }
+      complete = failures.length === 0;
       if (failures.length) throw new AggregateError(failures, 'Approval-gate reconciliation incomplete');
-      if (failure) {
-        this.sweep = { ...this.sweep, failure };
-        return;
-      }
-      for (const sha of this.checks.keys()) {
-        // Preserve the existing synthetic alias protection while the queue is empty.
-        if (refs.has(sha) || this.observed.has(sha) || (!entries.length && this.isKnownSyntheticHead(sha))) continue;
+    } catch (error) {
+      this.sweep = { ...this.sweep, failure: deferredSweep(error) || this.now() < this.github.retryAt ? 'deferred' : 'error' };
+      throw error;
+    } finally {
+      if (complete) for (const sha of this.checks.keys()) {
+        // Read-only empty-queue diagnostics cannot retire a known group.
+        if (this.observed.has(sha) || (!entries.length && this.isKnownSyntheticHead(sha))) continue;
         this.checks.delete(sha);
         this.dependencies.delete(sha);
         this.store?.run('DELETE FROM approval_gate_heads WHERE app_id=? AND repo=? AND head_sha=?',
           this.github.appId, this.github.repo, sha);
       }
-      this.sweep = { lastCompleteAt: this.now(), failure: null };
-    } catch (error) {
-      this.sweep = { ...this.sweep, failure: deferredSweep(error) ? 'deferred' : 'error' };
-      throw error;
-    } finally {
       this.observed = null;
     }
+    this.sweep = { lastCompleteAt: this.now(), failure: null };
+    if (!entries.length) this.#observeEmptyQueue();
   }
 }

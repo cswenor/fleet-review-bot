@@ -379,7 +379,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         }
         entries ??= await readQueue(github, repo, reviewApp ? 'main' : base, observeQueuePage);
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
-        // revokes green checks on live refs without a verified built group.
+        // revokes unmatched known refs when it reads a nonempty queue.
         const affected = entries.filter((entry) => !isUnbuiltQueueEntry(entry) && (!reviewApp
           || groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
             .some((member) => member.pullRequest.number === pull.number || member.pullRequest.headRefOid === target)));
