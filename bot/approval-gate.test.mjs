@@ -517,6 +517,38 @@ test('a confirmed hold revokes member groups even if the review lookup fails', a
   for (const head of [sha('a'), sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'failure');
 });
 
+test('the visible affected group gets the remaining budget before historical receipts', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const currentHead = sha('9');
+  f.queue.length = 1;
+  f.queue[0].headCommit = { oid: currentHead };
+  f.refs[0].object = { sha: currentHead };
+  await f.gate.delivery('merge_group', { ...f.payload, merge_group: {
+    ...f.payload.merge_group, head_sha: currentHead, base_sha: sha('c'), head_ref: f.refs[0].ref,
+  } });
+  assert.equal(result(f, currentHead).conclusion, 'success');
+  f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+  const request = f.github.request;
+  const graphql = f.github.graphql;
+  let remaining = 3; // Evaluated PR head invalidation, one queue read, one group invalidation.
+  const reserve = () => {
+    if (remaining-- <= 0) throw new Error('Review request budget exhausted');
+  };
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'PATCH') reserve();
+    return request(method, endpoint, body);
+  };
+  f.github.graphql = (...args) => {
+    reserve();
+    return graphql(...args);
+  };
+  await assert.rejects(f.delivery('pull_request_review', 'dismissed'));
+  assert.equal(result(f, sha('a')).conclusion, 'failure');
+  assert.equal(result(f, currentHead).conclusion, 'failure');
+  for (const head of [sha('d'), sha('e')]) assert.equal(result(f, head).conclusion, 'success');
+});
+
 test('a failed group write follows the held PR head failure without revoking an unrelated legacy group', async () => {
   const f = queuedFixture();
   await f.gate.reconcile();

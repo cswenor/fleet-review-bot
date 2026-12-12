@@ -98,7 +98,7 @@ function snapshot(members) {
   return JSON.stringify(members, (key, value) => key === 'state' ? undefined : value);
 }
 
-export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, revokeBlockedPullGroups,
+export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
   settleGroup = (resolve) => resolve(), rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
@@ -235,7 +235,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     await status(target, 'pending', 'Inspecting live holds and complete queue membership');
     requireData(typeof reviewApp === 'string' && (!reviewApp
       || /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(reviewApp)), 'Invalid Review App slug');
-    if (!revokeBlockedPullGroups) await resolveReviewer();
+    if (!noteBlockedPullHead) await resolveReviewer();
     if (group) {
       requireData(context.eventName === 'merge_group' && event.action === 'checks_requested', 'Unsupported merge group event');
       requireData(typeof group.base_ref === 'string' && group.base_ref.startsWith('refs/heads/')
@@ -334,9 +334,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // GitHub has no atomic read/check/merge API; this is not a race-free
       // guarantee. A revoked group requires a fresh group evaluation.
       try {
-        // A queue read can omit a still-live group. Revoke known dependencies
-        // after failing the current PR head, not merely on receipt of a webhook.
-        if (pullHeadBlocked) await revokeBlockedPullGroups?.();
+        // A queue read can omit a still-live group. Report positive evidence after
+        // the head write so the caller can revoke receipts after queue invalidation.
+        if (pullHeadBlocked) noteBlockedPullHead?.();
         entries = await readQueue(github, repo, reviewApp ? 'main' : base);
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
         // revokes unmatched known refs when it reads a nonempty queue.

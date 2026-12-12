@@ -148,7 +148,7 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload, revokeBlockedPullGroups) {
+  async evaluate(eventName, payload, noteBlockedPullHead) {
     let failed = false;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
@@ -156,7 +156,7 @@ export class ApprovalGate {
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
-      revokeBlockedPullGroups,
+      noteBlockedPullHead,
       publishStatus: (sha, state, description, diagnostic) => {
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
@@ -194,6 +194,7 @@ export class ApprovalGate {
     if (payload.repository?.full_name !== this.github.repo) return;
     let number;
     let head = payload.pull_request?.head?.sha;
+    let blockedPull = false;
     let receiptRevocationError;
     try {
       if (event === 'merge_group' && payload.action === 'checks_requested') {
@@ -210,16 +211,7 @@ export class ApprovalGate {
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr },
-            dismissed || held ? () => {
-              const groups = [];
-              for (const [sha, members] of this.dependencies) {
-                if (members?.some((member) => member.number === number)) groups.push(sha);
-              }
-              return this.revokeKnown(groups, 'Member approval or hold blocked; re-evaluation required').catch((error) => {
-                // Receipt-only failures are retryable, but do not imply unknown queue membership.
-                receiptRevocationError = error;
-              });
-            } : undefined);
+            dismissed || held ? () => { blockedPull = true; } : undefined);
         }
       }
     } catch (error) {
@@ -227,6 +219,19 @@ export class ApprovalGate {
         ? [payload.merge_group?.head_sha].filter((sha) => SHA.test(sha))
         : this.affectedPull(number, head));
       throw error;
+    } finally {
+      if (blockedPull) {
+        // Give visible groups and the existing queue-error fallback first use of the request budget.
+        const groups = [];
+        for (const [sha, members] of this.dependencies) {
+          if (members?.some((member) => member.number === number)) groups.push(sha);
+        }
+        try {
+          await this.revokeKnown(groups, 'Member approval or hold blocked; re-evaluation required');
+        } catch (error) {
+          receiptRevocationError = error;
+        }
+      }
     }
     if (receiptRevocationError) throw receiptRevocationError;
   }
