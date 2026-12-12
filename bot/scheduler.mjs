@@ -309,7 +309,7 @@ export class Scheduler {
       try {
         if (!exhausted && remaining.length) await this.applyDeliveryOperations(id, remaining, true);
       } finally {
-        await this.drainDeliveryRevocations(id);
+        await this.drainDeliveryRevocations(id, { recoveryOnly: true });
       }
       if (exhausted && remaining?.length !== 0) throw new Error('Delivery retries exhausted');
       this.store.processedDelivery(id, this.now());
@@ -394,9 +394,9 @@ export class Scheduler {
       else await this.resumeCancellationTerminals(pr);
     } finally { await this.disarm(pr); }
   }
-  async drainDeliveryRevocations(id) {
+  async drainDeliveryRevocations(id, options) {
     if (!this.store.hasPendingRevocations(id)) return;
-    await this.approvalGate?.drainRevocations(id);
+    await this.approvalGate?.drainRevocations(id, options);
     if (this.store.hasPendingRevocations(id)) throw new Error('Approval-gate revocations pending');
   }
   async retryReceivedNow({ plansOnly = false } = {}) {

@@ -203,13 +203,13 @@ export class ApprovalGate {
     yield* pending.values();
   }
 
-  async drainRevocations(id, onlyHeads) {
+  async drainRevocations(id, { onlyHeads, recoveryOnly = false } = {}) {
     let failure;
     let normalFailed = false;
     for (const target of this.orderedRevocations(id)) {
       if (onlyHeads && !onlyHeads.has(target.head_sha)) continue;
       const normal = target.priority < REVOCATION_ORDER.listed;
-      if (!normal && normalFailed) break;
+      if (!normal && normalFailed && !recoveryOnly) break;
       try {
         const completed = await withGitHubPriority(normal ? 'review' : 'presentation',
           () => this.publish(target.head_sha, 'failure', 'Previously observed queue or PR authority blocked; re-evaluation required'));
@@ -438,7 +438,7 @@ export class ApprovalGate {
       throw error;
     } finally {
       if (!journalError && savedNormal?.size) {
-        try { await this.drainRevocations(id, savedNormal); }
+        try { await this.drainRevocations(id, { onlyHeads: savedNormal }); }
         catch (cause) {
           throw Object.assign(new Error('Saved normal approval revocations pending', { cause }),
             { code: 'approval_gate_normal_retry_pending' });

@@ -175,7 +175,15 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   });
   const inspectAuthorityPull = (candidate, expected) => {
     const checkLiveBase = noteBlockedPullHead && expected.head === target && typeof candidate?.base?.ref === 'string';
-    const result = inspectPull(candidate, checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
+    const driftedMember = group && expected.head && candidate?.head?.sha !== expected.head;
+    const result = inspectPull(candidate, driftedMember ? { ...expected, head: undefined }
+      : checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
+    if (driftedMember) {
+      // The identity and metadata match the live member, not the queue SHA.
+      // Deny the synthetic check; do not infer a failure for the member's SHA.
+      recordDenials?.([target], result.number, false, true);
+      requireData(false, 'Stale event head');
+    }
     if (!result.pass) {
       deniedBy = result.number;
       const firstHeadVeto = result.sha === target && !pullHeadBlocked;

@@ -800,6 +800,98 @@ test(`promotion preserves receipt-map order with one presentation slot (retry: $
 });
 }
 
+test('verified merge-group member drift survives failed writes and delivery exhaustion', async (t) => {
+  const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-group-member-drift-'));
+  const path = join(directory, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const start = () => {
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    return new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
+  };
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await gate.delivery('merge_group', f.payload);
+  const target = f.payload.merge_group.head_sha;
+  const checkId = result(f, target).id;
+  const drift = sha('8');
+  f.pulls[0].head.sha = drift;
+  const request = f.github.request;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'PATCH' && endpoint.endsWith(`/${checkId}`) && body?.conclusion === 'failure') {
+      throw new Error('Group check temporarily unwritable');
+    }
+    return request(method, endpoint, body);
+  };
+  const id = 'confirmed-group-member-drift';
+  store.receiveDelivery(id, 'merge_group', f.payload, f.gate.now());
+  let scheduler = start();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await assert.rejects(scheduler.processDelivery(id));
+    f.advance();
+  }
+  assert.equal(result(f, target).conclusion, 'success');
+  store.close();
+
+  f.github.request = request;
+  f.queue.length = 0;
+  store = new Store(path);
+  scheduler = start();
+  await scheduler.retryReceivedNow();
+  assert.equal(result(f, target).conclusion, 'failure');
+  assert.equal(result(f, drift), undefined, 'only the synthetic check was denied');
+});
+
+test('exhausted recovery pays independent saved receipts after a hard normal failure', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await gate.reconcile();
+  f.queue.length = 0;
+  const original = f.pulls[0];
+  const drift = sha('8');
+  const group = sha('e');
+  const checkId = result(f, group).id;
+  const request = f.github.request;
+  const app = exhaustedPresentationApp(f, store);
+  let liveReads = 0;
+  let presentationAvailable = false;
+  let normalAvailable = false;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1` && ++liveReads === 2) original.head.sha = drift;
+    if (!normalAvailable && body?.head_sha === drift && body?.conclusion === 'failure') {
+      throw new Error('Orphaned normal check unavailable');
+    }
+    if (!presentationAvailable && method === 'PATCH' && endpoint.endsWith(`/${checkId}`)) {
+      return app.request(method, endpoint, body);
+    }
+    return request(method, endpoint, body);
+  };
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now, mergeLaneEnabled: false });
+  const id = 'independent-exhausted-receipt';
+  store.receiveDelivery(id, 'pull_request_review', {
+    action: 'dismissed', repository: { full_name: repository }, pull_request: original,
+  }, f.gate.now());
+  await assert.rejects(scheduler.processDelivery(id));
+  original.head.sha = sha('9');
+  f.reviews.set(1, approved(original.head.sha));
+  presentationAvailable = true;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    f.advance();
+    await assert.rejects(scheduler.processDelivery(id));
+    assert.equal(result(f, group).conclusion, 'success', 'the failed normal phase still blocks fresh presentation');
+  }
+
+  f.advance();
+  await assert.rejects(scheduler.processDelivery(id), /Orphaned normal check unavailable/u);
+  assert.equal(result(f, group).conclusion, 'failure');
+  normalAvailable = true;
+  f.advance();
+  await scheduler.retryReceivedNow();
+  assert.equal(result(f, drift).conclusion, 'failure', 'the original hard error did not erase the normal obligation');
+});
+
 test('a cold pending check cannot outrun the journal for a fetched hold', async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-cold-hold-'));
