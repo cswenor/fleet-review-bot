@@ -291,16 +291,22 @@ export class ApprovalGate {
 
   async revokeReceiptGroups(number, head, deniedHead, changedHead) {
     let failed = false;
-    for (const [sha, members] of this.dependencies) {
-      // Denial applies to the shared SHA; drift alone applies only to the changing PR.
-      if (!members?.some((member) => member.head === deniedHead || (changedHead && member.number === number))) continue;
-      try {
-        if (await this.publish(sha, 'failure', 'Queue approval or hold authority blocked; re-evaluation required') === false) {
-          this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });
-          break;
+    // Keep the existing member revocations ahead of newly covered SHA-only
+    // receipts so the latter cannot spend their presentation budget.
+    revocation: for (const listed of [true, false]) {
+      if (!listed && !deniedHead) break;
+      for (const [sha, members] of this.dependencies) {
+        const listedMatch = Boolean(members?.some((member) =>
+          member.number === number && (changedHead || member.head === deniedHead)));
+        if (listedMatch !== listed || (!listed && !members?.some((member) => member.head === deniedHead))) continue;
+        try {
+          if (await this.publish(sha, 'failure', 'Queue approval or hold authority blocked; re-evaluation required') === false) {
+            this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });
+            break revocation;
+          }
+        } catch {
+          failed = true;
         }
-      } catch {
-        failed = true;
       }
     }
     if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
