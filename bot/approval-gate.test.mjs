@@ -416,15 +416,18 @@ async function retrySignedRevocationThroughBackoff(t, event, action) {
   let dispatched = 0;
   let pauseLookup;
   let pauseInstallation;
+  let installationUnavailable = false;
   const request = f.github.request;
   const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
   const app = new GitHubApp({ appId: f.github.appId, privateKey, repo: REPOSITORY, budget, now: f.gate.now,
+    sleep: async () => {}, // The durable clock advances only at explicit test boundaries.
     fetchImpl: async (url, { method }) => {
       dispatched++;
       const { pathname } = new URL(url);
       if (pathname === '/fixture-backoff') return Response.json({}, { headers: { 'retry-after': '5' } });
       if (pathname === '/fixture-rate-limit') return Response.json({}, { status: 429, headers: { 'retry-after': '1' } });
-      if (pathname === `/repos/${REPOSITORY}/installation` && pauseInstallation) {
+      if (pathname === `/repos/${REPOSITORY}/installation`) {
+        if (installationUnavailable) return Response.json({}, { status: 503, headers: { 'retry-after': '1' } });
         pauseInstallation.admitted();
         await pauseInstallation.resume;
         return Response.json({ id: 1 });
@@ -525,6 +528,14 @@ async function retrySignedRevocationThroughBackoff(t, event, action) {
   }
   assert.equal(dispatched, beforeAuthRace + 2, 'only installation lookup and concurrent request dispatched');
   assert.equal(updated(), lastAttempt, 'local backoff during token refresh must also preserve the retry receipt');
+  assert.deepEqual(receipt(), { state: 'received', attempts: 2 });
+  f.advance(1_000);
+
+  installationUnavailable = true;
+  const beforeAuthRetry = dispatched;
+  await scheduler.retryReceivedNow();
+  assert.equal(dispatched, beforeAuthRetry + 1, '503 sends the auth lookup but no auth retry or PR read');
+  assert.equal(updated(), lastAttempt, 'backoff refusing an auth retry must not charge the unsent PR read');
   assert.deepEqual(receipt(), { state: 'received', attempts: 2 });
   app.cachedToken = warmToken;
   f.advance(1_000);

@@ -23,7 +23,9 @@ export function githubRequestRejected(error, method, path, status) {
 function localAdmission(callback, method, path, attempted = false) {
   try { return callback(); }
   catch (error) {
-    if (error && typeof error === 'object') requestDispatch.set(error, { method, path, notDispatched: !attempted });
+    if (error && typeof error === 'object') requestDispatch.set(error, {
+      method, path, notDispatched: !attempted, localBackoff: error.serverBackoff || error.code === 'github_rate_limited',
+    });
     throw error;
   }
 }
@@ -236,8 +238,10 @@ export class GitHubApp {
       try {
         token = await this.token();
       } catch (error) {
-        const unsentAuth = requestDispatch.get(error)?.notDispatched === true;
-        const localRateLimit = options.onDispatch && unsentAuth && error.code === 'github_rate_limited';
+        // A terminal local refusal during an auth retry is independent of
+        // whether an earlier auth call ran. The target has not reached send().
+        const localBackoff = requestDispatch.get(error)?.localBackoff === true;
+        const localRateLimit = options.onDispatch && localBackoff && error.code === 'github_rate_limited';
         if (error.code !== 'github_budget_deferred' && !localRateLimit) throw error;
         // The shared auth failure may be reused by several outer requests.
         // Mark this request as unsent without changing the auth error's provenance.
@@ -245,7 +249,7 @@ export class GitHubApp {
           ? Object.assign(new Error(error.message), { code: error.code, retryAt: error.retryAt, github: error.github })
           : new GitHubBudgetDeferred(priority, error.retryAt, error.reason);
         deferred.cause = error;
-        deferred.serverBackoff = error.serverBackoff && unsentAuth;
+        deferred.serverBackoff = localBackoff;
         requestDispatch.set(deferred, { method, path, notDispatched: true });
         throw deferred;
       }
