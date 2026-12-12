@@ -191,6 +191,8 @@ export class Mirror {
       if (!proven) return null;
       const policy = await this.policyReceipt(mainSha);
       if (!sameReviewPolicy(policy, prior.policy)) return null;
+      // Carry can rescore an ordinary verdict, but cannot apply a head-local grant.
+      if (policy.operator_exemptions) delete policy.operator_exemptions.overrides;
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       if (settledBaseline && baseSha !== previous.base_sha) return null;
       const commits = (await this.git('log', '--reverse', '--format=%H%x00%s', `${baseSha}..${row.head_sha}`)).trimEnd()
@@ -228,7 +230,7 @@ export class Mirror {
       const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
         ? previous.head_sha : undefined;
       // Only the matching snapshot's rules travel with the review. The digest
-      // still covers the entire trusted file for delta/carry compatibility.
+      // attests to the entire trusted file, but does not govern review reuse.
       if (policy.operator_exemptions?.overrides) {
         policy.operator_exemptions.overrides = policy.operator_exemptions.overrides
           .filter(({ pr, head }) => pr === row.pr && head === row.head_sha);

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { APPROVER_NAMES } from './identity.mjs';
 import { findingsForPublication } from './verdict.mjs';
-import { blockerFields, OPERATOR_EXEMPTIONS_PATH } from './operator-exemptions.mjs';
+import { OPERATOR_EXEMPTIONS_PATH } from './operator-exemptions.mjs';
 
 export function prContextDigest(pr) {
   return createHash('sha256').update(JSON.stringify([pr.title, pr.body ?? ''])).digest('hex');
@@ -21,8 +21,8 @@ export function sanitize(text, { secrets = [], limit = 65000, neutralizeMentions
   const suffix = '\n…[truncated]';
   return result.length > limit ? result.slice(0, Math.max(0, limit - suffix.length)) + suffix : result;
 }
-function copyableBlocker(finding, secrets) {
-  const fields = blockerFields(finding);
+function copyableBlocker(fields, secrets) {
+  if (!fields) return '';
   if (Object.values(fields).some((value) => typeof value === 'string'
     && sanitize(value, { secrets, limit: Infinity, neutralizeMentions: false }) !== value)) return '';
   // Escape mentions and Markdown fence characters without modifying the JSON values.
@@ -87,7 +87,7 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
     text: sanitize(findings.map((finding) => `${finding.id} ${finding.severity} ${finding.status}: ${finding.file}:${finding.line}\n${finding.title}\nCategory: ${finding.category ?? 'unavailable'}\nScenario: ${finding.scenario}\nResolution: ${finding.resolution_reason ?? ''}`
       + (finding.category === 'simplicity' ? `\nStock replacement: ${finding.stock_replacement}\nIntroduced by PR: ${finding.introduced_by_pr}` : '')
       + (finding.severity === 'blocking' && review.policy?.operator_exemptions
-        ? copyableBlocker(finding, secrets) : '')).join('\n\n')
+        ? copyableBlocker(review.overrideBlockers?.[finding.id], secrets) : '')).join('\n\n')
       + '\n\nSuggestions:\n' + (review.suggestions ?? []).map((suggestion) => `${suggestion.file}:${suggestion.line} ${suggestion.text}`).join('\n'),
       { secrets, limit: 65_000 - suffix.length }) + suffix,
   };

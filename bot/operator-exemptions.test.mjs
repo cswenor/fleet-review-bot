@@ -11,6 +11,37 @@ import { OPERATOR_EXEMPTIONS_PATH } from './operator-exemptions.mjs';
 import { Store } from './store.mjs';
 import { VerdictService } from './verdict-service.mjs';
 
+const copyBlocker = (check) => JSON.parse(/Override blocker JSON:\n```json\n([^\n]+)\n```/u.exec(check.text)[1]);
+
+for (const kind of ['fix', 'baseline']) {
+  test(`copyable blocker comes from the ledger after a rejected ${kind} proposal`, (t) => {
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const pr = 7;
+    const enqueue = (head_sha, now) => store.enqueue({ pr, head_sha, base_ref: 'main', due: now, reason: 'synchronize' }, now);
+    const first = store.update(enqueue('a'.repeat(40), 1).id, { status: 'running' });
+    const firstReview = { result: { pass: true }, findings: [{
+      id: null, status: 'new', severity: 'blocking', file: 'input.mjs', line: 12,
+      category: 'correctness', title: 'Stale input', scenario: 'Two failures leave stale input',
+    }] };
+    store.publicationIntent(first, firstReview);
+    store.completePublication(first, firstReview, 'failure', 1);
+
+    const row = store.update(enqueue('b'.repeat(40), 2).id, { status: 'running' });
+    const [prior] = store.findings(pr, true);
+    const review = { pr, head_sha: row.head_sha, priorFindings: [prior],
+      result: { pass: true, ...(kind === 'baseline' && { baselineIds: [prior.id] }) },
+      policy: { operator_exemptions: { overrides: [] } },
+      findings: [{ ...prior, status: 'resolved', line: 32, scenario: `Claimed ${kind}` }],
+      verdict: { decision: 'block' },
+    };
+    store.publicationIntent(row, review);
+    store.recordVerdict(row, review);
+    const { file: path, line, category, title, scenario } = prior;
+    assert.deepEqual(copyBlocker(buildCheckOutput(review)), { path, line, category, title, scenario });
+  });
+}
+
 // Real repository/mirror/runner evidence/SQLite; only the hosted judge call is a fixture.
 test('protected-main exemption applies to one existing blocker on one exact PR head without closing it', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'operator-exemptions-'));
@@ -60,10 +91,11 @@ test('protected-main exemption applies to one existing blocker on one exact PR h
       if (judgePolicy) assert.match(body.state.trusted_policy_changes.F10, /Only supported effects are blockers/u);
       return { model: thresholds.model, answers: { blocking_defect: { noul: 0.1 },
         most_severe: { probabilities: { blocking: 0.1, non_blocking: 0.8, none: 0.1 } },
-        policy_reclassified_F10: { noul: 0.99 } } };
+        policy_reclassified_F10: { noul: policyScore } } };
     } });
   let expectedScenario = initial.scenario;
   let judgePolicy = false;
+  let policyScore = 0.99;
   let tick = 0;
   const enqueue = (sha) => store.enqueue({ pr: 7, base_ref: 'main', head_sha: sha, due: 0, reason: 'synchronize' }, ++tick);
   const initialRow = store.update(enqueue(head).id, { status: 'running' });
@@ -111,7 +143,7 @@ test('protected-main exemption applies to one existing blocker on one exact PR h
     store.recordVerdict(row, report);
     store.completePublication(row, report, report.verdict.decision === 'approve' ? 'success' : 'failure', tick);
     assert.deepEqual(store.findings(7, true).map(({ id, severity: value, scenario }) => [id, value, scenario]),
-      judgePolicy ? [] : [['F10', 'blocking', ledgerScenario]]);
+      judgePolicy && policyScore >= thresholds.priorResolvedMin ? [] : [['F10', 'blocking', ledgerScenario]]);
     const check = buildCheckOutput(report);
     const manifest = JSON.parse(Buffer.from(/<!-- dlq-findings v1 ([A-Za-z0-9+/=]+) -->/u.exec(check.text)[1], 'base64'));
     return { manifest, verdict: report.verdict.decision, policy: report.policy.operator_exemptions, check };
@@ -127,7 +159,7 @@ test('protected-main exemption applies to one existing blocker on one exact PR h
   const ungranted = await run(prCopy);
   expect(ungranted, 'block', 'blocking');
   assert.match(ungranted.check.text, /\\u0040org\/pkg/u);
-  const copied = JSON.parse(/Override blocker JSON:\n```json\n([^\n]+)\n```/u.exec(ungranted.check.text)[1]);
+  const copied = copyBlocker(ungranted.check);
   assert.deepEqual(copied, rule.blocker);
   await updatePolicy([{ ...rule, pr: 8 }, { ...rule, id: 'F11' }], 'Rules for a different PR or ID');
   expect(await run(head), 'block', 'blocking');
@@ -162,8 +194,22 @@ test('protected-main exemption applies to one existing blocker on one exact PR h
   expect(await run(head, { findingScenario: correction, ledgerScenario: correction }), 'approve', 'P2');
 
   await writeFile(join(source, '.github/review-policy.md'), 'Only supported effects are blockers\n');
-  await updatePolicy('{{', 'Change the trusted review policy with an invalid exemption file');
+  await updatePolicy([], 'Change the trusted review policy without granting an exemption');
   judgePolicy = true;
+  policyScore = 0.5;
+  expectedScenario = 'Reworded by the rejected downgrade proposal';
+  const rejected = await run(head, { severity: 'P3', findingScenario: expectedScenario, ledgerScenario: correction,
+    resolution_reason: '.github/review-policy.md:1 explains why this no longer blocks' });
+  expect(rejected, 'block', 'blocking');
+  assert.deepEqual(copyBlocker(rejected.check), { ...rule.blocker, scenario: correction });
+  await updatePolicy([{ ...rule, blocker: copyBlocker(rejected.check) }], 'Maintainer copies the retained blocker after rejection');
+  judgePolicy = false;
+  expectedScenario = correction;
+  expect(await run(head, { findingScenario: correction, ledgerScenario: correction }), 'approve', 'P2');
+
+  await updatePolicy('{{', 'An invalid exemption file does not disable trusted policy');
+  judgePolicy = true;
+  policyScore = 0.99;
   expect(await run(head, { severity: 'P3', findingScenario: correction,
     resolution_reason: '.github/review-policy.md:1 explains why this no longer blocks' }), 'approve', 'P3');
 });

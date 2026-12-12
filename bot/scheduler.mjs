@@ -1217,10 +1217,17 @@ export class Scheduler {
   reviewRouteMatches(review) {
     return matchesReviewRoute(review, this.mirror?.reviewModel, this.mirror?.reviewThinking, this.mirror?.reviewRound1Thinking);
   }
+  #legacyRejectsExemptions(review) {
+    // The feature is native-only even when a same-image restart reuses the database.
+    return this.mergeLaneEnabled && Boolean(review.policy?.operator_exemptions?.overrides?.length);
+  }
   approvalCheckpoint(row) {
     if (this.frozenCarrier(row.pr)) throw new Error('publication_cancelled');
     const persisted = this.store.review(row.id);
-    if (!persisted?.result_json || !this.reviewRouteMatches(JSON.parse(persisted.result_json))) throw new Error('publication_cancelled');
+    const review = persisted?.result_json && JSON.parse(persisted.result_json);
+    if (!review || this.#legacyRejectsExemptions(review) || !this.reviewRouteMatches(review)) {
+      throw new Error('publication_cancelled');
+    }
     if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
       || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(persisted)
       || persisted.status !== 'completed' || this.store.active(row.pr)
@@ -1233,7 +1240,7 @@ export class Scheduler {
     // blocker. Don't create fresh approval authority from it during migration.
     if (!this.mergeLaneEnabled && this.revision !== null && row.bot_revision !== this.revision
       && this.store.findings(row.pr, true).length) return;
-    if (!this.reviewRouteMatches(review)) {
+    if (this.#legacyRejectsExemptions(review) || !this.reviewRouteMatches(review)) {
       if (this.store.review(row.id)?.status === 'completed' && this.store.latest(row.pr)?.id === row.id
         && !this.store.active(row.pr)) {
         await this.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref, due: this.now(), reason: 'reconcile' });
@@ -1315,7 +1322,9 @@ export class Scheduler {
     await guard();
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();
-    if (review.carry?.kind === 'deferral_settlement') return this.fail(row, 'review_policy_changed', true);
+    if (review.carry?.kind === 'deferral_settlement' || this.#legacyRejectsExemptions(review)) {
+      return this.fail(row, 'review_policy_changed', true);
+    }
     if (review.result.pass && this.revision !== null && row.bot_revision !== this.revision) {
       // Old pending results may omit or relabel restored blockers without a policy proposal.
       const priorBlockers = new Set((review.priorFindings ?? [])

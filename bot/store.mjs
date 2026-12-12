@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
-import { bindLiveBlockers } from './operator-exemptions.mjs';
+import { bindLiveBlockers, blockerFields } from './operator-exemptions.mjs';
 
 const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals(publication_id INTEGER PRIMARY KEY,
   pr INTEGER NOT NULL,head_sha TEXT NOT NULL,review_id INTEGER NOT NULL,pull_request_id TEXT NOT NULL,
@@ -371,6 +371,12 @@ export class Store {
       const { unverified } = this.#priorSettlements(review, row.pr);
       if (unverified.length) review.unverifiedResolvedIds = unverified;
       else delete review.unverifiedResolvedIds;
+    }
+    if (review.policy?.operator_exemptions) {
+      // Rejected closures leave the ledger unchanged. The check's copyable
+      // rule must name the blocker retained by the ledger, not the proposal.
+      review.overrideBlockers = Object.fromEntries(this.findings(row.pr, true)
+        .map((finding) => [finding.id, blockerFields(finding)]));
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }

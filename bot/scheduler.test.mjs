@@ -4703,6 +4703,68 @@ for (const unavailable of ['human-display', 'ci-display', 'compare-inspection'])
   }
 }
 
+function nativeExemptionIntent(f, row, { judged = false } = {}) {
+  const prior = f.store.saveFindings(row, [{
+    id: null, status: 'new', severity: 'blocking', file: 'input.mjs', line: 1,
+    title: 'Stale input', category: 'correctness', scenario: 'Two failures leave stale input',
+  }])[0];
+  const review = verdictReport(f);
+  review.priorFindings = [prior];
+  review.findings = [{ ...prior, status: 'still_open' }];
+  review.policy.operator_exemptions = { overrides: [{
+    pr: row.pr, head: row.head_sha, id: prior.id, severity: 'P2',
+    blocker: { path: prior.file, line: prior.line, title: prior.title, category: prior.category, scenario: prior.scenario },
+  }] };
+  f.store.publicationIntent(row, review);
+  if (judged) {
+    review.verdict = { decision: 'approve' };
+    f.store.recordVerdict(row, review);
+  }
+  return review;
+}
+
+for (const judged of [false, true]) {
+  test(`legacy restart retries a native exemption publication (judged=${judged})`, async (t) => {
+    const f = await fixture(t, { mergeLaneEnabled: false, revision: sha('e') });
+    const row = f.store.update(publicationRow(f).id, { run_id: 'native-review', bot_revision: sha('e') });
+    nativeExemptionIntent(f, row, { judged });
+    const restarted = new Scheduler({
+      ...f.scheduler, mergeLaneEnabled: true,
+      publisher: { ...f.scheduler.publisher, completed: async () => { throw new Error('must not publish native verdict'); } },
+      verdict: { evaluate: async () => { throw new Error('must not judge native intent'); } },
+    });
+    await restarted.recover();
+    assert.equal(f.store.review(row.id).status, 'failed');
+    const replacement = f.store.active(row.pr);
+    assert.equal(replacement.status, 'queued');
+    assert.equal(replacement.head_sha, row.head_sha);
+    assert.equal(replacement.result_json, null);
+  });
+}
+
+test('legacy restart cannot use a completed native exemption or its approval receipt', async (t) => {
+  const f = await fixture(t, { mergeLaneEnabled: false, revision: sha('e') });
+  const { pr, reviews, calls } = nativeApprovalFixture(f);
+  const row = f.store.update(publicationRow(f).id, { bot_revision: sha('e') });
+  const review = nativeExemptionIntent(f, row, { judged: true });
+  f.store.completePublication(row, review, 'success', f.scheduler.now());
+  const restarted = new Scheduler({ ...f.scheduler, mergeLaneEnabled: true });
+  const completed = f.store.review(row.id);
+  await restarted.approveCompleted(completed, review);
+  assert.deepEqual(reviews, []);
+  assert.ok(!calls.some(({ method }) => method === 'POST'));
+  const replacement = f.store.active(row.pr);
+  assert.equal(replacement?.head_sha, row.head_sha);
+  // Admission must still reject the old receipt even before reconciliation
+  // creates replacement work, or if that work is cancelled.
+  f.store.update(replacement.id, { status: 'cancelled' });
+  f.store.reserveApproval({ ...completed, publication_id: row.id }, pr.node_id, f.scheduler.now());
+  f.store.updateApproval(row.id, { outcome: 'approved', github_review_id: 100 }, f.scheduler.now());
+  const eligible = { ...pr, body: '- [x] Gate: ready' };
+  assert.notEqual((await restarted.sourceAuthorization({ pr: eligible, conflicting: false, behindBy: 0 })).state, 'authorized');
+  assert.throws(() => restarted.approvalCheckpoint(completed), /publication_cancelled/u);
+});
+
 test('restart cannot approve or merge persisted evidence from another reviewer route', async (t) => {
   for (const changed of ['model', 'effort', 'missing-receipt']) {
     const f = await fixture(t), native = nativeApprovalFixture(f);
