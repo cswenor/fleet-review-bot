@@ -229,6 +229,15 @@ decisive review to be `APPROVED` on the exact live head, for every queue member
 and every open PR sharing a check head. Stale, dismissed, wrong-App or human
 reviews do not satisfy it. Missing identity, API failures or incomplete
 pagination block the gate. New heads have no success until evaluated.
+
+**Known limitation (TASK-277):** If a re-review of an already approved commit
+fails to start or ends inconclusive, the earlier App approval can still count
+for that same commit. A green `app-approval` check does not prove that the
+re-review passed. Re-request the review (for example, comment `/rereview`) and
+wait for a passing result before merging. If the stale approval must no longer
+count in the meantime, have a maintainer with review dismissal permission
+dismiss it on GitHub.
+
 Missing approvals revoke only queue prefixes containing that PR or its shared
 head, not unrelated approved groups; periodic reconciliation reevaluates
 current groups after approval returns.
