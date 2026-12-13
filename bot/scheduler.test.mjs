@@ -309,6 +309,35 @@ for (const sharedHead of [false, true]) {
   });
 }
 
+for (const state of ['ready', 'draft', 'unavailable']) {
+  test(`draft conversion keeps the scheduled review only when GitHub confirms ready (${state})`, async t => {
+    const f = await fastCiFixture(t);
+    const pr = f.prs[0];
+    const deliver = (action, draft) => {
+      f.store.receiveDelivery(action, 'pull_request',
+        minimalPayload({ action, repository: { full_name: f.github.repo }, pull_request: { ...pr, draft } }),
+        f.scheduler.now());
+      return f.scheduler.processDelivery(action);
+    };
+
+    await deliver('ready_for_review', false);
+    const row = f.store.active(pr.number);
+    pr.draft = state === 'draft';
+    if (state === 'unavailable') {
+      f.github.request = async () => { throw new Error('PR lookup unavailable'); };
+    }
+    await deliver('converted_to_draft', true);
+
+    if (state === 'ready') {
+      assert.equal(f.store.active(pr.number)?.id, row.id);
+      assert.equal(f.store.review(row.id).status, 'queued');
+    } else {
+      assert.equal(f.store.review(row.id).status, 'cancelled');
+      assert.equal(f.store.review(row.id).reason, 'draft');
+    }
+  });
+}
+
 for (const state of ['open', 'closed']) {
   for (const legacy of [false, true]) {
     test(`a draft check rerequest stays bound to its ${state} PR on a shared head (legacy: ${legacy})`, async t => {
