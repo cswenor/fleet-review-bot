@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseSession, classifyRun } from './transcript.mjs';
+import { rollbackRemovedPaths } from './carry-forward.mjs';
 
 // Sanitized fixtures follow the real JSONL paths documented in transcript.mjs.
 const sha = 'a'.repeat(40);
@@ -323,6 +324,48 @@ test('closure requires each supplied prior finding exactly once with an explicit
   assert.ok(check([finding, { ...finding, id: 'F2' }]).reasons.includes('json_invalid'), 'extra unknown ID');
   assert.ok(classify(parseSession(fixture({ result: { ...report, findings: [finding] } }))).reasons.includes('json_invalid'),
     'full review with no known ID cannot attribute a finding to an existing one');
+});
+
+test('bare fix citations validate the whole line locator before settling a blocker', () => {
+  const prior = { id: 'F1', severity: 'blocking' };
+  const path = 'src/example.mjs';
+  const check = (resolution_reason) => classify(parseSession(fixture({
+    result: { ...report, findings: [{ ...prior, category: 'correctness', file: path, line: 14,
+      title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason }] },
+  })), { priorFindings: [prior] });
+
+  for (const citation of [`${path}:14`, `${path}:14-20`, `${path}:14,20-30`, `${path}:14.`, `${path}:14,`,
+    `Fixed (${path}:14).`, `Fixed (${path}:14), then tested it.`]) {
+    assert.equal(check(citation).pass, true, citation);
+  }
+  for (const locator of ['14,0', '14,20..30', '14,,20', '14,,', '14..', '14)more', '14;20',
+    '14,30-20', '14,9007199254740993-9007199254740992']) {
+    assert.ok(check(`${path}:${locator}`).reasons.includes('prior_findings_incomplete'), locator);
+  }
+});
+
+test('a malformed own rollback citation records a dependency but cannot settle the blocker', () => {
+  const prior = { id: 'F1', severity: 'blocking', blocker_origin: { file: 'removed.mjs' } };
+  const original = 'review/original/F1.txt';
+  const check = (resolution_reason) => classify(parseSession(rewriteFixture((entries) => {
+    entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args.path = original;
+  }, {
+    result: { ...report, findings: [{ id: 'F1', severity: 'blocking', category: 'correctness',
+      file: 'src/example.mjs', line: 14, title: 'guard', scenario: 'missing guard',
+      status: 'resolved', resolution_reason }] },
+  })), { priorFindings: [prior], exportedEntries: ['review/diff.patch', original, 'src/example.mjs'],
+    inspectionTargets: { 'removed.mjs': [original] } });
+
+  const malformed = `(/work/repo/${original}:0),`;
+  assert.ok(check(malformed).reasons.includes('prior_findings_incomplete'));
+  for (const [reference, removed] of [[malformed, ['removed.mjs']],
+    [`\`${original}:bad:locator\``, ['removed.mjs']],
+    ['(review/original/F2.txt:0),', []], [`review/prior/${original}:0`, []],
+    [`https://example.invalid/${original}:0`, []]]) {
+    const result = check(`Fixed in src/example.mjs:14. Also considered ${reference}`);
+    assert.equal(result.pass, true, reference);
+    assert.deepEqual(rollbackRemovedPaths({ findings: result.evidence.json.findings, priorFindings: [prior] }), removed, reference);
+  }
 });
 
 test('a rollback cites its own inspected original blocker, not another historical file', () => {

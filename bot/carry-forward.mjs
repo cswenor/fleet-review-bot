@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { resolutionCitations } from './transcript.mjs';
+import { referencesOriginalFinding } from './transcript.mjs';
 
 const MAX_ROLLBACK_PATHS = 100;
 
@@ -19,14 +19,9 @@ export function rollbackRemovedPaths(...receipts) {
       if (!Array.isArray(saved) || saved.length > MAX_ROLLBACK_PATHS || !saved.every(add)) return null;
     }
     for (const finding of receipt.findings ?? []) {
-      if (finding.status !== 'resolved') continue;
-      const citation = `review/original/${finding.id}.txt`;
-      for (const { path } of resolutionCitations(finding.resolution_reason)) {
-        if (path !== citation) continue;
-        const source = receipt.priorFindings?.find(({ id }) => id === finding.id)?.blocker_origin?.file;
-        if (!add(source)) return null;
-        break;
-      }
+      if (finding.status !== 'resolved' || !referencesOriginalFinding(finding.resolution_reason, finding.id)) continue;
+      const source = receipt.priorFindings?.find(({ id }) => id === finding.id)?.blocker_origin?.file;
+      if (!add(source)) return null;
     }
   }
   return [...paths];

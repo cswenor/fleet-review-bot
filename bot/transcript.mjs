@@ -117,13 +117,41 @@ function isReadSelector(suffix) {
     || (isRange(parts[0]) && parts[1] === 'raw'));
 }
 
-export function* resolutionCitations(text) {
+function* resolutionCitationTokens(text) {
   if (typeof text !== 'string') return;
-  for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
-    const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
-    if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${match[2]}`)) {
-      yield { path, lines: match[2] };
-    }
+  for (const [, token] of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*:[^\s`]*)/gu)) {
+    yield token.replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
+  }
+}
+
+// An original-file reference remains a rollback dependency even if a separate
+// valid citation settled the finding and this reference's locator is invalid.
+export function referencesOriginalFinding(text, id) {
+  const prefix = `review/original/${id}.txt:`;
+  for (const token of resolutionCitationTokens(text)) {
+    if (token.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function isLineLocator(lines) {
+  return lines.split(',').every((part) => {
+    const match = /^([1-9]\d*)(?:-([1-9]\d*))?$/u.exec(part);
+    if (!match) return false;
+    const [, start, end] = match;
+    return end === undefined || start.length < end.length || (start.length === end.length && start <= end);
+  });
+}
+
+export function* resolutionCitations(text) {
+  for (const token of resolutionCitationTokens(text)) {
+    const colon = token.lastIndexOf(':');
+    const path = token.slice(0, colon);
+    if (path.includes('://') || /^review\/(?:symlinks\/)?prior\//u.test(path)) continue;
+    // Keep the entire locator until its boundary is known. Strip closing
+    // parentheses and at most one terminal prose punctuation mark.
+    const lines = token.slice(colon + 1).replace(/(?:[.,;]\)*|\)+[.,;]?)$/u, '');
+    if (isLineLocator(lines)) yield { path, lines };
   }
 }
 

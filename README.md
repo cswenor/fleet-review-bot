@@ -224,8 +224,11 @@ A review that uses this opt-in cannot be carried forward or become the baseline
 for a partial review.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
-**Known limitations of fix citations.** The reviewer reports fix citations as
-prose `path:line` references.
+**Fix citations.** The reviewer reports fix citations as prose `path:line`
+references. Use positive line numbers, ascending ASCII-hyphen ranges, or
+comma-separated lists without spaces (for example, `src/example.mjs:14,20-30`).
+A malformed locator such as `src/example.mjs:14,0` or `src/example.mjs:14,20..30`
+does not count as a fix citation; its valid prefix is not used.
 
 - **TASK-214:** A missing or unrecognized citation can make the entire
   re-review inconclusive instead of reporting the prior finding as still open.
@@ -237,10 +240,6 @@ prose `path:line` references.
 - **TASK-215:** A citation can pass validation by naming an exported reviewer
   input rather than the changed artifact. Confirm the citation against the
   actual change, not merely a file in the review workspace.
-- **TASK-216:** A bare line list with an invalid member can be read as only
-  its valid prefix: `src/example.mjs:14,0` can count as `src/example.mjs:14`.
-  Use separate `path:line` citations for valid lines and verify each against
-  the changed artifact before relying on the reported fix.
 
 When a citation is ambiguous, verify the fix independently before relying on
 the bot's review.
