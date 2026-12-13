@@ -404,6 +404,7 @@ async function retrySignedRevocationThroughBackoff(t, event, action) {
   const f = queuedFixture(REPOSITORY);
   const head = sha('e');
   await f.gate.reconcile();
+  const lastReturnedAt = f.gate.now();
   assert.equal(result(f, head).conclusion, 'success');
   f.queue.length = 0;
   const label = { name: 'hold' };
@@ -466,16 +467,18 @@ async function retrySignedRevocationThroughBackoff(t, event, action) {
   const scheduler = new Scheduler({ store, github: f.github, publisher: new Publisher({ github: f.github, store }),
     approvalGate: f.gate, now: f.gate.now, mode: 'advisory', mergeLaneEnabled: false, log: (event) => f.logs.push(event) });
   const secret = 'fixture-ledger-webhook';
-  const server = createWebhookServer({ store, scheduler, secret, appId: f.github.appId, now: f.gate.now });
+  const server = createWebhookServer({ store, scheduler, secret, appId: f.github.appId, now: f.gate.now,
+    fetchImpl: async () => ({ ok: true }) });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
     await scheduler.operations;
     await new Promise((resolve) => server.close(resolve));
     store.close();
   });
+  const base = `http://127.0.0.1:${server.address().port}`;
   const id = 'revocation-ledger-final-attempt';
   const body = JSON.stringify({ action, label, repository: { full_name: REPOSITORY }, pull_request: f.pulls[0] });
-  const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body, headers: {
+  const response = await fetch(`${base}/github`, { method: 'POST', body, headers: {
     'x-github-event': event, 'x-github-delivery': id,
     'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`,
   } });
@@ -548,6 +551,12 @@ async function retrySignedRevocationThroughBackoff(t, event, action) {
   f.advance(280_001);
   await assert.rejects(scheduler.tickNow(), 'the blocked due sweep still exits the tick before replay');
   assert.deepEqual(receipt(), { state: 'received', attempts: 2 });
+  const health = await fetch(`${base}/health`);
+  assert.equal(health.status, 503);
+  assert.deepEqual((await health.json()).approvalGateSweep, {
+    lastReturnedAt, failure: 'deferred', reason: 'github_ledger_backoff', until: 800_000,
+  });
+  assert.equal(dispatched, beforeBackoff, 'reporting the deferral makes no GitHub requests');
 
   // Simulate a restart between durable receipt of a close and its first dispatch.
   const closed = f.pulls[1];

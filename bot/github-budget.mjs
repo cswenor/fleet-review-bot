@@ -220,9 +220,12 @@ export class GitHubBudget {
       this.save(s);
     });
   }
-  serverBackoffActive() {
+  serverBackoffUntil() {
     const { blockedUntil, lastNow } = this.load();
-    return blockedUntil > Math.max(this.clock(), lastNow);
+    return blockedUntil > Math.max(this.clock(), lastNow) ? blockedUntil : null;
+  }
+  serverBackoffActive() {
+    return this.serverBackoffUntil() !== null;
   }
   snapshot() {
     const s = this.load();

@@ -465,8 +465,16 @@ export class ApprovalGate {
     try {
       await this.#reconcileDue();
     } catch (error) {
+      const rateLimited = this.now() < this.github.retryAt || error?.code === 'github_rate_limited';
+      let until;
+      // Revocation fallback can replace the original GitHub budget error.
+      // Read the shared window for diagnostics; never replace the tick's error.
+      if (!rateLimited) {
+        try { until = this.github.budget?.serverBackoffUntil(); } catch { /* Health reports accounting faults separately. */ }
+      }
       this.sweep = { lastReturnedAt: this.sweep.lastReturnedAt,
-        failure: deferredSweep(error) || this.now() < this.github.retryAt ? 'deferred' : 'error' };
+        failure: until || deferredSweep(error) || rateLimited ? 'deferred' : 'error',
+        ...(until ? { reason: 'github_ledger_backoff', until } : {}) };
       throw error;
     }
     this.sweep = { lastReturnedAt: this.now(), failure: null };
