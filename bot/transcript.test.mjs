@@ -319,20 +319,21 @@ test('a report must disposition each supplied prior finding exactly once', () =>
   assert.ok(check([finding], true, []).reasons.includes('json_invalid'), 'no known ID');
 });
 
-test('historical rollback inputs allow inspection but cannot certify a fix at head', () => {
+test('a rollback still requires its own inspected pinned original, separate from fix citations', () => {
   const target = 'review/original/F1.txt';
   const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'removed.mjs', line: 1,
-    title: 'Broken entry point', scenario: 'Original file fails', status: 'resolved',
-    resolution_reason: `Removed at ${target}:1.`, citations: [{ path: target, line: 1 }] };
-  const result = classify(parseSession(rewriteFixture((entries) => {
-    entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args.path = target;
-  }, { result: { ...report, findings: [finding] } })), {
+    title: 'Broken entry point', scenario: 'Original file fails', status: 'resolved' };
+  const check = (path, read = target, citations) => classify(parseSession(rewriteFixture((entries) => {
+    entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args.path = read;
+  }, { result: { ...report, findings: [{ ...finding, resolution_reason: `Removed at ${path}:1.`, citations }] } })), {
     priorFindings: [{ id: 'F1', severity: 'blocking' }],
-    inspectionTargets: { 'removed.mjs': [target] },
-    exportedEntries: ['review/diff.patch', target],
+    inspectionTargets: { 'removed.mjs': [target, 'review/head/src/example.mjs'] },
+    exportedEntries: ['review/diff.patch', target, 'review/original/F2.txt', 'review/head/src/example.mjs'],
   });
-  assert.equal(result.pass, true);
-  assert.equal(result.fixCitationIds, undefined);
+  assert.deepEqual(check(target).rollbackIds, ['F1']);
+  assert.equal(check('review/original/F2.txt').rollbackIds, undefined);
+  assert.equal(check(target, 'review/head/src/example.mjs').rollbackIds, undefined);
+  assert.equal(check(target, target, [{ path: target, line: 1 }]).rollbackIds, undefined);
 });
 
 test('only changed trusted policy with a policy citation can propose a prior blocker downgrade', () => {

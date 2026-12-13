@@ -1234,13 +1234,16 @@ export class Scheduler {
       || persisted.status !== 'completed' || this.store.active(row.pr)
       || this.store.latest(row.pr)?.id !== row.id) throw new Error('publication_cancelled');
   }
+  #hasApprovalBlocker(pr, review) {
+    if (reopenedUncitedBlocker(review)) return true;
+    // A trusted fresh rating can permit this publication without settling the ledger.
+    return this.store.findings(pr, true).some(({ id }) =>
+      !review.result?.freshPolicyReclassifiedIds?.includes(id)
+      || !review.verdict?.validatedPolicyReclassifiedIds?.includes(id));
+  }
   async approveCompleted(row, review) {
-    if (this.mode !== 'approve' || review.verdict?.decision !== 'approve' || reopenedUncitedBlocker(review)) return;
-    if (this.frozenCarrier(row.pr)) return;
-    // Older evidence could claim approval while silently downgrading an open
-    // blocker. Don't create fresh approval authority from it during migration.
-    if (!this.mergeLaneEnabled && this.revision !== null && row.bot_revision !== this.revision
-      && this.store.findings(row.pr, true).length) return;
+    if (this.mode !== 'approve' || review.verdict?.decision !== 'approve' || this.frozenCarrier(row.pr)
+        || this.#hasApprovalBlocker(row.pr, review)) return;
     if (!this.reviewRouteMatches(review)) {
       if (this.store.review(row.id)?.status === 'completed' && this.store.latest(row.pr)?.id === row.id
         && !this.store.active(row.pr)) {
@@ -1667,7 +1670,7 @@ export class Scheduler {
     if (!row || row.status !== 'completed' || !row.result_json) return { state: 'wait', reason: 'review_pending' };
     const review = JSON.parse(row.result_json);
     if (!review.result?.pass || review.verdict?.reason || review.verdict?.decision !== 'approve'
-        || reopenedUncitedBlocker(review)) return { state: 'blocked' };
+        || this.#hasApprovalBlocker(row.pr, review)) return { state: 'blocked' };
     if (requiresCurrentPrContext(review) && prContextDigest(pr) !== review.pr_context_sha256) {
       return { state: 'blocked', reason: 'pr_context_changed' };
     }
@@ -1756,8 +1759,9 @@ export class Scheduler {
     if (this.revision === null || this.store.active(pr.number)) return;
     const latest = this.store.latest(pr.number, pr.head.sha);
     if (!latest || latest.base_ref !== 'main' || latest.bot_revision === this.revision
-      || ['approved', 'merged_direct'].includes(this.store.approvalForReview(latest.id)?.outcome)
       || this.store.upgradeRereviewsSince(this.now() - 3600000) >= UPGRADE_REREVIEWS_PER_HOUR) return;
+    if (['approved', 'merged_direct'].includes(this.store.approvalForReview(latest.id)?.outcome)
+      && (!latest.result_json || !this.#hasApprovalBlocker(pr.number, JSON.parse(latest.result_json)))) return;
     if (this.store.exhaustedFailure(pr.number, pr.head.sha)?.id > latest.id) return;
     if (policyOnly && !this.store.needsReviewPolicyUpgrade(pr.number, pr.head.sha)) return;
     await this.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main', due: this.now(), reason: 'upgrade_rereview' });

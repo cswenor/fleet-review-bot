@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
-import { reopenedUncitedBlocker } from './verdict.mjs';
+import { hasFixEvidence, reopenedUncitedBlocker } from './verdict.mjs';
 
 const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals(publication_id INTEGER PRIMARY KEY,
   pr INTEGER NOT NULL,head_sha TEXT NOT NULL,review_id INTEGER NOT NULL,pull_request_id TEXT NOT NULL,
@@ -27,7 +27,7 @@ const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 const sha = (value) => value === null || (typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value));
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const verifiesCodeFix = ({ result, verdict }, id) => !verdict?.reason
-  && result.fixCitationIds?.includes(id) && verdict?.validatedCodeFixIds?.includes(id);
+  && hasFixEvidence(result, id) && verdict?.validatedCodeFixIds?.includes(id);
 
 function jsonCopy(value) {
   const visit = (item) => {

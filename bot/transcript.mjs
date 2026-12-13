@@ -117,11 +117,19 @@ function isReadSelector(suffix) {
     || (isRange(parts[0]) && parts[1] === 'raw'));
 }
 
+// Only policy and whole-file rollback dispositions use prose locations.
+function* dispositionLocations(text) {
+  if (typeof text !== 'string') return;
+  for (const [, value, lines] of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
+    if (isReadSelector(`:${lines}`)) {
+      yield { path: value.replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, ''), lines };
+    }
+  }
+}
+
 function citesPolicyCriterion(text, directiveLine) {
-  if (typeof text !== 'string') return false;
-  // Policy reclassification is not a code fix and cites trusted-main policy.
-  for (const [, lines] of text.matchAll(/(?:^|[\s`(])(?:\/work\/repo\/|(?:\.\/)*)\.github\/review-policy\.md:([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
-    if (isReadSelector(`:${lines}`) && lines.split(',').some((range) => {
+  for (const { path, lines } of dispositionLocations(text)) {
+    if (path === '.github/review-policy.md' && lines.split(',').some((range) => {
       const [start, end = start] = range.split('-');
       return Number(start) !== directiveLine || Number(end) !== directiveLine;
     })) return true;
@@ -130,7 +138,7 @@ function citesPolicyCriterion(text, directiveLine) {
 }
 
 function completePriorFindings(report, priors, entries, inspected, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies,
-  policyReclassifiedIds, baselineIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds, freshPolicyFallbackIds) {
+  policyReclassifiedIds, baselineIds, rollbackIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds, freshPolicyFallbackIds) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
   for (const entry of entries) {
@@ -157,7 +165,17 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
       baselineIds.push(id);
       return true;
     }
-    if (finding?.status === 'resolved') return true; // An uncited proposal remains open; it does not invalidate the report.
+    if (finding?.status === 'resolved') {
+      // The exporter emits this per-ID original only after verifying the file
+      // is absent from the pinned head. This is not a changed-head citation.
+      const original = `review/original/${id}.txt`;
+      if (finding.citations === undefined && files.has(original) && inspected(original)) {
+        for (const { path } of dispositionLocations(finding.resolution_reason)) {
+          if (path === original) { rollbackIds.push(id); break; }
+        }
+      }
+      return true; // Invalid fix evidence keeps the finding open, not the report invalid.
+    }
     if (finding?.status !== 'still_open') return false;
     if (severity !== 'blocking' || finding.severity === 'blocking') return true;
     const receipt = priorPolicies[id];
@@ -224,10 +242,10 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
   // Workspaces staged before the scope receipt used patch presence to select it.
   const patch = inspectionPatch ?? (entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch');
-  const policyReclassifiedIds = [], baselineIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [];
+  const policyReclassifiedIds = [], baselineIds = [], rollbackIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [];
   if (session.json?.prior_findings_checked === false
       || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries, inspected,
-        reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies, policyReclassifiedIds, baselineIds,
+        reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies, policyReclassifiedIds, baselineIds, rollbackIds,
         inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined,
         freshPolicyReclassifiedIds, freshPolicyFallbackIds))) {
     reasons.push('prior_findings_incomplete');
@@ -262,6 +280,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
       && citation.line >= 1 && citation.line <= fixCitationLineCounts[citation.path])).map(({ id }) => id) : [];
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings,
     ...(fixCitationIds.length > 0 && { fixCitationIds }),
+    ...(pass && rollbackIds.length > 0 && { rollbackIds }),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),
     ...(pass && freshPolicyFallbackIds.length > 0 && { freshPolicyFallbackIds }),

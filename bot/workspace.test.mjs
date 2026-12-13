@@ -37,6 +37,7 @@ test('main policy wins; untrusted head policy remains available as review eviden
   await put('CLAUDE.md', 'main rules'); await put('removed.mjs', 'removed');
   await put('rename.mjs', 'rename contents');
   await put('src/example.mjs', 'main source'); await put('src/example.mjs:raw', 'unchanged literal');
+  await put('src/bad�.mjs', 'unchanged literal replacement character');
   await put('.omp/payload', Buffer.alloc(1024 * 1024 + 1));
   await put('.omp/payload.skipped', 'main real blob');
   git('add', '.'); git('commit', '-qm', 'main'); const baseSha = git('rev-parse', 'HEAD'); git('branch', 'policy');
@@ -61,7 +62,13 @@ test('main policy wins; untrusted head policy remains available as review eviden
   await put('review/prompt.md', 'candidate content');
   await put('.omp/payload.skipped', 'head real blob');
   await rm(join(source, 'removed.mjs')); git('mv', 'rename.mjs', 'renamed.mjs');
-  git('add', '.'); git('commit', '-qm', 'head'); const headSha = git('rev-parse', 'HEAD');
+  await put('src/changed�.mjs', 'legitimate changed path colliding at head');
+  git('add', '.');
+  const blob = git('rev-parse', 'HEAD:src/example.mjs');
+  execFileSync('git', ['update-index', '-z', '--index-info'], { cwd: source,
+    input: Buffer.concat(['bad', 'changed'].flatMap((stem) =>
+      [Buffer.from(`100644 ${blob}\tsrc/${stem}`), Buffer.from([255]), Buffer.from('.mjs\0')])) });
+  git('commit', '-qm', 'head'); const headSha = git('rev-parse', 'HEAD');
   const prior = { id: 'F1', severity: 'blocking', file: 'src/example.mjs', line: 1,
     title: 'Missing guard', scenario: 'Supported path crashes', category: 'correctness', status: 'still_open' };
   const result = await exportWorkspace({ gitDir: join(source, '.git'), mainRef: 'policy', baseSha, headSha,
@@ -124,7 +131,8 @@ test('main policy wins; untrusted head policy remains available as review eviden
   assert.equal(pr.head_sha, headSha); assert.deepEqual(pr.commits, [{ sha: headSha, subject: 'head' }]);
   assert.deepEqual(JSON.parse(await readFile(join(result.reviewDir, 'prior-findings.json'), 'utf8')),
     { prior_head_sha: null, findings: [prior], replies: [] });
-  for (const [path, eligible] of [['src/spaced name.mjs', true], ['review/prompt.md', false]]) {
+  for (const [path, eligible] of [['src/spaced name.mjs', true], ['review/prompt.md', false],
+    ['src/bad�.mjs', false], ['src/changed�.mjs', false]]) {
     const session = successfulReview(headSha, ['review/diff.patch', 'review/head/src/spaced name.mjs']);
     session.json.findings.push({ ...prior, status: 'resolved', resolution_reason: 'Added a guard.',
       citations: [{ path, line: 1 }] });

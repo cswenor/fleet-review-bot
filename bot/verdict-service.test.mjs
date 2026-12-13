@@ -130,13 +130,17 @@ test('unanswered new and prior advisory findings approve in evaluation and carry
   assert.equal((await f.service.carry(f.review)).decision, 'approve');
 });
 
-test('a cited specification fix can settle its prior blocker without settling an advisory', async () => {
+for (const [receipt, explanation] of [
+  ['fixCitationIds', 'docs/spec.md:4 now requires a recorded receipt before retrying an ambiguous request.'],
+  ['rollbackIds', 'review/original/F5.txt:4 contained the entry point; its deletion removes the route.'],
+]) {
+test(`${receipt} can settle its prior blocker without settling an advisory`, async () => {
   const f = fixture();
-  f.review.result.fixCitationIds = ['F5'];
+  f.review.result[receipt] = ['F5'];
   f.review.priorFindings = [{ id: 'F4', severity: 'P3' }, { id: 'F5', severity: 'blocking' }];
   f.review.findings = [{ id: 'F4', severity: 'P3', status: 'still_open' },
     { id: 'F5', severity: 'blocking', status: 'resolved',
-      resolution_reason: 'docs/spec.md:4 now requires a recorded receipt before retrying an ambiguous request.' }];
+      resolution_reason: explanation }];
   let confidence = 0.03;
   f.service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map((finding) => finding.id), ['F5']);
@@ -154,6 +158,7 @@ test('a cited specification fix can settle its prior blocker without settling an
   f.review.verdict = await f.service.evaluate(f.review);
   assert.equal((await f.service.carry(f.review)).decision, 'approve');
 });
+}
 
 test('the judge receives per-ID trusted policy diffs separately from prior code fixes', async () => {
   const { service, review } = fixture();

@@ -137,9 +137,12 @@ export function scoreVerdict({ model, answers, thresholds, structuredFindings, f
   return { decision: evidence.validatedCodeFixIds.length === fixIds.length ? 'approve' : 'ambiguous', ...evidence };
 }
 
+export function hasFixEvidence(result, id) {
+  return result?.fixCitationIds?.includes(id) || result?.rollbackIds?.includes(id);
+}
+
 export function uncitedCodeFix(review, { id, status }) {
-  return status === 'resolved' && !review.result?.baselineIds?.includes(id)
-    && !review.result?.fixCitationIds?.includes(id);
+  return status === 'resolved' && !review.result?.baselineIds?.includes(id) && !hasFixEvidence(review.result, id);
 }
 
 export function reopenedUncitedBlocker(review) {

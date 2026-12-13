@@ -214,7 +214,9 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const fixCarry = JSON.parse(original.result_json);
   fixCarry.findings = [{ id: 'F1', status: 'resolved', citations: [{ path: 'feature.txt', line: 1 }] }];
   fixCarry.result.fixCitationIds = ['F1'];
-  assert.equal(await mirror.carry(sameHead, { ...original, result_json: JSON.stringify(fixCarry) }, pr), null);
+  const fixProof = await mirror.carry(sameHead, { ...original, result_json: JSON.stringify(fixCarry) }, pr);
+  assert.equal((await mirror.prepare({ ...sameHead, run_id: 'same-head-after-fix' },
+    pr, [], original, null, fixProof)).sameHeadRereview, true);
   const prepareRereview = (run_id, context = pr) => mirror.prepare({ ...sameHead, run_id },
     context, [], original, null, proof);
   assert.equal((await prepareRereview('same-head')).sameHeadRereview, true);

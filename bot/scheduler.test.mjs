@@ -2041,6 +2041,28 @@ test('recovery cannot publish a legacy report that did not check a restored bloc
   assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
 });
 
+test('a later approval omitting a reopened legacy blocker cannot authorize merge', async (t) => {
+  const f = await fixture(t, { mode: 'approve' });
+  const { target } = sameHeadPrior(f);
+  const previous = publicationRow(f);
+  const priorFindings = f.store.findings(1, true);
+  const settled = f.store.saveFindings(previous, [{ ...priorFindings[0], status: 'resolved' }]);
+  f.store.update(previous.id, { status: 'completed', conclusion: 'success',
+    result_json: JSON.stringify({ ...verdictReport(f), priorFindings, findings: settled,
+      verdict: { decision: 'approve', validatedCodeFixIds: [target] } }) });
+  const later = publicationRow(f);
+  const report = { ...verdictReport(f), publication_id: later.id, verdict: { decision: 'approve' } };
+  f.store.update(later.id, { status: 'completed', conclusion: 'success', bot_revision: sha('b'),
+    result_json: JSON.stringify(report) });
+  f.store.reserveApproval({ ...later, publication_id: later.id }, 'PR_1', 1);
+  f.store.updateApproval(later.id, { outcome: 'approved', github_review_id: 501 }, 1);
+  const pr = { ...await f.github.request('GET'), number: 1 };
+  assert.deepEqual(await f.scheduler.sourceAuthorization({ pr, conflicting: false, behindBy: 0 }), { state: 'blocked' });
+  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
+  assert.equal(await f.scheduler.upgradeRereview(pr), true);
+  assert.equal(f.store.active(1)?.reason, 'upgrade_rereview');
+});
+
 test('publication recovery blocks a legacy prose-only closure with a cached approval', async (t) => {
   const f = await fixture(t);
   const { target } = sameHeadPrior(f);

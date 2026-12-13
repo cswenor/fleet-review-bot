@@ -4,6 +4,13 @@ import { resolve, dirname } from 'node:path';
 import { buildPrompt } from './prompt.mjs';
 import { Transform, Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
+import { isUtf8 } from 'node:buffer';
+
+function* gitRecords(bytes) {
+  for (let start = 0, end; (end = bytes.indexOf(0, start)) !== -1; start = end + 1) {
+    if (end > start) yield bytes.subarray(start, end);
+  }
+}
 
 export class WorkspaceExportError extends Error {
   constructor(command, cause) {
@@ -172,8 +179,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   };
   const range = `${baseSha}..${headSha}`;
   await put('diff.patch', await git('diff', '--no-color', '--find-renames', range));
-  const changedPaths = async (revisions) => (await git('diff', '--name-only', '--no-renames', '-z', revisions))
-    .toString().split('\0').filter(Boolean);
+  const changedPaths = (revisions) => git('diff', '--name-only', '--no-renames', '-z', revisions);
   let deltaPaths;
   let deltaPatch;
   let contextPatch;
@@ -192,7 +198,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
             return priorTree === currentTree;
           });
         if (sameBaseTree) {
-          const changed = await changedPaths(revisions);
+          const changed = (await changedPaths(revisions)).toString().split('\0').filter(Boolean);
           if (changed.length) {
             deltaPaths = changed;
             deltaPatch = patch;
@@ -209,8 +215,13 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   await put('changed-files.txt', await git('diff', '--name-status', '--find-renames', range));
   await put('tree.txt', await git('ls-tree', '-r', '--name-only', headSha));
   // Without rename pairing, both the old and new names are exported on the available side.
-  const paths = await changedPaths(range);
-  const prPaths = priorFindings?.findings?.length ? new Set(paths) : null;
+  const prPaths = priorFindings?.findings?.length ? new Set() : null;
+  const paths = [];
+  for (const record of gitRecords(await changedPaths(range))) {
+    const path = record.toString('utf8');
+    paths.push(path);
+    if (prPaths && isUtf8(record)) prPaths.add(path);
+  }
   const fixCitationLineCounts = Object.create(null);
   const currentPaths = deltaPaths ? new Set([...paths, ...deltaPaths]) : paths;
   const allTargets = Object.fromEntries([...currentPaths].map((path) => [path, checkoutFiles.has(path) ? [path] : []]));
@@ -224,11 +235,14 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     const exportPaths = side === 'prior' ? deltaPaths.filter((path) => !allTargets[path].length)
       : new Set([...currentPaths, ...priorBlockerPaths, ...(side === 'head' ? [...strippedPaths, ...symlinkPaths] : [])]);
     if (side === 'prior' && !exportPaths.length) continue;
-    const tree = (await git('ls-tree', '-r', '-z', sha)).toString().split('\0').filter(Boolean);
-    const blobs = new Map(tree.map((entry) => {
-      const tab = entry.indexOf('\t');
-      return [entry.slice(tab + 1), entry.slice(0, tab).split(' ')];
-    }));
+    const blobs = new Map();
+    const ambiguousPaths = new Set();
+    for (const record of gitRecords(await git('ls-tree', '-r', '-z', sha))) {
+      const tab = record.indexOf(9);
+      const path = record.toString('utf8', tab + 1);
+      blobs.set(path, record.toString('utf8', 0, tab).split(' '));
+      if (prPaths?.has(path) && !isUtf8(record)) ambiguousPaths.add(path);
+    }
     for (const path of exportPaths) {
       const entry = blobs.get(path);
       if (!entry) continue;
@@ -252,7 +266,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       await put(`${side}/${path}`, content);
       // Count only original, regular PR-changed blobs at head. Archive copies,
       // generated inputs, and delta-only upstream changes cannot supply evidence.
-      if (side === 'head' && prPaths?.has(path) && path !== 'review' && !path.startsWith('review/')
+      if (side === 'head' && prPaths?.has(path) && !ambiguousPaths.has(path) && path !== 'review' && !path.startsWith('review/')
           && content.length && !content.includes(0)) {
         let lines = Number(content.at(-1) !== 10);
         for (const byte of content) if (byte === 10) lines++;

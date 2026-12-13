@@ -75,10 +75,14 @@ Report contract; a report that breaks it cannot pass review:
   repo-relative path (including spaces) of each cited file changed in this PR
   and a positive integer line that exists at this head. Do not include
   \`./\`, \`review/head/\`, historical files, or generated reviewer inputs.
-  For a deletion, cite surviving evidence in a changed file at head; if there
-  is no such evidence, keep the finding open. Prose is not a citation. Any
-  invalid or missing citation keeps the finding open. Omit \`citations\` for
-  dispositions other than fixes. Changing a finding's severity is not a fix.
+  For a deletion within a surviving file, cite the lines at the removal site.
+  Prose is not a fix citation. Any invalid or missing citation keeps the finding open.
+  Changing a finding's severity is not a fix.
+- If the finding's file was removed and \`review/original/<finding-ID>.txt\`
+  is available, read that pinned original and cite its location in
+  \`resolution_reason\`; explain how the removal addresses the finding.
+  This is a rollback, not a fix-in-place. Omit \`citations\` for rollback
+  and other non-fix dispositions.
 - A \`simplicity\` finding needs a non-empty \`stock_replacement\` that says how it covers the scenario.
   Set \`introduced_by_pr\` to true for machinery this PR adds. Put unrelated existing-code
   complexity notes in \`suggestions\`, not new P3 findings.${delta ? `
