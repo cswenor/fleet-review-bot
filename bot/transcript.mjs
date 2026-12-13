@@ -120,14 +120,13 @@ function isReadSelector(suffix) {
 export function* resolutionCitations(text) {
   if (typeof text !== 'string') return;
   const proseWord = /\s+\p{L}/uy;
-  for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([^\s`();]+)/gu)) {
+  for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([^\s`]+)/gu)) {
     let lines = match[2];
-    if (lines.endsWith('.')) {
-      lines = lines.slice(0, -1);
-    } else if (lines.endsWith(',')) {
+    if (lines.endsWith(',')) {
       proseWord.lastIndex = match.index + match[0].length;
       if (proseWord.test(text)) lines = lines.slice(0, -1);
     }
+    lines = lines.replace(/(?:[.;]\)*|\)+[.,;]?)$/u, '');
     // Validate the entire locator before interpreting any member as line evidence.
     if (!/^[1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*$/u.test(lines)) continue;
     const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
