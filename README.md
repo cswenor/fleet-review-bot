@@ -102,7 +102,7 @@ the previous review. If the history cannot establish which files were removed
 or exceeds the limit, the bot requires a fresh review rather than reusing a
 result on a different head. The same check runs before a pending legacy carry
 can publish after an upgrade. If the check cannot prove the removed files are
-still absent, the old check concludes neutral and a full review is queued.
+still absent, the old check fails and a full review is queued.
 
 Give the fast PR jobs repository-unique check names: the bot selects by exact name
 and head SHA, not by workflow or App. Do not list checks that depend on the

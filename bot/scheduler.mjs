@@ -500,7 +500,8 @@ export class Scheduler {
     if (active?.head_sha === head && active.status === 'queued') {
       // An explicit command requires reading discussion unless a full manual check rerun already will.
       this.store.update(active.id, { due_at: operation.due,
-        ...(!this.#canRerunDraft(active) ? { reason: 'comment_rereview', allow_draft: 0 } : {}) });
+        ...(!this.#canRerunDraft(active) ? { reason: active.reason === ROLLBACK_HISTORY_UNVERIFIED
+          ? active.reason : 'comment_rereview', allow_draft: 0 } : {}) });
       if (this.shepherd) this.statusDue.add(pr.number);
       return done('absorbed');
     }
@@ -1340,18 +1341,24 @@ export class Scheduler {
         return this.fail(row, 'review_policy_changed', true);
       }
     }
-    const rollbackPaths = resumed && review.result.pass && review.carried_forward_from && review.rollback_history_seeded !== true
-      ? this.store.rollbackHistory(row.pr, review) : undefined;
-    if (rollbackPaths === null || (rollbackPaths?.length && !await this.mirror.rollbackPathsAbsent(row.head_sha, rollbackPaths))) {
-      // Retire the old check before replacing the pending carry. On interruption
-      // the durable intent is still pending and recovery repeats the proof.
-      await guard();
-      await this.publisher.terminal(row, 'neutral', ROLLBACK_HISTORY_UNVERIFIED);
+    if (resumed && review.result.pass && review.carried_forward_from
+      && review.rollback_history_seeded !== true && !review.carry.rollback_history_refused) {
+      const paths = this.store.rollbackHistory(row.pr, review);
+      if (paths === null || (paths.length && !await this.mirror.rollbackPathsAbsent(row.head_sha, paths))) {
+        await guard();
+        // Latch the refusal before touching GitHub so recovery cannot reconsider it.
+        review.carry.rollback_history_refused = true;
+        this.store.recordVerdict(row, review);
+      }
+    }
+    if (review.carry?.rollback_history_refused) {
+      // GitHub treats neutral as passing for required checks.
+      await this.publisher.terminal(row, 'failure', ROLLBACK_HISTORY_UNVERIFIED);
       await this.disarm(row.pr);
       await guard();
       this.store.transaction(() => {
         const now = this.now();
-        this.store.update(row.id, { status: 'failed', reason: ROLLBACK_HISTORY_UNVERIFIED, conclusion: 'neutral', finished_at: now });
+        this.store.update(row.id, { status: 'failed', reason: ROLLBACK_HISTORY_UNVERIFIED, conclusion: 'failure', finished_at: now });
         this.store.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref, due: now,
           reason: ROLLBACK_HISTORY_UNVERIFIED, attempt: row.attempt, ambiguousRereviews: row.ambiguous_rereviews,
           allowDraft: Boolean(row.allow_draft) }, now);
