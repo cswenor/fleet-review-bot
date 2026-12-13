@@ -402,20 +402,18 @@ export class Store {
       : this.get("SELECT * FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
   }
   freshApprovalNeeded(pr, head) {
-    // Admission may fail before a report exists. Recorded non-passes survive
-    // cancellation or an interrupted publication; only a settled full pass
-    // clears them. Legacy reports may have scope only in their result JSON.
+    // A native receipt may adopt an older approval; review rows alone order
+    // the veto and its recovery. Include admission failures without a report
+    // and recorded non-passes that outlive cancellation or lost publication.
     const latest = this.get(`SELECT status, conclusion FROM reviews
       WHERE pr=? AND head_sha=? AND base_ref='main'
-      AND id > COALESCE((SELECT MIN(review_id) FROM approvals
-        WHERE pr=? AND head_sha=? AND github_review_id IS NOT NULL), 0)
       AND (status IN ('failed','completed') OR conclusion='neutral'
         OR json_extract(result_json,'$.result.pass')=0
         OR (verdict_json IS NOT NULL AND json_extract(verdict_json,'$.decision') IS NOT 'approve'))
       AND review_scope IS NOT 'delta'
       AND json_extract(result_json,'$.carried_forward_from') IS NULL
       AND json_extract(result_json,'$.review_route.scope') IS NOT 'delta'
-      ORDER BY id DESC LIMIT 1`, pr, head, pr, head);
+      ORDER BY id DESC LIMIT 1`, pr, head);
     return Boolean(latest && (latest.status !== 'completed' || latest.conclusion !== 'success'));
   }
   exhaustedFailure(pr, head) {

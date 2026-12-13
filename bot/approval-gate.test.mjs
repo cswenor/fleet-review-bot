@@ -120,7 +120,11 @@ test('a later admission failure or inconclusive same-head review revokes App aut
 
   settle('neutral');
   settle('success', 'completed', { carried_forward_from: sha('b') });
-  settle('success', 'completed', { review_route: { scope: 'delta' } });
+  const delta = settle('success', 'completed', { review_route: { scope: 'delta' } });
+  // The original native APPROVE can exist without a local receipt if its POST
+  // response was lost. Adopting it later must not erase the full non-pass.
+  store.reserveApproval(delta, 'PR_1', f.gate.now());
+  store.updateApproval(delta.publication_id, { outcome: 'approved', github_review_id: 1 }, f.gate.now());
   f.advance();
   await f.gate.reconcile();
   assert.equal(result(f).conclusion, 'failure');
