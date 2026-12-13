@@ -6,6 +6,34 @@ import { join } from 'node:path';
 import { Store } from './store.mjs';
 import { DatabaseSync } from 'node:sqlite';
 
+test('rollback receipt backfill fails closed when legacy history is missing or exceeds the scan budget', (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const enqueue = (pr) => store.enqueue({
+    pr, base_ref: 'main', head_sha: 'a'.repeat(40), due: 0, reason: 'rerequested',
+  }, 0);
+  const legacy = (pr, result_json = '{"findings":[]}') => store.update(enqueue(pr).id, { status: 'completed', result_json });
+  const complete = (pr) => {
+    const row = store.update(enqueue(pr).id, { status: 'running' });
+    const report = { result: { pass: true }, findings: [] };
+    store.publicationIntent(row, report);
+    store.completePublication(row, report, 'success', 1);
+    return JSON.parse(store.latest(pr).result_json).rollback_removed_paths;
+  };
+  for (let i = 0; i < 100; i++) {
+    legacy(1);
+    legacy(2);
+  }
+  legacy(2);
+  legacy(3, null);
+  legacy(3);
+  assert.deepEqual(complete(1), [], 'exactly 100 known receipts do not prevent carry');
+  assert.deepEqual(complete(1), [], 'subsequent completion uses the seeded receipt, not the legacy budget');
+  assert.equal(complete(2), null, '101 legacy receipts exceed the backfill budget');
+  assert.equal(complete(2), null, 'unknown remains unknown after the next clean review');
+  assert.equal(complete(3), null, 'a missing older receipt cannot prove an empty history');
+});
+
 test('native CI failure quarantine migrates additively and latches the first receipt across reopen', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'native-ci-failure-')), path = join(root, 'state.sqlite');
   let store = new Store(path);

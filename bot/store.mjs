@@ -3,6 +3,8 @@ import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { rollbackRemovedPaths } from './carry-forward.mjs';
 
+const MAX_LEGACY_ROLLBACK_RECEIPTS = 100;
+
 const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals(publication_id INTEGER PRIMARY KEY,
   pr INTEGER NOT NULL,head_sha TEXT NOT NULL,review_id INTEGER NOT NULL,pull_request_id TEXT NOT NULL,
   armed INTEGER NOT NULL DEFAULT 0,github_review_id INTEGER,outcome TEXT NOT NULL,auto_merge_owner TEXT,arm_error TEXT,updated_at INTEGER NOT NULL);`;
@@ -135,6 +137,7 @@ export class Store {
       ${APPROVAL_SCHEMA}`);
     try { this.migrateReviews(); this.migrateMergeBatch(); }
     catch (error) { this.db.close(); throw error; }
+    this.db.exec("CREATE INDEX IF NOT EXISTS completed_reviews_pr ON reviews(pr) WHERE status='completed'");
     if (!this.all('PRAGMA table_info(approval_gate_heads)').some((column) => column.name === 'dependencies_json')) {
       this.db.exec('ALTER TABLE approval_gate_heads ADD COLUMN dependencies_json TEXT');
     }
@@ -391,6 +394,27 @@ export class Store {
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }
+  #rollbackHistory(pr, review) {
+    const latest = this.get("SELECT id, result_json FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
+    if (!latest) return rollbackRemovedPaths(review);
+    const parse = (text) => {
+      try {
+        const receipt = JSON.parse(text);
+        return receipt && typeof receipt === 'object' && !Array.isArray(receipt) ? receipt : null;
+      } catch (error) {
+        if (error instanceof SyntaxError) return null;
+        throw error;
+      }
+    };
+    const prior = parse(latest.result_json);
+    if (!prior || prior.rollback_history_seeded === true) return rollbackRemovedPaths(prior, review);
+
+    // Old receipts can contain an empty saved set even when an older receipt has rollback citations.
+    const older = this.all(`SELECT result_json FROM reviews WHERE pr=? AND status='completed' AND id<?
+      ORDER BY id DESC LIMIT ?`, pr, latest.id, MAX_LEGACY_ROLLBACK_RECEIPTS);
+    if (older.length === MAX_LEGACY_ROLLBACK_RECEIPTS) return null;
+    return rollbackRemovedPaths(prior, ...older.map(({ result_json }) => parse(result_json)), review);
+  }
   completePublication(row, review, conclusion, now) {
     this.transaction(() => {
       const current = this.#publishingReview(row);
@@ -404,10 +428,9 @@ export class Store {
           this.run('UPDATE findings SET baseline_settled=1 WHERE pr=? AND finding_id=?', row.pr, id);
         }
       }
-      const previous = this.latest(row.pr);
-      const priorReceipt = previous ? JSON.parse(previous.result_json) : {};
-      // Fresh reviews get only open blockers, so retain deletion dependencies at completion.
-      review.rollback_removed_paths = rollbackRemovedPaths(priorReceipt, review);
+      // Commit the backfill with completion so failed attempts cannot mark a PR as seeded.
+      review.rollback_removed_paths = this.#rollbackHistory(row.pr, review);
+      review.rollback_history_seeded = true;
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
     });
   }

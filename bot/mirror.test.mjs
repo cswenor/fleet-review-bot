@@ -315,9 +315,14 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     store.completePublication(running, report, 'success', 3);
     return store.latest(rollbackHead.pr);
   }
-  completeReview({ ...JSON.parse(rollbackPrior.result_json),
-    rollback_removed_paths: ['other-removed.txt'] }, 'synchronize');
+  const rollbackReceipt = { ...JSON.parse(rollbackPrior.result_json), rollback_removed_paths: ['other-removed.txt'] };
+  const legacyRollback = completeReview(structuredClone(rollbackReceipt), 'synchronize');
+  // Simulate receipts written before this migration: the rollback was already superseded.
+  store.update(legacyRollback.id, { result_json: JSON.stringify(rollbackReceipt) });
   const cleanReview = JSON.parse(original.result_json);
+  const legacyClean = store.enqueue({ ...rollbackHead, due: 0, reason: 'rerequested' }, 0);
+  store.update(legacyClean.id, { status: 'completed', base_sha: base, conclusion: 'success',
+    result_json: JSON.stringify({ ...cleanReview, rollback_removed_paths: [] }) });
   const open = store.findings(rollbackHead.pr, true);
   assert.deepEqual(open, [], 'the completed rollback settled its blocker');
   const fresh = await mirror.prepare({ ...rollbackHead, run_id: 'fresh-after-rollback' },
@@ -326,6 +331,8 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     verdict: { decision: 'approve' } }, 'rerequested');
   assert.equal((await mirror.carry(afterClean, freshPrior, pr)).carried_forward_from, followup,
     'a fresh receipt can still carry when the rolled-back file stays absent');
+  const nextClean = completeReview({ ...cleanReview, ...fresh, priorFindings: [], findings: [],
+    verdict: { decision: 'approve' } }, 'rerequested');
 
   git('switch', '-q', 'main');
   await writeFile(join(source, 'pr-only.txt'), 'original broken entry point\n');
@@ -340,7 +347,19 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const carriedRollback = { ...rollbackPrior, head_sha: mergedHead, base_sha: equivalentBase,
     result_json: JSON.stringify(stillAbsent) };
   assert.equal(await mirror.carry(restored, carriedRollback, pr), null, 'carrying once does not discard the deletion dependency');
-  assert.equal(await mirror.carry(restored, freshPrior, pr), null, 'a clean same-head review cannot discard the deletion dependency');
+  assert.equal(await mirror.carry(restored, freshPrior, pr), null, 'a clean legacy receipt cannot hide an older rollback');
+
+  git('switch', '-qc', 'auxiliary-restore', equivalentBase);
+  await writeFile(join(source, 'other-removed.txt'), 'previously removed auxiliary file\n');
+  const auxiliaryBase = commit('Restore only the auxiliary saved path');
+  git('update-ref', 'refs/heads/main', auxiliaryBase);
+  await writeFile(join(source, 'feature.txt'), 'second review\n');
+  const auxiliaryHead = commit('Rebase the unchanged PR patch over the auxiliary file');
+  const auxiliary = { ...sameHead, head_sha: auxiliaryHead };
+  assert.equal((await mirror.carry(auxiliary, rollbackPrior, pr)).base_sha, auxiliaryBase,
+    'the original citation does not name the restored auxiliary file');
+  assert.equal(await mirror.carry(auxiliary, nextClean, pr), null, 'restoring only a saved path requires a fresh review');
+  git('update-ref', 'refs/heads/main', restoredBase);
 
   const unknown = { ...cleanReview, rollback_removed_paths: null };
   assert.equal(await mirror.carry(afterClean, { ...freshPrior, result_json: JSON.stringify(unknown) }, pr), null);
