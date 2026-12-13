@@ -286,6 +286,10 @@ test('bare citations preserve all valid line-list members', () => {
     assert.deepEqual([...resolutionCitations(`Fixed at src/example.mjs:${lines}.`)],
       [{ path: 'src/example.mjs', lines }]);
   }
+  assert.deepEqual([...resolutionCitations('Removed at review/original/F1.txt:1, and documented at docs/changes.md:8.')],
+    [{ path: 'review/original/F1.txt', lines: '1' }, { path: 'docs/changes.md', lines: '8' }]);
+  assert.deepEqual([...resolutionCitations('Removed at review/original/F1.txt:1,0 and documented at docs/changes.md:8.')],
+    [{ path: 'docs/changes.md', lines: '8' }]);
 });
 
 test('closure requires each supplied prior finding exactly once with an explicit status and cited resolution', () => {
@@ -322,6 +326,7 @@ test('closure requires each supplied prior finding exactly once with an explicit
     '12.5:30', 'example.com:443', 'nonexistent.mjs:12', 'src:12', 'empty-dir:12', 'path:30-12',
     'src/example.mjs:14,0', 'src/example.mjs:14,,20', 'src/example.mjs:14,', 'src/example.mjs:14, 20',
     'src/example.mjs:14,word', 'src/example.mjs:14,20x', 'src/example.mjs:14,20.5',
+    'src/example.mjs:14,20..30', 'src/example.mjs:14,20..',
     'CLAUDE.md:12', 'removed.mjs:1', 'review/head/nonexistent.mjs:12', 'review/base/nonexistent.mjs:1',
     '(nonexistent.mjs:12)', '((https://x:443))',
     'Lines 62–77 now resolve the newest main push Build image run.', 'path:62–77']) {
