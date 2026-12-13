@@ -153,11 +153,14 @@ merging, compare the first and latest reports and verify the original defect
 separately. Report distinct defects as separate findings; a green check alone
 does not establish that the original was fixed.
 
-An unchanged-baseline finding can close only if the independent reviewer reads
-pinned base and head source and cites both to show the PR did not introduce,
-expose, or worsen the issue. The judge evaluates that cited explanation and the
-trusted policy, not the raw PR diff or source excerpts. Missing or redaction-altered
-trusted policy prevents baseline settlement but does not stop evaluation of proposed fixes.
+An unchanged-baseline finding can close only if the claim matches the original
+blocker's ID, file, category, title and scenario. Line numbers may change. If the
+original receipt is missing or the identity no longer matches, the blocker stays
+open. The independent reviewer must also read and cite pinned base and head
+source to show the PR did not introduce, expose, or worsen the issue. The judge
+evaluates that cited explanation and the trusted policy, not the raw PR diff or
+source excerpts. Missing or redaction-altered trusted policy prevents baseline
+settlement but does not stop evaluation of proposed fixes.
 A repair to the review-policy artifact can fix a defect in that artifact.
 Changing whether the same defect counts as blocking is instead a downgrade,
 which normally requires a trusted policy citation and separate judge validation against

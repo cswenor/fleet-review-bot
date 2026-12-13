@@ -315,6 +315,48 @@ test('a blocked round settles only the verified fixes and keeps them settled on 
   assert.equal(store.findings(1)[0].status, 'resolved');
 });
 
+test('an unchanged-baseline verdict cannot settle a different or unproven origin', (t) => {
+  for (const [label, drift, claim, hasOrigin] of [
+    ['different claim under the same ID', {}, { scenario: 'Another defect in the same file' }, true],
+    ['reused ID in the prior ledger', { title: 'Replacement', scenario: 'Another defect in the same file' }, {}, true],
+    ['legacy blocker without an origin receipt', {}, {}, false],
+  ]) {
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const queue = () => store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha, due: 0, reason: 'rerequested' }, 1);
+    const first = queue();
+    const [original] = store.saveFindings(first, [{ severity: 'blocking', status: 'new', file: 'a.mjs',
+      line: 4, title: 'Missing guard', scenario: 'Unsupported path fails', category: 'correctness' }]);
+    store.update(first.id, { status: 'completed', ...(hasOrigin && {
+      result_json: JSON.stringify({ result: { pass: true }, findings: [original] }),
+    }) });
+    if (Object.keys(drift).length) {
+      const replacement = queue();
+      store.saveFindings(replacement, [{ ...original, ...drift, status: 'still_open' }]);
+      store.update(replacement.id, { status: 'completed' });
+    }
+    const row = store.update(queue().id, { status: 'running' });
+    const [prior] = store.findings(1, true);
+    const review = {
+      result: { pass: true, baselineIds: [prior.id] },
+      priorFindings: [prior],
+      findings: [{ ...prior, ...claim, status: 'resolved', introduced_by_pr: false, baseline_base_line: 3 }],
+      verdict: { decision: 'approve', validatedBaselineIds: [prior.id] },
+    };
+    store.publicationIntent(row, review);
+    store.recordVerdict(row, review);
+    const decision = review.verdict.decision;
+    const [published] = findingsForPublication(review);
+    store.completePublication(row, review, decision === 'approve' ? 'success' : 'failure', 2);
+    assert.deepEqual({
+      decision,
+      published: published.status,
+      open: store.findings(1, true).map(({ id }) => id),
+      baselineSettled: store.hasSettledBaseline(1),
+    }, { decision: 'block', published: 'still_open', open: [prior.id], baselineSettled: false }, label);
+  }
+});
+
 test('baseline proposals need intact policy and independent judge acceptance before settling', async (t) => {
   const { service, review } = fixture();
   const store = new Store(':memory:');
@@ -322,11 +364,12 @@ test('baseline proposals need intact policy and independent judge acceptance bef
   const queue = () => store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha, due: 0, reason: 'rerequested' }, 1);
   const first = queue();
   const [blocker] = store.saveFindings(first, [{ severity: 'blocking', status: 'new', file: 'a.mjs',
-    line: 4, title: 'Missing guard', scenario: 'Unsupported path fails' }]);
-  store.update(first.id, { status: 'completed' });
+    line: 4, title: 'Missing guard', scenario: 'Unsupported path fails', category: 'correctness' }]);
+  store.update(first.id, { status: 'completed',
+    result_json: JSON.stringify({ result: { pass: true }, findings: [blocker] }) });
   review.result.baselineIds = [blocker.id];
-  review.findings = [{ ...blocker, status: 'resolved', introduced_by_pr: false, baseline_base_line: 3,
-    resolution_reason: 'Same trigger at review/base/a.mjs:3 and review/head/a.mjs:4 under .github/review-policy.md:1.' }];
+  review.findings = [{ ...blocker, line: 5, status: 'resolved', introduced_by_pr: false, baseline_base_line: 3,
+    resolution_reason: 'Same trigger at review/base/a.mjs:3 and review/head/a.mjs:5 under .github/review-policy.md:1.' }];
   for (const [policy, confidence, accepted, eligible = false, judgePolicy = policy] of [
     [undefined, 1, false],
     [' \n', 1, false],
