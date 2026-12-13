@@ -1363,10 +1363,12 @@ export class Scheduler {
       review.waitingForHuman = review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews >= 1;
     }
     await guard();
-    this.store.recordVerdict(row, review);
-    if (this.approvalGate && !review.carried_forward_from
-      && (!review.result.pass || review.verdict?.decision !== 'approve')) {
-      await this.approval?.requestFreshReview(row, guard);
+    const requestFreshReview = this.approvalGate && this.approval && !review.carried_forward_from
+      && (!review.result.pass || review.verdict?.decision !== 'approve');
+    this.store.recordVerdict(row, review, Boolean(requestFreshReview));
+    if (requestFreshReview) {
+      await this.approval.requestFreshReview(row, guard);
+      this.store.update(row.id, { terminal_review_pending: 0 });
     }
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
     await guard();

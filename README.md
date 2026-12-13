@@ -85,9 +85,12 @@ a confirmed local check ID is not adopted by the new publisher. Use the new
 check rather than cancelling an old check whose PR ownership is unclear.
 
 Do not run an old image on a database opened by this version. For rollback,
-stop intake and let pending Check and findings COMMENT writes reconcile and
-persist their GitHub receipts with the new image. Then stop it and restore the
-paired pre-upgrade SQLite snapshot offline before starting the old image.
+stop intake and drain all pending native writes, including App requests for a
+fresh review, in addition to pending Check and findings COMMENT writes. Do not
+restore the snapshot while any review row has `terminal_review_pending=1`;
+keep the new image running without intake until it reconciles the writes. Then
+stop it and restore the paired pre-upgrade SQLite snapshot offline before
+starting the old image.
 Restoring SQLite does not undo remote writes: reconcile any GitHub checks or
 findings comments created after the snapshot before resuming the old image.
 If the App has posted a native request for a fresh review, roll back only to a
@@ -233,9 +236,11 @@ The gate resolves the App's canonical Bot identity and requires its latest
 decisive review to be `APPROVED` on the exact live head, for every queue member
 and every open PR sharing a check head. Stale, dismissed, wrong-App or human
 reviews do not satisfy it. In App approval gate mode, if a later review of an
-already approved head fails admission or ends without a passing verdict, the
-App requests changes on that exact head: a fresh passing review is needed.
-The new native review supersedes the earlier approval without dismissing it.
+already approved head fails reviewer or execution admission or ends without
+a passing verdict, the App requests changes on that exact head: a fresh
+passing review is needed. The new native review supersedes the earlier
+approval without dismissing it. A passing review whose later native APPROVE
+admission is withheld does not request changes.
 Missing identity, API failures or incomplete pagination block the gate. New
 heads have no success until evaluated.
 Missing approvals revoke only queue prefixes containing that PR or its shared

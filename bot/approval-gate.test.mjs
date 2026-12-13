@@ -189,6 +189,31 @@ test('a remote changes request for a reused local publication ID does not suppre
   assert.equal(f.reviewWrites.length, 1);
 });
 
+test('superseding an inconclusive publication preserves its unsent native request', async (t) => {
+  const f = nativeReviewFixture(t);
+  const pending = f.store.update(f.enqueue().id, { status: 'running', check_run_id: 99 });
+  const report = { pr: 1, head_sha: sha('a'), findings: [], priorFindingIds: [], result: { pass: true },
+    verdict: { decision: 'ambiguous', reason: 'verdict_unavailable' } };
+  f.store.publicationIntent(pending, report);
+  f.failSend();
+  await assert.rejects(f.scheduler.publishNow(f.store.review(pending.id), report), /native review write unavailable/);
+  await f.scheduler.cancel(1, 'superseded');
+  await f.scheduler.resumeTerminalReviews();
+  assert.equal(f.reviews.get(1).at(-1).state, 'CHANGES_REQUESTED');
+});
+
+test('a failed APPROVE POST cannot adopt a superseded exact-marker receipt', async (t) => {
+  const f = nativeReviewFixture(t);
+  const row = f.enqueue();
+  f.reviews.get(1)[0].body = `<!-- codex-review approval ${row.publication_id} -->`;
+  f.reviews.get(1).push({ ...approved()[0], id: 2, state: 'CHANGES_REQUESTED',
+    submitted_at: '2026-11-12T12:01:00Z' });
+  f.failSend();
+  const report = { result: { pass: true }, verdict: { decision: 'approve' } };
+  assert.notEqual((await f.approval.run(row, report)).outcome, 'approved');
+  assert.equal(f.reviews.get(1).at(-1).state, 'CHANGES_REQUESTED');
+});
+
 test('inconclusive publication requests a fresh review only while the reviewed head is live', async (t) => {
   for (const moved of [false, true]) await t.test(moved ? 'new head at send' : 'same head', async (t) => {
     const f = nativeReviewFixture(t);

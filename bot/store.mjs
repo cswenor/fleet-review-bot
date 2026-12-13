@@ -367,7 +367,7 @@ export class Store {
     }
     return { accepted, unverified };
   }
-  recordVerdict(row, review) {
+  recordVerdict(row, review, requestFreshReview = false) {
     this.#publishingReview(row);
     if (review.verdict?.temporaryPolicyIds?.length) {
       review.result.freshPolicyReclassifiedIds = [...new Set([
@@ -379,7 +379,8 @@ export class Store {
       if (unverified.length) review.unverifiedResolvedIds = unverified;
       else delete review.unverifiedResolvedIds;
     }
-    this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
+    this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review),
+      ...(requestFreshReview ? { terminal_review_pending: 1 } : {}) });
   }
   completePublication(row, review, conclusion, now) {
     this.transaction(() => {

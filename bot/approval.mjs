@@ -62,9 +62,9 @@ export class Approval {
     const reviews = await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard);
     // GitHub lists reviews chronologically. An older APPROVE is only a
     // receipt, not current authority after a later decisive review.
-    const receipt = marker === null ? reviews.findLast(decisiveReview)
-      : reviews.find((review) => ownUser(review.user) && review.body?.split('\n', 1)[0] === marker);
-    if (receipt?.commit_id === row.head_sha && receipt.state === 'APPROVED') return receipt;
+    const receipt = reviews.findLast(decisiveReview);
+    if (receipt?.commit_id === row.head_sha && receipt.state === 'APPROVED'
+      && (marker === null || receipt.body?.split('\n', 1)[0] === marker)) return receipt;
   }
   async requestFreshReview(row, guard = async () => {}) {
     const path = `/repos/${this.github.repo}/pulls/${row.pr}`;
