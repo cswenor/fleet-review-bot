@@ -126,7 +126,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       let pass = true;
       for (const pr of pulls) {
         const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
-          onLiveReplacement: onPullHeadChanged,
+          onLiveReplacement,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -239,9 +239,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
     if (data?.number === number) {
       if (onPullHeadChanged) observeLiveHead(data);
-      // Sweep drift is retention evidence only; keep the existing denial path.
       if (onLiveReplacement && (data.state === 'open' || data.state === 'closed')
-        && SHA.test(data.head?.sha) && data.head.sha !== head) onLiveReplacement(data.head.sha);
+        && SHA.test(data.head?.sha) && data.head.sha !== head) onLiveReplacement(data);
     }
     const result = inspectAuthorityPull(data, { number, head, base });
     await requireApproval(number, result.sha);
