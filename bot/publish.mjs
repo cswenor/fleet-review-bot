@@ -54,8 +54,8 @@ export class Publisher {
     for (const check of checks) {
       if (check.app?.id !== appId || check.name !== 'codex-review'
         || check.head_sha !== row.head_sha || check.external_id !== row.check_external_id) continue;
-      // A completed review's canonical check still owns its published verdict.
-      if (row.status === 'completed' && check.id === row.check_run_id) continue;
+      // The canonical check belongs to ordinary publication or cancellation.
+      if (check.id === row.check_run_id) continue;
       if (check.status === 'queued' || check.status === 'in_progress') {
         // GitHub treats neutral as passing; a newer orphan must not mask a failure.
         await this.terminal({ ...row, check_run_id: check.id }, 'cancelled', 'Late check for a terminal review attempt.');

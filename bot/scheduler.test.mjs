@@ -4052,6 +4052,56 @@ for (const outcome of ['two timeouts', 'budget deferral', 'retry succeeds', 'fir
   });
 }
 
+for (const obstacle of ['canonical rejection', 'discovery outage']) {
+  test(`orphan sweep isolates ${obstacle}`, async t => {
+    const { store, scheduler } = await fixture(t);
+    const row = store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    const check = { app: { id: 1001 }, name: 'codex-review', head_sha: row.head_sha, external_id: 'review:1:attempt' };
+    const canonical = { ...check, id: 91, status: 'in_progress' };
+    const late = { ...check, id: 92, status: 'queued' };
+    const rejected = obstacle === 'canonical rejection';
+    store.update(row.id, { check_external_id: check.external_id, check_cleanup_scans: 3, check_cleanup_at: 0,
+      ...(rejected ? { check_run_id: canonical.id } : { status: 'failed', conclusion: 'neutral' }) });
+
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const patches = [];
+    let discoveryAttempts = 0;
+    const github = new GitHubApp({ appId: check.app.id, repo: scheduler.github.repo, now: scheduler.now,
+      privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }), sleep: async () => {},
+      fetchImpl: async (url, options) => {
+        if (url.endsWith('/installation')) return Response.json({ id: 1 });
+        if (url.endsWith('/access_tokens')) return Response.json({ token: 'fixture-token', expires_at: new Date(4600000).toISOString() });
+        if (url.includes('/pulls?')) {
+          discoveryAttempts++;
+          return rejected ? Response.json([]) : new Response('unavailable', { status: 503 });
+        }
+        if (url.includes(`/commits/${row.head_sha}/check-runs?`)) {
+          return Response.json({ check_runs: rejected ? [canonical, late] : [late] });
+        }
+        assert.equal(options.method, 'PATCH');
+        const id = Number(url.split('/').at(-1));
+        patches.push(id);
+        if (id === canonical.id) return new Response('validation failed', { status: 422 });
+        assert.equal(id, late.id);
+        Object.assign(late, JSON.parse(options.body));
+        return Response.json(late);
+      } });
+    Object.assign(scheduler, { github, publisher: new Publisher({ github, store, now: scheduler.now }) });
+    if (rejected) await assert.rejects(scheduler.cancel(1, 'closed'), /PATCH.*HTTP 422/u);
+    await scheduler.tickNow();
+    assert.equal(late.status, 'completed', 'the other endpoint or run cannot veto exact-head cleanup');
+    assert.equal(late.conclusion, 'cancelled');
+    if (rejected) {
+      assert.deepEqual(patches, [91, 91, 92], 'only ordinary cancellation tries the canonical check');
+      assert.equal(canonical.status, 'in_progress');
+      assert.equal(JSON.parse(store.review(row.id).result_json).cancellation_terminal_pending.rejected_status, 422);
+    } else {
+      assert.equal(discoveryAttempts, 3, 'repository-wide discovery exhausts its own retries');
+      assert.deepEqual(patches, [92]);
+    }
+  });
+}
+
 test('failed queued creation releases its lease and restart adopts only the exact external identity', async t => {
   const f = await fixture(t);
   const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);

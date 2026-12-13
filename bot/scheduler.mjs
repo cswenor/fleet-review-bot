@@ -1379,7 +1379,7 @@ export class Scheduler {
     // read. Use the durable nonce even when the PR is closed or moved on.
     for (const row of this.store.all(`SELECT * FROM reviews
       WHERE status IN ('cancelled','failed','completed') AND check_cleanup_at<=?
-      AND json_extract(result_json,'$.cancellation_terminal_pending') IS NULL
+      AND (check_run_id IS NOT NULL OR json_extract(result_json,'$.cancellation_terminal_pending') IS NULL)
       ORDER BY check_cleanup_at,id`, this.now())) {
       if (this.frozenCarrier(row.pr)) continue;
       try {
@@ -1399,13 +1399,15 @@ export class Scheduler {
       this.reconcileCounts = { skipped: 0, failed: 0, recovered: 0, deferred: 0 };
       this.reconcileSoonAt = null;
       try {
-        await this.reconcileNow();
-        await this.reconcileOrphanedChecks();
-      } catch (error) {
-        if (!this.deferBudget(error, null, 'sweep')) {
-          this.reconcileCounts.failed++;
-          this.log({ event: 'reconcile_sweep_failed' });
+        try { await this.reconcileNow(); }
+        catch (error) {
+          if (!this.deferBudget(error, null, 'sweep')) {
+            this.reconcileCounts.failed++;
+            this.log({ event: 'reconcile_sweep_failed' });
+          }
         }
+        // Exact-nonce cleanup needs no repository-wide discovery evidence.
+        await this.reconcileOrphanedChecks();
       } finally {
         this.lastReconcileAt = this.now();
         this.lastLaneReconcileAt = this.now();
