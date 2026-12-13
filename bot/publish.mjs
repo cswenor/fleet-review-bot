@@ -43,6 +43,22 @@ export class Publisher {
     return checks.find((check) => check.app?.id === Number(this.github.appId ?? REVIEW_APP_ID)
       && check.head_sha === row.head_sha && check.external_id === row.check_external_id);
   }
+  async settleOrphanedChecks(row) {
+    const appId = Number(this.github.appId ?? REVIEW_APP_ID);
+    const checks = await this.github.paginate(
+      `/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?check_name=codex-review&app_id=${appId}&filter=all`, 'check_runs');
+    let checkId;
+    for (const check of checks) {
+      if (check.app?.id !== appId || check.name !== 'codex-review'
+        || check.head_sha !== row.head_sha || check.external_id !== row.check_external_id) continue;
+      if (check.status === 'queued' || check.status === 'in_progress') {
+        await this.terminal({ ...row, check_run_id: check.id },
+          row.status === 'cancelled' ? 'cancelled' : 'neutral', row.reason);
+      } else if (check.status !== 'completed') continue;
+      checkId ??= check.id;
+    }
+    if (checkId) this.store.update(row.id, { check_run_id: checkId });
+  }
   async queued(row, guard = async () => {}) {
     let work = this.queuedPending.get(row.id);
     if (!work) {

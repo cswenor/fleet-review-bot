@@ -3952,6 +3952,55 @@ test('queued creation cancellation adopts accepted POST and terminalizes only it
   assert.equal(f.scheduler.publisher.queuedPending.size, 0);
 });
 
+test('reconcile settles late checks after terminal cleanup missed the timed-out POST', async t => {
+  const f = await fixture(t);
+  const checks = [], patches = [], reads = [];
+  let posted;
+  const request = f.github.request;
+  f.github.paginate = async path => {
+    if (path.includes('/pulls?')) return [];
+    assert.match(path, new RegExp(`/commits/${sha('c')}/check-runs\\?`, 'u'));
+    reads.push(path);
+    return checks;
+  };
+  f.github.request = async (method, path, body) => {
+    if (method === 'POST' && path.endsWith('/check-runs')) {
+      posted = { id: 91, ...body, app: { id: f.github.appId } };
+      throw new Error('github_timeout');
+    }
+    if (method === 'PATCH') {
+      const id = Number(path.split('/').at(-1));
+      patches.push(id);
+      const check = checks.find(value => value.id === id);
+      return Object.assign(check, body);
+    }
+    return request(method, path, body);
+  };
+  f.scheduler.publisher = new Publisher({ store: f.store, github: f.github, now: f.scheduler.now });
+  await assert.rejects(f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }),
+    /github_timeout/u);
+  const row = f.store.active(1);
+  await f.scheduler.cancel(1, 'closed');
+  assert.equal(f.store.review(row.id).check_run_id, null);
+  assert.deepEqual(patches, []);
+
+  checks.push(posted, { ...posted, id: 92, status: 'in_progress' },
+    { ...posted, id: 93, app: { id: 1002 } }, { ...posted, id: 94, name: 'another-check' },
+    { ...posted, id: 95, external_id: 'another-attempt' }, { ...posted, id: 96, head_sha: sha('b') },
+    { ...posted, id: 97, status: 'completed', conclusion: 'success' });
+  await f.scheduler.tickNow();
+  assert.deepEqual(patches, [91, 92]);
+  assert.deepEqual(checks.slice(0, 2).map(check => [check.status, check.conclusion]),
+    [['completed', 'cancelled'], ['completed', 'cancelled']]);
+  assert.deepEqual(checks.slice(2).map(check => check.status), ['queued', 'queued', 'queued', 'queued', 'completed']);
+  assert.equal(f.store.review(row.id).check_run_id, 91);
+
+  const lookupCount = reads.length;
+  await f.scheduler.reconcile();
+  assert.equal(reads.length, lookupCount, 'known terminal check IDs need no orphan lookup');
+  assert.deepEqual(patches, [91, 92]);
+});
+
 test('failed queued creation releases its lease and restart adopts only the exact external identity', async t => {
   const f = await fixture(t);
   const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);

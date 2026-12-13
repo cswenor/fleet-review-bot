@@ -21,6 +21,7 @@ import { findingsForPublication } from './verdict.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
 const FAST_CI_RECHECK_MS = 60000;
+const ORPHAN_CHECK_LOOKBACK_MS = 1800000;
 // A comment this long before a review started was visible when the review read the PR (clock-skew margin).
 const COMMENT_COVERAGE_MARGIN_MS = 30000;
 // Reasons eligible for branch-update carry, which does not read comments.
@@ -1374,14 +1375,34 @@ export class Scheduler {
     }
     return unresolved;
   }
+  async reconcileOrphanedChecks() {
+    // A timed-out POST can become visible after terminal cleanup's adoption
+    // read. Use the durable nonce even when the PR is closed or moved on.
+    for (const row of this.store.all(`SELECT * FROM reviews
+      WHERE status IN ('cancelled','failed') AND check_run_id IS NULL AND check_external_id IS NOT NULL
+      AND finished_at>=? AND json_extract(result_json,'$.cancellation_terminal_pending') IS NULL
+      ORDER BY id`, this.now() - ORPHAN_CHECK_LOOKBACK_MS)) {
+      if (this.frozenCarrier(row.pr)) continue;
+      try {
+        await withRequestPhase('terminal_checks', row.pr, () =>
+          withGitHubPriority('presentation', () => this.publisher.settleOrphanedChecks(row)));
+      } catch (error) {
+        if (this.deferBudget(error, row.pr, 'terminal_checks')) break;
+        this.reconcileCounts.failed++;
+        this.log({ event: 'orphaned_check_cleanup_failed', review: row.id, cause: safeErrorCause(error) });
+      }
+    }
+  }
   async reconcile() {
     if (this.mode === 'off') return;
     return withReconcileMetrics(this.log, async () => {
       this.disarmSweep = new Map();
       this.reconcileCounts = { skipped: 0, failed: 0, recovered: 0, deferred: 0 };
       this.reconcileSoonAt = null;
-      try { await this.reconcileNow(); }
-      catch (error) {
+      try {
+        await this.reconcileNow();
+        await this.reconcileOrphanedChecks();
+      } catch (error) {
         if (!this.deferBudget(error, null, 'sweep')) {
           this.reconcileCounts.failed++;
           this.log({ event: 'reconcile_sweep_failed' });
