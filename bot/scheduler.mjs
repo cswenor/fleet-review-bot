@@ -232,7 +232,9 @@ export class Scheduler {
     if (all) this.ciDisplay.clear();
     if (operation.head_sha) this.ciDisplay.delete(operation.head_sha);
     if (['enqueue', 'reuseVerdict', 'commentRereview'].includes(operation.type)) this.pendingEnqueues.add(operation);
-    if (operation.pr === undefined) return null;
+    // A draft-conversion delivery is only a hint. In-flight checkpoints can
+    // turn a pending cancellation into a real one before apply() reads GitHub.
+    if (operation.pr === undefined || (operation.type === 'cancel' && operation.reason === 'draft')) return null;
     const row = this.store.active(operation.pr) ?? this.store.latest(operation.pr);
     if (!row || !(operation.type === 'cancel' || operation.type === 'markDraft'
       || (operation.type === 'enqueue' && (operation.head_sha !== row.head_sha || operation.reason === 'rerequested')))) return null;
@@ -391,7 +393,13 @@ export class Scheduler {
       return;
     }
     if (operation.type === 'enqueue') return this.enqueue(operation);
-    if (operation.type === 'cancel') return this.cancel(operation.pr, operation.reason);
+    if (operation.type === 'cancel') {
+      if (operation.reason === 'draft') {
+        const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
+        if (pr.draft !== true) return;
+      }
+      return this.cancel(operation.pr, operation.reason);
+    }
     if (operation.type === 'markDraft') {
       await this.cancel(operation.pr, 'draft');
       try {

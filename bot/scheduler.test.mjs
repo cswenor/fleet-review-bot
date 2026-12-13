@@ -309,6 +309,58 @@ for (const sharedHead of [false, true]) {
   });
 }
 
+for (const state of ['ready', 'draft', 'unavailable']) {
+  test(`draft conversion cancels a scheduled review only if GitHub confirms draft (${state})`, async t => {
+    const f = await fastCiFixture(t);
+    const pr = f.prs[0];
+    const deliver = (action, draft) => {
+      f.store.receiveDelivery(action, 'pull_request',
+        minimalPayload({ action, repository: { full_name: f.github.repo }, pull_request: { ...pr, draft } }),
+        f.scheduler.now());
+      return f.scheduler.processDelivery(action);
+    };
+
+    await deliver('ready_for_review', false);
+    const row = f.store.active(pr.number);
+    pr.draft = state === 'draft';
+    const request = f.github.request;
+    if (state === 'unavailable') {
+      f.github.request = async () => { throw new Error('PR lookup unavailable'); };
+    }
+
+    const release = Promise.withResolvers();
+    const busy = f.scheduler.serialize(() => release.promise);
+    const conversion = deliver('converted_to_draft', true);
+    try {
+      if (state === 'ready') {
+        // Publication can reach its checkpoint before serialized delivery processing.
+        assert.equal(await f.scheduler.publicationFence(row), true);
+      }
+    } finally {
+      release.resolve();
+      if (state === 'unavailable') await assert.rejects(conversion, /PR lookup unavailable/u);
+      else await conversion;
+      await busy;
+    }
+
+    if (state === 'draft') {
+      assert.equal(f.store.review(row.id).status, 'cancelled');
+      assert.equal(f.store.review(row.id).reason, 'draft');
+    } else {
+      assert.equal(f.store.active(pr.number)?.id, row.id);
+      assert.equal(f.store.review(row.id).status, 'queued');
+    }
+    if (state === 'unavailable') {
+      // The durable retry reads again; the stale payload cannot decide later either.
+      f.github.request = request;
+      pr.draft = true;
+      f.setNow(f.scheduler.now() + 15000);
+      await f.scheduler.retryReceivedNow();
+      assert.equal(f.store.review(row.id).reason, 'draft');
+    }
+  });
+}
+
 for (const state of ['open', 'closed']) {
   for (const legacy of [false, true]) {
     test(`a draft check rerequest stays bound to its ${state} PR on a shared head (legacy: ${legacy})`, async t => {
