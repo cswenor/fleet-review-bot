@@ -250,11 +250,12 @@ and every open PR sharing a check head. Stale, dismissed, wrong-App or human
 reviews do not satisfy it. Missing identity, API failures or incomplete
 pagination block the gate. New heads have no success until evaluated.
 
-An effective blocker in a structured review denies `app-approval` for that
-exact PR and commit, including affected merge groups, even if the earlier
-GitHub App review still says approved. Inconclusive retries do not clear a
-recorded blocker. A later completed clean review clears the denial but does
-not substitute for live App approval.
+A fresh `app-approval` evaluation cannot pass with a recorded review blocker
+on the exact PR and commit, even if its earlier App review still says approved.
+This applies to PR head and merge group evaluations. Inconclusive retries do
+not clear a recorded blocker. A later completed clean review clears the denial
+but does not substitute for live App approval. An already-green check may stay
+green until it is evaluated again; cached-check repair is tracked in TASK-329.
 
 **Known limitation (TASK-277):** Without a recorded blocker, if a re-review of
 an already approved commit fails to start or ends inconclusive, the earlier App

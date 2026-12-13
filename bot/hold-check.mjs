@@ -102,7 +102,7 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, hasPublishedBlocker, revokePublishedBlockers,
+  signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, hasPublishedBlocker,
   settleGroup = (resolve) => resolve(),
   rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure }) {
   if (context.eventName === 'approval_reconcile') {
@@ -127,7 +127,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       let pass = true;
       for (const pr of pulls) {
         const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
-          onLiveReplacement, hasPublishedBlocker, revokePublishedBlockers,
+          onLiveReplacement, hasPublishedBlocker,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -159,7 +159,6 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     reviewer = { id: data.id, login };
   };
   let pullHeadBlocked = false;
-  let blockedReviewHeads;
   let confirmedVeto = false;
   let nativeDeniedHead;
   let unapprovedPull;
@@ -205,12 +204,6 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   };
   const requireApproval = async (number, sha) => {
     if (!reviewer) return;
-    if (hasPublishedBlocker?.(number, sha)) {
-      if (sha === target) pullHeadBlocked = true;
-      (blockedReviewHeads ??= new Set()).add(sha);
-      // Deny at the success boundary, without skipping the live reads that
-      // catch stale authority on a replacement head.
-    }
     let latest;
     let complete = false;
     const seen = new Set();
@@ -261,6 +254,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     return result;
   };
+  const confirmedByHead = hasPublishedBlocker && new Map();
   const sharedHeadPulls = async (sharedHead = target) => {
     const results = [];
     const numbers = new Set();
@@ -286,7 +280,12 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // Check the page's hold metadata before rejecting its base or reading reviews.
       requireData(!unsupportedBase, 'Shared head includes an unsupported App base branch');
       for (let i = first; i < results.length; i++) await requireApproval(results[i].number, sharedHead);
-      if (data.length < 100) return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };
+      if (data.length < 100) {
+        const pulls = results.sort((a, b) => a.number - b.number);
+        // Keep the latest verified identities for each member or check head.
+        confirmedByHead?.set(sharedHead, pulls);
+        return { pulls, bases: [...bases].sort() };
+      }
     }
     throw new Error('Open PR pagination limit exceeded');
   };
@@ -400,9 +399,15 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       throw new Error('PR head changed during evaluation');
     }
     stage = 'publish';
-    reason = 'published_blocker';
-    requireData(!blockedReviewHeads, 'Published review blocker remains open');
     reason = 'evaluation_failed';
+    if (confirmedByHead) for (const [head, pulls] of confirmedByHead) {
+      if (pulls.some(({ number }) => hasPublishedBlocker(number, head))) {
+        const message = 'Published review blocker remains open';
+        await status(target, 'failure', message);
+        core.setFailed(message);
+        return false;
+      }
+    }
     await status(target, 'success', 'Live hold, draft, and Gate checks passed');
     return true;
   } catch (error) {
@@ -447,8 +452,5 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     core.setFailed(error.message);
     return false;
-  } finally {
-    // The live queue view can omit a group with a still-live check.
-    if (blockedReviewHeads) await revokePublishedBlockers?.(blockedReviewHeads);
   }
 }

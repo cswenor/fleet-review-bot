@@ -9,7 +9,6 @@ import { Publisher } from './publish.mjs';
 import { Mirror } from './mirror.mjs';
 import { prContextDigest } from './evidence.mjs';
 import { Approval } from './approval.mjs';
-import { ApprovalGate } from './approval-gate.mjs';
 import { Shepherd } from './shepherd.mjs';
 import { minimalPayload } from './webhook.mjs';
 import { readSelectionDrainRequest } from './merge-drain.mjs';
@@ -2342,16 +2341,11 @@ for (const verified of [false, true]) test(`a ${verified ? 'verified' : 'still u
   assert.equal(native.reviews.find(({ state }) => state === 'APPROVED')?.commit_id, native.pr.head.sha);
 
   const { target } = sameHeadPrior(f);
-  f.github.appId = 153826;
-  f.store.run(`INSERT INTO approval_gate_heads(app_id,repo,head_sha,check_run_id,conclusion,origin,dependencies_json)
-    VALUES(?,?,?,987,'success','ordinary','[]')`, f.github.appId, f.github.repo, native.pr.head.sha);
-  f.scheduler.approvalGate = new ApprovalGate({ github: f.github, store: f.store, now: f.scheduler.now });
   const request = f.github.request;
   f.github.request = async (method, path, body, guard) => {
     if (method === 'PATCH' && path.includes('/check-runs/')) {
-      await guard?.();
+      await guard();
       native.calls.push({ method, path, body });
-      if (path.endsWith('/987')) return { ...body, id: 987, head_sha: native.pr.head.sha, app: { id: f.github.appId } };
       return {};
     }
     const result = await request(method, path, body, guard);
@@ -2370,13 +2364,9 @@ for (const verified of [false, true]) test(`a ${verified ? 'verified' : 'still u
   f.store.publicationIntent(row, report);
   await f.scheduler.publishNow(f.store.review(row.id), report);
   assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), verified ? [] : [target]);
-  const checks = native.calls.filter(({ method, path, body }) => method === 'PATCH' && body.conclusion
-    && (path.endsWith('/987') || path.endsWith(`/check-runs/${row.check_run_id}`)));
-  assert.deepEqual(checks.map(({ path, body }) => [path.split('/').at(-1), body.conclusion]), verified
-    ? [[String(row.check_run_id), 'success']]
-    : [['987', 'failure'], [String(row.check_run_id), 'failure']]);
-  assert.match(checks.at(-1).body.output.text, verified ? /blocking resolved/u : /blocking still_open/u);
-  assert.equal(native.reviews.filter(({ state }) => state === 'APPROVED').at(0)?.commit_id, native.pr.head.sha);
+  const check = native.calls.find(({ method, path }) => method === 'PATCH' && path.endsWith(`/check-runs/${row.check_run_id}`));
+  assert.equal(check?.body.conclusion, verified ? 'success' : 'failure');
+  assert.match(check.body.output.text, verified ? /blocking resolved/u : /blocking still_open/u);
 });
 
 function completedApprovalRow(f) {

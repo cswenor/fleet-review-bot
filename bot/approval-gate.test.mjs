@@ -72,10 +72,10 @@ function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository, st
 
 const result = (f, head = sha('a')) => f.checks.filter((check) => check.head_sha === head && check.name === APPROVAL_GATE).at(-1);
 
-function recordReview(store, repo, pr, head, decision, findings, { status = 'completed', ...extra } = {}) {
+function recordReview(store, repo, pr, head, decision, findings, extra = {}) {
   const row = store.enqueue({ pr, head_sha: head, base_ref: 'main', due: 0, reason: 'comment_rereview' }, 100000);
   const verdict = { decision };
-  return store.update(row.id, { status, verdict_json: JSON.stringify(verdict), result_json: JSON.stringify({
+  store.update(row.id, { status: 'completed', verdict_json: JSON.stringify(verdict), result_json: JSON.stringify({
     repo, pr, head_sha: head, result: { pass: true }, findings, verdict, ...extra,
   }) });
 }
@@ -113,25 +113,28 @@ test('a same-head published blocker denies direct and synthetic App authority un
   assert.equal(result(f, head).conclusion, 'success');
   assert.equal(result(f, groupHead).conclusion, 'success');
 
-  const blockingRow = publish('ambiguous', [{ id: 'F1', severity: 'blocking', status: 'resolved' }],
-    { status: 'publishing', unverifiedResolvedIds: ['F1'] });
-  await f.gate.revokeForPublishedBlocker(1, head);
-  assert.equal(result(f, head).conclusion, 'failure', 'known direct success revoked before review check publication');
-  assert.equal(result(f, groupHead).conclusion, 'failure', 'known group revoked even when queued by a same-SHA peer');
-  assert.equal(result(f, sha('b')).conclusion, 'success', 'unrelated head untouched');
-  store.update(blockingRow.id, { status: 'cancelled' });
+  publish('ambiguous', [{ id: 'F1', severity: 'blocking', status: 'resolved' }], { unverifiedResolvedIds: ['F1'] });
   publish('ambiguous', []); // An inconclusive retry is not evidence that the earlier blocker cleared.
-  await f.delivery('pull_request_review', 'submitted', f.pulls[1]);
-  assert.equal(result(f, head).conclusion, 'failure', 'peer PR cannot re-grant the shared head');
   const recovered = new ApprovalGate({ github: f.github, store, now: () => 400001 });
-  await recovered.reconcile();
-  assert.equal(result(f, head).conclusion, 'failure');
-  assert.equal(result(f, groupHead).conclusion, 'failure');
+  await recovered.evaluate('pull_request_target', { action: 'edited', pull_request: f.pulls[1] });
+  assert.equal(result(f, head).conclusion, 'failure', 'peer PR cannot re-grant the shared head');
   await recovered.evaluate('merge_group', mergeGroup);
-  assert.equal(result(f, groupHead).conclusion, 'failure', 'still-live App approval cannot re-grant queue authority');
+  assert.equal(result(f, groupHead).conclusion, 'failure', 'a queue member cannot bypass a current same-SHA peer');
+  assert.equal(result(f, sha('b')).conclusion, 'success', 'unrelated head untouched');
 
   const replacement = sha('e');
-  f.pulls[0].head.sha = replacement;
+  const request = f.github.request;
+  let membershipReads = 0;
+  f.github.request = async (method, path, body) => {
+    if (method === 'GET' && path.startsWith(`${root}/pulls?`) && ++membershipReads === 2) {
+      f.pulls[0].head.sha = replacement;
+    }
+    return request(method, path, body);
+  };
+  await recovered.evaluate('merge_group', mergeGroup);
+  assert.equal(result(f, groupHead).conclusion, 'success', 'a peer absent from the final member read does not veto');
+  f.github.request = request;
+
   f.reviews.set(1, approved(replacement));
   await recovered.delivery('pull_request_review', { action: 'submitted', repository: { full_name: repository }, pull_request: f.pulls[0] });
   assert.equal(result(f, replacement).conclusion, 'success', 'the older blocker does not veto a different commit');
@@ -164,27 +167,6 @@ test('a saved blocker does not hide a live replacement head sharing an existing 
   await f.delivery('pull_request', 'edited');
   assert.equal(result(f, head).conclusion, 'failure');
   assert.equal(result(f, replacement).conclusion, 'failure', 'late live read rejects the old approval for the replacement');
-});
-
-test('restart sweep denies omitted queue groups from their saved dependency on a published blocker', async (t) => {
-  const store = new Store(':memory:');
-  t.after(() => store.close());
-  const head = sha('a'), groupHead = sha('d');
-  const queue = [
-    { position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: groupHead }, pullRequest: { number: 1, headRefOid: head } },
-  ];
-  const f = fixture({ store, queue, refs: [
-    { ref: 'refs/heads/gh-readonly-queue/main/pr-1-fixture', object: { sha: groupHead } },
-  ] });
-  await f.gate.reconcile();
-  assert.equal(result(f, groupHead).conclusion, 'success');
-
-  recordReview(store, repository, 1, head, 'block', [openBlocker]);
-  queue.length = 0; // The ref and its good check survive a temporarily empty queue view.
-  const recovered = new ApprovalGate({ github: f.github, store, now: () => 400001 });
-  await recovered.reconcile();
-  assert.equal(result(f, head).conclusion, 'failure');
-  assert.equal(result(f, groupHead).conclusion, 'failure');
 });
 
 test('delayed events cannot authorize a new head using an older approved review', async () => {
