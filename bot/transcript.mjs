@@ -138,14 +138,13 @@ function isLineLocator(lines) {
 
 export function* resolutionCitations(text) {
   if (typeof text !== 'string') return;
-  // A parenthesized citation ends at its closing parenthesis even when Markdown
-  // or other prose follows it without whitespace. Otherwise consume the full token.
-  for (const [, wrapped, bare] of text.matchAll(/\(([^\s`()]+:[^\s`()]*)\)|(?:^|[\s`(])([^\s`(][^\s`]*:[^\s`]*)/gu)) {
-    const token = wrapped ?? bare;
+  for (const [, token] of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*:[^\s`]*)/gu)) {
     const colon = token.lastIndexOf(':');
     const path = token.slice(0, colon).replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
     if (path.includes('://') || /^review\/(?:symlinks\/)?prior\//u.test(path)) continue;
-    const lines = token.slice(colon + 1).replace(/(?:[.,;]\)*|\)+[.,;]?)$/u, '');
+    // Remove only terminal prose punctuation and parentheses, including any
+    // adjacent Markdown emphasis outside them. Don't split on punctuation inside.
+    const lines = token.slice(colon + 1).replace(/(?:[.,;]\)*|\)+[.,;]?)(?:[*_]+[.,;]?)?$/u, '');
     if (isLineLocator(lines)) yield { path, lines };
   }
 }

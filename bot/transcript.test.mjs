@@ -329,17 +329,19 @@ test('closure requires each supplied prior finding exactly once with an explicit
 test('bare fix citations validate the whole line locator before settling a blocker', () => {
   const prior = { id: 'F1', severity: 'blocking' };
   const path = 'src/example.mjs';
+  const route = 'src/app/(admin)/page.tsx';
   const check = (resolution_reason) => classify(parseSession(fixture({
     result: { ...report, findings: [{ ...prior, category: 'correctness', file: path, line: 14,
       title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason }] },
-  })), { priorFindings: [prior] });
+  })), { priorFindings: [prior], exportedEntries: [...inspectionFixture([path]).exportedEntries, route] });
 
   for (const citation of [`${path}:14`, `${path}:14-20`, `${path}:14,20-30`, `${path}:14.`, `${path}:14,`,
-    `Fixed (${path}:14).`, `Fixed (${path}:14), then tested it.`, `**Fixed (${path}:14).**`]) {
+    `Fixed (${path}:14).`, `Fixed (${path}:14), then tested it.`, `**Fixed (${path}:14).**`,
+    `**Fixed the guard (see ${path}:14).**`, `**Fixed (${route}:14).**`, `**Fixed at ${path}:14.**`]) {
     assert.equal(check(citation).pass, true, citation);
   }
   for (const locator of ['14,0', '14,20..30', '14,,20', '14,,', '14..', '14)more', '14;20',
-    '14,30-20', '14,9007199254740993-9007199254740992']) {
+    '14,30-20', '14,9007199254740993-9007199254740992', '14)more.**', '14,20..30).**']) {
     assert.ok(check(`${path}:${locator}`).reasons.includes('prior_findings_incomplete'), locator);
   }
 });

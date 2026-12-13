@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Reject an entire malformed fix-citation line locator instead of accepting its valid prefix. An original-file reference still records a rollback dependency when a separate valid citation settles the finding (TASK-341).
+- Reject an entire malformed fix-citation line locator instead of accepting its valid prefix. A reference to the finding's own original-file path followed immediately by a colon still records a rollback dependency when a separate valid citation settles the finding (TASK-341).
 - Keep blockers open when an unchanged-baseline claim does not match the original finding or its origin is missing. Use a full review on the next run rather than reusing that blocked result.
 
 ## 0.2.10
