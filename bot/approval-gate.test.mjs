@@ -1774,15 +1774,20 @@ test('an ordinary legacy receipt regains App approval only when there is positiv
   store.run('UPDATE approval_gate_heads SET origin=NULL WHERE head_sha=?', sha('a'));
 
   const graphql = f.github.graphql;
-  f.github.graphql = async () => ({ repository: { mergeQueue: { entries: {
+  const emptyQueue = async () => ({ repository: { mergeQueue: { entries: {
     nodes: [], totalCount: 0, pageInfo: { hasNextPage: false, endCursor: null },
   } } } });
+  f.github.graphql = emptyQueue;
   await submit();
   assert.equal(result(f).conclusion, 'failure');
 
   f.github.graphql = graphql;
   await submit();
   assert.equal(result(f).conclusion, 'success');
+
+  f.github.graphql = emptyQueue;
+  await submit();
+  assert.equal(result(f).conclusion, 'success', 'the prior no-queue evaluation established ordinary provenance');
 });
 
 test('an unresolved group receipt prevents a PR evaluation from retaining an earlier green check', async (t) => {

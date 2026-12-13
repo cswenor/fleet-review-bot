@@ -90,7 +90,7 @@ export class ApprovalGate {
     if (!SHA.test(sha)) throw new Error('Invalid approval-gate SHA');
     this.observed?.add(sha);
     // A PR-side denial must not erase the group's claim on the same check.
-    if (origin === 'ordinary' && this.#protectsSyntheticHead(sha)) origin = null;
+    if (state !== 'success' && origin === 'ordinary' && this.#protectsSyntheticHead(sha)) origin = null;
     let existing = this.checks.get(sha);
     if (existing === undefined) {
       const inserted = this.store?.run('INSERT OR IGNORE INTO approval_gate_heads(app_id,repo,head_sha,origin) VALUES(?,?,?,?)',
