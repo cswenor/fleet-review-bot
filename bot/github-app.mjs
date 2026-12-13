@@ -217,8 +217,13 @@ export class GitHubApp {
       await requestGuard(guard, undefined, method, path);
     }
   }
+  cachedInstallationToken() {
+    const cached = this.cachedToken;
+    return cached?.expiresAt > this.now() + 300000 ? cached.token : undefined;
+  }
   async token() {
-    if (this.cachedToken && this.cachedToken.expiresAt > this.now() + 300000) return this.cachedToken.token;
+    const cached = this.cachedInstallationToken();
+    if (cached) return cached;
     if (!this.tokenPromise) this.tokenPromise = withRequestPhase('auth', null, async () => {
       const installation = await this.send('GET', `/repos/${this.repo}/installation`, undefined, this.jwt());
       const receipt = await this.send('POST', `/app/installations/${installation.id}/access_tokens`,
@@ -236,7 +241,10 @@ export class GitHubApp {
       localAdmission(() => this.available(), method, path);
       let token;
       try {
-        token = await this.token();
+        if (options.cachedTokenOnly) {
+          token = this.cachedInstallationToken();
+          if (!token) throw new Error('github_cached_token_unavailable');
+        } else token = await this.token();
       } catch (error) {
         // A terminal local refusal during an auth retry is independent of
         // whether an earlier auth call ran. The target has not reached send().
