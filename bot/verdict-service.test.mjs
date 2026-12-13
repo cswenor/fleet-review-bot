@@ -136,6 +136,7 @@ for (const [receipt, explanation] of [
 ]) {
 test(`${receipt} can settle its prior blocker without settling an advisory`, async () => {
   const f = fixture();
+  f.review.result.fixCitationIds = [];
   f.review.result[receipt] = ['F5'];
   f.review.priorFindings = [{ id: 'F4', severity: 'P3' }, { id: 'F5', severity: 'blocking' }];
   f.review.findings = [{ id: 'F4', severity: 'P3', status: 'still_open' },

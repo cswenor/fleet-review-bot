@@ -279,7 +279,8 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
       && Object.hasOwn(fixCitationLineCounts, citation.path) && Number.isSafeInteger(citation.line)
       && citation.line >= 1 && citation.line <= fixCitationLineCounts[citation.path])).map(({ id }) => id) : [];
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings,
-    ...(fixCitationIds.length > 0 && { fixCitationIds }),
+    // An empty receipt marks a new report whose fix proposals had no valid citation.
+    ...(pass && { fixCitationIds }),
     ...(pass && rollbackIds.length > 0 && { rollbackIds }),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),

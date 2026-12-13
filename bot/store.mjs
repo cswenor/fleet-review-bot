@@ -26,8 +26,18 @@ const SEALED_BATCH_FIELDS = ['base_sha', 'head_sha', 'tree_sha', 'carrier_branch
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 const sha = (value) => value === null || (typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value));
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
-const verifiesCodeFix = ({ result, verdict }, id) => !verdict?.reason
-  && hasFixEvidence(result, id) && verdict?.validatedCodeFixIds?.includes(id);
+const verifiesCodeFix = ({ result, verdict }, id) => {
+  if (!verdict || verdict.reason) return false;
+  if (result.fixCitationIds !== undefined) {
+    return hasFixEvidence(result, id) && verdict.validatedCodeFixIds?.includes(id);
+  }
+  if (verdict.validatedCodeFixIds !== undefined) return verdict.validatedCodeFixIds.includes(id);
+  // Retain the original verification rules for stored receipts.
+  const score = verdict.answers?.prior_resolved?.noul;
+  const minimum = verdict.thresholds?.priorResolvedMin;
+  return ['approve', 'block'].includes(verdict.decision) && Number.isFinite(score) && score <= 1
+    && Number.isFinite(minimum) && minimum >= 0 && score >= minimum;
+};
 
 function jsonCopy(value) {
   const visit = (item) => {
@@ -368,7 +378,7 @@ export class Store {
   recordVerdict(row, review) {
     this.#publishingReview(row);
     if (review.result.pass && reopenedUncitedBlocker(review)) {
-      // Also applies to resumed legacy publications with a cached approval verdict.
+      // A retry can already have a verdict; only new receipts opt in to this rule.
       review.verdict = { ...review.verdict, decision: 'block' };
       review.waitingForHuman = false;
     }

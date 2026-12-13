@@ -2041,7 +2041,7 @@ test('recovery cannot publish a legacy report that did not check a restored bloc
   assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
 });
 
-test('a later approval omitting a reopened legacy blocker cannot authorize merge', async (t) => {
+test('a completed legacy fix and the subsequent exact-head approval keep their authority', async (t) => {
   const f = await fixture(t, { mode: 'approve' });
   const { target } = sameHeadPrior(f);
   const previous = publicationRow(f);
@@ -2057,29 +2057,32 @@ test('a later approval omitting a reopened legacy blocker cannot authorize merge
   f.store.reserveApproval({ ...later, publication_id: later.id }, 'PR_1', 1);
   f.store.updateApproval(later.id, { outcome: 'approved', github_review_id: 501 }, 1);
   const pr = { ...await f.github.request('GET'), number: 1 };
-  assert.deepEqual(await f.scheduler.sourceAuthorization({ pr, conflicting: false, behindBy: 0 }), { state: 'blocked' });
-  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
-  assert.equal(await f.scheduler.upgradeRereview(pr), true);
-  assert.equal(f.store.active(1)?.reason, 'upgrade_rereview');
+  assert.equal((await f.scheduler.sourceAuthorization({ pr, conflicting: false, behindBy: 0 })).state, 'authorized');
+  assert.deepEqual(f.store.findings(1, true), []);
+  assert.equal(await f.scheduler.upgradeRereview(pr), undefined);
+  assert.equal(f.store.active(1), undefined);
 });
 
-test('publication recovery blocks a legacy prose-only closure with a cached approval', async (t) => {
+for (const isNew of [false, true]) {
+test(`publication recovery preserves the original citation rules for ${isNew ? 'new' : 'legacy'} reports`, async (t) => {
   const f = await fixture(t);
   const { target } = sameHeadPrior(f);
   const row = publicationRow(f);
   const report = { ...verdictReport(f), priorFindings: f.store.findings(1, true), priorFindingIds: [target] };
   report.findings = [{ ...report.priorFindings[0], status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }];
+  if (isNew) report.result.fixCitationIds = [];
   report.verdict = { decision: 'approve', validatedCodeFixIds: [target] };
   f.store.publicationIntent(row, report);
   f.scheduler.verdict.evaluate = () => assert.fail('cached verdict must not call the judge again');
   f.scheduler.publisher.completed = async (_row, published) => {
-    assert.equal(published.verdict.decision, 'block');
-    return 'failure';
+    assert.equal(published.verdict.decision, isNew ? 'block' : 'approve');
+    return isNew ? 'failure' : 'success';
   };
   await f.scheduler.recover();
-  assert.equal(f.store.review(row.id).conclusion, 'failure');
-  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
+  assert.equal(f.store.review(row.id).conclusion, isNew ? 'failure' : 'success');
+  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), isNew ? [target] : []);
 });
+}
 
 test('a remote failure leaves checked closures pending until original publication recovers', async (t) => {
   const f = await fixture(t);
@@ -2216,12 +2219,21 @@ test('a cancelled review cannot downgrade a completed blocking finding', async (
 
 for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'cancelled-rewrite', 'policy-drift', 'revision-drift', 'new-head',
   'rerequest-pending', 'rerequest-during-proof', 'rerequest-during-run', 'rerequested',
-  'description-during-proof', 'description-during-run',
+  'description-during-proof', 'description-during-run', 'description-during-run-after-rejected-fix',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
     const f = await fixture(t);
     const { target } = sameHeadPrior(f, { previousHead: scenario === 'new-head' ? sha('b') : sha('c'),
       blocking: scenario !== 'minors-only' });
+    const afterRejectedFix = scenario === 'description-during-run-after-rejected-fix';
+    if (afterRejectedFix) {
+      const completed = f.store.latest(1), blocker = f.store.findings(1, true)[0];
+      const report = { ...JSON.parse(completed.result_json), priorFindings: [blocker],
+        unverifiedResolvedIds: [target], findings: [{ ...blocker, status: 'resolved', file: 'claimed.mjs', line: 42 }] };
+      report.result.fixCitationIds = [target];
+      f.store.update(completed.id, { result_json: JSON.stringify(report) });
+      f.scheduler.mirror.carry = async () => ({ ...report, carry: { main_sha: sha('e'), policy: report.policy } });
+    }
     const request = () => f.store.receiveDelivery('check-rerequest', 'check_run', rerequestPayload(f), 1000000);
     if (scenario === 'rerequest-pending') request();
     if (scenario === 'revision-drift') f.scheduler.revision = sha('f');
@@ -2281,10 +2293,10 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
     assert.equal(f.store.review(row.id).status, 'running');
     assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
     if (scenario === 'rerequest-during-run') request();
-    if (scenario === 'description-during-run') body = 'Updated requirements';
+    if (scenario === 'description-during-run' || afterRejectedFix) body = 'Updated requirements';
     await f.scheduler.poll(f.store.review(row.id));
     const completed = f.store.review(row.id);
-    if (scenario === 'description-during-run') {
+    if (scenario === 'description-during-run' || afterRejectedFix) {
       assert.equal(completed.conclusion, 'neutral');
       assert.equal(f.store.active(1)?.reason, 'pr_context_changed');
       return;

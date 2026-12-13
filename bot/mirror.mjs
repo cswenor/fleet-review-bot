@@ -170,8 +170,7 @@ export class Mirror {
       if (!prior?.reportText) return null;
       // Preserve same-head context proof for a new review. A normalized patch
       // cannot carry a fix citation's line number to a different head.
-      if (prior.result.baselineIds?.length || (row.head_sha !== previous.head_sha
-          && prior.findings?.some(({ id, status }) => status === 'resolved' && !prior.result.rollbackIds?.includes(id)))) return null;
+      if (prior.result.baselineIds?.length || (row.head_sha !== previous.head_sha && prior.result.fixCitationIds?.length)) return null;
       const validated = prior.verdict.validatedPolicyReclassifiedIds;
       if (prior.result.policyReclassifiedIds?.some((id) => !validated?.includes(id))) return null;
       try { await lstat(this.gitDir); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }

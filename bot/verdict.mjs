@@ -142,7 +142,8 @@ export function hasFixEvidence(result, id) {
 }
 
 export function uncitedCodeFix(review, { id, status }) {
-  return status === 'resolved' && !review.result?.baselineIds?.includes(id) && !hasFixEvidence(review.result, id);
+  return review.result?.fixCitationIds !== undefined && status === 'resolved'
+    && !review.result.baselineIds?.includes(id) && !hasFixEvidence(review.result, id);
 }
 
 export function reopenedUncitedBlocker(review) {
@@ -150,19 +151,26 @@ export function reopenedUncitedBlocker(review) {
     && review.priorFindings?.some(({ id, severity }) => id === finding.id && severity === 'blocking'));
 }
 
-function reopenFix(review, finding, reason) {
+function reopenFix(review, finding, reason, surface) {
   const prior = review.priorFindings?.find(({ id }) => id === finding.id);
   if (!prior) return finding;
-  return { id: prior.id, severity: prior.severity, title: prior.title, scenario: prior.scenario,
-    category: prior.category, status: 'still_open', resolution_reason: `Reopened: ${reason}.` };
+  const { id, severity, title, scenario, category, file, line, stock_replacement, introduced_by_pr } = prior;
+  const publicFinding = { id, severity, title, scenario, category, status: 'still_open', resolution_reason: `Reopened: ${reason}.` };
+  return surface === 'public' ? publicFinding : {
+    ...publicFinding, file, line, stock_replacement, introduced_by_pr,
+    status: surface === 'ledger' ? prior.status : publicFinding.status,
+  };
 }
 
 export function findingsForVerdict(review) {
   return reopenedUncitedBlocker(review) ? review.findings.map((finding) => uncitedCodeFix(review, finding)
-    ? reopenFix(review, finding, 'missing or invalid fix citations') : finding) : review.findings;
+    ? reopenFix(review, finding, 'missing or invalid fix citations', 'verdict') : finding) : review.findings;
 }
 
-export function findingsForPublication(review) {
+export function findingsForPublication(review) { return effectiveFindings(review, 'public'); }
+export function findingsForLedger(review) { return effectiveFindings(review, 'ledger'); }
+
+function effectiveFindings(review, surface) {
   const findings = review.findings ?? [];
   const proposed = review.result?.policyReclassifiedIds ?? [];
   const unverified = review.unverifiedResolvedIds ?? [];
@@ -174,11 +182,14 @@ export function findingsForPublication(review) {
   const unsettledBaseline = new Set(baseline.filter((id) => !review.verdict?.validatedBaselineIds?.includes(id)));
   // Keep the original proposals intact for an infrastructure retry of the judge.
   return findings.map((finding) => {
-    if (uncitedCodeFix(review, finding)) return reopenFix(review, finding, 'missing or invalid fix citations');
-    if (unverified.includes(finding.id)) return reopenFix(review, finding, 'the judge did not verify the cited fix');
+    if (uncitedCodeFix(review, finding)) return reopenFix(review, finding, 'missing or invalid fix citations', surface);
+    if (review.result?.fixCitationIds !== undefined && unverified.includes(finding.id)) {
+      return reopenFix(review, finding, 'the judge did not verify the cited fix', surface);
+    }
     const reason = unsettled.has(finding.id) ? (review.result.freshPolicyReclassifiedIds?.includes(finding.id)
       ? 'the review did not receive a valid verdict' : 'the judge did not validate the proposed policy downgrade')
-      : unsettledBaseline.has(finding.id) ? 'the judge did not verify the unchanged-baseline claim' : null;
+      : unsettledBaseline.has(finding.id) ? 'the judge did not verify the unchanged-baseline claim'
+      : unverified.includes(finding.id) ? 'the judge did not verify the cited fix' : null;
     return reason ? { ...finding, severity: 'blocking', status: 'still_open',
       resolution_reason: `The prior blocker remains open: ${reason}.` } : finding;
   });

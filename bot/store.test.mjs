@@ -523,18 +523,9 @@ test('unverified code fixes cannot erase open blocker history', (t) => {
   const [blocker] = store.saveFindings(original, [{ severity: 'blocking', status: 'new',
     file: 'a.mjs', line: 1, title: 'Broken', scenario: 'Fails' }]);
   store.update(original.id, { status: 'completed' });
-  const legacy = queue();
-  const legacyResolved = { ...blocker, status: 'resolved' };
-  const priors = store.findings(1, true);
-  store.saveFindings(legacy, [legacyResolved]);
-  store.update(legacy.id, { status: 'completed', result_json: JSON.stringify({
-    result: { pass: true }, priorFindings: priors, findings: [legacyResolved],
-    verdict: { decision: 'approve', validatedCodeFixIds: [blocker.id] },
-  }) });
-  assert.deepEqual(store.findings(1, true).map(({ id }) => id), [blocker.id]);
   for (const [cited, verified, settled] of [[false, true, false], [true, false, false], [true, true, true]]) {
     const row = store.update(queue().id, { status: 'running' });
-    const review = { result: { pass: true, ...(cited && { fixCitationIds: [blocker.id] }) },
+    const review = { result: { pass: true, fixCitationIds: cited ? [blocker.id] : [] },
       priorFindings: store.findings(1, true),
       findings: [{ ...blocker, status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }],
       verdict: { decision: 'approve', validatedCodeFixIds: verified ? [blocker.id] : [] } };

@@ -264,9 +264,8 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       }
       const content = await git('cat-file', 'blob', entry[2]);
       await put(`${side}/${path}`, content);
-      // Count only original, regular PR-changed blobs at head. Archive copies,
-      // generated inputs, and delta-only upstream changes cannot supply evidence.
-      if (side === 'head' && prPaths?.has(path) && !ambiguousPaths.has(path) && path !== 'review' && !path.startsWith('review/')
+      // Only a regular PR-changed blob from the pinned head supplies line evidence.
+      if (side === 'head' && prPaths?.has(path) && !ambiguousPaths.has(path) && !trustedPolicyPaths.has(path)
           && content.length && !content.includes(0)) {
         let lines = Number(content.at(-1) !== 10);
         for (const byte of content) if (byte === 10) lines++;
@@ -324,6 +323,11 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     if (entry.isDirectory()) exportedEntries.add(`${path}/`);
   });
   exportedEntries.add('review/inspection.json');
+  // The PR's review/ tree was moved out of the checkout. Only exact
+  // collisions with the generated workspace are ambiguous.
+  for (const path of Object.keys(fixCitationLineCounts)) {
+    if ((path === 'review' || path.startsWith('review/')) && exportedEntries.has(path)) delete fixCitationLineCounts[path];
+  }
   await put('inspection.json', JSON.stringify({
     inspectionPatch, inspectionTargets, fixCitationLineCounts, exportedEntries: [...exportedEntries].sort(),
   }, null, 2));

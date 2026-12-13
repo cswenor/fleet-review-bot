@@ -390,6 +390,7 @@ test('encoded paths retain the existing credential redaction boundary', () => {
 test('check and review keep rejected downgrades and unverified fixes visibly open', async () => {
   const f = fixture();
   f.review.priorFindingIds = ['F1', 'F2', 'F3'];
+  f.review.result.fixCitationIds = [];
   f.review.result.policyReclassifiedIds = ['F1', 'F2'];
   f.review.priorFindings = [{ ...finding, id: 'F3', severity: 'blocking', file: 'historical.mjs', title: 'Original defect' }];
   f.review.findings = [{ ...finding, status: 'still_open' },

@@ -60,6 +60,7 @@ test('main policy wins; untrusted head policy remains available as review eviden
   await put('no-final-newline.mjs', 'first\nsecond');
   await put('empty.mjs', '');
   await put('review/prompt.md', 'candidate content');
+  await put('review/checklist.md', 'tracked, noncolliding changed source');
   await put('.omp/payload.skipped', 'head real blob');
   await rm(join(source, 'removed.mjs')); git('mv', 'rename.mjs', 'renamed.mjs');
   await put('src/changed�.mjs', 'legitimate changed path colliding at head');
@@ -131,14 +132,14 @@ test('main policy wins; untrusted head policy remains available as review eviden
   assert.equal(pr.head_sha, headSha); assert.deepEqual(pr.commits, [{ sha: headSha, subject: 'head' }]);
   assert.deepEqual(JSON.parse(await readFile(join(result.reviewDir, 'prior-findings.json'), 'utf8')),
     { prior_head_sha: null, findings: [prior], replies: [] });
-  for (const [path, eligible] of [['src/spaced name.mjs', true], ['review/prompt.md', false],
-    ['src/bad�.mjs', false], ['src/changed�.mjs', false]]) {
+  for (const [path, eligible] of [['src/spaced name.mjs', true], ['review/checklist.md', true], ['review/prompt.md', false],
+    ['.omp/config.yml', false], ['src/bad�.mjs', false], ['src/changed�.mjs', false]]) {
     const session = successfulReview(headSha, ['review/diff.patch', 'review/head/src/spaced name.mjs']);
     session.json.findings.push({ ...prior, status: 'resolved', resolution_reason: 'Added a guard.',
       citations: [{ path, line: 1 }] });
     const checked = classifyRun({ session, stdout: '', exitCode: 0, headSha, priorFindings: [prior], ...inspection });
     assert.equal(checked.pass, true);
-    assert.deepEqual(checked.fixCitationIds, eligible ? [prior.id] : undefined);
+    assert.deepEqual(checked.fixCitationIds, eligible ? [prior.id] : []);
   }
   await assert.rejects(exportWorkspace({ gitDir: join(source, '.git'), mainRef: 'missing', baseSha, headSha,
     pr, outDir: join(root, 'failure') }), (error) => error instanceof WorkspaceExportError && /git rev-parse/u.test(error.message));

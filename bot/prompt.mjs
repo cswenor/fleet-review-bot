@@ -73,8 +73,10 @@ Report contract; a report that breaks it cannot pass review:
 - For a fix proposal, explain in \`resolution_reason\` how the change addresses
   the scenario and include a nonempty \`citations\` array. Use the exact
   repo-relative path (including spaces) of each cited file changed in this PR
-  and a positive integer line that exists at this head. Do not include
-  \`./\`, \`review/head/\`, historical files, or generated reviewer inputs.
+  and a positive integer line that exists at this head. Omit a leading \`./\`.
+  Cite the tracked path, not its exported copy, historical evidence, or
+  generated reviewer inputs. A tracked path that collides with a generated
+  input at the same path cannot be cited.
   For a deletion within a surviving file, cite the lines at the removal site.
   Prose is not a fix citation. Any invalid or missing citation keeps the finding open.
   Changing a finding's severity is not a fix.
