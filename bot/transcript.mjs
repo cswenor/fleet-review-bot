@@ -117,12 +117,13 @@ function isReadSelector(suffix) {
     || (isRange(parts[0]) && parts[1] === 'raw'));
 }
 
-// Only policy and whole-file rollback dispositions use prose locations.
+// New reports use prose locations only for policy and rollback dispositions.
 function* dispositionLocations(text) {
   if (typeof text !== 'string') return;
   for (const [, value, lines] of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
-    if (isReadSelector(`:${lines}`)) {
-      yield { path: value.replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, ''), lines };
+    const path = value.replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
+    if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${lines}`)) {
+      yield { path, lines };
     }
   }
 }
@@ -138,7 +139,7 @@ function citesPolicyCriterion(text, directiveLine) {
 }
 
 function completePriorFindings(report, priors, entries, inspected, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies,
-  policyReclassifiedIds, baselineIds, rollbackIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds, freshPolicyFallbackIds) {
+  policyReclassifiedIds, baselineIds, rollbackIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds, freshPolicyFallbackIds, structuredFixes) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
   for (const entry of entries) {
@@ -166,6 +167,15 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
       return true;
     }
     if (finding?.status === 'resolved') {
+      if (!structuredFixes) {
+        // Resume pre-upgrade work under the prompt it was staged with.
+        for (const { path } of dispositionLocations(finding.resolution_reason)) {
+          if (path.startsWith('review/original/')) {
+            if (path === `review/original/${id}.txt` && inspected(path)) return true;
+          } else if (files.has(path) || files.has(path.replace(/^review\/(?:head|base)\//u, ''))) return true;
+        }
+        return false;
+      }
       // The exporter emits this per-ID original only after verifying the file
       // is absent from the pinned head. This is not a changed-head citation.
       const original = `review/original/${id}.txt`;
@@ -196,7 +206,8 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
 }
 
 export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = false, exitCode, signal,
-  headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], fixCitationLineCounts = {}, priorFindings = [], reviewPolicyHash,
+  headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], fixCitationPathsByOrigin, fixCitationLineCounts = {},
+  priorFindings = [], reviewPolicyHash,
   reviewCriteriaHash, trustedFullReviewPolicy, policyDirectiveLine = freshDowngradeDirectiveLine(trustedFullReviewPolicy), priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true }) {
   const reasons = [];
@@ -243,11 +254,12 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   // Workspaces staged before the scope receipt used patch presence to select it.
   const patch = inspectionPatch ?? (entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch');
   const policyReclassifiedIds = [], baselineIds = [], rollbackIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [];
+  const structuredFixes = fixCitationPathsByOrigin !== undefined;
   if (session.json?.prior_findings_checked === false
       || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries, inspected,
         reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies, policyReclassifiedIds, baselineIds, rollbackIds,
         inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined,
-        freshPolicyReclassifiedIds, freshPolicyFallbackIds))) {
+        freshPolicyReclassifiedIds, freshPolicyFallbackIds, structuredFixes))) {
     reasons.push('prior_findings_incomplete');
   }
   if (!inspected(patch) || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
@@ -273,14 +285,23 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
         || (finding.severity === 'blocking' && ['security', 'data-loss', 'outage'].includes(finding.p0_scope_exception))
       : true)
     : undefined;
-  const fixCitationIds = pass ? session.json.findings.filter(({ status, id, citations }) =>
-    status === 'resolved' && !baselineIds.includes(id) && Array.isArray(citations) && citations.length > 0
-    && citations.every((citation) => citation && typeof citation.path === 'string'
-      && Object.hasOwn(fixCitationLineCounts, citation.path) && Number.isSafeInteger(citation.line)
-      && citation.line >= 1 && citation.line <= fixCitationLineCounts[citation.path])).map(({ id }) => id) : [];
+  const fixCitationIds = [];
+  if (pass && structuredFixes) {
+    const pathsByOrigin = new Map(), priors = new Map(priorFindings.map((prior) => [prior.id, prior]));
+    for (const { status, id, citations } of session.json.findings) {
+      if (status !== 'resolved' || baselineIds.includes(id) || !Array.isArray(citations) || !citations.length) continue;
+      const origin = priors.get(id)?.blocker_origin?.sha;
+      if (!Object.hasOwn(fixCitationPathsByOrigin, origin)) continue;
+      if (!pathsByOrigin.has(origin)) pathsByOrigin.set(origin, new Set(fixCitationPathsByOrigin[origin]));
+      const paths = pathsByOrigin.get(origin);
+      if (citations.every((citation) => citation && typeof citation.path === 'string'
+        && paths.has(citation.path) && Object.hasOwn(fixCitationLineCounts, citation.path) && Number.isSafeInteger(citation.line)
+        && citation.line >= 1 && citation.line <= fixCitationLineCounts[citation.path])) fixCitationIds.push(id);
+    }
+  }
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings,
     // An empty receipt marks a new report whose fix proposals had no valid citation.
-    ...(pass && { fixCitationIds }),
+    ...(pass && structuredFixes && { fixCitationIds }),
     ...(pass && rollbackIds.length > 0 && { rollbackIds }),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),

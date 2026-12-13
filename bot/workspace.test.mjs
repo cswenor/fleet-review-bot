@@ -38,9 +38,17 @@ test('main policy wins; untrusted head policy remains available as review eviden
   await put('rename.mjs', 'rename contents');
   await put('src/example.mjs', 'main source'); await put('src/example.mjs:raw', 'unchanged literal');
   await put('src/bad�.mjs', 'unchanged literal replacement character');
+  await put('restored.mjs', 'safe at base');
   await put('.omp/payload', Buffer.alloc(1024 * 1024 + 1));
   await put('.omp/payload.skipped', 'main real blob');
   git('add', '.'); git('commit', '-qm', 'main'); const baseSha = git('rev-parse', 'HEAD'); git('branch', 'policy');
+  git('switch', '-qc', 'first-review');
+  await put('restored.mjs', 'regression seen in first review');
+  await put('already-reviewed.mjs', 'unchanged since finding');
+  git('add', '.'); git('commit', '-qm', 'first reviewed head');
+  const firstReviewedHead = git('rev-parse', 'HEAD');
+  git('switch', '-q', '-');
+  await put('already-reviewed.mjs', 'unchanged since finding');
   await put('.omp/config.yml', 'head config'); await put('.omp/unadvised-review.yml', 'head overlay');
   await put('.github/review-policy.md', 'untrusted head criteria');
   await put('.omp/mcp.json', '{}'); await put('.claude/skills/untrusted.txt', 'head skill');
@@ -71,7 +79,8 @@ test('main policy wins; untrusted head policy remains available as review eviden
       [Buffer.from(`100644 ${blob}\tsrc/${stem}`), Buffer.from([255]), Buffer.from('.mjs\0')])) });
   git('commit', '-qm', 'head'); const headSha = git('rev-parse', 'HEAD');
   const prior = { id: 'F1', severity: 'blocking', file: 'src/example.mjs', line: 1,
-    title: 'Missing guard', scenario: 'Supported path crashes', category: 'correctness', status: 'still_open' };
+    title: 'Missing guard', scenario: 'Supported path crashes', category: 'correctness', status: 'still_open',
+    blocker_origin: { sha: firstReviewedHead, file: 'src/example.mjs' } };
   const result = await exportWorkspace({ gitDir: join(source, '.git'), mainRef: 'policy', baseSha, headSha,
     priorFindings: { findings: [prior] },
     pr: { repo: 'owner/repo', number: 1, title: 'change', body: 'body' }, outDir: join(root, 'work') });
@@ -133,7 +142,8 @@ test('main policy wins; untrusted head policy remains available as review eviden
   assert.deepEqual(JSON.parse(await readFile(join(result.reviewDir, 'prior-findings.json'), 'utf8')),
     { prior_head_sha: null, findings: [prior], replies: [] });
   for (const [path, eligible] of [['src/spaced name.mjs', true], ['review/checklist.md', true], ['review/prompt.md', false],
-    ['.omp/config.yml', false], ['src/bad�.mjs', false], ['src/changed�.mjs', false]]) {
+    ['restored.mjs', true], ['already-reviewed.mjs', false], ['.omp/config.yml', false],
+    ['src/bad�.mjs', false], ['src/changed�.mjs', false]]) {
     const session = successfulReview(headSha, ['review/diff.patch', 'review/head/src/spaced name.mjs']);
     session.json.findings.push({ ...prior, status: 'resolved', resolution_reason: 'Added a guard.',
       citations: [{ path, line: 1 }] });

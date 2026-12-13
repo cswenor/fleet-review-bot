@@ -72,8 +72,10 @@ Report contract; a report that breaks it cannot pass review:
   evidence is insufficient or policy still makes it blocking, keep it \`still_open\`.
 - For a fix proposal, explain in \`resolution_reason\` how the change addresses
   the scenario and include a nonempty \`citations\` array. Use the exact
-  repo-relative path (including spaces) of each cited file changed in this PR
-  and a positive integer line that exists at this head. Omit a leading \`./\`.
+  repo-relative path (including spaces) of each cited file changed since the
+  finding's original reviewed head, and a positive integer line that exists
+  at the current head. A file restored to base can still have changed since
+  the finding. Omit a leading \`./\`.
   Cite the tracked path, not its exported copy, historical evidence, or
   generated reviewer inputs. A tracked path that collides with a generated
   input at the same path cannot be cited.

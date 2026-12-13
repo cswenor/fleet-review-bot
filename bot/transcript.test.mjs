@@ -285,8 +285,10 @@ test('fix citations require exact changed head file paths and existing lines', (
   const path = 'src/a spaced file.mjs';
   const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: path, line: 2,
     title: 'Guard', scenario: 'Missing guard', status: 'resolved', resolution_reason: 'Added a guard at src/example.mjs:12.' };
-  const extra = { priorFindings: [{ ...finding, status: 'still_open' }],
-    ...inspectionFixture(['src/example.mjs', path]), fixCitationLineCounts: { [path]: 2 } };
+  const origin = 'd'.repeat(40);
+  const extra = { priorFindings: [{ ...finding, status: 'still_open', blocker_origin: { sha: origin } }],
+    ...inspectionFixture(['src/example.mjs', path]), fixCitationPathsByOrigin: { [origin]: [path] },
+    fixCitationLineCounts: { [path]: 2, 'unchanged.mjs': 1 } };
   extra.exportedEntries.push('review/prompt.md', 'unchanged.mjs');
   const valid = { path, line: 2 };
   for (const [citations, expected] of [
@@ -298,17 +300,26 @@ test('fix citations require exact changed head file paths and existing lines', (
   ]) {
     const result = classify(parseSession(fixture({ result: { ...report, findings: [{ ...finding, citations }] } })), extra);
     assert.deepEqual(result.reasons, [], JSON.stringify(citations));
-    assert.deepEqual(result.fixCitationIds ?? [], expected, JSON.stringify(citations));
+    assert.deepEqual(result.fixCitationIds, expected, JSON.stringify(citations));
   }
+  const otherOrigin = 'f'.repeat(40);
+  const F2 = { ...finding, id: 'F2', blocker_origin: { sha: otherOrigin } };
+  const sharedCitation = classify(parseSession(fixture({ result: { ...report,
+    findings: [{ ...finding, citations: [valid] }, { ...F2, citations: [valid] }],
+  } })), { ...extra, priorFindings: [...extra.priorFindings, F2],
+    fixCitationPathsByOrigin: { ...extra.fixCitationPathsByOrigin, [otherOrigin]: ['unchanged.mjs'] } });
+  assert.equal(sharedCitation.pass, true);
+  assert.deepEqual(sharedCitation.fixCitationIds, ['F1']);
 });
 
 test('a report must disposition each supplied prior finding exactly once', () => {
   const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'src/example.mjs', line: 12,
     title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason: 'Added guard.',
     citations: [{ path: 'src/example.mjs', line: 12 }] };
-  const check = (findings, checked = true, priorFindings = [{ id: 'F1', severity: 'blocking' }]) =>
+  const origin = 'd'.repeat(40);
+  const check = (findings, checked = true, priorFindings = [{ id: 'F1', severity: 'blocking', blocker_origin: { sha: origin } }]) =>
     classify(parseSession(fixture({ result: { ...report, findings, prior_findings_checked: checked } })),
-      { priorFindings, fixCitationLineCounts: { 'src/example.mjs': 12 } });
+      { priorFindings, fixCitationPathsByOrigin: { [origin]: ['src/example.mjs'] }, fixCitationLineCounts: { 'src/example.mjs': 12 } });
   for (const findings of [[], [finding, finding], [{ ...finding, id: null, status: 'new' }], [{ ...finding, id: 'F2' }]]) {
     assert.ok(check(findings).reasons.includes('prior_findings_incomplete'));
   }
@@ -319,6 +330,22 @@ test('a report must disposition each supplied prior finding exactly once', () =>
   assert.ok(check([finding], true, []).reasons.includes('json_invalid'), 'no known ID');
 });
 
+test('staged reviews keep the citation contract they were dispatched with', () => {
+  const prior = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'src/example.mjs', line: 2,
+    title: 'Missing guard', scenario: 'Supported path fails', status: 'still_open' };
+  const run = (resolution_reason, inspection) => classify(parseSession(fixture({ result: { ...report,
+    findings: [{ ...prior, status: 'resolved', resolution_reason }],
+  } })), { priorFindings: [prior], ...inspection });
+  const prose = 'Fixed at review/head/src/example.mjs:2.';
+  const old = run(prose, {});
+  assert.equal(old.pass, true);
+  assert.equal(old.fixCitationIds, undefined);
+  assert.ok(run('Fixed somewhere.', {}).reasons.includes('prior_findings_incomplete'));
+  const current = run(prose, { fixCitationPathsByOrigin: {} });
+  assert.equal(current.pass, true);
+  assert.deepEqual(current.fixCitationIds, []);
+});
+
 test('a rollback still requires its own inspected pinned original, separate from fix citations', () => {
   const target = 'review/original/F1.txt';
   const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'removed.mjs', line: 1,
@@ -326,7 +353,7 @@ test('a rollback still requires its own inspected pinned original, separate from
   const check = (path, read = target, citations) => classify(parseSession(rewriteFixture((entries) => {
     entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args.path = read;
   }, { result: { ...report, findings: [{ ...finding, resolution_reason: `Removed at ${path}:1.`, citations }] } })), {
-    priorFindings: [{ id: 'F1', severity: 'blocking' }],
+    priorFindings: [{ id: 'F1', severity: 'blocking' }], fixCitationPathsByOrigin: {},
     inspectionTargets: { 'removed.mjs': [target, 'review/head/src/example.mjs'] },
     exportedEntries: ['review/diff.patch', target, 'review/original/F2.txt', 'review/head/src/example.mjs'],
   });
@@ -357,7 +384,7 @@ test('only changed trusted policy with a policy citation can propose a prior blo
     assert.ok(result.reasons.includes('prior_findings_incomplete'), JSON.stringify(input));
     assert.equal(result.policyReclassifiedIds, undefined);
   }
-  const fixed = check({ status: 'resolved', resolution_reason: 'Added a guard.' });
+  const fixed = check({ status: 'resolved', resolution_reason: 'Added a guard at review/head/src/example.mjs:12.' });
   assert.equal(fixed.pass, true);
   assert.equal(fixed.policyReclassifiedIds, undefined, 'real code fixes use the independent prior-fix score');
 });
@@ -404,7 +431,7 @@ test('an opted-in fresh exact-head review can re-rate a prior blocker without a 
     assert.deepEqual(legacy.policyReclassifiedIds, ['F10']);
     assert.equal(legacy.freshPolicyReclassifiedIds, undefined);
   }
-  const fixed = check({ disposition: { status: 'resolved', resolution_reason: 'Added a guard.' } });
+  const fixed = check({ disposition: { status: 'resolved', resolution_reason: 'Added a guard at review/head/src/example.mjs:12.' } });
   assert.equal(fixed.pass, true);
   assert.equal(fixed.policyReclassifiedIds, undefined);
 });

@@ -215,12 +215,27 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   await put('changed-files.txt', await git('diff', '--name-status', '--find-renames', range));
   await put('tree.txt', await git('ls-tree', '-r', '--name-only', headSha));
   // Without rename pairing, both the old and new names are exported on the available side.
-  const prPaths = priorFindings?.findings?.length ? new Set() : null;
-  const paths = [];
-  for (const record of gitRecords(await changedPaths(range))) {
-    const path = record.toString('utf8');
-    paths.push(path);
-    if (prPaths && isUtf8(record)) prPaths.add(path);
+  const changed = await changedPaths(range);
+  const paths = changed.toString().split('\0').filter(Boolean);
+  const fixCitationPathsByOrigin = Object.create(null);
+  const fixPaths = new Set();
+  for (const { blocker_origin: origin } of priorFindings?.findings ?? []) {
+    if (!/^[0-9a-f]{40}$/u.test(origin?.sha ?? '') || origin.sha === headSha
+      || Object.hasOwn(fixCitationPathsByOrigin, origin.sha)) continue;
+    const eligible = fixCitationPathsByOrigin[origin.sha] = [];
+    let records;
+    try {
+      records = origin.sha === baseSha ? changed : await changedPaths(`${origin.sha}..${headSha}`);
+    } catch (error) {
+      if (!(error instanceof WorkspaceExportError)) throw error;
+      continue; // An unavailable origin cannot prove a change.
+    }
+    for (const record of gitRecords(records)) {
+      if (!isUtf8(record)) continue;
+      const path = record.toString('utf8');
+      eligible.push(path);
+      fixPaths.add(path);
+    }
   }
   const fixCitationLineCounts = Object.create(null);
   const currentPaths = deltaPaths ? new Set([...paths, ...deltaPaths]) : paths;
@@ -233,7 +248,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     .map(({ file }) => file);
   for (const [side, sha] of sides) {
     const exportPaths = side === 'prior' ? deltaPaths.filter((path) => !allTargets[path].length)
-      : new Set([...currentPaths, ...priorBlockerPaths, ...(side === 'head' ? [...strippedPaths, ...symlinkPaths] : [])]);
+      : new Set([...currentPaths, ...priorBlockerPaths, ...(side === 'head' ? [...strippedPaths, ...symlinkPaths, ...fixPaths] : [])]);
     if (side === 'prior' && !exportPaths.length) continue;
     const blobs = new Map();
     const ambiguousPaths = new Set();
@@ -241,7 +256,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       const tab = record.indexOf(9);
       const path = record.toString('utf8', tab + 1);
       blobs.set(path, record.toString('utf8', 0, tab).split(' '));
-      if (prPaths?.has(path) && !isUtf8(record)) ambiguousPaths.add(path);
+      if (side === 'head' && fixPaths.has(path) && !isUtf8(record)) ambiguousPaths.add(path);
     }
     for (const path of exportPaths) {
       const entry = blobs.get(path);
@@ -264,8 +279,8 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       }
       const content = await git('cat-file', 'blob', entry[2]);
       await put(`${side}/${path}`, content);
-      // Only a regular PR-changed blob from the pinned head supplies line evidence.
-      if (side === 'head' && prPaths?.has(path) && !ambiguousPaths.has(path) && !trustedPolicyPaths.has(path)
+      // Only a regular pinned head blob that changed since a finding can supply line evidence.
+      if (side === 'head' && fixPaths.has(path) && !ambiguousPaths.has(path) && !trustedPolicyPaths.has(path)
           && content.length && !content.includes(0)) {
         let lines = Number(content.at(-1) !== 10);
         for (const byte of content) if (byte === 10) lines++;
@@ -329,7 +344,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     if ((path === 'review' || path.startsWith('review/')) && exportedEntries.has(path)) delete fixCitationLineCounts[path];
   }
   await put('inspection.json', JSON.stringify({
-    inspectionPatch, inspectionTargets, fixCitationLineCounts, exportedEntries: [...exportedEntries].sort(),
+    inspectionPatch, inspectionTargets, fixCitationPathsByOrigin, fixCitationLineCounts, exportedEntries: [...exportedEntries].sort(),
   }, null, 2));
   return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries, delta };
 }

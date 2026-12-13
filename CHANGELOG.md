@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- New fix-in-place proposals for prior findings require structured path and line citations from files changed in the PR and present at its reviewed head. Paths with spaces are supported. In otherwise valid reviews, missing or rejected fix citations keep the prior finding open. Public reports show the original description without unverified locations. Previously recorded settlements and the pinned whole-file rollback route are unchanged.
+- New fix-in-place proposals for prior findings require structured path and line citations from files changed since the finding's original reviewed head. The line must exist at the current head. Paths with spaces and edits that restore a file to base are supported. In otherwise valid reviews, missing or rejected fix citations keep the prior finding open. Public reports show the original description without unverified locations. Previously staged reviews keep their original citation rules; recorded settlements and pinned whole-file rollback are unchanged.
 
 - A protected-main review policy can opt in to accepting a P2/P3 downgrade of a prior blocker from a fresh full review of the exact PR head without a per-finding judge question. Fix claims and the overall review and approval gates are unchanged.
 
