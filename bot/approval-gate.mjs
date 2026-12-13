@@ -346,7 +346,10 @@ export class ApprovalGate {
               nativeDeniedHead = sha;
               blockedPull = true;
             } } : undefined,
-            onPullHeadChanged: (sha) => { changedHead = sha; },
+            onPullHeadChanged: (sha) => {
+              this.#observe(sha);
+              changedHead = sha;
+            },
           });
         }
       }
@@ -417,17 +420,22 @@ export class ApprovalGate {
   }
 
   async confirmReceiptPull(reviewedPull, number, head, observeDrift) {
+    let current;
     try {
       // A complete review list does not prove that the PR still shares this head.
-      const current = await this.github.request('GET', `${this.base}/pulls/${reviewedPull}`);
-      if (current?.number === reviewedPull && SHA.test(current.head?.sha)) {
-        if (reviewedPull === number && current.head.sha !== head
-          && (current.state === 'open' || current.state === 'closed')) observeDrift?.(current.head.sha);
-        if (current.state === 'open') return current;
-      }
+      current = await this.github.request('GET', `${this.base}/pulls/${reviewedPull}`);
     } catch (error) {
       this.log({ event: error.code === 'github_budget_deferred'
         ? 'app_approval_receipt_revocation_deferred' : 'app_approval_receipt_review_head_unverified', pr: number, head });
+      return;
+    }
+    if (current?.number === reviewedPull && SHA.test(current.head?.sha)) {
+      if (reviewedPull === number && current.head.sha !== head
+        && (current.state === 'open' || current.state === 'closed')) {
+        this.#observe(current.head.sha);
+        observeDrift?.(current.head.sha);
+      }
+      if (current.state === 'open') return current;
     }
   }
 

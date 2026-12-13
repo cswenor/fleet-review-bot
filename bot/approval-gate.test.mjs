@@ -1902,6 +1902,72 @@ test('an unseen unverified group survives restart and ages out through scheduled
   assert.equal(result(f, target).conclusion, 'success', 'the expired receipt no longer fences the PR');
 });
 
+for (const source of ['live PR read', 'queue page', 'receipt confirmation']) {
+  test(`near-expiry replacement observed by ${source} stays fenced after pruning and restart`, async (t) => {
+    const f = queuedFixture();
+    const store = new Store(':memory:');
+    const workRoot = await mkdtemp(join(tmpdir(), 'approval-drift-retention-'));
+    t.after(async () => { store.close(); await rm(workRoot, { recursive: true, force: true }); });
+    const newGate = () => new ApprovalGate({ github: f.github, store, now: f.gate.now, wait: async () => {} });
+    const gate = newGate();
+    const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now,
+      retentionDays: 2, workRoot, sessionsRoot: workRoot, mergeLaneEnabled: false });
+    const replacement = f.payload.merge_group.head_sha;
+    f.queue.pop();
+    f.refs.pop();
+    await gate.delivery('merge_group', f.payload);
+    await gate.reconcile(); // Start the absence clock.
+    // Sweep again just before expiry, so pruning can happen before the next sweep.
+    f.advance(2 * 86400000 - 1);
+    await gate.reconcile();
+
+    const pull = f.pulls[0];
+    const request = f.github.request;
+    const graphql = f.github.graphql;
+    const repositoryPayload = { full_name: repository };
+    if (source === 'queue page') {
+      pull.labels = [{ name: 'hold' }];
+      f.github.graphql = (...args) => {
+        f.queue.splice(0, f.queue.length, {
+          position: 1, state: 'QUEUED', headCommit: null, pullRequest: { number: pull.number, headRefOid: replacement },
+        });
+        return graphql(...args);
+      };
+      await gate.delivery('pull_request', {
+        action: 'labeled', holdApplied: true, repository: repositoryPayload, pull_request: pull,
+      });
+    } else {
+      if (source === 'receipt confirmation') f.reviews.set(pull.number, []);
+      let liveReads = 0;
+      f.github.request = (method, endpoint, body) => {
+        if (method === 'GET' && endpoint === `${root}/pulls/${pull.number}` && ++liveReads === 2) {
+          pull.head.sha = replacement;
+        }
+        return request(method, endpoint, body);
+      };
+      await gate.delivery('pull_request_review', {
+        action: 'dismissed', repository: repositoryPayload, pull_request: pull,
+      });
+    }
+
+    f.github.request = request;
+    f.github.graphql = graphql;
+    f.queue.length = 0;
+    f.advance(2);
+    await scheduler.prune();
+
+    // A peer with an exact-head approval still cannot clear the denial.
+    f.pulls.shift();
+    const peer = f.pulls.at(-1);
+    peer.head.sha = replacement;
+    f.reviews.set(peer.number, approved(replacement));
+    await newGate().delivery('pull_request_review', {
+      action: 'submitted', repository: repositoryPayload, pull_request: peer,
+    });
+    assert.equal(result(f, replacement).conclusion, 'failure');
+  });
+}
+
 test('failed check lookup and precautionary revocation do not prevent receipt expiry', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
