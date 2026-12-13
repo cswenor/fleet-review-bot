@@ -227,13 +227,13 @@ is needed.
 The gate resolves the App's canonical Bot identity and requires its latest
 decisive review to be `APPROVED` on the exact live head, for every queue member
 and every open PR sharing a check head. Stale, dismissed, wrong-App or human
-reviews do not satisfy it. If the latest full attempt for that PR and head
-fails admission or ends without a passing verdict, the gate requires a fresh
-passing review even if the native approval is still visible. A recorded non-pass
-blocks even if publication of the review check has not finished. Only a settled
-full pass clears this block, not a carried or delta verdict. Missing identity,
-API failures or incomplete pagination block the gate. New heads have no success
-until evaluated.
+reviews do not satisfy it. When the gate evaluates that PR and head, a later
+full attempt that failed admission or recorded a non-pass vetoes the earlier
+approval, even if the native approval remains visible and the new review check
+has not finished publishing. Only a settled full pass clears the veto; a
+carried or delta verdict does not. This uses the existing PR and queue events
+and periodic rechecks. Missing identity, API failures or incomplete pagination
+block the gate. New heads have no success until evaluated.
 Missing approvals revoke only queue prefixes containing that PR or its shared
 head, not unrelated approved groups; periodic reconciliation reevaluates
 current groups after approval returns.

@@ -1,7 +1,7 @@
 import { REVIEW_BOT } from './identity.mjs';
 import { githubPriority, withGitHubPriority } from './github-budget.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
-import { FRESH_REVIEW_REQUIRED, isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
+import { isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const APPROVAL_GATE = 'app-approval';
@@ -175,27 +175,13 @@ export class ApprovalGate {
   async evaluate(eventName, payload, { noteBlockedPullHead, nativeBlock, onPullHeadChanged } = {}) {
     let failed = false;
     const incomplete = [];
-    const stale = new Map();
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
     const pass = await runHoldCheck({ github: this.adapter,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
       noteBlockedPullHead, nativeBlock, onPullHeadChanged,
-      noteStaleApproval: (number, head) => stale.set(head, number),
-      freshApprovalNeeded: (number, sha) => {
-        // Include admission failures without a report. A carried or delta
-        // verdict does not replace a full review of this exact PR/head.
-        const latest = this.store?.get(`SELECT status, conclusion FROM reviews
-          WHERE pr=? AND head_sha=? AND base_ref='main'
-          AND (status IN ('failed','completed') OR conclusion='neutral'
-            OR json_extract(result_json,'$.result.pass')=0
-            OR (verdict_json IS NOT NULL AND json_extract(verdict_json,'$.decision') IS NOT 'approve'))
-          AND json_extract(result_json,'$.carried_forward_from') IS NULL
-          AND json_extract(result_json,'$.review_route.scope') IS NOT 'delta'
-          ORDER BY id DESC LIMIT 1`, number, sha);
-        return latest && (latest.status !== 'completed' || latest.conclusion !== 'success');
-      },
+      freshApprovalNeeded: (number, sha) => this.store?.freshApprovalNeeded(number, sha),
       publishStatus: (sha, state, description, diagnostic) => {
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
@@ -218,13 +204,6 @@ export class ApprovalGate {
           }
         }
       } });
-    // The live queue read can omit a still-live group. The already observed
-    // PR/head is deny-only evidence, never authority over a replacement head.
-    for (const [head, number] of stale) {
-      const matches = (members) => members?.some((member) => member.head === head);
-      const { error } = await this.revokeReceiptGroups(number, head, matches, FRESH_REVIEW_REQUIRED);
-      if (error) incomplete.push({ number, head });
-    }
     if (incomplete.length) {
       const heads = new Set(incomplete.flatMap((pull) => pull
         ? [...this.affectedPull(pull.number, pull.head)] : [...this.checks.keys()]));
@@ -234,22 +213,6 @@ export class ApprovalGate {
       throw error;
     }
     return pass && !failed;
-  }
-
-  async reviewSettled(row) {
-    // Existing checks may have been published before this settled result. Use
-    // the same live PR/queue evaluation as a review webhook, even for attempts
-    // that failed or returned a verdict before posting any native review.
-    // A missed refresh is swept.
-    if (![...this.affectedPull(row.pr, row.head_sha)].some((sha) => this.checks.has(sha))) return;
-    try {
-      await this.delivery('pull_request_review', {
-        action: 'submitted', repository: { full_name: this.github.repo },
-        pull_request: { number: row.pr, head: { sha: row.head_sha } },
-      });
-    } catch {
-      this.log({ event: 'app_approval_review_refresh_failed', pr: row.pr, head: row.head_sha });
-    }
   }
 
   isSignedRevocation(event, payload) {
@@ -392,13 +355,13 @@ export class ApprovalGate {
     }
   }
 
-  async revokeReceiptGroups(number, head, matches, summary = 'Queue approval or hold authority blocked; re-evaluation required') {
+  async revokeReceiptGroups(number, head, matches) {
     let failed = false;
     let deferred = false;
     for (const [sha, members] of this.dependencies) {
       if (!matches(members)) continue;
       try {
-        if (await this.publish(sha, 'failure', summary) === false) {
+        if (await this.publish(sha, 'failure', 'Queue approval or hold authority blocked; re-evaluation required') === false) {
           this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });
           deferred = true;
           break;

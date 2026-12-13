@@ -196,6 +196,7 @@ export class Store {
     const reviewColumns = new Set(this.all('PRAGMA table_info(reviews)').map(({ name }) => name));
     if (!reviewColumns.has('fast_ci_admission')) this.db.exec('ALTER TABLE reviews ADD COLUMN fast_ci_admission TEXT');
     if (!reviewColumns.has('check_external_id')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_external_id TEXT');
+    if (!reviewColumns.has('review_scope')) this.db.exec('ALTER TABLE reviews ADD COLUMN review_scope TEXT');
     this.run('UPDATE reviews SET publication_id=id WHERE publication_id IS NULL');
     if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'ambiguous_rereviews')) {
       this.db.exec('ALTER TABLE reviews ADD COLUMN ambiguous_rereviews INTEGER NOT NULL DEFAULT 0');
@@ -399,6 +400,23 @@ export class Store {
   latest(pr, head = null) {
     return head ? this.get("SELECT * FROM reviews WHERE pr=? AND head_sha=? AND status='completed' ORDER BY id DESC LIMIT 1", pr, head)
       : this.get("SELECT * FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
+  }
+  freshApprovalNeeded(pr, head) {
+    // Admission may fail before a report exists. Recorded non-passes survive
+    // cancellation or an interrupted publication; only a settled full pass
+    // clears them. Legacy reports may have scope only in their result JSON.
+    const latest = this.get(`SELECT status, conclusion FROM reviews
+      WHERE pr=? AND head_sha=? AND base_ref='main'
+      AND id > COALESCE((SELECT MIN(review_id) FROM approvals
+        WHERE pr=? AND head_sha=? AND github_review_id IS NOT NULL), 0)
+      AND (status IN ('failed','completed') OR conclusion='neutral'
+        OR json_extract(result_json,'$.result.pass')=0
+        OR (verdict_json IS NOT NULL AND json_extract(verdict_json,'$.decision') IS NOT 'approve'))
+      AND review_scope IS NOT 'delta'
+      AND json_extract(result_json,'$.carried_forward_from') IS NULL
+      AND json_extract(result_json,'$.review_route.scope') IS NOT 'delta'
+      ORDER BY id DESC LIMIT 1`, pr, head, pr, head);
+    return Boolean(latest && (latest.status !== 'completed' || latest.conclusion !== 'success'));
   }
   exhaustedFailure(pr, head) {
     return this.get(`SELECT id, reason FROM reviews WHERE pr=? AND head_sha=? AND status='failed'
@@ -659,7 +677,7 @@ export class Store {
     });
   }
   update(id, values) {
-    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','fast_ci_admission','check_external_id']);
+    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','fast_ci_admission','check_external_id','review_scope']);
     const keys = Object.keys(values);
     if (!keys.length || keys.some((key) => !allowed.has(key))) throw new Error('Invalid review update');
     return this.transaction(() => {

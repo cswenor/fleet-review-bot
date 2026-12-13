@@ -101,10 +101,10 @@ function snapshot(members) {
   return JSON.stringify(members, (key, value) => key === 'state' ? undefined : value);
 }
 
-export const FRESH_REVIEW_REQUIRED = 'A fresh passing review is needed';
+const FRESH_REVIEW_REQUIRED = 'A fresh passing review is needed';
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  nativeBlock, onPullHeadChanged, freshApprovalNeeded, noteStaleApproval, settleGroup = (resolve) => resolve(),
+  nativeBlock, onPullHeadChanged, freshApprovalNeeded, settleGroup = (resolve) => resolve(),
   rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
@@ -128,7 +128,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       let pass = true;
       for (const pr of pulls) {
         const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead,
-          freshApprovalNeeded, noteStaleApproval,
+          freshApprovalNeeded,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -229,10 +229,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (!approved && sha === target) unapprovedPull = number;
     requireData(approved, 'Missing configured Review App exact-head approval');
     staleApproval = Boolean(freshApprovalNeeded?.(number, sha));
-    if (staleApproval) {
-      noteStaleApproval?.(number, sha);
-      throw new Error(FRESH_REVIEW_REQUIRED);
-    }
+    requireData(!staleApproval, FRESH_REVIEW_REQUIRED);
   };
   let stage = 'setup';
   let reason = 'evaluation_failed';
@@ -419,8 +416,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
           || groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
             .some((member) => member.pullRequest.number === pull.number || member.pullRequest.headRefOid === target)));
         for (const sha of new Set(affected.map((entry) => entry?.headCommit?.oid))) {
-          await status(sha, 'failure', staleApproval ? FRESH_REVIEW_REQUIRED
-            : 'PR hold or approval invalidated queue authority; re-evaluation required');
+          await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required');
         }
       } catch (invalidationError) {
         core.error(`Queue authority could not be fully invalidated: ${invalidationError.message}`,

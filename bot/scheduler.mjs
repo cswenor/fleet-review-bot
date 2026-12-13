@@ -795,7 +795,7 @@ export class Scheduler {
     const run_id = `${row.id}-${row.head_sha.slice(0, 12)}-${randomBytes(4).toString('hex')}`;
     const needsFastCi = this.#requiresFastCi(row);
     row = this.store.update(row.id, { status: 'running', run_id, started_at: this.now(),
-      bot_revision: this.revision, fast_ci_admission: needsFastCi ? 'preparing' : null });
+      bot_revision: this.revision, fast_ci_admission: needsFastCi ? 'preparing' : null, review_scope: null });
     const preparation = { run_id, head_sha: row.head_sha, revoked: false, fastCiInvalidated: false };
     this.preparing.set(row.id, preparation);
     let runnerRequested = false;
@@ -871,7 +871,7 @@ export class Scheduler {
           && ledgerMatches(previousReport), settledBaseline);
       workspacePrepared = true;
       if (!currentPreparation()) return;
-      this.store.update(row.id, { base_sha: metadata.base_sha });
+      this.store.update(row.id, { base_sha: metadata.base_sha, review_scope: metadata.review_route?.scope ?? null });
       if (!await this.executionFence(row) || !currentPreparation()) return;
       preparation.fastCiInvalidated = false;
       if (needsFastCi && !await this.#fastCiPassed(row)) {
@@ -940,14 +940,12 @@ export class Scheduler {
     if (this.pendingCancels.has(row.id)) return this.cancel(row.pr, this.pendingCancels.get(row.id));
     if ((current.result_json || current.execution_exit_json) && ['github_timeout', 'mirror_timeout'].includes(reason)) {
       // An unavailable publisher does not erase its durable identity or rerun the reviewer.
-      const failed = this.store.update(row.id, { reason, conclusion: 'neutral' });
-      await this.approvalGate?.reviewSettled(failed);
+      this.store.update(row.id, { reason, conclusion: 'neutral' });
       try { await this.publisher.terminal(row, 'neutral', reason); }
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
       return;
     }
-    const failed = this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now() });
-    await this.approvalGate?.reviewSettled(failed);
+    this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now() });
     await this.publisher.terminal(row, 'neutral', reason);
     if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),
       reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) });
@@ -1303,8 +1301,6 @@ export class Scheduler {
       catch (error) {
         if (this.deferBudget(error, row.pr, 'approval')) return;
         if (error.message !== 'publication_cancelled') this.recordPollFailure(completed, error, 'approval_reconcile_pending');
-      } finally {
-        if (completed.conclusion === 'success') await this.approvalGate?.reviewSettled(completed);
       }
       this.reconcileSoon(0);
       if (review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews < 1) {
@@ -1341,10 +1337,6 @@ export class Scheduler {
     }
     await guard();
     this.store.recordVerdict(row, review);
-    if (!review.carried_forward_from && review.review_route?.scope !== 'delta'
-      && (!review.result.pass || review.verdict?.decision !== 'approve')) {
-      await this.approvalGate?.reviewSettled(row);
-    }
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
     await guard();
     if (this.pendingCancels.has(row.id)) {
