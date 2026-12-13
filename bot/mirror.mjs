@@ -221,7 +221,8 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
-  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false) {
+  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false,
+    { originFullRetry = false } = {}) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -235,16 +236,15 @@ export class Mirror {
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       const policy = await this.policyReceipt(mainSha);
-      const baselineReview = allowDelta && row.reason !== 'delta_origin_changed'
+      const originFull = originFullRetry || (previous?.head_sha === row.head_sha
+        && JSON.parse(previous.result_json)?.originFallbackIds?.length > 0);
+      const baselineReview = allowDelta && !originFull
         && previous?.status === 'completed' && previous.head_sha !== row.head_sha
         && (!settledBaseline || baseSha === previous.base_sha)
         ? this.#matchingPrior(row, previous, pr) : null;
       const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
         ? previous.head_sha : undefined;
-      const originFallback = deltaBase || row.reason === 'delta_origin_changed'
-        || (row.reason === 'ambiguous_rereview' && previous?.head_sha === row.head_sha
-          && JSON.parse(previous.result_json)?.originFallbackIds?.length);
-      const originFallbackIds = originFallback ? findings.filter((finding) => !hasExactBlockerOrigin(finding))
+      const mismatchedOriginIds = deltaBase || originFull ? findings.filter((finding) => !hasExactBlockerOrigin(finding))
         .map(({ id }) => id) : [];
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
       const prior = { prior_head_sha: previous?.head_sha ?? null, findings };
@@ -252,7 +252,8 @@ export class Mirror {
       const exported = await exportWorkspace({ gitDir: this.gitDir, mainRef: mainSha, baseSha,
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },
         priorFindings: prior, replies, outDir, reviewPolicy: policy.review_policy_text,
-        deltaBase: originFallbackIds.length ? undefined : deltaBase, priorBaseSha: previous?.base_sha });
+        deltaBase, priorBaseSha: previous?.base_sha, useFullScope: mismatchedOriginIds.length > 0 });
+      const originFallbackIds = originFull || exported.deltaWidened ? mismatchedOriginIds : [];
       const thinking = exported.delta ? this.reviewThinking : this.reviewRound1Thinking;
       const review_route = { model: this.reviewModel, thinking, scope: exported.delta ? 'delta' : 'full' };
       if (exported.delta) review_route.full_review = baselineReview.review_route.full_review ?? {

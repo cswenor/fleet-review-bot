@@ -227,8 +227,9 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
 
   await writeFile(join(source, 'feature.txt'), 'second review\n');
   const followup = commit('Follow-up to reviewed head');
-  const prepareUpdate = (id, prior, { context = pr, allowDelta = true, findings = deletionPriors, reason } = {}) => mirror.prepare(
-    { ...sameHead, head_sha: followup, run_id: id, reason }, context, findings, prior, null, null, allowDelta);
+  const prepareUpdate = (id, prior, { context = pr, allowDelta = true, findings = deletionPriors, reason,
+    originFullRetry = false } = {}) => mirror.prepare({ ...sameHead, head_sha: followup, run_id: id, reason },
+    context, findings, prior, null, null, allowDelta, false, { originFullRetry });
   const delta = await prepareUpdate('delta', original);
   assert.equal(delta.review_route.scope, 'delta');
   assert.deepEqual(delta.review_route.full_review, { head_sha: current, thinking: 'high' });
@@ -248,12 +249,14 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     assert.deepEqual(metadata.originFallbackIds, ['F1']);
     await assert.rejects(readFile(join(root, 'work', run, 'repo', 'review', 'delta.patch')), { code: 'ENOENT' });
   }
-  const retried = await prepareUpdate('scope-rerun', original, { reason: 'delta_origin_changed' });
+  const retried = await prepareUpdate('scope-rerun', original, { originFullRetry: true });
   assert.equal(retried.review_route.scope, 'full', 'a replacement run cannot dispatch a second delta');
-  const sameHeadRetry = await prepareUpdate('same-head-origin-retry', {
-    ...original, head_sha: followup, result_json: JSON.stringify(full),
-  }, { reason: 'ambiguous_rereview', findings: [moved] });
-  assert.deepEqual(sameHeadRetry.originFallbackIds, ['F1'], 'automatic rereview cannot restore the withheld authority');
+  for (const reason of ['ambiguous_rereview', 'restart']) {
+    const sameHeadRetry = await prepareUpdate(`same-head-${reason}`, {
+      ...original, head_sha: followup, result_json: JSON.stringify(full),
+    }, { reason, findings: [moved] });
+    assert.deepEqual(sameHeadRetry.originFallbackIds, ['F1'], 'same-head retry cannot restore the withheld authority');
+  }
   const deltaPrior = { ...original, head_sha: followup, result_json: JSON.stringify({
     ...JSON.parse(original.result_json), ...delta,
     result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'medium' } },
@@ -402,9 +405,10 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await writeFile(join(source, 'additional.txt'), 'new change\n');
   const advanced = commit('Overwrite main fix without changing old PR-head file');
   const advancedReview = await mirror.prepare({ ...sameHead, head_sha: advanced, run_id: 'advanced' },
-    pr, [], original, null, null, true);
+    pr, [moved], original, null, null, true);
   assert.equal(advancedReview.base_sha, movedBase);
   assert.equal(advancedReview.review_route.scope, 'full');
+  assert.equal(advancedReview.originFallbackIds, undefined, 'an already-full changed-base review keeps ordinary downgrade authority');
   assert.match(await readFile(join(root, 'work', 'advanced', 'repo', 'review', 'diff.patch'), 'utf8'), /-main fix/u);
   const advancedDir = join(root, 'work', 'advanced', 'repo', 'review');
   assert.match(await readFile(join(advancedDir, 'delta.patch'), 'utf8'), /additional\.txt/u);

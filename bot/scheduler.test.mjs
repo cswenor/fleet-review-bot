@@ -2020,13 +2020,23 @@ test('recovery replaces an incompatible pending delta with a full-review retry',
   f.store.publicationIntent(row, report);
   f.scheduler.publisher.completed = () => assert.fail('an incompatible delta must not publish the saved verdict');
   await f.scheduler.recover();
-  assert.equal(f.store.review(row.id).conclusion, 'neutral');
+  assert.equal(f.store.review(row.id).conclusion, 'failure');
   assert.equal(f.store.review(row.id).reason, 'delta_origin_terminal_pending');
   await f.scheduler.recover();
+  assert.ok(f.calls.some(([kind, id, conclusion, reason]) =>
+    kind === 'check' && id === row.id && conclusion === 'failure' && reason === 'delta_origin_changed'));
   const retry = f.store.active(1);
   assert.equal(retry.reason, 'delta_origin_changed');
   assert.equal(retry.attempt, 2);
   assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
+  f.store.update(retry.id, { reason: 'restart' });
+  let full;
+  f.scheduler.mirror.prepare = async (_row, _pr, _findings, _previous, _since, _proof, _delta, _baseline, options) => {
+    full = options.originFullRetry;
+    return { base_sha: sha('d') };
+  };
+  await f.scheduler.start(f.store.review(retry.id));
+  assert.equal(full, true, 'the persisted scope rejection, not the queue reason, forces full review');
 });
 
 test('recovery cannot publish a legacy deferral settlement as a fresh review', async (t) => {

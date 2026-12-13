@@ -109,7 +109,8 @@ export async function exportWorkspace(options) {
 }
 
 async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, priorFindings, replies, outDir,
-  reviewPolicy, deltaBase, priorBaseSha, maxExportBytes = 512 * 1024 * 1024, maxEntries = 200000 }, onCreated) {
+  reviewPolicy, deltaBase, priorBaseSha, useFullScope = false,
+  maxExportBytes = 512 * 1024 * 1024, maxEntries = 200000 }, onCreated) {
   const budget = { limit: maxExportBytes, used: 0, take(bytes) {
     this.used += bytes;
     if (this.used > this.limit) throw new SubprocessOutputLimitError(this.limit);
@@ -250,6 +251,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       if (Object.hasOwn(allTargets, path)) allTargets[path].push(`review/${side}/${path}`);
     }
   }
+  const deletionTargets = paths.length ? undefined : Object.create(null);
   for (const { id, blocker_origin: origin } of priorFindings?.findings ?? []) {
     if (!/^F[1-9]\d*$/u.test(id) || !/^[0-9a-f]{40}$/u.test(origin?.sha ?? '')) continue;
     let content;
@@ -266,21 +268,22 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     if (content.length > budget.limit - budget.used) continue;
     const path = `original/${id}.txt`;
     await put(path, content);
-    if (!paths.length && !deltaPaths) (allTargets[origin.file] ??= []).push(`review/${path}`);
+    if (deletionTargets) (deletionTargets[origin.file] ??= []).push(`review/${path}`);
   }
   // Oversized or unsupported changed sources cannot borrow credit from a
   // checkout copy, another side, or a generated skip receipt.
   for (const path of uninspectablePaths) {
     if (Object.hasOwn(allTargets, path)) allTargets[path] = [];
   }
-  const delta = deltaPaths?.some((path) => allTargets[path].length > 0) === true
+  const canNarrow = deltaPaths?.some((path) => allTargets[path].length > 0) === true
     && deltaPatch.length <= budget.limit - budget.used;
+  const delta = canNarrow && !useFullScope;
   if (delta) await put('delta.patch', deltaPatch);
   const deltaContext = contextPatch !== undefined && contextPatch.length <= budget.limit - budget.used;
   if (deltaContext) await put('delta.patch', contextPatch);
   const inspectionPatch = delta ? 'review/delta.patch' : 'review/diff.patch';
-  const inspectionTargets = deltaPaths
-    ? Object.fromEntries((delta ? deltaPaths : paths).map((path) => [path, allTargets[path]]))
+  const inspectionTargets = !delta && (useFullScope || !deltaPaths) && deletionTargets ? deletionTargets
+    : deltaPaths ? Object.fromEntries((delta ? deltaPaths : paths).map((path) => [path, allTargets[path]]))
     : allTargets;
   const commits = (await git('log', '--reverse', '--format=%H%x00%s', range)).toString().trimEnd()
     .split('\n').filter(Boolean).map((line) => { const [sha, subject] = line.split('\0'); return { sha, subject }; });
@@ -300,5 +303,6 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   });
   exportedEntries.add('review/inspection.json');
   await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets, exportedEntries: [...exportedEntries].sort() }, null, 2));
-  return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries, delta };
+  return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries, delta,
+    deltaWidened: canNarrow && !delta };
 }

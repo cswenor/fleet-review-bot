@@ -671,7 +671,7 @@ export class Scheduler {
       try {
         const scopeFallback = row.reason === 'delta_origin_terminal_pending';
         const reason = scopeFallback ? 'delta_origin_changed' : 'restart';
-        await this.publisher.terminal(row, 'neutral', reason);
+        await this.publisher.terminal(row, scopeFallback ? 'failure' : 'neutral', reason);
         const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
         const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
         if ((scopeFallback || row.attempt < 2) && retryAllowed() && !replaced()) {
@@ -878,11 +878,13 @@ export class Scheduler {
           && !this.pendingCancels.has(row.id) && !this.pendingCommentRereview(row);
       };
       if (!currentPreparation()) return;
+      const originFullRetry = Boolean(this.store.get(`SELECT 1 FROM reviews WHERE pr=? AND head_sha=?
+        AND status='failed' AND reason='delta_origin_changed' LIMIT 1`, row.pr, row.head_sha));
       const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince,
         sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
         reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
-          && ledgerMatches(previousReport), settledBaseline);
+          && ledgerMatches(previousReport), settledBaseline, { originFullRetry });
       workspacePrepared = true;
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
@@ -1330,9 +1332,9 @@ export class Scheduler {
     if (review.review_route?.scope === 'delta' && review.priorFindings?.some((finding) =>
       finding.severity === 'blocking' && !hasExactBlockerOrigin(finding))) {
       // The delta may have discarded findings outside its scope. Journal the
-      // neutral terminal write and replacement for the restart recovery path.
+      // failing check and replacement: the prior blocker is still open.
       this.store.update(row.id, { status: 'failed', reason: 'delta_origin_terminal_pending',
-        conclusion: 'neutral', finished_at: this.now() });
+        conclusion: 'failure', finished_at: this.now() });
       return;
     }
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
