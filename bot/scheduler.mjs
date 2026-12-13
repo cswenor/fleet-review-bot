@@ -92,6 +92,8 @@ export class Scheduler {
     this.presentationPreparations = 0;
     this.disarmSweep = null;
     this.reconcileSoonAt = null;
+    this.orphanSweepDue = false;
+    this.orphanSweep = null;
     this.laneCandidates = [];
     this.laneCursor = 0;
     this.lastLaneReconcileAt = 0;
@@ -1374,6 +1376,13 @@ export class Scheduler {
     }
     return unresolved;
   }
+  startOrphanSweep() {
+    if (!this.orphanSweepDue || this.orphanSweep) return;
+    this.orphanSweepDue = false;
+    const work = this.reconcileOrphanedChecks().finally(() => { this.orphanSweep = null; });
+    this.orphanSweep = work;
+    return work;
+  }
   async reconcileOrphanedChecks() {
     // A timed-out POST can become visible after terminal cleanup's adoption
     // read. Use the durable nonce even when the PR is closed or moved on.
@@ -1381,13 +1390,16 @@ export class Scheduler {
       WHERE status IN ('cancelled','failed','completed') AND check_cleanup_at<=?
       AND (check_run_id IS NOT NULL OR json_extract(result_json,'$.cancellation_terminal_pending') IS NULL)
       ORDER BY check_cleanup_at,id`, this.now())) {
-      if (this.frozenCarrier(row.pr)) continue;
+      const allowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off' && !this.frozenCarrier(row.pr);
+      if (!allowed()) continue;
       try {
-        await withRequestPhase('terminal_checks', row.pr, () =>
-          withGitHubPriority('presentation', () => this.publisher.settleOrphanedChecks(row)));
+        await withGitHubPriority('presentation', () => this.publisher.settleOrphanedChecks(row, allowed));
       } catch (error) {
-        if (this.deferBudget(error, row.pr, 'terminal_checks')) break;
-        this.reconcileCounts.failed++;
+        if (error.message === 'publication_cancelled') continue;
+        if (error.code === 'github_budget_deferred') {
+          this.reconcileSoon(Math.max(1000, error.retryAt - this.now()));
+          break;
+        }
         this.log({ event: 'orphaned_check_cleanup_failed', review: row.id, cause: safeErrorCause(error) });
       }
     }
@@ -1399,15 +1411,13 @@ export class Scheduler {
       this.reconcileCounts = { skipped: 0, failed: 0, recovered: 0, deferred: 0 };
       this.reconcileSoonAt = null;
       try {
-        try { await this.reconcileNow(); }
-        catch (error) {
-          if (!this.deferBudget(error, null, 'sweep')) {
-            this.reconcileCounts.failed++;
-            this.log({ event: 'reconcile_sweep_failed' });
-          }
+        await this.reconcileNow();
+        this.orphanSweepDue = true;
+      } catch (error) {
+        if (!this.deferBudget(error, null, 'sweep')) {
+          this.reconcileCounts.failed++;
+          this.log({ event: 'reconcile_sweep_failed' });
         }
-        // Exact-nonce cleanup needs no repository-wide discovery evidence.
-        await this.reconcileOrphanedChecks();
       } finally {
         this.lastReconcileAt = this.now();
         this.lastLaneReconcileAt = this.now();
@@ -1954,13 +1964,14 @@ export class Scheduler {
   }
   async executionPump() {
     if (this.mode === 'off') return;
+    // Do not keep hold/approval deliveries waiting behind cleanup network I/O.
+    const orphanSweep = this.startOrphanSweep();
     const polls = this.store.all("SELECT * FROM reviews WHERE status IN ('running','publishing')")
       .filter((row) => !this.frozenCarrier(row.pr))
       .map((row) => this.poll(row).catch((error) => {
         if (error.message !== 'publication_cancelled') this.recordPollFailure(row, error);
       }));
-    const starts = await this.refill();
-    await Promise.all([...polls, ...starts]);
+    await Promise.all([...polls, this.refill().then((starts) => Promise.all(starts)), orphanSweep]);
   }
   tick() {
     // Every existing timer tick observes executions, even when the authority queue

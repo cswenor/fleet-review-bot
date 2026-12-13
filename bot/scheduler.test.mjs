@@ -3955,6 +3955,7 @@ test('queued creation cancellation adopts accepted POST and terminalizes only it
 for (const outcome of ['two timeouts', 'budget deferral', 'retry succeeds', 'first POST succeeds']) {
   test(`late-check reconcile after ${outcome}`, async t => {
     const f = await fixture(t);
+    const sweep = async () => { await f.scheduler.tickNow(); await f.scheduler.executionPump(); };
     const checks = [], created = [], patches = [];
     let reads = 0, deferred = false;
     let nextScan = f.scheduler.now();
@@ -3999,7 +4000,7 @@ for (const outcome of ['two timeouts', 'budget deferral', 'retry succeeds', 'fir
 
     const beforeSweep = reads;
     if (outcome === 'first POST succeeds') {
-      await f.scheduler.tickNow();
+      await sweep();
       assert.equal(reads, beforeSweep, 'confirmed first POST adds no reconciliation read');
       assert.deepEqual(patches, [91], 'ordinary cancellation still patches only its canonical check');
       return;
@@ -4016,12 +4017,12 @@ for (const outcome of ['two timeouts', 'budget deferral', 'retry succeeds', 'fir
     if (outcome === 'budget deferral') {
       nextScan += 3600000;
       deferred = true;
-      await f.scheduler.tickNow();
+      await sweep();
       assert.deepEqual(patches, [], 'the budget rejects the first sweep');
       f.setNow(nextScan);
       deferred = false;
     }
-    await f.scheduler.tickNow();
+    await sweep();
     assert.deepEqual(patches, [late.id], 'the next permitted sweep recovers the first late run');
     assert.equal(late.status, 'completed');
     assert.equal(late.conclusion, 'cancelled', 'a newer required check must not turn a blocking review green');
@@ -4033,28 +4034,29 @@ for (const outcome of ['two timeouts', 'budget deferral', 'retry succeeds', 'fir
     }
     const afterFirstScan = reads;
     await f.scheduler.reconcile();
+    await f.scheduler.executionPump();
     assert.equal(reads, afterFirstScan, 'an early reconcile cannot spend the next scan');
     f.setNow(nextScan + 300000);
-    await f.scheduler.tickNow();
+    await sweep();
     assert.deepEqual(patches, outcome === 'two timeouts' ? [91, 92] : [late.id]);
     if (sibling) {
       assert.equal(sibling.status, 'completed');
       assert.equal(sibling.conclusion, outcome === 'two timeouts' ? 'cancelled' : 'failure');
     }
-    assert.equal(f.store.review(row.id).check_run_id, outcome === 'retry succeeds' ? 92 : 91);
+    assert.equal(f.store.review(row.id).check_run_id, outcome === 'retry succeeds' ? 92 : null);
 
     f.setNow(nextScan + 600000);
-    await f.scheduler.tickNow();
+    await sweep();
     const afterLastScan = reads;
     f.setNow(nextScan + 900000);
-    await f.scheduler.tickNow();
+    await sweep();
     assert.equal(reads, afterLastScan, 'successful reconciliation scans are bounded');
   });
 }
 
 for (const obstacle of ['canonical rejection', 'discovery outage']) {
-  test(`orphan sweep isolates ${obstacle}`, async t => {
-    const { store, scheduler } = await fixture(t);
+  test(`orphan sweep handles ${obstacle}`, async t => {
+    const { store, scheduler, setNow } = await fixture(t);
     const row = store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
     const check = { app: { id: 1001 }, name: 'codex-review', head_sha: row.head_sha, external_id: 'review:1:attempt' };
     const canonical = { ...check, id: 91, status: 'in_progress' };
@@ -4065,7 +4067,7 @@ for (const obstacle of ['canonical rejection', 'discovery outage']) {
 
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
     const patches = [];
-    let discoveryAttempts = 0;
+    let discoveryAttempts = 0, discoveryFailed = !rejected;
     const github = new GitHubApp({ appId: check.app.id, repo: scheduler.github.repo, now: scheduler.now,
       privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }), sleep: async () => {},
       fetchImpl: async (url, options) => {
@@ -4073,7 +4075,7 @@ for (const obstacle of ['canonical rejection', 'discovery outage']) {
         if (url.endsWith('/access_tokens')) return Response.json({ token: 'fixture-token', expires_at: new Date(4600000).toISOString() });
         if (url.includes('/pulls?')) {
           discoveryAttempts++;
-          return rejected ? Response.json([]) : new Response('unavailable', { status: 503 });
+          return discoveryFailed ? new Response('unavailable', { status: 503 }) : Response.json([]);
         }
         if (url.includes(`/commits/${row.head_sha}/check-runs?`)) {
           return Response.json({ check_runs: rejected ? [canonical, late] : [late] });
@@ -4089,18 +4091,68 @@ for (const obstacle of ['canonical rejection', 'discovery outage']) {
     Object.assign(scheduler, { github, publisher: new Publisher({ github, store, now: scheduler.now }) });
     if (rejected) await assert.rejects(scheduler.cancel(1, 'closed'), /PATCH.*HTTP 422/u);
     await scheduler.tickNow();
-    assert.equal(late.status, 'completed', 'the other endpoint or run cannot veto exact-head cleanup');
+    await scheduler.executionPump();
+    if (!rejected) {
+      assert.equal(discoveryAttempts, 3, 'repository-wide discovery exhausts its own retries');
+      assert.deepEqual(patches, [], 'no successful sweep generation yet');
+      discoveryFailed = false;
+      setNow(scheduler.now() + 300000);
+      await scheduler.tickNow();
+      await scheduler.executionPump();
+    }
+    assert.equal(late.status, 'completed');
     assert.equal(late.conclusion, 'cancelled');
     if (rejected) {
       assert.deepEqual(patches, [91, 91, 92], 'only ordinary cancellation tries the canonical check');
       assert.equal(canonical.status, 'in_progress');
       assert.equal(JSON.parse(store.review(row.id).result_json).cancellation_terminal_pending.rejected_status, 422);
-    } else {
-      assert.equal(discoveryAttempts, 3, 'repository-wide discovery exhausts its own retries');
-      assert.deepEqual(patches, [92]);
-    }
+    } else assert.deepEqual(patches, [92]);
   });
 }
+
+test('a slow orphan lookup does not block a hold delivery for another PR', async t => {
+  const f = await fixture(t);
+  const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+  f.store.update(row.id, { status: 'failed', check_external_id: 'review:1:attempt', check_cleanup_scans: 3, check_cleanup_at: 0 });
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const late = { id: 92, app: { id: Number(f.github.appId ?? 153826) }, name: 'codex-review', head_sha: row.head_sha,
+    external_id: 'review:1:attempt', status: 'queued' };
+  let holdRevoked = false;
+  f.scheduler.approvalGate = {
+    reconcile: async () => {},
+    isSignedRevocation: (_event, payload) => payload.label?.name === 'hold',
+    delivery: async (_event, payload, charge) => {
+      charge();
+      holdRevoked = payload.pull_request.number === 2;
+    },
+  };
+  f.scheduler.publisher = new Publisher({ store: f.store, github: f.github, now: f.scheduler.now });
+  f.github.appId = late.app.id;
+  f.github.paginate = async path => {
+    if (!path.includes('/check-runs?')) return [];
+    entered.resolve();
+    await release.promise;
+    return [late];
+  };
+  const writes = [];
+  f.github.request = async (method, path) => {
+    if (method === 'PATCH') writes.push(path);
+  };
+  const work = f.scheduler.tick().then(() => f.scheduler.tick());
+  await entered.promise;
+  f.store.receiveDelivery('late-check-hold', 'pull_request', { action: 'labeled', label: { name: 'hold' },
+    repository: { full_name: f.github.repo }, pull_request: { number: 2 } }, f.scheduler.now());
+  const delivery = f.scheduler.processDelivery('late-check-hold');
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(holdRevoked, true, 'the revocation must run while the unrelated check lookup is still blocked');
+    f.store.update(row.id, { check_run_id: late.id });
+  } finally {
+    release.resolve();
+    await Promise.all([delivery, work]);
+  }
+  assert.deepEqual(writes, [], 'a check that became canonical during lookup is not cancelled');
+});
 
 test('failed queued creation releases its lease and restart adopts only the exact external identity', async t => {
   const f = await fixture(t);

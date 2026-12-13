@@ -46,11 +46,16 @@ export class Publisher {
     return checks.find((check) => check.app?.id === Number(this.github.appId ?? REVIEW_APP_ID)
       && check.head_sha === row.head_sha && check.external_id === row.check_external_id);
   }
-  async settleOrphanedChecks(row) {
+  async settleOrphanedChecks(row, allowed) {
+    const guard = () => {
+      const current = this.store.review(row.id);
+      if (!allowed() || current?.status !== row.status || current.pr !== row.pr
+        || current.head_sha !== row.head_sha || current.check_external_id !== row.check_external_id
+        || current.check_run_id !== row.check_run_id) throw new Error('publication_cancelled');
+    };
     const appId = Number(this.github.appId ?? REVIEW_APP_ID);
     const checks = await this.github.paginate(
-      `/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?check_name=codex-review&app_id=${appId}&filter=all`, 'check_runs');
-    let checkId;
+      `/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?check_name=codex-review&app_id=${appId}&filter=all`, 'check_runs', guard);
     for (const check of checks) {
       if (check.app?.id !== appId || check.name !== 'codex-review'
         || check.head_sha !== row.head_sha || check.external_id !== row.check_external_id) continue;
@@ -58,15 +63,14 @@ export class Publisher {
       if (check.id === row.check_run_id) continue;
       if (check.status === 'queued' || check.status === 'in_progress') {
         // GitHub treats neutral as passing; a newer orphan must not mask a failure.
-        await this.terminal({ ...row, check_run_id: check.id }, 'cancelled', 'Late check for a terminal review attempt.');
-      } else if (check.status !== 'completed') continue;
-      checkId ??= check.id;
+        await this.terminal({ ...row, check_run_id: check.id }, 'cancelled', 'Late check for a terminal review attempt.', guard);
+      }
     }
     // A later POST from the same attempt can still appear after this listing.
     // Count only scans that listed and settled successfully, not elapsed time.
     const remaining = row.check_cleanup_scans - 1;
+    guard();
     this.store.update(row.id, {
-      ...(checkId && row.check_run_id == null ? { check_run_id: checkId } : {}),
       check_cleanup_scans: remaining || null,
       check_cleanup_at: remaining ? this.now() + CHECK_CLEANUP_INTERVAL_MS : null,
     });
@@ -145,8 +149,9 @@ export class Publisher {
     await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'in_progress', started_at: new Date(this.now()).toISOString() }, guard);
   }
-  async terminal(row, conclusion, summary) {
+  async terminal(row, conclusion, summary, guard) {
     if (!row.check_run_id) return;
+    if (guard) guard();
     // An uncertain terminal PATCH must not leave an older output receipt reusable.
     this.#forgetOutput(row);
     if (summary === 'head_ref_stale') {
@@ -154,7 +159,7 @@ export class Publisher {
     }
     await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(),
-      output: { title: `codex-review ${conclusion} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } });
+      output: { title: `codex-review ${conclusion} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } }, guard);
   }
   async draft(pr, head_sha, guard = async () => {}) {
     const identity = { check_external_id: `draft:${pr}:${head_sha}`, head_sha };
