@@ -77,6 +77,7 @@ export class Scheduler {
     this.lastTickCompletedAt = this.now();
     this.operations = Promise.resolve();
     this.pendingCancels = new Map();
+    this.pendingDraftConversions = new Set();
     this.pendingEnqueues = new Set();
     this.starting = new Map();
     this.preparing = new Map();
@@ -267,6 +268,7 @@ export class Scheduler {
     const delivery = this.store.get('SELECT * FROM deliveries WHERE id=?', id);
     const marked = [];
     const pending = [];
+    let draftConversion;
     if (delivery?.state === 'received' && delivery.payload_json) {
       const payload = JSON.parse(delivery.payload_json);
       this.dirtyDelivery(delivery.event, payload);
@@ -286,6 +288,10 @@ export class Scheduler {
         if (operation.reason === 'rerequested') operation.deliveryId = id;
         if (operation.type === 'fastCiChanged') this.#invalidateFastCi(operation.head_sha);
         if (['enqueue', 'reuseVerdict', 'commentRereview'].includes(operation.type)) pending.push(operation);
+        if (operation.type === 'cancel' && operation.reason === 'draft') {
+          draftConversion = operation;
+          this.pendingDraftConversions.add(operation);
+        }
         const cancelled = this.noteCancellation(operation);
         if (cancelled !== null) marked.push(cancelled);
       }
@@ -298,6 +304,7 @@ export class Scheduler {
     }).finally(() => {
       for (const row of marked) this.pendingCancels.delete(row);
       for (const operation of pending) this.pendingEnqueues.delete(operation);
+      if (draftConversion) this.pendingDraftConversions.delete(draftConversion);
     });
   }
   async processDeliveryNow(id, replay = false) {
@@ -1004,6 +1011,12 @@ export class Scheduler {
       || !['queued', 'running', 'publishing'].includes(this.store.review(row.id).status)) return false;
     if (this.pendingCancels.has(row.id)) {
       await this.cancel(row.pr, this.pendingCancels.get(row.id));
+      return false;
+    }
+    // A conversion can be queued behind this publication. Even an explicit
+    // draft rerun must stop when this checkpoint confirms that conversion.
+    if (pr.draft === true && this.pendingDraftConversions.values().some(operation => operation.pr === row.pr)) {
+      await this.cancel(row.pr, 'draft');
       return false;
     }
     if (row.base_ref !== 'main' || pr.base?.ref !== 'main'

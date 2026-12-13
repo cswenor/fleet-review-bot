@@ -1246,6 +1246,36 @@ for (const supersede of [false, true]) {
   });
 }
 
+for (const draft of [false, true]) {
+  test(`draft conversion during draft-enabled publication checks live draft state (${draft})`, { timeout: 5000 }, async t => {
+    const f = await fastCiFixture(t);
+    const pr = f.prs[0];
+    let row = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main', due: 0,
+      reason: 'rerequested', allowDraft: true }, f.scheduler.now());
+    row = f.store.update(row.id, { status: 'running', run_id: '1-cccccccccccc-12345678', check_run_id: 11 });
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    f.scheduler.attachCi = async () => {};
+    f.scheduler.mirror.result = async () => ({ result: { pass: true }, priorFindingIds: [], findings: [], diff: '' });
+    f.scheduler.fetch = async () => ({ ok: true, status: 200, json: async () => ({ state: 'exited', exitCode: 0 }) });
+    f.scheduler.verdict.evaluate = async () => { entered.resolve(); await release.promise; return { decision: 'approve' }; };
+    let publications = 0;
+    f.scheduler.publisher.completed = async () => { publications++; return 'success'; };
+
+    const polling = f.scheduler.poll(row);
+    const published = draft ? assert.rejects(polling, /publication_cancelled/u) : polling;
+    await entered.promise;
+    pr.draft = draft;
+    f.store.receiveDelivery('conversion', 'pull_request', minimalPayload({
+      action: 'converted_to_draft', repository: { full_name: f.github.repo }, pull_request: { ...pr, draft: true },
+    }), f.scheduler.now());
+    const conversion = f.scheduler.processDelivery('conversion');
+    release.resolve();
+    await Promise.all([published, conversion]);
+    assert.equal(publications, draft ? 0 : 1);
+    assert.equal(f.store.review(row.id).status, draft ? 'cancelled' : 'completed');
+  });
+}
+
 test('a blocked maintenance queue does not prevent tick execution polling and refill', async t => {
   const f = await queuedReviews(t, [1, 2].map(pr => ({ pr, created: pr })), 1);
   let row = f.store.active(1);
