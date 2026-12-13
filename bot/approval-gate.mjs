@@ -168,16 +168,16 @@ export class ApprovalGate {
     return latest;
   }
 
-  async #denyExistingGreen(sha) {
+  async denyExistingGreen(sha, description, { remember = false } = {}) {
     let check = this.checks.get(sha);
     if (check === undefined) check = await this.#findCheck(sha);
     if (check?.status !== 'completed' || check.conclusion !== 'success') return;
-    // A cold check may belong to a former queue group. Keep a receipt so
-    // restarts remember the check without assigning its origin.
-    this.store?.run('INSERT OR IGNORE INTO approval_gate_heads(app_id,repo,head_sha) VALUES(?,?,?)',
+    // A cold replacement head may belong to a former group; only the hold
+    // sweep tracks it. Review publication updates existing check cache only.
+    if (remember) this.store?.run('INSERT OR IGNORE INTO approval_gate_heads(app_id,repo,head_sha) VALUES(?,?,?)',
       this.github.appId, this.github.repo, sha);
-    if (await this.#writeCheck(sha, check, 'failure', 'Live replacement PR head is held') === false) {
-      throw new Error('Replacement hold revocation deferred');
+    if (await this.#writeCheck(sha, check, 'failure', description) === false) {
+      throw new Error('Existing approval check revocation deferred');
     }
   }
 
@@ -538,7 +538,7 @@ export class ApprovalGate {
       // Spend the sweep's budget on existing denials first. A failed
       // listed-head write must not discard a hold already confirmed on its replacement.
       for (const sha of heldReplacements) {
-        try { await this.#denyExistingGreen(sha); }
+        try { await this.denyExistingGreen(sha, 'Live replacement PR head is held', { remember: true }); }
         catch (error) { failure ??= error; }
       }
       if (failure) throw failure;

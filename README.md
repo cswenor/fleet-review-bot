@@ -253,12 +253,14 @@ and every open PR sharing a check head. Stale, dismissed, wrong-App or human
 reviews do not satisfy it. Missing identity, API failures or incomplete
 pagination block the gate. New heads have no success until evaluated.
 
-**Known limitation (TASK-193):** A same-head re-review can fail `codex-review`
-for a blocker without revoking the earlier GitHub App approval. This includes
-inconclusive re-reviews when the PR's findings ledger still has an open blocker.
-`app-approval` can remain green even after reevaluation. Require both checks;
-do not treat green `app-approval` alone as evidence that no blocker remains.
-Cached App check invalidation is tracked in TASK-329.
+**Known limitation (TASK-193):** When `codex-review` fails for a blocker,
+including an inconclusive re-review with an open blocker in the PR's findings
+ledger, the bot tries to fail an existing green `app-approval` on that commit.
+This does not revoke the earlier GitHub App approval or change synthetic
+merge-group checks. If the check update fails or a later evaluation sees the
+retained approval, `app-approval` can be green while the blocker remains.
+Require both checks where supported; do not treat green `app-approval` alone
+as evidence that no blocker remains.
 
 **Known limitation (TASK-277):** If a re-review of an already approved commit
 fails to start or ends inconclusive, the earlier App approval can still count

@@ -86,6 +86,85 @@ test('App-owned exact-head authority revokes a dismissed approval independently 
   assert.equal(result(f).conclusion, 'success', 'a previously classified ordinary head can recover');
 });
 
+for (const scenario of ['cached', 'cold', 'missing', 'lost response']) {
+  test(`blocker publication revokes only the existing exact-head App check (${scenario})`, async (t) => {
+    const head = sha('a');
+    const peer = sha('b');
+    const f = fixture({ pulls: [pr(1, head), pr(2, peer)] });
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const makeGate = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    const gate = makeGate();
+    const evaluate = (owner) => owner.delivery('pull_request_review', {
+      action: 'submitted', repository: { full_name: f.github.repo }, pull_request: f.pulls[0],
+    });
+    if (scenario !== 'missing') {
+      // A cold GitHub check has no local receipt in the publishing process.
+      await evaluate(scenario === 'cold' ? f.gate : gate);
+      assert.equal(result(f, head)?.conclusion, 'success');
+    }
+    await f.delivery('pull_request_review', 'submitted', f.pulls[1]);
+    const original = result(f, head);
+    const unrelatedChecks = [result(f, peer),
+      { id: 90, name: APPROVAL_GATE, head_sha: head, status: 'completed',
+        conclusion: 'success', app: { id: f.github.appId + 1 } },
+      { id: 91, name: 'another-check', head_sha: head, status: 'completed',
+        conclusion: 'success', app: { id: f.github.appId } }];
+    f.checks.push(...unrelatedChecks.slice(1));
+    const receipt = () => store.get('SELECT * FROM approval_gate_heads WHERE head_sha=?', head);
+    const before = receipt();
+    f.writes.length = 0;
+    const request = f.github.request;
+    f.github.request = async (method, path, body) => {
+      if (path.endsWith('/check-runs/99')) {
+        f.writes.push({ name: 'codex-review', head_sha: head, ...body });
+        return {};
+      }
+      const response = await request(method, path, body);
+      if (scenario === 'lost response' && method === 'PATCH' && response.conclusion === 'failure') {
+        throw new Error('Response lost after GitHub accepted the write');
+      }
+      return response;
+    };
+    const previous = store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    store.saveFindings(previous, [{ id: null, status: 'new', severity: 'blocking', file: 'bot/example.mjs',
+      line: 1, title: 'Blocker', scenario: 'Bug remains' }]);
+    store.update(previous.id, { status: 'completed' });
+    const next = store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'rerequested' }, 2);
+    const row = store.update(next.id, { status: 'running', check_run_id: 99 });
+    const review = { repo: f.github.repo, pr: 1, head_sha: head, base_sha: sha('d'),
+      findings: [], priorFindingIds: [], suggestions: [], diff: '', result: { pass: false, reasons: ['prior_findings_incomplete'] } };
+    store.publicationIntent(row, review);
+    const logs = [];
+    const publisher = new Publisher({ github: f.github, store, now: f.gate.now });
+    const scheduler = new Scheduler({ store, github: f.github, publisher, approvalGate: gate, mergeLaneEnabled: false,
+      now: f.gate.now, log: (event) => logs.push(event) });
+    await scheduler.serialize(() => scheduler.publishNow(row, review));
+
+    assert.equal(store.review(row.id).conclusion, 'failure');
+    assert.equal(store.review(row.id).status, 'completed');
+    assert.deepEqual(f.writes.map(({ name, head_sha, conclusion }) => [name, head_sha, conclusion]),
+      [['codex-review', head, 'failure'], ...(scenario === 'missing' ? [] : [[APPROVAL_GATE, head, 'failure']])]);
+    for (const check of unrelatedChecks) assert.deepEqual(f.checks.find(({ id }) => id === check.id), check);
+    assert.equal(logs.filter(({ event }) => event === 'app_approval_blocker_revocation_failed').length,
+      scenario === 'lost response' ? 1 : 0);
+    if (!before) {
+      assert.equal(receipt(), undefined, 'check discovery must not insert a receipt');
+    } else {
+      assert.deepEqual({ ...receipt() }, { ...before,
+        check_run_id: scenario === 'lost response' ? null : original.id,
+        conclusion: scenario === 'lost response' ? null : 'failure' });
+      let reads = 0;
+      const paginate = f.github.paginate;
+      f.github.paginate = (...args) => { reads++; return paginate(...args); };
+      await evaluate(makeGate());
+      assert.equal(reads, scenario === 'lost response' ? 1 : 0);
+      assert.equal(f.writes.at(-1)?.conclusion, 'success', 'the retained approval can re-publish green');
+      assert.equal(receipt().conclusion, 'success');
+    }
+  });
+}
+
 test('delayed events cannot authorize a new head using an older approved review', async () => {
   const f = fixture();
   const old = structuredClone(f.pulls[0]);

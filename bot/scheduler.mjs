@@ -1348,6 +1348,12 @@ export class Scheduler {
     await guard();
     this.store.recordVerdict(row, review);
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
+    if (conclusion === 'failure' && this.approvalGate) {
+      try { await this.approvalGate.denyExistingGreen(row.head_sha, 'Codex review found an unresolved blocker'); }
+      catch (error) {
+        this.log({ event: 'app_approval_blocker_revocation_failed', pr: row.pr, head_sha: row.head_sha, cause: safeErrorCause(error) });
+      }
+    }
     await guard();
     if (this.pendingCancels.has(row.id)) {
       await this.cancel(row.pr, this.pendingCancels.get(row.id));
