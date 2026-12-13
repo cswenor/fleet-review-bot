@@ -1,10 +1,10 @@
 import { executeProcess } from './subprocess.mjs';
 import { createHash } from 'node:crypto';
-import { canCarryForward, fingerprintDiff } from './carry-forward.mjs';
+import { canCarryForward, fingerprintDiff, rollbackRemovedPaths } from './carry-forward.mjs';
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
-import { parseSession, classifyRun, matchesReviewRoute, resolutionCitations } from './transcript.mjs';
+import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
 import { validJob } from './runner.mjs';
@@ -183,14 +183,16 @@ export class Mirror {
           headSha: row.head_sha, git,
           patchFingerprint: (base, head) => this.patchFingerprint(base, head, signal) });
         if (proven && row.head_sha !== previous.head_sha) {
-          for (const finding of prior.findings ?? []) {
-            if (finding.status !== 'resolved') continue;
-            // An original-file citation can settle a deletion outside the PR diff.
-            // A normalized diff cannot tell whether main restored that file.
-            const citation = `review/original/${finding.id}.txt`;
-            if (!resolutionCitations(finding.resolution_reason).some(({ path }) => path === citation)) continue;
-            const source = prior.priorFindings?.find(({ id }) => id === finding.id)?.blocker_origin?.file;
-            if (!source || (await git('--literal-pathspecs', 'ls-tree', '-z', row.head_sha, '--', source)).length) return null;
+          // A normalized diff cannot tell whether main restored a file whose removal settled a blocker.
+          const removed = rollbackRemovedPaths(prior);
+          if (removed === null) return null;
+          if (removed.length) {
+            try {
+              if ((await git('--literal-pathspecs', 'ls-tree', '-z', row.head_sha, '--', ...removed)).length) return null;
+            } catch (error) {
+              if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
+              return null;
+            }
           }
         }
       } catch (error) {

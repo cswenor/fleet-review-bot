@@ -197,14 +197,14 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const job = async (id) => JSON.parse(await readFile(join(root, 'work', id, 'job.json'), 'utf8'));
   assert.equal((await job('rebased')).thinking, 'high');
   const original = {
-    status: 'completed', base_ref: 'main', head_sha: current, base_sha: base, result_json: JSON.stringify({
+    status: 'completed', bot_revision: null, base_ref: 'main', head_sha: current, base_sha: base, result_json: JSON.stringify({
       policy: snapshot.policy, review_route: snapshot.review_route,
       pr_context_sha256: snapshot.pr_context_sha256,
       result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'high' } },
       verdict: { decision: 'block' }, reportText: 'Minor finding.',
     }),
   };
-  const sameHead = { pr: 7, base_ref: 'main', head_sha: current };
+  const sameHead = { pr: 7, bot_revision: null, base_ref: 'main', head_sha: current };
   const proof = await mirror.carry(sameHead, original, pr);
   assert.equal(proof.carried_forward_from, current);
   const baselineCarry = JSON.parse(original.result_json);
@@ -307,6 +307,26 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const stillAbsent = await mirror.carry(afterClean, rollbackPrior, pr);
   assert.equal(stillAbsent.carried_forward_from, followup);
 
+  const rollbackHead = { ...sameHead, head_sha: followup };
+  function completeReview(report, reason) {
+    const row = store.enqueue({ ...rollbackHead, due: 0, reason }, 0);
+    const running = store.update(row.id, { status: 'running', base_sha: base });
+    store.publicationIntent(running, report);
+    store.completePublication(running, report, 'success', 3);
+    return store.latest(rollbackHead.pr);
+  }
+  completeReview({ ...JSON.parse(rollbackPrior.result_json),
+    rollback_removed_paths: ['other-removed.txt'] }, 'synchronize');
+  const cleanReview = JSON.parse(original.result_json);
+  const open = store.findings(rollbackHead.pr, true);
+  assert.deepEqual(open, [], 'the completed rollback settled its blocker');
+  const fresh = await mirror.prepare({ ...rollbackHead, run_id: 'fresh-after-rollback' },
+    pr, open, store.latest(rollbackHead.pr), null);
+  const freshPrior = completeReview({ ...cleanReview, ...fresh, priorFindings: [], findings: [],
+    verdict: { decision: 'approve' } }, 'rerequested');
+  assert.equal((await mirror.carry(afterClean, freshPrior, pr)).carried_forward_from, followup,
+    'a fresh receipt can still carry when the rolled-back file stays absent');
+
   git('switch', '-q', 'main');
   await writeFile(join(source, 'pr-only.txt'), 'original broken entry point\n');
   const restoredBase = commit('Restore the original entry point on main');
@@ -320,6 +340,18 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const carriedRollback = { ...rollbackPrior, head_sha: mergedHead, base_sha: equivalentBase,
     result_json: JSON.stringify(stillAbsent) };
   assert.equal(await mirror.carry(restored, carriedRollback, pr), null, 'carrying once does not discard the deletion dependency');
+  assert.equal(await mirror.carry(restored, freshPrior, pr), null, 'a clean same-head review cannot discard the deletion dependency');
+
+  const unknown = { ...cleanReview, rollback_removed_paths: null };
+  assert.equal(await mirror.carry(afterClean, { ...freshPrior, result_json: JSON.stringify(unknown) }, pr), null);
+  const olderPaths = Array.from({ length: 100 }, (_, index) => `older/${index}.txt`);
+  const overflow = completeReview({ ...JSON.parse(rollbackPrior.result_json),
+    rollback_removed_paths: olderPaths }, 'rerequested');
+  const afterOverflow = completeReview({ ...cleanReview, ...fresh, priorFindings: [], findings: [],
+    verdict: { decision: 'approve' } }, 'rerequested');
+  assert.equal((await mirror.carry(rollbackHead, overflow, pr)).carried_forward_from, followup,
+    'overflow does not change same-head behavior');
+  assert.equal(await mirror.carry(afterClean, afterOverflow, pr), null, 'overflow remains unknown after another clean review');
 
   git('switch', '-q', 'main');
   await writeFile(join(source, 'feature.txt'), 'main fix\n');

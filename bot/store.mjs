@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
+import { rollbackRemovedPaths } from './carry-forward.mjs';
 
 const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals(publication_id INTEGER PRIMARY KEY,
   pr INTEGER NOT NULL,head_sha TEXT NOT NULL,review_id INTEGER NOT NULL,pull_request_id TEXT NOT NULL,
@@ -401,6 +402,10 @@ export class Store {
           this.run('UPDATE findings SET baseline_settled=1 WHERE pr=? AND finding_id=?', row.pr, id);
         }
       }
+      const previous = this.latest(row.pr);
+      const priorReceipt = previous ? JSON.parse(previous.result_json) : {};
+      // Fresh reviews get only open blockers, so retain deletion dependencies at completion.
+      review.rollback_removed_paths = rollbackRemovedPaths(priorReceipt, review);
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
     });
   }
