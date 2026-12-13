@@ -17,7 +17,7 @@ import { prepareInOrder } from './read-preparation.mjs';
 import { withGitHubPriority } from './github-budget.mjs';
 import { githubRequestRejected } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
-import { findingsForPublication } from './verdict.mjs';
+import { findingsForPublication, reopenedUncitedBlocker } from './verdict.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
 const FAST_CI_RECHECK_MS = 60000;
@@ -1235,7 +1235,7 @@ export class Scheduler {
       || this.store.latest(row.pr)?.id !== row.id) throw new Error('publication_cancelled');
   }
   async approveCompleted(row, review) {
-    if (this.mode !== 'approve' || review.verdict?.decision !== 'approve') return;
+    if (this.mode !== 'approve' || review.verdict?.decision !== 'approve' || reopenedUncitedBlocker(review)) return;
     if (this.frozenCarrier(row.pr)) return;
     // Older evidence could claim approval while silently downgrading an open
     // blocker. Don't create fresh approval authority from it during migration.
@@ -1666,7 +1666,8 @@ export class Scheduler {
     if (failed && (!row || failed.id > row.id)) return { state: 'blocked' };
     if (!row || row.status !== 'completed' || !row.result_json) return { state: 'wait', reason: 'review_pending' };
     const review = JSON.parse(row.result_json);
-    if (!review.result?.pass || review.verdict?.reason || review.verdict?.decision !== 'approve') return { state: 'blocked' };
+    if (!review.result?.pass || review.verdict?.reason || review.verdict?.decision !== 'approve'
+        || reopenedUncitedBlocker(review)) return { state: 'blocked' };
     if (requiresCurrentPrContext(review) && prContextDigest(pr) !== review.pr_context_sha256) {
       return { state: 'blocked', reason: 'pr_context_changed' };
     }

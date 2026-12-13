@@ -210,6 +210,8 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   await put('tree.txt', await git('ls-tree', '-r', '--name-only', headSha));
   // Without rename pairing, both the old and new names are exported on the available side.
   const paths = await changedPaths(range);
+  const prPaths = priorFindings?.findings?.length ? new Set(paths) : null;
+  const fixCitationLineCounts = Object.create(null);
   const currentPaths = deltaPaths ? new Set([...paths, ...deltaPaths]) : paths;
   const allTargets = Object.fromEntries([...currentPaths].map((path) => [path, checkoutFiles.has(path) ? [path] : []]));
   const uninspectablePaths = new Set();
@@ -246,7 +248,16 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
         uninspectablePaths.add(path);
         continue;
       }
-      await put(`${side}/${path}`, await git('cat-file', 'blob', entry[2]));
+      const content = await git('cat-file', 'blob', entry[2]);
+      await put(`${side}/${path}`, content);
+      // Count only original, regular PR-changed blobs at head. Archive copies,
+      // generated inputs, and delta-only upstream changes cannot supply evidence.
+      if (side === 'head' && prPaths?.has(path) && path !== 'review' && !path.startsWith('review/')
+          && content.length && !content.includes(0)) {
+        let lines = Number(content.at(-1) !== 10);
+        for (const byte of content) if (byte === 10) lines++;
+        fixCitationLineCounts[path] = lines;
+      }
       if (Object.hasOwn(allTargets, path)) allTargets[path].push(`review/${side}/${path}`);
     }
   }
@@ -299,6 +310,8 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     if (entry.isDirectory()) exportedEntries.add(`${path}/`);
   });
   exportedEntries.add('review/inspection.json');
-  await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets, exportedEntries: [...exportedEntries].sort() }, null, 2));
+  await put('inspection.json', JSON.stringify({
+    inspectionPatch, inspectionTargets, fixCitationLineCounts, exportedEntries: [...exportedEntries].sort(),
+  }, null, 2));
   return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries, delta };
 }

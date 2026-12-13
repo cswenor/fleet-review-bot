@@ -529,19 +529,21 @@ test('unverified code fixes cannot erase open blocker history', (t) => {
   store.saveFindings(legacy, [legacyResolved]);
   store.update(legacy.id, { status: 'completed', result_json: JSON.stringify({
     result: { pass: true }, priorFindings: priors, findings: [legacyResolved],
-    verdict: { decision: 'block', answers: { prior_resolved: { noul: 0.32 } }, thresholds: { priorResolvedMin: 0.8 } },
+    verdict: { decision: 'approve', validatedCodeFixIds: [blocker.id] },
   }) });
   assert.deepEqual(store.findings(1, true).map(({ id }) => id), [blocker.id]);
-  for (const [decision, score, settled] of [['ambiguous', 0.9, false], ['block', 0.4, false], ['block', 0.9, true]]) {
+  for (const [cited, verified, settled] of [[false, true, false], [true, false, false], [true, true, true]]) {
     const row = store.update(queue().id, { status: 'running' });
-    const review = { result: { pass: true }, priorFindings: store.findings(1, true),
+    const review = { result: { pass: true, ...(cited && { fixCitationIds: [blocker.id] }) },
+      priorFindings: store.findings(1, true),
       findings: [{ ...blocker, status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }],
-      verdict: { decision, answers: { prior_resolved: { noul: score } }, thresholds: { priorResolvedMin: 0.8 } } };
+      verdict: { decision: 'approve', validatedCodeFixIds: verified ? [blocker.id] : [] } };
     store.publicationIntent(row, review);
     assert.deepEqual(store.findings(1, true).map(({ id }) => id), [blocker.id]);
     store.recordVerdict(row, review);
     assert.deepEqual(store.findings(1, true).map(({ id }) => id), [blocker.id]);
-    store.completePublication(row, review, decision === 'block' ? 'failure' : 'neutral', 2);
+    if (!cited) assert.equal(review.verdict.decision, 'block');
+    store.completePublication(row, review, review.verdict.decision === 'block' ? 'failure' : 'success', 2);
     assert.deepEqual(store.findings(1, true).map(({ id }) => id), settled ? [] : [blocker.id]);
     assert.deepEqual(JSON.parse(store.review(row.id).result_json).unverifiedResolvedIds, settled ? undefined : [blocker.id]);
   }

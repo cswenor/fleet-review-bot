@@ -173,7 +173,9 @@ test('baseline calibration does not lower code-fix or policy-reclassification ga
 
 test('publication retains a prior blocker whose cited fix was not verified', () => {
   const finding = { id: 'F1', status: 'resolved', severity: 'P2', resolution_reason: 'Added a guard at src/feature.mjs:4' };
-  const [unverified] = findingsForPublication({ findings: [finding], unverifiedResolvedIds: ['F1'] });
+  const [unverified] = findingsForPublication({ findings: [finding], unverifiedResolvedIds: ['F1'],
+    result: { fixCitationIds: ['F1'] },
+    priorFindings: [{ id: 'F1', severity: 'blocking', title: 'Missing guard', scenario: 'Supported path crashes' }] });
   assert.equal(unverified.status, 'still_open');
   assert.equal(unverified.severity, 'blocking');
   assert.match(unverified.resolution_reason, /did not verify the cited fix/u);

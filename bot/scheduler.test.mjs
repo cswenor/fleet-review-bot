@@ -2041,6 +2041,24 @@ test('recovery cannot publish a legacy report that did not check a restored bloc
   assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
 });
 
+test('publication recovery blocks a legacy prose-only closure with a cached approval', async (t) => {
+  const f = await fixture(t);
+  const { target } = sameHeadPrior(f);
+  const row = publicationRow(f);
+  const report = { ...verdictReport(f), priorFindings: f.store.findings(1, true), priorFindingIds: [target] };
+  report.findings = [{ ...report.priorFindings[0], status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }];
+  report.verdict = { decision: 'approve', validatedCodeFixIds: [target] };
+  f.store.publicationIntent(row, report);
+  f.scheduler.verdict.evaluate = () => assert.fail('cached verdict must not call the judge again');
+  f.scheduler.publisher.completed = async (_row, published) => {
+    assert.equal(published.verdict.decision, 'block');
+    return 'failure';
+  };
+  await f.scheduler.recover();
+  assert.equal(f.store.review(row.id).conclusion, 'failure');
+  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
+});
+
 test('a remote failure leaves checked closures pending until original publication recovers', async (t) => {
   const f = await fixture(t);
   const { target } = sameHeadPrior(f);
@@ -2048,6 +2066,7 @@ test('a remote failure leaves checked closures pending until original publicatio
   const report = { ...verdictReport(f), priorFindings: f.store.findings(1, true) };
   report.priorFindingIds = [target];
   report.findings = [{ ...report.priorFindings[0], status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }];
+  report.result.fixCitationIds = [target];
   f.store.publicationIntent(row, report);
   f.scheduler.verdict.evaluate = async () => ({ decision: 'approve', validatedCodeFixIds: [target] });
   f.scheduler.publisher.completed = async () => { throw new Error('check write failed'); };
@@ -2070,6 +2089,7 @@ for (const phase of ['approval', 'evidence', 'budget']) {
     const priorFindings = f.store.findings(1, true);
     const report = { ...verdictReport(f), priorFindings, priorFindingIds: [target],
       findings: [{ ...priorFindings[0], status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }] };
+    report.result.fixCitationIds = [target];
     f.store.publicationIntent(row, report);
     let tailAvailable = false;
     let publications = 0, evidenceWrites = 0;
@@ -2108,6 +2128,7 @@ test('a late PR description edit cannot settle a judged same-head fix', async (t
   const priorFindings = f.store.findings(1, true);
   const report = { ...verdictReport(f), priorFindings, priorFindingIds: [target], sameHeadRereview: true,
     pr_context_sha256: prContextDigest({}), findings: [{ ...priorFindings[0], status: 'resolved' }] };
+  report.result.fixCitationIds = [target];
   f.store.publicationIntent(row, report);
   const original = await f.github.request('GET');
   f.scheduler.verdict.evaluate = async () => ({ decision: 'approve', validatedCodeFixIds: [target] });
@@ -2222,9 +2243,11 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
     fresh.priorFindings = previous;
     fresh.priorFindingIds = previous.map((finding) => finding.id);
     fresh.findings = [...resolutions, reviewFinding('P2', 'New minor'), reviewFinding('P3', 'New nit')];
+    if (rediscovered) fresh.result.fixCitationIds = [target];
     if (!minorsOnly && !rediscovered) fresh.findings.push(reviewFinding('blocking', 'New correctness defect'));
     f.scheduler.verdict.evaluate = async (review) => ({
       decision: review.findings.some(({ severity, status }) => severity === 'blocking' && status !== 'resolved') ? 'block' : 'approve',
+      validatedCodeFixIds: rediscovered ? [target] : [],
     });
     f.scheduler.mirror.result = async () => ({ ...fresh, sameHeadRereview: Boolean(preparedProof),
       pr_context_sha256: prContextDigest({ body: preparedBody }) });

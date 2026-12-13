@@ -41,7 +41,7 @@ ${reviewPolicy}
 
 End with exactly one fenced json block, using this schema:
 \`\`\`json
-{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved","resolution_reason":"","stock_replacement":"required for simplicity","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
+{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved","resolution_reason":"","citations":[{"path":"repo-relative changed file","line":1}],"stock_replacement":"required for simplicity","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
 \`\`\`
 Report contract; a report that breaks it cannot pass review:
 - Report each supplied prior blocker exactly once under its prior ID, with status
@@ -70,19 +70,15 @@ Report contract; a report that breaks it cannot pass review:
   The judge evaluates your cited explanation and trusted policy, not the raw source
   or diff. Unchanged lines alone do not prove the scenario is unchanged. If the
   evidence is insufficient or policy still makes it blocking, keep it \`still_open\`.
-- A fix must explain in \`resolution_reason\` how the change addresses the reported
-  scenario. Cite the exact changed lines in the affected artifact (code,
-  documentation, specification, or configuration): \`repo/relative/path:line\`,
-  \`path:start-end\`, or \`path:line,line\`. Name an exported file (a
-  \`review/head/\` prefix is allowed). For a deletion within a surviving file,
-  cite the surrounding lines at the removal site on the pinned head. For a
-  whole-file deletion, read and cite \`review/base/<file>:line\` or the exported
-  \`review/original/<finding-ID>.txt:line\` if the file was added and then removed
-  within the PR. Explain how the removal addresses the defect.
-  Use plain digits and an ASCII hyphen, separated from other text by spaces,
-  backticks or parentheses, for example \`path/to/file.mjs:62-77\`.
-  The finding's \`file\` field, a bare line number, or “Lines 62–77” is not a citation.
-  Changing the severity or whether the same defect counts as blocking is not a fix.
+- For a fix proposal, explain in \`resolution_reason\` how the change addresses
+  the scenario and include a nonempty \`citations\` array. Use the exact
+  repo-relative path (including spaces) of each cited file changed in this PR
+  and a positive integer line that exists at this head. Do not include
+  \`./\`, \`review/head/\`, historical files, or generated reviewer inputs.
+  For a deletion, cite surviving evidence in a changed file at head; if there
+  is no such evidence, keep the finding open. Prose is not a citation. Any
+  invalid or missing citation keeps the finding open. Omit \`citations\` for
+  dispositions other than fixes. Changing a finding's severity is not a fix.
 - A \`simplicity\` finding needs a non-empty \`stock_replacement\` that says how it covers the scenario.
   Set \`introduced_by_pr\` to true for machinery this PR adds. Put unrelated existing-code
   complexity notes in \`suggestions\`, not new P3 findings.${delta ? `

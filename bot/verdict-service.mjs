@@ -1,18 +1,19 @@
-import { buildVerdictRequest, callJev, scoreVerdict } from './verdict.mjs';
+import { buildVerdictRequest, callJev, findingsForVerdict, scoreVerdict, uncitedCodeFix } from './verdict.mjs';
 import { sanitize } from './evidence.mjs';
 import { substantivePolicy } from './review-policy.mjs';
 
 function settlementInputs(review) {
   const policyIds = review.result.policyReclassifiedIds ?? [], baselineIds = review.result.baselineIds ?? [];
   const priors = review.priorFindings.filter(({ severity }) => severity === 'blocking');
-  const resolved = new Set(review.findings.filter(({ status }) => status === 'resolved').map(({ id }) => id));
+  const resolved = new Set(review.findings.filter((finding) =>
+    finding.status === 'resolved' && !uncitedCodeFix(review, finding)).map(({ id }) => id));
   const fixIds = priors.filter(({ id }) => resolved.has(id) && !baselineIds.includes(id) && !policyIds.includes(id))
     .map(({ id }) => id);
   return { priors, fixIds, policyIds, baselineIds };
 }
 
 function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines, carry }) {
-  return scoreVerdict({ answers: response.answers, thresholds, model: response.model, structuredFindings: review.findings,
+  return scoreVerdict({ answers: response.answers, thresholds, model: response.model, structuredFindings: findingsForVerdict(review),
     fixIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines,
     freshPolicyReclassifiedIds: carry ? undefined : review.result.freshPolicyReclassifiedIds,
     freshPolicyFallbackIds: carry ? undefined : review.result.freshPolicyFallbackIds });
@@ -68,7 +69,7 @@ export class VerdictService {
         priorFindings: priors.filter(({ id }) => fixIds.includes(id)),
         policyPriors: priors.filter(({ id }) => judgePolicyIds.includes(id)),
         baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), ...evidence,
-        replies: review.replies, structuredFindings: review.findings, model: thresholds.model });
+        replies: review.replies, structuredFindings: findingsForVerdict(review), model: thresholds.model });
       const clean = (value) => sanitize(value, options);
       for (const [key, value] of Object.entries(body.state)) {
         if (!PINNED_EVIDENCE.has(key)) body.state[key] = redactJudgeState(value, clean);

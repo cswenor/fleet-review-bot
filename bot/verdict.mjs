@@ -137,22 +137,45 @@ export function scoreVerdict({ model, answers, thresholds, structuredFindings, f
   return { decision: evidence.validatedCodeFixIds.length === fixIds.length ? 'approve' : 'ambiguous', ...evidence };
 }
 
+export function uncitedCodeFix(review, { id, status }) {
+  return status === 'resolved' && !review.result?.baselineIds?.includes(id)
+    && !review.result?.fixCitationIds?.includes(id);
+}
+
+export function reopenedUncitedBlocker(review) {
+  return review.findings?.some((finding) => uncitedCodeFix(review, finding)
+    && review.priorFindings?.some(({ id, severity }) => id === finding.id && severity === 'blocking'));
+}
+
+function reopenFix(review, finding, reason) {
+  const prior = review.priorFindings?.find(({ id }) => id === finding.id);
+  if (!prior) return finding;
+  return { id: prior.id, severity: prior.severity, title: prior.title, scenario: prior.scenario,
+    category: prior.category, status: 'still_open', resolution_reason: `Reopened: ${reason}.` };
+}
+
+export function findingsForVerdict(review) {
+  return reopenedUncitedBlocker(review) ? review.findings.map((finding) => uncitedCodeFix(review, finding)
+    ? reopenFix(review, finding, 'missing or invalid fix citations') : finding) : review.findings;
+}
+
 export function findingsForPublication(review) {
   const findings = review.findings ?? [];
   const proposed = review.result?.policyReclassifiedIds ?? [];
   const unverified = review.unverifiedResolvedIds ?? [];
   const baseline = review.result?.baselineIds ?? [];
-  if (!proposed.length && !unverified.length && !baseline.length) return findings;
+  if (!proposed.length && !unverified.length && !baseline.length
+      && !findings.some((finding) => uncitedCodeFix(review, finding))) return findings;
   const validated = review.verdict?.validatedPolicyReclassifiedIds ?? [];
   const unsettled = new Set(proposed.filter((id) => !validated.includes(id)));
   const unsettledBaseline = new Set(baseline.filter((id) => !review.verdict?.validatedBaselineIds?.includes(id)));
-  if (!unsettled.size && !unverified.length && !unsettledBaseline.size) return findings;
   // Keep the original proposals intact for an infrastructure retry of the judge.
   return findings.map((finding) => {
+    if (uncitedCodeFix(review, finding)) return reopenFix(review, finding, 'missing or invalid fix citations');
+    if (unverified.includes(finding.id)) return reopenFix(review, finding, 'the judge did not verify the cited fix');
     const reason = unsettled.has(finding.id) ? (review.result.freshPolicyReclassifiedIds?.includes(finding.id)
       ? 'the review did not receive a valid verdict' : 'the judge did not validate the proposed policy downgrade')
-      : unsettledBaseline.has(finding.id) ? 'the judge did not verify the unchanged-baseline claim'
-      : unverified.includes(finding.id) ? 'the judge did not verify the cited fix' : null;
+      : unsettledBaseline.has(finding.id) ? 'the judge did not verify the unchanged-baseline claim' : null;
     return reason ? { ...finding, severity: 'blocking', status: 'still_open',
       resolution_reason: `The prior blocker remains open: ${reason}.` } : finding;
   });

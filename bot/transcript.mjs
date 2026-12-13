@@ -117,21 +117,11 @@ function isReadSelector(suffix) {
     || (isRange(parts[0]) && parts[1] === 'raw'));
 }
 
-export function* resolutionCitations(text) {
-  if (typeof text !== 'string') return;
-  for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
-    const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
-    if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${match[2]}`)) {
-      yield { path, lines: match[2] };
-    }
-  }
-}
-
-const policyCitation = new Set(['.github/review-policy.md']);
-
 function citesPolicyCriterion(text, directiveLine) {
-  for (const { path, lines } of resolutionCitations(text)) {
-    if (policyCitation.has(path) && lines.split(',').some((range) => {
+  if (typeof text !== 'string') return false;
+  // Policy reclassification is not a code fix and cites trusted-main policy.
+  for (const [, lines] of text.matchAll(/(?:^|[\s`(])(?:\/work\/repo\/|(?:\.\/)*)\.github\/review-policy\.md:([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
+    if (isReadSelector(`:${lines}`) && lines.split(',').some((range) => {
       const [start, end = start] = range.split('-');
       return Number(start) !== directiveLine || Number(end) !== directiveLine;
     })) return true;
@@ -167,14 +157,7 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
       baselineIds.push(id);
       return true;
     }
-    if (finding?.status === 'resolved') {
-      for (const { path } of resolutionCitations(finding.resolution_reason)) {
-        if (path.startsWith('review/original/')) {
-          if (path === `review/original/${id}.txt` && inspected(path)) return true;
-        } else if (files.has(path) || files.has(path.replace(/^review\/(?:head|base)\//u, ''))) return true;
-      }
-      return false;
-    }
+    if (finding?.status === 'resolved') return true; // An uncited proposal remains open; it does not invalidate the report.
     if (finding?.status !== 'still_open') return false;
     if (severity !== 'blocking' || finding.severity === 'blocking') return true;
     const receipt = priorPolicies[id];
@@ -195,7 +178,7 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
 }
 
 export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = false, exitCode, signal,
-  headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
+  headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], fixCitationLineCounts = {}, priorFindings = [], reviewPolicyHash,
   reviewCriteriaHash, trustedFullReviewPolicy, policyDirectiveLine = freshDowngradeDirectiveLine(trustedFullReviewPolicy), priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true }) {
   const reasons = [];
@@ -272,7 +255,13 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
         || (finding.severity === 'blocking' && ['security', 'data-loss', 'outage'].includes(finding.p0_scope_exception))
       : true)
     : undefined;
+  const fixCitationIds = pass ? session.json.findings.filter(({ status, id, citations }) =>
+    status === 'resolved' && !baselineIds.includes(id) && Array.isArray(citations) && citations.length > 0
+    && citations.every((citation) => citation && typeof citation.path === 'string'
+      && Object.hasOwn(fixCitationLineCounts, citation.path) && Number.isSafeInteger(citation.line)
+      && citation.line >= 1 && citation.line <= fixCitationLineCounts[citation.path])).map(({ id }) => id) : [];
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings,
+    ...(fixCitationIds.length > 0 && { fixCitationIds }),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),
     ...(pass && freshPolicyFallbackIds.length > 0 && { freshPolicyFallbackIds }),

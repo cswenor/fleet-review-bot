@@ -52,10 +52,11 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
     ['approval', review.approval ?? 'none'], ['carry', review.carry ?? 'none'],
     ['findings.source_head', review.source_review_head ?? review.head_sha],
   ];
+  const location = ({ file, line }) => file === undefined ? '' : `${file}:${line}`;
   const table = ['| id | severity | status | file:line | title |', '|---|---|---|---|---|',
-    ...findings.map((finding) => `| ${finding.id} | ${finding.severity} | ${finding.status} | ${finding.file}:${finding.line} | ${finding.title} |`)];
+    ...findings.map((finding) => `| ${finding.id} | ${finding.severity} | ${finding.status} | ${location(finding)} | ${finding.title} |`)];
   const manifest = findings.map(({ id, severity, status, file, line }) => ({
-    id, severity, status, path: clean(file), line,
+    id, severity, status, ...(file !== undefined && { path: clean(file), line }),
   }));
   const envelope = `<!-- dlq-findings v1 ${Buffer.from(JSON.stringify(manifest)).toString('base64')} -->`;
   // Reserve the final line before truncating prose. Never publish a partial manifest.
@@ -68,8 +69,8 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
       + (findings.some(({ severity }) => severity === 'P2' || severity === 'P3')
         ? '\nP2/P3 are advisory; no fix, deferral, or reply is required.' : '')
       + '\n\n' + table.join('\n'), { secrets }),
-    text: sanitize(findings.map((finding) => `${finding.id} ${finding.severity} ${finding.status}: ${finding.file}:${finding.line}\n${finding.title}\nCategory: ${finding.category ?? 'unavailable'}\nScenario: ${finding.scenario}\nResolution: ${finding.resolution_reason ?? ''}`
-      + (finding.category === 'simplicity' ? `\nStock replacement: ${finding.stock_replacement}\nIntroduced by PR: ${finding.introduced_by_pr}` : '')).join('\n\n')
+    text: sanitize(findings.map((finding) => `${finding.id} ${finding.severity} ${finding.status}${finding.file === undefined ? '' : `: ${location(finding)}`}\n${finding.title}\nCategory: ${finding.category ?? 'unavailable'}\nScenario: ${finding.scenario}\nResolution: ${finding.resolution_reason ?? ''}`
+      + (finding.category === 'simplicity' && finding.stock_replacement ? `\nStock replacement: ${finding.stock_replacement}\nIntroduced by PR: ${finding.introduced_by_pr}` : '')).join('\n\n')
       + '\n\nSuggestions:\n' + (review.suggestions ?? []).map((suggestion) => `${suggestion.file}:${suggestion.line} ${suggestion.text}`).join('\n'),
       { secrets, limit: 65_000 - suffix.length }) + suffix,
   };

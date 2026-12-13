@@ -391,7 +391,7 @@ test('check and review keep rejected downgrades and unverified fixes visibly ope
   const f = fixture();
   f.review.priorFindingIds = ['F1', 'F2', 'F3'];
   f.review.result.policyReclassifiedIds = ['F1', 'F2'];
-  f.review.unverifiedResolvedIds = ['F3'];
+  f.review.priorFindings = [{ ...finding, id: 'F3', severity: 'blocking', file: 'historical.mjs', title: 'Original defect' }];
   f.review.findings = [{ ...finding, status: 'still_open' },
     { ...finding, id: 'F2', severity: 'P3', status: 'still_open' },
     { ...finding, id: 'F3', severity: 'blocking', status: 'resolved', resolution_reason: 'src/file.mjs:2 fixed' }];
@@ -400,9 +400,14 @@ test('check and review keep rejected downgrades and unverified fixes visibly ope
   const comment = f.bodies.find((call) => call.path.endsWith('/reviews')).body.body;
   assert.match(comment, /F2 blocking still_open/u);
   assert.match(comment, /F3 blocking still_open/u);
+  assert.match(comment, /Original defect/u);
+  assert.match(comment, /Reopened: missing or invalid fix citations/u);
+  assert.doesNotMatch(comment, /historical\.mjs|undefined:undefined/u);
   const check = f.bodies.find(({ path }) => path.endsWith('/check-runs/10')).body;
   assert.deepEqual(findingEnvelope(check.output).map(({ id, severity, status }) => [id, severity, status]),
     [['F1', 'P2', 'still_open'], ['F2', 'blocking', 'still_open'], ['F3', 'blocking', 'still_open']]);
+  assert.deepEqual(findingEnvelope(check.output).find(({ id }) => id === 'F3'),
+    { id: 'F3', severity: 'blocking', status: 'still_open' });
 });
 
 test('same-head advisory suggestions appear in the check and in a new PR COMMENT', async () => {

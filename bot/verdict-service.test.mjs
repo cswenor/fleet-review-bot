@@ -132,6 +132,7 @@ test('unanswered new and prior advisory findings approve in evaluation and carry
 
 test('a cited specification fix can settle its prior blocker without settling an advisory', async () => {
   const f = fixture();
+  f.review.result.fixCitationIds = ['F5'];
   f.review.priorFindings = [{ id: 'F4', severity: 'P3' }, { id: 'F5', severity: 'blocking' }];
   f.review.findings = [{ id: 'F4', severity: 'P3', status: 'still_open' },
     { id: 'F5', severity: 'blocking', status: 'resolved',
@@ -161,6 +162,7 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
     { id: 'F2', severity: 'P3', status: 'still_open', resolution_reason: '.github/review-policy.md:19' },
     { id: 'F3', severity: 'blocking', status: 'resolved', resolution_reason: 'Fixed in a.mjs:4' }];
   review.result.policyReclassifiedIds = ['F1', 'F2'];
+  review.result.fixCitationIds = ['F3'];
   const relevant = '-Any wrapper blocks\n+Only supported-path defects block';
   const unrelated = '-Style notes\n+Style guidance';
   let changes = { F1: relevant, F2: unrelated }, calls = 0;
@@ -214,6 +216,7 @@ test('fresh advisory ratings require a valid verdict but only verified fixes set
     review.findings = [{ ...blockers[0], severity: 'P2', status: 'still_open' },
     { ...blockers[1], status: 'resolved', resolution_reason: 'Guarded at a.mjs:4.' }];
     review.result.policyReclassifiedIds = review.result.freshPolicyReclassifiedIds = [blockers[0].id];
+    review.result.fixCitationIds = [blockers[1].id];
     service.judgeImpl = async ({ body }) => {
       assert.deepEqual(Object.keys(body.questions), ['blocking_defect', 'most_severe', 'prior_resolved_F2']);
       return { model, answers: { ...answers, prior_resolved_F2: { noul: 0.97 } } };
@@ -296,6 +299,7 @@ test('a blocked round settles only the verified fixes and keeps them settled on 
   review.priorFindings = store.findings(1, true);
   review.findings = original.map((finding, i) => ({ ...finding, status: i < 2 ? 'resolved' : 'still_open',
     resolution_reason: i < 2 ? 'Fixed at a.mjs:4' : 'Developer disputes scope; impact still reproduces' }));
+  review.result.fixCitationIds = ['F1', 'F2'];
   store.publicationIntent(current, review);
   service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map(({ id }) => id), ['F1', 'F2']);
@@ -369,6 +373,7 @@ test('large PR diff stays out of the actual HTTP body; an unavailable baseline q
   const baseline = { id: 'F1', severity: 'blocking', file: 'a.mjs', line: 4, title: 'Baseline' };
   const fix = { id: 'F2', severity: 'blocking', file: 'b.mjs', line: 5, title: 'Fixed' };
   review.result.baselineIds = ['F1'];
+  review.result.fixCitationIds = ['F2'];
   review.priorFindings = [baseline, fix];
   review.findings = [
     { ...baseline, status: 'resolved', baseline_base_line: 3, introduced_by_pr: false,

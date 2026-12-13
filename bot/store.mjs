@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
+import { reopenedUncitedBlocker } from './verdict.mjs';
 
 const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals(publication_id INTEGER PRIMARY KEY,
   pr INTEGER NOT NULL,head_sha TEXT NOT NULL,review_id INTEGER NOT NULL,pull_request_id TEXT NOT NULL,
@@ -25,15 +26,8 @@ const SEALED_BATCH_FIELDS = ['base_sha', 'head_sha', 'tree_sha', 'carrier_branch
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 const sha = (value) => value === null || (typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value));
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
-const verifiesCodeFix = (verdict, id) => {
-  if (!verdict || verdict.reason) return false;
-  if (verdict.validatedCodeFixIds !== undefined) return verdict.validatedCodeFixIds.includes(id);
-  // Legacy reports retain authority only when the old aggregate actually passed.
-  const score = verdict.answers?.prior_resolved?.noul;
-  const minimum = verdict.thresholds?.priorResolvedMin;
-  return ['approve', 'block'].includes(verdict.decision) && Number.isFinite(score) && score <= 1
-    && Number.isFinite(minimum) && minimum >= 0 && score >= minimum;
-};
+const verifiesCodeFix = ({ result, verdict }, id) => !verdict?.reason
+  && result.fixCitationIds?.includes(id) && verdict?.validatedCodeFixIds?.includes(id);
 
 function jsonCopy(value) {
   const visit = (item) => {
@@ -366,13 +360,18 @@ export class Store {
         if (validated.has(id) && status === 'still_open' && ['P2', 'P3'].includes(severity)) accepted.push(finding);
       } else if (baselines.has(id)) {
         if (verdict?.validatedBaselineIds?.includes(id) && !verdict.reason && status === 'resolved') accepted.push(finding);
-      } else if (verifiesCodeFix(verdict, id)) accepted.push(finding);
+      } else if (verifiesCodeFix(review, id)) accepted.push(finding);
       else unverified.push(id);
     }
     return { accepted, unverified };
   }
   recordVerdict(row, review) {
     this.#publishingReview(row);
+    if (review.result.pass && reopenedUncitedBlocker(review)) {
+      // Also applies to resumed legacy publications with a cached approval verdict.
+      review.verdict = { ...review.verdict, decision: 'block' };
+      review.waitingForHuman = false;
+    }
     if (review.verdict?.temporaryPolicyIds?.length) {
       review.result.freshPolicyReclassifiedIds = [...new Set([
         ...(review.result.freshPolicyReclassifiedIds ?? []), ...review.verdict.temporaryPolicyIds,
@@ -745,7 +744,7 @@ export class Store {
         if (report.findings?.some(({ id, status }) => id === row.finding_id && status === 'resolved')
           && (report.result.baselineIds?.includes(row.finding_id)
             ? report.verdict?.validatedBaselineIds?.includes(row.finding_id)
-            : verifiesCodeFix(report.verdict, row.finding_id))) break;
+            : verifiesCodeFix(report, row.finding_id))) break;
       }
       const prior = report.priorFindings?.find((finding) => finding.id === row.finding_id);
       if (!prior || prior.status === 'resolved') break;
