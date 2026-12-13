@@ -250,13 +250,19 @@ and every open PR sharing a check head. Stale, dismissed, wrong-App or human
 reviews do not satisfy it. Missing identity, API failures or incomplete
 pagination block the gate. New heads have no success until evaluated.
 
-**Known limitation (TASK-277):** If a re-review of an already approved commit
-fails to start or ends inconclusive, the earlier App approval can still count
-for that same commit. A green `app-approval` check does not prove that the
-re-review passed. Re-request the review (for example, comment `/rereview`) and
-wait for a passing result before merging. If the stale approval must no longer
-count in the meantime, have a maintainer with review dismissal permission
-dismiss it on GitHub.
+An effective blocker in a structured review denies `app-approval` for that
+exact PR and commit, including affected merge groups, even if the earlier
+GitHub App review still says approved. Inconclusive retries do not clear a
+recorded blocker. A later completed clean review clears the denial but does
+not substitute for live App approval.
+
+**Known limitation (TASK-277):** Without a recorded blocker, if a re-review of
+an already approved commit fails to start or ends inconclusive, the earlier App
+approval can still count for that same commit. A green `app-approval` check does
+not prove that the re-review passed. Re-request the review (for example, comment
+`/rereview`) and wait for a passing result before merging. If the stale approval
+must no longer count in the meantime, have a maintainer with review dismissal
+permission dismiss it on GitHub.
 
 **Known limitation (TASK-293):** A delayed `synchronize` webhook from when a PR
 was a draft can interrupt runner preparation or cancel an accepted rereview

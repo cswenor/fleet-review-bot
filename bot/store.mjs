@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { rollbackRemovedPaths } from './carry-forward.mjs';
+import { findingsForPublication } from './verdict.mjs';
 
 const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals(publication_id INTEGER PRIMARY KEY,
   pr INTEGER NOT NULL,head_sha TEXT NOT NULL,review_id INTEGER NOT NULL,pull_request_id TEXT NOT NULL,
@@ -207,6 +208,7 @@ export class Store {
     if (!reviewColumns.has('check_cleanup_scans')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_cleanup_scans INTEGER');
     if (!reviewColumns.has('check_cleanup_at')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_cleanup_at INTEGER');
     this.db.exec('CREATE INDEX IF NOT EXISTS review_check_cleanup_due ON reviews(check_cleanup_at) WHERE check_cleanup_at IS NOT NULL');
+    this.db.exec('CREATE INDEX IF NOT EXISTS review_head_verdict ON reviews(pr,head_sha) WHERE verdict_json IS NOT NULL');
     this.run('UPDATE reviews SET publication_id=id WHERE publication_id IS NULL');
     if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'ambiguous_rereviews')) {
       this.db.exec('ALTER TABLE reviews ADD COLUMN ambiguous_rereviews INTEGER NOT NULL DEFAULT 0');
@@ -416,6 +418,20 @@ export class Store {
   latest(pr, head = null) {
     return head ? this.get("SELECT * FROM reviews WHERE pr=? AND head_sha=? AND status='completed' ORDER BY id DESC LIMIT 1", pr, head)
       : this.get("SELECT * FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
+  }
+  hasPublishedBlocker(repo, pr, head) {
+    const receipts = this.db.prepare(`SELECT status,result_json FROM reviews WHERE pr=? AND head_sha=?
+      AND base_ref='main' AND verdict_json IS NOT NULL ORDER BY id DESC`);
+    for (const { status, result_json } of receipts.iterate(pr, head)) {
+      const review = JSON.parse(result_json);
+      if (review?.repo !== repo || review.pr !== pr || review.head_sha !== head || !review.result?.pass) continue;
+      if (review.verdict?.decision === 'block' || findingsForPublication(review)
+        .some(({ severity, status }) => severity === 'blocking' && status !== 'resolved')) return true;
+      // Only a completed clean decision can supersede an earlier blocker. A
+      // cancelled or inconclusive attempt may already have exposed its findings.
+      if (status === 'completed' && review.verdict?.decision === 'approve' && !review.verdict.reason) return false;
+    }
+    return false;
   }
   exhaustedFailure(pr, head) {
     return this.get(`SELECT id, reason FROM reviews WHERE pr=? AND head_sha=? AND status='failed'

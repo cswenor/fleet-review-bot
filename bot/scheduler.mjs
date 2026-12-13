@@ -1347,6 +1347,9 @@ export class Scheduler {
     }
     await guard();
     this.store.recordVerdict(row, review);
+    // Revoke known App authority before publishing a check that GitHub could
+    // treat as passing. Keep the structured denial across publication retries.
+    await this.approvalGate?.revokeForPublishedBlocker(row.pr, row.head_sha);
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
     await guard();
     if (this.pendingCancels.has(row.id)) {

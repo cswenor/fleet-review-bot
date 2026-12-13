@@ -274,6 +274,7 @@ export class ApprovalGate {
         if (!this.#protectsSyntheticHead(sha)) this.#stampOrigin(sha, 'unverified_synthetic');
       },
       noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement,
+      hasPublishedBlocker: (number, head) => this.store?.hasPublishedBlocker(this.github.repo, number, head),
       publishStatus: async (sha, state, description, diagnostic, synthetic, confirmedVeto) => {
         if (state === 'pending' || eventName === 'merge_group' || synthetic) this.#observe(sha);
         let origin;
@@ -501,11 +502,24 @@ export class ApprovalGate {
     };
   }
 
-  async revokeKnown(heads = this.checks.keys(), syntheticOrigin = null) {
+  async revokeForPublishedBlocker(number, head) {
+    if (!this.store?.hasPublishedBlocker(this.github.repo, number, head)) return;
+    const heads = new Set([head]);
+    for (const [sha, members] of this.dependencies) {
+      // A member's same-SHA peers are checked too. Include legacy unresolved
+      // synthetic receipts, but not unrelated ordinary head checks.
+      if (members?.some((member) => member.head === head)
+        || (!members && this.#awaitsGroupVerification(sha))) heads.add(sha);
+    }
+    await this.revokeKnown(heads, null, 'Published review blocker remains open; re-evaluation required');
+  }
+
+  async revokeKnown(heads = this.checks.keys(), syntheticOrigin = null,
+    description = 'Live approval membership unavailable; prior authority revoked') {
     let failed = false;
     for (const sha of [...heads]) {
       const origin = syntheticOrigin ?? (this.checks.has(sha) || this.origins.has(sha) ? null : 'ordinary');
-      try { await this.publish(sha, 'failure', 'Live approval membership unavailable; prior authority revoked', undefined, origin); }
+      try { await this.publish(sha, 'failure', description, undefined, origin); }
       catch { failed = true; }
     }
     if (failed) throw new Error('Known approval-gate authority could not be fully revoked');

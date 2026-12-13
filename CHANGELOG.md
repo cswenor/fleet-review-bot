@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- An exact-head review blocker now denies `app-approval` on the PR and affected merge groups even when an earlier App approval remains on GitHub. An inconclusive retry cannot clear that blocker.
+
 - `codex-review` fails when the published findings still contain a blocker, including when a claimed fix could not be verified. Inconclusive verdicts still follow the existing re-review retry and parking rules.
 
 - A protected-main review policy can opt in to accepting a P2/P3 downgrade of a prior blocker from a fresh full review of the exact PR head without a per-finding judge question. Fix claims and the overall review and approval gates are unchanged.

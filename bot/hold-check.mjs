@@ -102,7 +102,8 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, settleGroup = (resolve) => resolve(),
+  signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, hasPublishedBlocker,
+  settleGroup = (resolve) => resolve(),
   rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
@@ -126,7 +127,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       let pass = true;
       for (const pr of pulls) {
         const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
-          onLiveReplacement,
+          onLiveReplacement, hasPublishedBlocker,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -203,6 +204,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   };
   const requireApproval = async (number, sha) => {
     if (!reviewer) return;
+    if (hasPublishedBlocker?.(number, sha)) {
+      if (sha === target) pullHeadBlocked = true;
+      throw new Error('Published review blocker remains open');
+    }
     let latest;
     let complete = false;
     const seen = new Set();
