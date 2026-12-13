@@ -217,6 +217,10 @@ prose `path:line` references.
 - **TASK-215:** A citation can pass validation by naming an exported reviewer
   input rather than the changed artifact. Confirm the citation against the
   actual change, not merely a file in the review workspace.
+- **TASK-216:** A bare line list with an invalid member can be read as only
+  its valid prefix: `src/example.mjs:14,0` can count as `src/example.mjs:14`.
+  Use separate `path:line` citations for valid lines and verify each against
+  the changed artifact before relying on the reported fix.
 
 When a citation is ambiguous, verify the fix independently before relying on
 the bot's review.
