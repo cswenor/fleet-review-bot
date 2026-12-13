@@ -1972,6 +1972,152 @@ for (const source of ['live PR read', 'queue page', 'receipt confirmation']) {
   });
 }
 
+for (const [hold, metadata, expected] of [
+  ['hold label', { labels: [{ name: 'hold' }] }, 'failure'],
+  ['unticked Gate', { body: '- [ ] Gate: owner sign-off' }, 'failure'],
+  ['no hold', {}, 'success'],
+]) {
+  test(`periodic sweep handles a late replacement with ${hold}`, async () => {
+    const replacement = sha('b');
+    const f = fixture({ pulls: [pr(1, replacement)] });
+    await f.gate.reconcile();
+    assert.equal(result(f, replacement).conclusion, 'success');
+
+    f.advance();
+    f.pulls[0] = pr(1);
+    f.reviews.set(1, approved());
+    const request = f.github.request;
+    let reads = 0;
+    f.github.request = (method, endpoint, body) => method === 'GET' && endpoint === `${root}/pulls/1` && ++reads === 2
+      ? { ...pr(1, replacement), ...metadata }
+      : request(method, endpoint, body);
+
+    await f.gate.reconcile();
+    assert.equal(result(f).conclusion, 'failure', 'the listed head still fails the live check');
+    assert.equal(result(f, replacement).conclusion, expected);
+  });
+}
+
+test('periodic sweep leaves a held replacement without an App check untouched', async () => {
+  const replacement = sha('b');
+  const f = fixture();
+  const request = f.github.request;
+  f.github.request = (method, endpoint, body) => method === 'GET' && endpoint === `${root}/pulls/1`
+    ? { ...pr(1, replacement), labels: [{ name: 'hold' }] }
+    : request(method, endpoint, body);
+
+  await f.gate.reconcile();
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal(result(f, replacement), undefined);
+});
+
+test('revoking a cold replacement does not authorize later PR-only success', async (t) => {
+  const replacement = sha('b');
+  const f = fixture({ pulls: [pr(1, replacement)] });
+  await f.gate.reconcile(); // Seed the existing green App check.
+  f.pulls[0] = pr(1);
+  f.reviews.set(1, approved());
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const request = f.github.request;
+  f.github.request = (method, endpoint, body) => method === 'GET' && endpoint === `${root}/pulls/1`
+    ? { ...pr(1, replacement), body: '- [ ] Gate: owner sign-off' }
+    : request(method, endpoint, body);
+
+  await gate.reconcile();
+  assert.equal(result(f, replacement).conclusion, 'failure');
+  f.github.request = request;
+  f.pulls[0] = pr(1, replacement);
+  f.reviews.set(1, approved(replacement));
+  const restarted = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await restarted.reconcile();
+  assert.equal(result(f, replacement).conclusion, 'failure', 'unknown group provenance still fences PR success');
+});
+
+test('a later exact-head verification supersedes an earlier replacement hold', async () => {
+  const replacement = sha('b');
+  const f = fixture({ pulls: [pr(1), pr(2, replacement)] });
+  await f.gate.reconcile();
+  assert.equal(result(f, replacement).conclusion, 'success');
+
+  f.advance();
+  const request = f.github.request;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1`) {
+      const heldReplacement = { ...pr(1, replacement), labels: [{ name: 'hold' }] };
+      f.pulls[0] = { ...heldReplacement, head: { sha: sha('c') } };
+      return heldReplacement;
+    }
+    return request(method, endpoint, body);
+  };
+
+  await f.gate.reconcile();
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal(result(f, replacement).conclusion, 'success');
+});
+
+test('periodic sweep denies a held replacement when the listed-head write fails', async () => {
+  const replacement = sha('b');
+  const f = fixture({ pulls: [pr(1, replacement)] });
+  await f.gate.reconcile();
+  f.pulls[0] = pr(1);
+  f.reviews.set(1, approved());
+  f.advance();
+  await f.gate.reconcile(); // Forget B locally; GitHub still has its green check.
+  assert.equal(result(f, replacement).conclusion, 'success');
+
+  f.advance();
+  const request = f.github.request;
+  const listedCheck = `${root}/check-runs/${result(f).id}`;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1`) {
+      return { ...pr(1, replacement), labels: [{ name: 'hold' }] };
+    }
+    if (method === 'PATCH' && endpoint === listedCheck) throw new Error('listed-head write failed');
+    return request(method, endpoint, body);
+  };
+
+  await assert.rejects(f.gate.reconcile());
+  assert.equal(f.gate.sweep.failure, 'error');
+  assert.equal(result(f, replacement).conclusion, 'failure');
+});
+
+test('periodic sweep preserves the last denial write for a newly held queue member', async () => {
+  const listed = sha('a');
+  const replacement = sha('b');
+  const group = sha('d');
+  const member = sha('e');
+  const queue = [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
+    pullRequest: { number: 2, headRefOid: member } }];
+  const refs = [{ ref: 'refs/heads/gh-readonly-queue/main/pr-2-fixture', object: { sha: group } }];
+  const f = fixture({ pulls: [pr(1, replacement), pr(2, member)], queue, refs });
+  await f.gate.reconcile();
+  assert.equal(result(f, group).conclusion, 'success');
+
+  f.advance();
+  f.pulls[0] = pr(1, listed);
+  const request = f.github.request;
+  let memberReads = 0;
+  let budget = 2;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/1`) {
+      return { ...pr(1, replacement), labels: [{ name: 'hold' }] };
+    }
+    if (method === 'GET' && endpoint === `${root}/pulls/2` && ++memberReads > 2) {
+      return { ...pr(2, member), labels: [{ name: 'hold' }] };
+    }
+    if (method === 'PATCH' && body.conclusion === 'failure' && budget-- <= 0) {
+      throw Object.assign(new Error('fixture budget exhausted'), { code: 'github_budget_deferred' });
+    }
+    return request(method, endpoint, body);
+  };
+
+  await assert.rejects(f.gate.reconcile());
+  assert.equal(result(f, listed).conclusion, 'failure');
+  assert.equal(result(f, group).conclusion, 'failure');
+});
+
 for (const resetFails of [false, true]) {
   test(`periodic sweep observes a near-expiry replacement (reset fails: ${resetFails})`, async (t) => {
     const f = queuedFixture();

@@ -1,7 +1,7 @@
 import { REVIEW_BOT } from './identity.mjs';
 import { githubPriority, withGitHubPriority } from './github-budget.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
-import { isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
+import { inspectPull, isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const APPROVAL_GATE = 'app-approval';
@@ -136,17 +136,12 @@ export class ApprovalGate {
     // Record group context even if the check lookup or write fails.
     if (origin === 'unverified_synthetic') this.#stampOrigin(sha, origin);
     if (existing === undefined) {
-      const path = `${this.base}/commits/${sha}/check-runs?check_name=${APPROVAL_GATE}&filter=all`;
-      let checks;
       try {
-        checks = await this.github.paginate(path, 'check_runs');
+        existing = await this.#findCheck(sha);
       } catch (error) {
         if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation') return false;
         throw error;
       }
-      const own = checks.filter((check) => check.name === APPROVAL_GATE && check.head_sha === sha
-        && check.app?.id === Number(this.github.appId) && Number.isSafeInteger(check.id));
-      existing = own.sort((a, b) => b.id - a.id)[0] ?? null;
       this.checks.set(sha, existing);
       if (existing) this.store?.run(
         'UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
@@ -158,6 +153,36 @@ export class ApprovalGate {
     // head needs an in-progress check; a temporary failure ejects healthy queues.
     if (pending && existing) return;
     this.#stampOrigin(sha, origin);
+    return this.#writeCheck(sha, existing, state, description);
+  }
+
+  async #findCheck(sha) {
+    const path = `${this.base}/commits/${sha}/check-runs?check_name=${APPROVAL_GATE}&filter=all`;
+    const checks = await this.github.paginate(path, 'check_runs');
+    let latest = null;
+    for (const check of checks) {
+      if (check.name === APPROVAL_GATE && check.head_sha === sha
+        && check.app?.id === Number(this.github.appId) && Number.isSafeInteger(check.id)
+        && (!latest || check.id > latest.id)) latest = check;
+    }
+    return latest;
+  }
+
+  async #denyExistingGreen(sha) {
+    let check = this.checks.get(sha);
+    if (check === undefined) check = await this.#findCheck(sha);
+    if (check?.status !== 'completed' || check.conclusion !== 'success') return;
+    // A cold check may belong to a former queue group. Keep a receipt so
+    // restarts remember the check without assigning its origin.
+    this.store?.run('INSERT OR IGNORE INTO approval_gate_heads(app_id,repo,head_sha) VALUES(?,?,?)',
+      this.github.appId, this.github.repo, sha);
+    if (await this.#writeCheck(sha, check, 'failure', 'Live replacement PR head is held') === false) {
+      throw new Error('Replacement hold revocation deferred');
+    }
+  }
+
+  async #writeCheck(sha, existing, state, description) {
+    const pending = state === 'pending';
     const conclusion = state === 'success' ? 'success' : 'failure';
     if (!pending && existing?.status === 'completed' && existing.conclusion === conclusion) return;
     const body = {
@@ -234,7 +259,9 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload, { noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onInitialListFailure } = {}) {
+  async evaluate(eventName, payload, {
+    noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, onHeadVerified, onInitialListFailure,
+  } = {}) {
     let failed = false;
     let groupVerified = false;
     const incomplete = [];
@@ -246,28 +273,31 @@ export class ApprovalGate {
       noteBuiltDenial: (sha) => {
         if (!this.#protectsSyntheticHead(sha)) this.#stampOrigin(sha, 'unverified_synthetic');
       },
-      noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged,
-      publishStatus: (sha, state, description, diagnostic, synthetic, confirmedVeto) => {
+      noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement,
+      publishStatus: async (sha, state, description, diagnostic, synthetic, confirmedVeto) => {
         if (state === 'pending' || eventName === 'merge_group' || synthetic) this.#observe(sha);
+        let origin;
         if (eventName === 'merge_group') {
-          return this.publish(sha, state, description, diagnostic,
-            groupVerified ? 'verified_synthetic' : 'unverified_synthetic');
-        }
-        // A pending check or earlier failure alone does not classify the SHA.
-        const ordinary = this.origins.get(sha) === 'ordinary' && this.dependencies.get(sha)?.length === 0;
-        if (synthetic || (confirmedVeto && !ordinary && !this.#protectsSyntheticHead(sha))) {
-          return this.publish(sha, state, description, diagnostic, 'unverified_synthetic');
-        }
-        if (state === 'pending' && (this.#awaitsGroupVerification(sha) || this.#protectsSyntheticHead(sha))) return;
-        if (state === 'success') {
-          // Apply the new fence only at publication, after drift and revocation handling.
-          if (this.#awaitsGroupVerification(sha)) {
-            failed = true;
-            return this.publish(sha, 'failure', 'Queue membership unverified; merge-group evaluation required', undefined, null);
+          origin = groupVerified ? 'verified_synthetic' : 'unverified_synthetic';
+        } else {
+          // A pending check or earlier failure alone does not classify the SHA.
+          const ordinary = this.origins.get(sha) === 'ordinary' && this.dependencies.get(sha)?.length === 0;
+          if (synthetic || (confirmedVeto && !ordinary && !this.#protectsSyntheticHead(sha))) {
+            return this.publish(sha, state, description, diagnostic, 'unverified_synthetic');
           }
-          this.remember(sha, []);
+          if (state === 'pending' && (this.#awaitsGroupVerification(sha) || this.#protectsSyntheticHead(sha))) return;
+          if (state === 'success') {
+            // Apply the new fence only at publication, after drift and revocation handling.
+            if (this.#awaitsGroupVerification(sha)) {
+              failed = true;
+              return this.publish(sha, 'failure', 'Queue membership unverified; merge-group evaluation required', undefined, null);
+            }
+            this.remember(sha, []);
+          }
         }
-        return this.publish(sha, state, description, diagnostic);
+        const published = await this.publish(sha, state, description, diagnostic, origin);
+        if (state === 'success' && published !== false) onHeadVerified?.(sha);
+        return published;
       },
       rememberGroup: (sha, members) => {
         this.remember(sha, members.map((member) => ({ number: member.pullRequest.number, head: member.pullRequest.headRefOid })));
@@ -489,10 +519,29 @@ export class ApprovalGate {
     if (this.now() < this.nextAt) return;
     this.nextAt = this.now() + this.intervalMs;
     let until;
+    let failure;
+    const heldReplacements = new Set();
     try {
-      await this.#reconcileDue((error) => {
-        if (error.code === 'github_budget_deferred') until = error.serverBackoffUntil;
-      });
+      try {
+        await this.#reconcileDue((error) => {
+          if (error.code === 'github_budget_deferred') until = error.serverBackoffUntil;
+        }, (pull) => {
+          this.#observeReplacement(pull.head.sha);
+          if (pull.state === 'open' && typeof pull.base?.ref === 'string'
+            && !inspectPull(pull, { number: pull.number, base: pull.base.ref }).gate.pass) {
+            heldReplacements.add(pull.head.sha);
+          }
+        }, (sha) => heldReplacements.delete(sha));
+      } catch (error) {
+        failure = error;
+      }
+      // Spend the sweep's budget on existing denials first. A failed
+      // listed-head write must not discard a hold already confirmed on its replacement.
+      for (const sha of heldReplacements) {
+        try { await this.#denyExistingGreen(sha); }
+        catch (error) { failure ??= error; }
+      }
+      if (failure) throw failure;
     } catch (error) {
       this.sweep = { lastReturnedAt: this.sweep.lastReturnedAt,
         failure: until || deferredSweep(error) || this.now() < this.github.retryAt ? 'deferred' : 'error',
@@ -502,7 +551,7 @@ export class ApprovalGate {
     this.sweep = { lastReturnedAt: this.now(), failure: null };
   }
 
-  async #reconcileDue(onInitialListFailure) {
+  async #reconcileDue(onInitialListFailure, onLiveReplacement, onHeadVerified) {
     this.observed = new Set();
     let complete = false;
     let entries;
@@ -512,7 +561,7 @@ export class ApprovalGate {
       try {
         try {
           await this.evaluate('approval_reconcile', { action: 'reconcile' }, {
-            onInitialListFailure, onPullHeadChanged: (sha) => this.#observeReplacement(sha),
+            onInitialListFailure, onLiveReplacement, onHeadVerified,
           });
         } catch (error) {
           if (!error.scopedApproval) throw error;
@@ -545,7 +594,7 @@ export class ApprovalGate {
           }
           await this.evaluate('merge_group', { action: 'checks_requested', merge_group: {
             head_sha: sha, base_sha: entry?.baseCommit?.oid, base_ref: 'refs/heads/main', head_ref: matches[0].ref,
-          } });
+          } }, { onHeadVerified });
         } catch (error) {
           try { await this.revokeKnown([sha], 'unverified_synthetic'); }
           catch (revocationError) { failures.push(revocationError); }
