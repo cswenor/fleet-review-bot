@@ -1829,6 +1829,44 @@ test('ambiguous verdict re-reviews exactly once then waits without approval', as
   assert.equal(judges, 2); assert.equal(f.store.active(1), undefined);
   assert.equal(closure.waitingForHuman, true);
 });
+test('a rejected baseline identity satisfies a second explicit review as blocked, not parked', async (t) => {
+  const f = await fixture(t);
+  nativeApprovalFixture(f);
+  const { row: original } = completedApprovalRow(f);
+  const [blocker, other] = f.store.saveFindings(original, [
+    { severity: 'blocking', status: 'new', file: 'a.mjs', line: 4,
+      title: 'Missing guard', scenario: 'Unsupported path fails', category: 'correctness' },
+    { severity: 'blocking', status: 'new', file: 'b.mjs', line: 6,
+      title: 'Missing bounds check', scenario: 'An empty queue throws', category: 'correctness' },
+  ]);
+  f.store.update(original.id, { result_json: JSON.stringify({ result: { pass: true }, findings: [blocker, other] }) });
+  f.store.receiveDelivery('baseline-request', 'check_run', rerequestPayload(f), f.scheduler.now());
+  await f.scheduler.processDelivery('baseline-request');
+  f.scheduler.verdict.evaluate = async (review) => ({
+    decision: 'ambiguous', ...(review.result.baselineIds && { validatedBaselineIds: [blocker.id] }),
+  });
+  f.scheduler.publisher.completed = async (_row, review) => review.verdict.decision === 'block' ? 'failure' : 'neutral';
+
+  for (const baseline of [false, true]) {
+    const row = f.store.update(f.store.active(1).id, { status: 'running' });
+    const report = verdictReport(f);
+    report.priorFindings = f.store.findings(1, true);
+    report.findings = [{ ...blocker, status: 'resolved' }, { ...other, status: 'resolved' }];
+    if (baseline) {
+      Object.assign(report.findings[0], { scenario: 'Different defect', baseline_base_line: 3, introduced_by_pr: false });
+      report.result.baselineIds = [blocker.id];
+    }
+    f.store.publicationIntent(row, report);
+    await f.scheduler.publishNow(row, report);
+  }
+
+  const latest = f.store.latest(1);
+  const request = f.store.get('SELECT parked, satisfied_by_review_id FROM rerequests');
+  assert.equal(latest.conclusion, 'failure');
+  assert.deepEqual({ ...request }, { parked: 0, satisfied_by_review_id: latest.id });
+  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [blocker.id, other.id]);
+});
+
 for (const conclusion of ['neutral', 'failure']) test(`requested second ambiguity parks recovery with a ${conclusion} check`, async (t) => {
   const f = await fixture(t); nativeApprovalFixture(f);
   const { row: old } = completedApprovalRow(f);

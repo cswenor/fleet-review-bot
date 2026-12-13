@@ -397,7 +397,7 @@ export class Store {
     return { accepted, unverified };
   }
   recordVerdict(row, review) {
-    this.#publishingReview(row);
+    const current = this.#publishingReview(row);
     if (review.verdict?.temporaryPolicyIds?.length) {
       review.result.freshPolicyReclassifiedIds = [...new Set([
         ...(review.result.freshPolicyReclassifiedIds ?? []), ...review.verdict.temporaryPolicyIds,
@@ -416,6 +416,10 @@ export class Store {
       }
       if (unverified.length) review.unverifiedResolvedIds = unverified;
       else delete review.unverifiedResolvedIds;
+    }
+    if (review.result.pass) {
+      review.waitingForHuman = review.verdict?.decision === 'ambiguous'
+        && !review.verdict.reason && current.ambiguous_rereviews >= 1;
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }
