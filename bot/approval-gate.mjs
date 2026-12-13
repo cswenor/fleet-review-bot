@@ -182,13 +182,15 @@ export class ApprovalGate {
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
       noteBlockedPullHead, nativeBlock, onPullHeadChanged,
-      noteStaleApproval: (number, head) => stale.set(number, head),
+      noteStaleApproval: (number, head) => stale.set(head, number),
       freshApprovalNeeded: (number, sha) => {
         // Include admission failures without a report. A carried or delta
         // verdict does not replace a full review of this exact PR/head.
         const latest = this.store?.get(`SELECT status, conclusion FROM reviews
           WHERE pr=? AND head_sha=? AND base_ref='main'
-          AND (status IN ('failed','completed') OR (status='publishing' AND conclusion='neutral'))
+          AND (status IN ('failed','completed') OR conclusion='neutral'
+            OR json_extract(result_json,'$.result.pass')=0
+            OR (verdict_json IS NOT NULL AND json_extract(verdict_json,'$.decision') IS NOT 'approve'))
           AND json_extract(result_json,'$.carried_forward_from') IS NULL
           AND json_extract(result_json,'$.review_route.scope') IS NOT 'delta'
           ORDER BY id DESC LIMIT 1`, number, sha);
@@ -216,13 +218,10 @@ export class ApprovalGate {
           }
         }
       } });
-    // The live queue read can omit a still-live group. Apply the same
-    // confirmed head veto to durable group receipts, including on a sweep.
-    for (const [number, head] of stale) {
+    // The live queue read can omit a still-live group. The already observed
+    // PR/head is deny-only evidence, never authority over a replacement head.
+    for (const [head, number] of stale) {
       const matches = (members) => members?.some((member) => member.head === head);
-      if (!this.dependencies.values().some(matches)) continue;
-      const current = await this.confirmReceiptPull(number, number, head);
-      if (current?.head.sha !== head) continue;
       const { error } = await this.revokeReceiptGroups(number, head, matches, FRESH_REVIEW_REQUIRED);
       if (error) incomplete.push({ number, head });
     }
@@ -240,7 +239,8 @@ export class ApprovalGate {
   async reviewSettled(row) {
     // Existing checks may have been published before this settled result. Use
     // the same live PR/queue evaluation as a review webhook, even for attempts
-    // that ended before posting any native review. A missed refresh is swept.
+    // that failed or returned a verdict before posting any native review.
+    // A missed refresh is swept.
     if (![...this.affectedPull(row.pr, row.head_sha)].some((sha) => this.checks.has(sha))) return;
     try {
       await this.delivery('pull_request_review', {

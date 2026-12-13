@@ -1304,7 +1304,7 @@ export class Scheduler {
         if (this.deferBudget(error, row.pr, 'approval')) return;
         if (error.message !== 'publication_cancelled') this.recordPollFailure(completed, error, 'approval_reconcile_pending');
       } finally {
-        await this.approvalGate?.reviewSettled(completed);
+        if (completed.conclusion === 'success') await this.approvalGate?.reviewSettled(completed);
       }
       this.reconcileSoon(0);
       if (review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews < 1) {
@@ -1341,6 +1341,10 @@ export class Scheduler {
     }
     await guard();
     this.store.recordVerdict(row, review);
+    if (!review.carried_forward_from && review.review_route?.scope !== 'delta'
+      && (!review.result.pass || review.verdict?.decision !== 'approve')) {
+      await this.approvalGate?.reviewSettled(row);
+    }
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
     await guard();
     if (this.pendingCancels.has(row.id)) {

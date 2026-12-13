@@ -229,9 +229,11 @@ decisive review to be `APPROVED` on the exact live head, for every queue member
 and every open PR sharing a check head. Stale, dismissed, wrong-App or human
 reviews do not satisfy it. If the latest full attempt for that PR and head
 fails admission or ends without a passing verdict, the gate requires a fresh
-passing review even if the native approval is still visible. Carried and delta
-verdicts do not clear this block. Missing identity, API failures or incomplete
-pagination block the gate. New heads have no success until evaluated.
+passing review even if the native approval is still visible. A recorded non-pass
+blocks even if publication of the review check has not finished. Only a settled
+full pass clears this block, not a carried or delta verdict. Missing identity,
+API failures or incomplete pagination block the gate. New heads have no success
+until evaluated.
 Missing approvals revoke only queue prefixes containing that PR or its shared
 head, not unrelated approved groups; periodic reconciliation reevaluates
 current groups after approval returns.

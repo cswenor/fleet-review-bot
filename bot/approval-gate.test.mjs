@@ -159,8 +159,16 @@ test('a same-head admission failure revokes only related receipts when live queu
   assert.equal(result(f, affected).conclusion, 'success');
 
   const entries = queue.splice(0); // Keep the synthetic refs live.
+  const { request, graphql } = f.github;
+  let queueRead = false;
+  f.github.graphql = (...args) => { queueRead = true; return graphql(...args); };
+  f.github.request = (method, path, ...args) => {
+    if (queueRead && method === 'GET' && path === `${root}/pulls/2`) throw new Error('PR confirmation unavailable');
+    return request(method, path, ...args);
+  };
   const failed = store.update(enqueue().id, { status: 'failed', conclusion: 'neutral' });
   await f.gate.reviewSettled(failed);
+  Object.assign(f.github, { request, graphql });
   assert.equal(result(f, head).conclusion, 'failure');
   assert.equal(result(f, firstGroup).conclusion, 'success');
   assert.equal(result(f, affected).conclusion, 'failure');
@@ -178,6 +186,56 @@ test('a same-head admission failure revokes only related receipts when live queu
   await restarted.reconcile();
   assert.equal(result(f, firstGroup).conclusion, 'success');
   assert.equal(result(f, affected).conclusion, 'failure');
+});
+
+test('a durable inconclusive verdict revokes App authority before a lost publication receipt', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const head = sha('a');
+  const f = fixture({ store });
+  const enqueue = () => store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: f.gate.now(),
+    reason: 'comment_rereview' }, f.gate.now());
+  store.update(enqueue().id, { status: 'completed', conclusion: 'success' });
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'success');
+
+  const pending = store.update(enqueue().id, { status: 'running', check_run_id: 99 });
+  const report = { pr: 1, head_sha: head, findings: [], priorFindingIds: [], result: { pass: true },
+    verdict: { decision: 'ambiguous' }, review_route: { scope: 'full' } };
+  store.publicationIntent(pending, report);
+  const publisher = new Publisher({ github: f.github, store });
+  const scheduler = new Scheduler({ store, github: f.github, publisher, approvalGate: f.gate,
+    mode: 'advisory', mergeLaneEnabled: false });
+  const { request } = f.github;
+  let published;
+  let appConclusionAtPublication;
+  f.github.request = async (method, path, body, ...args) => {
+    if (method === 'PATCH' && path === `${root}/check-runs/99`) {
+      published = body;
+      appConclusionAtPublication = result(f).conclusion;
+      throw new Error('codex-review response lost');
+    }
+    return request(method, path, body, ...args);
+  };
+  await assert.rejects(scheduler.publishNow(store.review(pending.id), report), /codex-review response lost/);
+  assert.equal(published.conclusion, 'neutral');
+  assert.equal(appConclusionAtPublication, 'failure');
+
+  // A fresh evaluation must not restore green just because the row is still publishing.
+  const restarted = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await restarted.reconcile();
+  assert.equal(result(f).conclusion, 'failure');
+
+  const passing = { ...report, verdict: { decision: 'approve' } };
+  store.update(pending.id, { status: 'cancelled' });
+  const successor = store.update(enqueue().id, { status: 'running' });
+  store.publicationIntent(successor, passing);
+  store.recordVerdict(successor, passing);
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'failure', 'Superseding a non-pass does not clear it before the new pass settles');
+  store.completePublication(successor, passing, 'success', f.gate.now());
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'success');
 });
 
 test('delayed events cannot authorize a new head using an older approved review', async () => {
