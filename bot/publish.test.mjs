@@ -16,7 +16,7 @@ function fixture() {
     paginate: async () => [{ id: 30, body: '<!-- codex-review finding F1 -->' }] };
   const updates = [];
   const store = { update: (id, values) => ({ id, ...values }), run: (...args) => updates.push(args),
-    get: () => ({ previous: 0 }) };
+    get: () => ({ previous: 0 }), findings: () => [] };
   const publisher = new Publisher({ github, store, secrets: ['fixture-gateway-token'], now: () => 0 });
   const review = { repo: github.repo, pr: 1, head_sha: head, base_sha: 'b'.repeat(40), policy: { source: 'main@' + head },
     priorFindingIds: [], findings: [finding], suggestions: [], result: { pass: true, reasons: [], evidence: { servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium' } } };
@@ -403,6 +403,16 @@ test('check and review keep rejected downgrades and unverified fixes visibly ope
   const check = f.bodies.find(({ path }) => path.endsWith('/check-runs/10')).body;
   assert.deepEqual(findingEnvelope(check.output).map(({ id, severity, status }) => [id, severity, status]),
     [['F1', 'P2', 'still_open'], ['F2', 'blocking', 'still_open'], ['F3', 'blocking', 'still_open']]);
+});
+
+test('an inconclusive review on a clean PR stays neutral even when another PR at the same SHA has a blocker', async (t) => {
+  const f = churnFixture(t);
+  const store = f.publisher.store;
+  const other = store.enqueue({ pr: 2, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 0);
+  store.saveFindings(other, [{ ...finding, severity: 'blocking' }]);
+  f.review.result = { pass: false, reasons: ['prior_findings_incomplete'] };
+  const { check } = await f.publish();
+  assert.equal(check.body.conclusion, 'neutral');
 });
 
 test('same-head advisory suggestions appear in the check and in a new PR COMMENT', async () => {

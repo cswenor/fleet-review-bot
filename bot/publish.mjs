@@ -233,8 +233,12 @@ export class Publisher {
   async completed(row, review, diff, guard = async () => {}) {
     const decision = review.result.pass ? review.verdict?.decision : undefined;
     // The check is a merge signal, not the verdict used for re-review retries.
-    const blocked = decision === 'block' || findingsForPublication(review)
-      .some(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
+    const findings = findingsForPublication(review);
+    const blocked = decision === 'block'
+      || findings.some(({ severity, status }) => severity === 'blocking' && status !== 'resolved')
+      // A discarded or incomplete snapshot cannot clear an open PR blocker.
+      // Keep explicit dispositions (including verified fixes and policy re-ratings).
+      || this.store.findings(review.pr, true).some(({ id }) => !findings.some((finding) => finding.id === id));
     const conclusion = blocked ? 'failure' : decision === 'approve' ? 'success' : 'neutral';
     review.outcome = conclusion;
     await this.guarded(guard, () => this.postReview(review, diff, row, guard));

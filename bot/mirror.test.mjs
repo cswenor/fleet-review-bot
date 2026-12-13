@@ -406,7 +406,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     structuredFindings: review.findings, policyIds: review.result.policyReclassifiedIds,
     freshPolicyReclassifiedIds: review.result.freshPolicyReclassifiedIds });
   const rerate = async (id, { ledger = ratingStore, findingPath = 'review/head/baseline.txt', afterPrepare, severity = 'P2',
-    resolution_reason, copyPrompt = false } = {}) => {
+    status = 'still_open', resolution_reason, copyPrompt = false } = {}) => {
     const row = { ...sameHead, run_id: id, head_sha: missing };
     const priors = ledger.findings(row.pr, true);
     const metadata = await mirror.prepare(row, pr, priors, null, null);
@@ -420,7 +420,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     }
     const report = { reviewed_sha: missing, inputs_sufficient: true, prior_findings_checked: true, suggestions: [],
       findings: reportedPriors.map((prior) => ({ id: prior.id, file: prior.file, category: prior.category, title: prior.title,
-        scenario: prior.scenario, line: prior.line, severity, status: 'still_open', resolution_reason })) };
+        scenario: prior.scenario, line: prior.line, severity, status, resolution_reason })) };
     const reads = ['review/diff.patch', 'review/head/feature.txt', findingPath].flatMap((path, i) => [
       { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: `${i}`, toolName: 'read', args: { path } } },
       { type: 'message', message: { role: 'toolResult', toolCallId: `${i}`, toolName: 'read', isError: false } },
@@ -504,7 +504,13 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.notEqual(rejected.policy.review_policy_sha256, trusted.policy.review_policy_sha256, 'the policy receipt still pins exact content');
   assert.equal(rejected.policy.review_policy_criteria_sha256, trusted.policy.review_policy_criteria_sha256, 'removing only the directive leaves criteria unchanged');
   assert.ok(rejected.result.reasons.includes('prior_findings_incomplete'), 'withdrawal applies to the next review of the same head');
-  assert.equal((await publishRating(rejected)).conclusion, 'neutral', 'incomplete evidence uses the ordinary re-review outcome');
+  const unrecognizedCitation = await rerate('unrecognized-fix-citation', {
+    severity: 'blocking', status: 'resolved', resolution_reason: 'Fixed in nonexistent.mjs:12.',
+  });
+  assert.ok(unrecognizedCitation.result.reasons.includes('prior_findings_incomplete'));
+  assert.deepEqual(unrecognizedCitation.findings, [], 'validation discarded the structured findings');
+  assert.equal((await publishRating(unrecognizedCitation)).conclusion, 'failure');
+  assert.equal((await publishRating(rejected)).conclusion, 'failure', 'incomplete evidence does not clear the open blocker');
   const oldReceiptChanged = await rerate('old-receipt-changed-full-hash', { ledger: oldStore,
     resolution_reason: 'See .github/review-policy.md:1.' });
   assert.deepEqual(oldReceiptChanged.result.policyReclassifiedIds, [oldBlockerId],
