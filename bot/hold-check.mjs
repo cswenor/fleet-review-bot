@@ -273,6 +273,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let entries;
   let mainEntries;
   let base;
+  let queueExists = false;
+  let syntheticAlias = false;
   try {
     await status(target, 'pending', 'Inspecting live holds and complete queue membership');
     requireData(typeof reviewApp === 'string' && (!reviewApp
@@ -362,16 +364,20 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // A PR branch may point directly at a synthetic queue commit. Its PR
       // event cannot grant that SHA authority without checking group members.
       for (const branch of shared.bases) {
-        const queued = await readQueue(github, repo, branch, observeQueuePage);
+        const queued = await readQueue(github, repo, branch, (page) => {
+          queueExists = true;
+          observeQueuePage?.(page);
+        });
         if (branch === 'main') mainEntries = queued;
-        requireData(!queued.some((entry) => entry.headCommit?.oid === target), 'PR head aliases a synthetic queue head');
+        syntheticAlias = queued.some((entry) => entry.headCommit?.oid === target);
+        requireData(!syntheticAlias, 'PR head aliases a synthetic queue head');
       }
     }
     // Preserve the final live read and its normal failure path, even after queue drift.
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
     // A missing built entry does not prove that the known queue ref is gone.
     // Only a group evaluation can grant success for a known synthetic head.
-    if (!group && await isKnownSyntheticHead(target)) return false;
+    if (!group && await isKnownSyntheticHead(target, queueExists)) return false;
     if (headChanged) {
       // A drift-only denial reuses the already validated queue read.
       entries = mainEntries;
@@ -387,7 +393,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage, reason, group_head: target,
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
-    await status(target, 'failure', 'Hold gate blocked or live membership could not be verified', diagnostic);
+    await status(target, 'failure', 'Hold gate blocked or live membership could not be verified', diagnostic, syntheticAlias);
     if (!group && (base || reviewApp)) {
       // Hold-only callers retain conservative base-wide revocation. When App
       // approvals are required, ordinary unapproved PRs are expected: revoke

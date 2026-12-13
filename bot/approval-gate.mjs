@@ -207,7 +207,10 @@ export class ApprovalGate {
     const pass = await runHoldCheck({ github: this.adapter,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
-      isKnownSyntheticHead: async (sha) => {
+      isKnownSyntheticHead: async (sha, queueExists) => {
+        // An absent queue (not merely an empty one) disproves queue context
+        // for an unstamped legacy receipt without recorded group members.
+        if (!queueExists && !this.origins.has(sha) && !this.dependencies.get(sha)?.length) return false;
         if (this.#awaitsGroupVerification(sha)) {
           await this.publish(sha, 'failure', 'Queue membership unverified; merge-group evaluation required', undefined, null);
           return true;

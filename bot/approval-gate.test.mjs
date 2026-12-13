@@ -1723,7 +1723,7 @@ test('approval receipt origin distinguishes PR failures from unverified and veri
   assert.equal(openGate().isKnownSyntheticHead(sha('e')), false);
 });
 
-for (const context of ['group delivery', 'legacy receipt']) {
+for (const context of ['group delivery', 'legacy receipt', 'direct alias denial']) {
   test(`App cannot approve a shared SHA with unverified ${context}`, async (t) => {
     const f = queuedFixture();
     const store = new Store(':memory:');
@@ -1738,8 +1738,9 @@ for (const context of ['group delivery', 'legacy receipt']) {
       action: 'submitted', repository: { full_name: repository }, pull_request: pull,
     });
 
+    if (context === 'direct alias denial') await submit(openGate(), peers[0]);
     const member = f.queue.pop();
-    await openGate().delivery('merge_group', f.payload);
+    if (context !== 'direct alias denial') await openGate().delivery('merge_group', f.payload);
     if (context === 'legacy receipt') store.run('UPDATE approval_gate_heads SET origin=NULL WHERE head_sha=?', target);
     const before = f.writes.length;
     const gate = openGate();
@@ -1759,6 +1760,30 @@ for (const context of ['group delivery', 'legacy receipt']) {
     assert.equal(result(f, target).conclusion, 'success');
   });
 }
+
+test('an ordinary legacy receipt regains App approval only when there is positively no queue', async (t) => {
+  const f = fixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const openGate = () => new ApprovalGate({ github: f.github, store });
+  const submit = () => openGate().delivery('pull_request_review', {
+    action: 'submitted', repository: { full_name: repository }, pull_request: f.pulls[0],
+  });
+  await submit();
+  assert.equal(result(f).conclusion, 'success');
+  store.run('UPDATE approval_gate_heads SET origin=NULL WHERE head_sha=?', sha('a'));
+
+  const graphql = f.github.graphql;
+  f.github.graphql = async () => ({ repository: { mergeQueue: { entries: {
+    nodes: [], totalCount: 0, pageInfo: { hasNextPage: false, endCursor: null },
+  } } } });
+  await submit();
+  assert.equal(result(f).conclusion, 'failure');
+
+  f.github.graphql = graphql;
+  await submit();
+  assert.equal(result(f).conclusion, 'success');
+});
 
 test('an unresolved group receipt prevents a PR evaluation from retaining an earlier green check', async (t) => {
   const f = queuedFixture();
