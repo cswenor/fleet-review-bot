@@ -117,19 +117,12 @@ function isReadSelector(suffix) {
     || (isRange(parts[0]) && parts[1] === 'raw'));
 }
 
-function* resolutionCitationTokens(text) {
-  if (typeof text !== 'string') return;
-  for (const [, token] of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*:[^\s`]*)/gu)) {
-    yield token.replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
-  }
-}
-
-// An original-file reference remains a rollback dependency even if a separate
-// valid citation settled the finding and this reference's locator is invalid.
+// Match the original-file reference itself, not the locator after its colon.
+// It can remain a dependency when a separate valid citation settled the finding.
 export function referencesOriginalFinding(text, id) {
-  const prefix = `review/original/${id}.txt:`;
-  for (const token of resolutionCitationTokens(text)) {
-    if (token.startsWith(prefix)) return true;
+  if (typeof text !== 'string') return false;
+  for (const [, originalId] of text.matchAll(/(?:^|[\s`(])(?:\.\/)*(?:\/work\/repo\/)?review\/original\/([^/\s`():]+)\.txt:/gu)) {
+    if (originalId === id) return true;
   }
   return false;
 }
@@ -144,12 +137,14 @@ function isLineLocator(lines) {
 }
 
 export function* resolutionCitations(text) {
-  for (const token of resolutionCitationTokens(text)) {
+  if (typeof text !== 'string') return;
+  // A parenthesized citation ends at its closing parenthesis even when Markdown
+  // or other prose follows it without whitespace. Otherwise consume the full token.
+  for (const [, wrapped, bare] of text.matchAll(/\(([^\s`()]+:[^\s`()]*)\)|(?:^|[\s`(])([^\s`(][^\s`]*:[^\s`]*)/gu)) {
+    const token = wrapped ?? bare;
     const colon = token.lastIndexOf(':');
-    const path = token.slice(0, colon);
+    const path = token.slice(0, colon).replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
     if (path.includes('://') || /^review\/(?:symlinks\/)?prior\//u.test(path)) continue;
-    // Keep the entire locator until its boundary is known. Strip closing
-    // parentheses and at most one terminal prose punctuation mark.
     const lines = token.slice(colon + 1).replace(/(?:[.,;]\)*|\)+[.,;]?)$/u, '');
     if (isLineLocator(lines)) yield { path, lines };
   }

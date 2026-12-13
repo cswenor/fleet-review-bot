@@ -335,7 +335,7 @@ test('bare fix citations validate the whole line locator before settling a block
   })), { priorFindings: [prior] });
 
   for (const citation of [`${path}:14`, `${path}:14-20`, `${path}:14,20-30`, `${path}:14.`, `${path}:14,`,
-    `Fixed (${path}:14).`, `Fixed (${path}:14), then tested it.`]) {
+    `Fixed (${path}:14).`, `Fixed (${path}:14), then tested it.`, `**Fixed (${path}:14).**`]) {
     assert.equal(check(citation).pass, true, citation);
   }
   for (const locator of ['14,0', '14,20..30', '14,,20', '14,,', '14..', '14)more', '14;20',
@@ -359,7 +359,7 @@ test('a malformed own rollback citation records a dependency but cannot settle t
   const malformed = `(/work/repo/${original}:0),`;
   assert.ok(check(malformed).reasons.includes('prior_findings_incomplete'));
   for (const [reference, removed] of [[malformed, ['removed.mjs']],
-    [`\`${original}:bad:locator\``, ['removed.mjs']],
+    [`evidence:(${original}:0).`, ['removed.mjs']], [`\`${original}:bad:locator\``, ['removed.mjs']],
     ['(review/original/F2.txt:0),', []], [`review/prior/${original}:0`, []],
     [`https://example.invalid/${original}:0`, []]]) {
     const result = check(`Fixed in src/example.mjs:14. Also considered ${reference}`);
