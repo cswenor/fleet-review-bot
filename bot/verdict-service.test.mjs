@@ -322,11 +322,12 @@ test('baseline proposals need intact policy and independent judge acceptance bef
   const queue = () => store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha, due: 0, reason: 'rerequested' }, 1);
   const first = queue();
   const [blocker] = store.saveFindings(first, [{ severity: 'blocking', status: 'new', file: 'a.mjs',
-    line: 4, title: 'Missing guard', scenario: 'Unsupported path fails' }]);
-  store.update(first.id, { status: 'completed' });
+    line: 4, title: 'Missing guard', scenario: 'Unsupported path fails', category: 'correctness' }]);
+  store.update(first.id, { status: 'completed',
+    result_json: JSON.stringify({ result: { pass: true }, findings: [blocker] }) });
   review.result.baselineIds = [blocker.id];
-  review.findings = [{ ...blocker, status: 'resolved', introduced_by_pr: false, baseline_base_line: 3,
-    resolution_reason: 'Same trigger at review/base/a.mjs:3 and review/head/a.mjs:4 under .github/review-policy.md:1.' }];
+  review.findings = [{ ...blocker, line: 5, status: 'resolved', introduced_by_pr: false, baseline_base_line: 3,
+    resolution_reason: 'Same trigger at review/base/a.mjs:3 and review/head/a.mjs:5 under .github/review-policy.md:1.' }];
   for (const [policy, confidence, accepted, eligible = false, judgePolicy = policy] of [
     [undefined, 1, false],
     [' \n', 1, false],

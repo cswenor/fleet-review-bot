@@ -174,13 +174,11 @@ the bot does not verify the cited artifact's line contents. A PR's own policy
 edits are not trusted evidence for a downgrade. P2/P3 are visible in reviews and
 checks; they never require a fix, deferral or reply.
 
-**Known limitation (Fleet TASK-337):** If a re-review reused a finding ID for
-a different defect, an unchanged-baseline claim about the replacement can
-clear the original blocker. Before merging, compare the claim with the first
-report for that ID. If the defect changed, keep the PR on hold until a full
-review checks whether the original defect is fixed or independently qualifies
-as unchanged baseline under the trusted policy. A green check alone is not
-evidence that the original defect was reviewed.
+An unchanged-baseline claim must also match the original blocker under that
+finding ID: same file, category, title, and scenario. The cited line may move.
+If the origin is missing or does not match, the bot keeps the blocker open and
+requires a full review the next time it reviews the PR; it does not carry the
+blocked result forward or use it to narrow review scope.
 
 To let a fresh full review re-rate a prior blocker as advisory without a separate
 per-finding judge question, put this exact bullet on the first nonblank line of

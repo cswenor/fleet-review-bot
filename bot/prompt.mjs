@@ -5,7 +5,7 @@ export function buildPrompt({ repo, pr, baseSha, headSha, commits, priorFindings
   if (typeof reviewPolicy !== 'string' || !reviewPolicy.trim()) throw new Error('policy_unavailable');
   const freshDowngrades = delta ? [] : freshDowngradeSeverities(reviewPolicy);
   const untrusted = JSON.stringify({ repo, pr, commits, priorFindings, replies }, null, 2)
-    .replace(/@/gu, freshDowngrades.length ? '\\u0040' : '@\u200B');
+    .replace(/@/gu, '\\u0040');
   const scope = delta ? `Read review/delta.patch first. Verify prior P0/P1 findings and inspect new regressions
 introduced by this delta. Code untouched by the delta is closed to new findings unless
 you discover an unambiguous P0 security, data-loss, or outage defect. Use review/diff.patch,
@@ -59,9 +59,12 @@ Report contract; a report that breaks it cannot pass review:
   require a citation.` : ''}
   Set \`prior_findings_checked\` to true only after checking every supplied prior.
 - If a prior blocker is confirmed unchanged baseline and the trusted policy says it does
-  not block this PR, report the same ID as \`severity: "blocking", status: "resolved",
-  introduced_by_pr: false\` with integer \`baseline_base_line\`. This is a closure proposal,
-  not a code fix. Use the same repo-relative \`file\` for both sides, \`line\` for the head
+  not block this PR, repeat the prior's exact ID, file, category, title and scenario.
+  Preserve JSON escapes such as \`\\u0040\` for a literal at sign.
+  Only propose this if its \`blocker_origin.matches_current\` is true. Report
+  \`severity: "blocking", status: "resolved", introduced_by_pr: false\` with integer
+  \`baseline_base_line\`. This is a closure proposal, not a code fix.
+  Use the same repo-relative \`file\` for both sides, \`line\` for the head
   location, and \`baseline_base_line\` for the base location. Read both pinned
   \`review/base/<file>\` and \`review/head/<file>\`. In \`resolution_reason\`, cite
   \`review/base/<file>:line\`, \`review/head/<file>:line\`, and the trusted

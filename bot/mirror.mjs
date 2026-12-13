@@ -158,7 +158,7 @@ export class Mirror {
       || previous.bot_revision !== row.bot_revision || !pr) return null;
     const prior = JSON.parse(previous.result_json);
     if (!prior.result?.pass || !['approve', 'block'].includes(prior.verdict?.decision) || prior.verdict.reason
-      || prior.result.freshPolicyReclassifiedIds?.length
+      || prior.baseline_origin_rejected || prior.result.freshPolicyReclassifiedIds?.length
       || prior.pr_context_sha256 !== prContextDigest(pr)
       || !matchesReviewRoute(prior, this.reviewModel, this.reviewThinking, this.reviewRound1Thinking)) return null;
     return prior;

@@ -232,6 +232,44 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const delta = await prepareUpdate('delta', original);
   assert.equal(delta.review_route.scope, 'delta');
   assert.deepEqual(delta.review_route.full_review, { head_sha: current, thinking: 'high' });
+  await t.test('a published origin mismatch forces full review after replay', async (t) => {
+    const ledger = new Store(':memory:');
+    t.after(() => ledger.close());
+    const queue = () => ledger.enqueue({ pr: 7, base_ref: 'main', head_sha: current, due: 0, reason: 'synchronize' }, 3);
+    const baselineRow = ledger.update(queue().id, { status: 'running' });
+    const firstBaseline = { result: { pass: true }, findings: [{ file: 'baseline.txt', line: 1,
+      severity: 'blocking', status: 'new', category: 'correctness', title: 'Broken baseline',
+      scenario: 'Original baseline failure' }] };
+    ledger.publicationIntent(baselineRow, firstBaseline);
+    ledger.completePublication(baselineRow, firstBaseline, 'failure', 4);
+    const priorFindings = ledger.findings(7, true);
+    const [blocker] = priorFindings;
+    const retryRow = ledger.update(queue().id, { status: 'running', base_sha: base });
+    const review = JSON.parse(original.result_json);
+    review.result.baselineIds = [blocker.id];
+    review.priorFindings = priorFindings;
+    review.findings = [{ ...blocker, status: 'resolved', scenario: 'Different baseline failure',
+      introduced_by_pr: false, baseline_base_line: 1 }];
+    review.verdict = { decision: 'approve', validatedBaselineIds: [blocker.id] };
+    ledger.publicationIntent(retryRow, review);
+    ledger.recordVerdict(retryRow, review);
+    const resumed = JSON.parse(ledger.review(retryRow.id).result_json);
+    ledger.recordVerdict(retryRow, resumed);
+    ledger.completePublication(retryRow, resumed, 'failure', 5);
+
+    const blocked = ledger.latest(7);
+    const full = await mirror.prepare({ ...sameHead, head_sha: followup, run_id: 'origin-rejected' },
+      pr, ledger.findings(7, true), blocked, null, null, true);
+    assert.equal(full.review_route.scope, 'full');
+    assert.equal((await job('origin-rejected')).thinking, 'high');
+    const reviewDir = join(root, 'work', 'origin-rejected', 'repo', 'review');
+    await assert.rejects(readFile(join(reviewDir, 'delta.patch')), { code: 'ENOENT' });
+    const priorData = JSON.parse(await readFile(join(reviewDir, 'prior-findings.json'), 'utf8'));
+    assert.ok(priorData.findings.some(({ id }) => id === blocker.id));
+    assert.equal(await mirror.carry(sameHead, blocked, pr), null);
+    assert.equal(resumed.verdict.decision, 'block');
+    assert.equal(ledger.hasSettledBaseline(7), false);
+  });
   const deltaPrior = { ...original, head_sha: followup, result_json: JSON.stringify({
     ...JSON.parse(original.result_json), ...delta,
     result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'medium' } },

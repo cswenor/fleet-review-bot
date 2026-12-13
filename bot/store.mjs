@@ -111,6 +111,14 @@ function originalBlocker(resultJson, id) {
     finding.id === id && finding.severity === 'blocking' && finding.status === 'new') : undefined;
 }
 
+function matchesBaselineOrigin(claim, prior, blocker) {
+  const origin = blocker.blocker_origin;
+  return origin?.matches_current === true && prior?.blocker_origin?.matches_current === true
+    && prior.first_review_id === blocker.first_review_id && prior.blocker_origin.sha === origin.sha
+    && claim.file === blocker.file && claim.category === blocker.category && claim.title === blocker.title
+    && claim.scenario === blocker.scenario;
+}
+
 export class Store {
   constructor(path) {
     this.db = new DatabaseSync(path);
@@ -370,7 +378,7 @@ export class Store {
     const candidates = review.findings.filter(({ id, status }) =>
       (status === 'resolved' || proposed.has(id)) && !result.freshPolicyReclassifiedIds?.includes(id));
     if (!candidates.length) return { accepted, unverified };
-    const blockers = new Set(this.findings(pr, true).map(({ id }) => id));
+    const blockers = new Map(this.findings(pr, true).map((blocker) => [blocker.id, blocker]));
     const validated = new Set(verdict?.reason ? undefined : verdict?.validatedPolicyReclassifiedIds);
     const baselines = new Set(result.baselineIds);
     for (const finding of candidates) {
@@ -379,23 +387,40 @@ export class Store {
       if (proposed.has(id)) {
         if (validated.has(id) && status === 'still_open' && ['P2', 'P3'].includes(severity)) accepted.push(finding);
       } else if (baselines.has(id)) {
-        if (verdict?.validatedBaselineIds?.includes(id) && !verdict.reason && status === 'resolved') accepted.push(finding);
+        if (verdict?.validatedBaselineIds?.includes(id) && !verdict.reason && status === 'resolved'
+          && matchesBaselineOrigin(finding, review.priorFindings?.find((prior) => prior.id === id), blockers.get(id))) {
+          accepted.push(finding);
+        }
       } else if (verifiesCodeFix(verdict, id)) accepted.push(finding);
       else unverified.push(id);
     }
     return { accepted, unverified };
   }
   recordVerdict(row, review) {
-    this.#publishingReview(row);
+    const current = this.#publishingReview(row);
     if (review.verdict?.temporaryPolicyIds?.length) {
       review.result.freshPolicyReclassifiedIds = [...new Set([
         ...(review.result.freshPolicyReclassifiedIds ?? []), ...review.verdict.temporaryPolicyIds,
       ])];
     }
     if (!review.carried_forward_from) {
-      const { unverified } = this.#priorSettlements(review, row.pr);
+      const { accepted, unverified } = this.#priorSettlements(review, row.pr);
+      const baselineIds = review.verdict?.validatedBaselineIds;
+      if (baselineIds?.length) {
+        const settled = baselineIds.filter((id) => accepted.some((finding) => finding.id === id));
+        if (settled.length !== baselineIds.length) {
+          review.verdict.validatedBaselineIds = settled;
+          review.verdict.decision = 'block';
+          // Persist the rejection even after the rejected IDs are removed, including on publication replay.
+          review.baseline_origin_rejected = true;
+        }
+      }
       if (unverified.length) review.unverifiedResolvedIds = unverified;
       else delete review.unverifiedResolvedIds;
+    }
+    if (review.result.pass) {
+      review.waitingForHuman = review.verdict?.decision === 'ambiguous'
+        && !review.verdict.reason && current.ambiguous_rereviews >= 1;
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }

@@ -1343,7 +1343,6 @@ export class Scheduler {
         review.carry.verdict_rescored = true;
       } else if (!review.verdict) review.verdict = await this.verdict.evaluate(review);
       if (review.verdict?.reason === 'verdict_unavailable') review.result.reasons = ['verdict_unavailable'];
-      review.waitingForHuman = review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews >= 1;
     }
     await guard();
     this.store.recordVerdict(row, review);
