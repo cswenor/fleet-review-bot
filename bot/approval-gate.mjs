@@ -9,6 +9,20 @@ const SHA = /^[0-9a-f]{40}$/u;
 const HEAD_CHANGED = 'PR head changed during evaluation; re-evaluating';
 const QUEUE_REFS = 'refs/heads/gh-readonly-queue/main/';
 const deferredSweep = (error) => ['github_budget_deferred', 'github_rate_limited'].includes(error?.code);
+const ledgerDeadline = Symbol('approval sweep ledger deferral');
+function ledgerBackoffUntil(error) {
+  if (error?.code === 'github_budget_deferred' && error.reason === 'github_server_backoff') return error.retryAt;
+  if (error instanceof AggregateError) {
+    let until = 0;
+    for (const failure of error.errors) {
+      const deadline = ledgerBackoffUntil(failure);
+      if (!deadline) return 0;
+      until = Math.max(until, deadline);
+    }
+    return until;
+  }
+  return error?.[ledgerDeadline] ?? 0;
+}
 const isDismissal = (event, payload) => event === 'pull_request_review' && payload.action === 'dismissed';
 const isHoldAddition = (event, payload) => event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
 
@@ -230,7 +244,14 @@ export class ApprovalGate {
     let failed = false;
     let groupVerified = false;
     const incomplete = [];
-    const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
+    let globalLedgerUntil = 0;
+    const core = {
+      setFailed: () => { failed = true; },
+      error: (_message, pull, error) => {
+        incomplete.push(pull);
+        if (!pull) globalLedgerUntil = ledgerBackoffUntil(error);
+      },
+    };
     const pass = await runHoldCheck({ github: this.adapter,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
@@ -276,6 +297,7 @@ export class ApprovalGate {
       await this.revokeKnown(heads);
       const error = new Error('Approval-gate membership or revocation incomplete');
       error.scopedApproval = incomplete.every(Boolean);
+      if (incomplete.length === 1 && globalLedgerUntil) error[ledgerDeadline] = globalLedgerUntil;
       throw error;
     }
     return pass && !failed;
@@ -447,12 +469,21 @@ export class ApprovalGate {
 
   async revokeKnown(heads = this.checks.keys(), syntheticOrigin = null) {
     let failed = false;
+    let until = 0;
     for (const sha of [...heads]) {
       const origin = syntheticOrigin ?? (this.checks.has(sha) || this.origins.has(sha) ? null : 'ordinary');
       try { await this.publish(sha, 'failure', 'Live approval membership unavailable; prior authority revoked', undefined, origin); }
-      catch { failed = true; }
+      catch (error) {
+        failed = true;
+        const deadline = ledgerBackoffUntil(error);
+        until = deadline && until !== null ? Math.max(until, deadline) : null;
+      }
     }
-    if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
+    if (failed) {
+      const error = new Error('Known approval-gate authority could not be fully revoked');
+      if (until) error[ledgerDeadline] = until;
+      throw error;
+    }
   }
 
   deferSweep(reason) {
@@ -465,13 +496,8 @@ export class ApprovalGate {
     try {
       await this.#reconcileDue();
     } catch (error) {
-      const rateLimited = this.now() < this.github.retryAt || error?.code === 'github_rate_limited';
-      let until;
-      // Revocation fallback can replace the original GitHub budget error.
-      // Read the shared window for diagnostics; never replace the tick's error.
-      if (!rateLimited) {
-        try { until = this.github.budget?.serverBackoffUntil(); } catch { /* Health reports accounting faults separately. */ }
-      }
+      const rateLimited = this.now() < this.github.retryAt;
+      const until = rateLimited ? 0 : ledgerBackoffUntil(error);
       this.sweep = { lastReturnedAt: this.sweep.lastReturnedAt,
         failure: until || deferredSweep(error) || rateLimited ? 'deferred' : 'error',
         ...(until ? { reason: 'github_ledger_backoff', until } : {}) };

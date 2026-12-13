@@ -131,7 +131,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       }
       return pass;
     } catch (error) {
-      core.error(error.message);
+      core.error(error.message, undefined, error);
       return false;
     }
   }
