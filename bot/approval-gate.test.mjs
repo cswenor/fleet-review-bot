@@ -11,6 +11,7 @@ import { Store } from './store.mjs';
 import { GitHubBudget, githubPriority } from './github-budget.mjs';
 import { GitHubApp } from './github-app.mjs';
 import { Publisher } from './publish.mjs';
+import { prContextDigest } from './evidence.mjs';
 import { Scheduler } from './scheduler.mjs';
 import { createWebhookServer } from './server.mjs';
 
@@ -89,11 +90,13 @@ test('App-owned exact-head authority revokes a dismissed approval independently 
 for (const scenario of ['cached', 'cold', 'missing', 'synthetic alias', 'lost response', 'rate limited']) {
   test(`blocker publication revokes only a classified ordinary exact-head App check (${scenario})`, async (t) => {
     const synthetic = scenario === 'synthetic alias';
+    const rateLimited = scenario === 'rate limited';
     const head = sha(synthetic ? 'e' : 'a');
     const peer = sha('b');
     const f = synthetic ? queuedFixture() : fixture({ pulls: [pr(1, head), pr(2, peer)] });
     const target = f.pulls[synthetic ? 2 : 0];
     const number = target.number;
+    target.head.repo = { full_name: f.github.repo };
     const store = new Store(':memory:');
     t.after(() => store.close());
     const makeGate = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
@@ -122,6 +125,10 @@ for (const scenario of ['cached', 'cold', 'missing', 'synthetic alias', 'lost re
     const before = receipt();
     f.writes.length = 0;
     const request = f.github.request;
+    if (rateLimited) {
+      const paginate = f.github.paginate;
+      f.github.paginate = (path, ...args) => path.endsWith('/reviews') ? [] : paginate(path, ...args);
+    }
     const backoff = Object.assign(new Error('GitHub rate limited'), { code: 'github_rate_limited' });
     f.github.request = async (method, path, body) => {
       if (f.github.retryAt > f.gate.now()) throw backoff;
@@ -129,7 +136,8 @@ for (const scenario of ['cached', 'cold', 'missing', 'synthetic alias', 'lost re
         f.writes.push({ name: 'codex-review', head_sha: head, ...body });
         return {};
       }
-      if (scenario === 'rate limited' && method === 'PATCH') {
+      if (rateLimited && method === 'POST' && path.endsWith('/reviews')) return { id: 98 };
+      if (rateLimited && method === 'PATCH' && path.endsWith(`/check-runs/${original.id}`)) {
         f.github.retryAt = f.gate.now() + 1000;
         throw backoff;
       }
@@ -140,25 +148,37 @@ for (const scenario of ['cached', 'cold', 'missing', 'synthetic alias', 'lost re
       return response;
     };
     const previous = store.enqueue({ pr: number, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 1);
-    store.saveFindings(previous, [{ id: null, status: 'new', severity: 'blocking', file: 'bot/example.mjs',
+    const [blocker] = store.saveFindings(previous, [{ id: null, status: 'new', severity: 'blocking', file: 'bot/example.mjs',
       line: 1, title: 'Blocker', scenario: 'Bug remains' }]);
     store.update(previous.id, { status: 'completed' });
     const next = store.enqueue({ pr: number, head_sha: head, base_ref: 'main', due: 0, reason: 'rerequested' }, 2);
     const row = store.update(next.id, { status: 'running', check_run_id: 99 });
     const review = { repo: f.github.repo, pr: number, head_sha: head, base_sha: sha('d'),
       findings: [], priorFindingIds: [], suggestions: [], diff: '', result: { pass: false, reasons: ['prior_findings_incomplete'] } };
+    if (rateLimited) Object.assign(review, {
+      findings: [{ ...blocker, status: 'resolved', resolution_reason: 'Added a guard at bot/example.mjs:5' }],
+      priorFindingIds: [blocker.id], result: { pass: true, reasons: [] }, sameHeadRereview: true,
+      pr_context_sha256: prContextDigest(target),
+    });
     store.publicationIntent(row, review);
     const logs = [];
     const publisher = new Publisher({ github: f.github, store, now: f.gate.now });
     const scheduler = new Scheduler({ store, github: f.github, publisher, approvalGate: gate, mergeLaneEnabled: false,
-      now: f.gate.now, log: (event) => logs.push(event) });
+      verdict: { evaluate: async () => ({ decision: 'ambiguous' }) }, now: f.gate.now, log: (event) => logs.push(event) });
     await scheduler.serialize(() => scheduler.publishNow(row, review));
 
     assert.equal(store.review(row.id).conclusion, 'failure');
     assert.equal(store.review(row.id).status, 'completed');
     const patched = ['cached', 'lost response'].includes(scenario);
     assert.deepEqual(f.writes.map(({ name, head_sha, conclusion }) => [name, head_sha, conclusion]),
-      [['codex-review', head, 'failure'], ...(patched ? [[APPROVAL_GATE, head, 'failure']] : [])]);
+      [['codex-review', head, 'failure'], ...(patched ? [[APPROVAL_GATE, head, 'failure']] : []),
+        ...(rateLimited ? [['codex-review', head, undefined]] : [])]);
+    if (rateLimited) {
+      const retry = store.active(number);
+      assert.equal(retry?.reason, 'ambiguous_rereview');
+      assert.equal(retry.head_sha, head);
+      assert.equal(retry.check_run_id, f.writes[1].id);
+    }
     for (const check of unrelatedChecks) assert.deepEqual(f.checks.find(({ id }) => id === check.id), check);
     const uncertain = ['lost response', 'rate limited'].includes(scenario);
     assert.equal(logs.filter(({ event }) => event === 'app_approval_blocker_revocation_failed').length, uncertain ? 1 : 0);

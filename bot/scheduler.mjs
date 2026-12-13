@@ -1303,15 +1303,6 @@ export class Scheduler {
         return this.fail(row, 'pr_context_changed', true);
       }
       if (!completed) return;
-      // Finalize review publication before an optional GitHub write can put
-      // the shared client into backoff. Do not replay a completed review.
-      if (completed.conclusion === 'failure' && this.approvalGate) {
-        try { await this.approvalGate.denyReviewBlocker(completed.head_sha); }
-        catch (error) {
-          this.log({ event: 'app_approval_blocker_revocation_failed', pr: completed.pr,
-            head_sha: completed.head_sha, cause: safeErrorCause(error) });
-        }
-      }
       this.dirtySweep({ pr: row.pr, headSha: row.head_sha });
       this.releasedRuns.delete(row.run_id);
       // Only completed-row reconciliation retries approval and evidence. A
@@ -1327,6 +1318,15 @@ export class Scheduler {
           attempt: 1, ambiguousRereviews: row.ambiguous_rereviews + 1, allowDraft: Boolean(row.allow_draft) });
       }
       if (this.shepherd) this.statusDue.add(row.pr);
+      // An optional GitHub write must not back off the shared client until
+      // publication and its existing follow-up work are finished.
+      if (completed.conclusion === 'failure' && this.approvalGate) {
+        try { await this.approvalGate.denyReviewBlocker(completed.head_sha); }
+        catch (error) {
+          this.log({ event: 'app_approval_blocker_revocation_failed', pr: completed.pr,
+            head_sha: completed.head_sha, cause: safeErrorCause(error) });
+        }
+      }
     });
   }
   async #publishNow(row, review) {
