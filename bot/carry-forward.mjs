@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 
 const MAX_ROLLBACK_PATHS = 100;
-// A reference can establish a dependency without supplying a valid line locator.
-const ORIGINAL_REFERENCE = /(?:^|[\s`(])(?:\.\/)*(?:\/work\/repo\/)?review\/original\/(F\d+)\.txt(?=$|[:\s`),;]|\.(?=$|[\s`),.;]))/gu;
+// Match from the start of a prose token, not inside a repository path.
+const ORIGINAL_REFERENCE = /(?:^|[\s`])[(["']*(?:\.\/)*(?:\/work\/repo\/)?review\/original\/(F[1-9]\d*)\.txt[)\]",;'.]*(?=$|[:\s`])/gu;
 
 // null is sticky: unknown evidence or overflow must never become an empty set.
 export function rollbackRemovedPaths(...receipts) {
@@ -22,8 +22,11 @@ export function rollbackRemovedPaths(...receipts) {
     for (const finding of receipt.findings ?? []) {
       if (finding.status !== 'resolved' || typeof finding.resolution_reason !== 'string') continue;
       for (const [, referencedId] of finding.resolution_reason.matchAll(ORIGINAL_REFERENCE)) {
-        const source = receipt.priorFindings?.find(({ id }) => id === referencedId)?.blocker_origin?.file;
-        if (!add(source)) return null;
+        const prior = receipt.priorFindings?.find(({ id }) => id === referencedId);
+        // Only this receipt's prior findings could have supplied original artifacts.
+        // Keep failing closed if the resolved finding's own origin is missing.
+        if (!prior && referencedId !== finding.id) continue;
+        if (!add(prior?.blocker_origin?.file)) return null;
       }
     }
   }
