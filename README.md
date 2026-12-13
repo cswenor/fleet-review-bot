@@ -331,6 +331,7 @@ Do not add workflow concurrency to the gate or its caller: GitHub replaces pendi
 
 Because commit statuses are SHA-scoped, the gate checks every open PR sharing the event head, across paginated live membership, before granting success. A held/draft/incomplete PR on another branch with the same commit conservatively blocks that shared authority.
 PR events also refuse to authorize a head currently used by an observed synthetic queue entry: only a merge-group evaluation may grant that authority. A missing queue entry does not override an existing App receipt with unverified or unknown group provenance. Queue lookups cover every base represented in open PRs; unavailable membership fails closed.
+A signed dismissal or hold event that confirms an exact-head App dismissal or a live `hold` label also records the SHA as unverified when the bot has not previously classified it. While that receipt is retained, only a verified merge-group evaluation can restore success, even if the denied PR closes or changes head. An ordinary PR first seen this way may need a new head. Missing approval alone, draft status, and unticked `Gate:` boxes do not create this fence.
 
 GitHub webhooks/checks are asynchronous. For an emergency hold after auto-merge is armed or a queue group starts, also disable auto-merge/dequeue the PR and verify removal; a delayed workflow cannot revoke a merge GitHub already completed. Do not describe label delivery as a synchronous atomic merge fence.
 
