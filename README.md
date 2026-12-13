@@ -185,6 +185,7 @@ prose `path:line` references.
   re-review inconclusive instead of reporting the prior finding as still open.
   If the PR's findings ledger still has an open blocker, `codex-review` fails
   even when the structured findings are unavailable.
+  Where `codex-review` is required, that failure can also block other PRs sharing the same commit, because GitHub checks are commit-scoped.
 - **TASK-206:** The prose parser does not reliably recognize paths containing
   spaces. Confirm the exact file and change before treating the finding as fixed.
 - **TASK-215:** A citation can pass validation by naming an exported reviewer
