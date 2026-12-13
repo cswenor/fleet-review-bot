@@ -1761,6 +1761,54 @@ for (const context of ['group delivery', 'legacy receipt', 'direct alias denial'
   });
 }
 
+test('an unseen unverified group survives restart and ages out through scheduled pruning', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  const root = await mkdtemp(join(tmpdir(), 'approval-retention-'));
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  const openGate = () => new ApprovalGate({ github: f.github, store, now: f.gate.now, wait: async () => {} });
+  const target = f.payload.merge_group.head_sha;
+  f.queue.pop();
+  f.refs.pop();
+  await openGate().delivery('merge_group', f.payload);
+  await openGate().reconcile(); // Another built entry is visible; this SHA is not.
+  assert.equal(result(f, target).conclusion, 'failure');
+
+  const gate = openGate();
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now,
+    retentionDays: 2, workRoot: root, sessionsRoot: root, mergeLaneEnabled: false });
+  f.advance(86400000);
+  await scheduler.prune();
+  const peer = f.pulls[2];
+  peer.head.sha = target;
+  f.reviews.set(peer.number, approved(target));
+  const submit = () => gate.delivery('pull_request_review', {
+    action: 'submitted', repository: { full_name: repository }, pull_request: peer,
+  });
+  await submit();
+  assert.equal(result(f, target).conclusion, 'failure');
+
+  // Subsequent absence starts a new window, rather than inheriting the old one.
+  peer.state = 'closed';
+  f.pulls.pop();
+  await gate.reconcile();
+  f.advance(86400001);
+  await scheduler.prune();
+  peer.state = 'open';
+  f.pulls.push(peer);
+  await submit();
+  assert.equal(result(f, target).conclusion, 'failure');
+  f.pulls.pop();
+  peer.state = 'closed';
+  await gate.reconcile();
+  f.advance(2 * 86400000 + 1);
+  await scheduler.prune();
+  peer.state = 'open';
+  f.pulls.push(peer);
+  await submit();
+  assert.equal(result(f, target).conclusion, 'success', 'the expired receipt no longer fences the PR');
+});
+
 test('an unknown receipt does not suppress drift revocation for a group sharing its SHA', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
