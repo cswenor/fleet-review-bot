@@ -1,6 +1,6 @@
 import { executeProcess } from './subprocess.mjs';
 import { createHash } from 'node:crypto';
-import { canCarryForward, fingerprintDiff, rollbackRemovedPaths } from './carry-forward.mjs';
+import { canCarryForward, exportedRollbackPaths, fingerprintDiff, rollbackRemovedPaths } from './carry-forward.mjs';
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
@@ -325,8 +325,9 @@ export class Mirror {
     const prefix = `${work}/repo/`;
     session.toolReads = session.toolReads.map((read) => typeof read.path === 'string' && read.path.startsWith(prefix)
       ? { ...read, path: read.path.slice(prefix.length) } : read);
+    const exportedEntries = new Set(inspection.exportedEntries);
     const { scopedFindings, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
-      signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
+      signal: exit.signal, headSha: row.head_sha, ...inspection, exportedEntries, priorFindings: prior.findings,
       reviewPolicyHash: metadata.policy.review_policy_sha256,
       reviewCriteriaHash: metadata.policy.review_policy_criteria_sha256, priorPolicies: metadata.priorPolicies,
       policyDirectiveLine: freshDowngradeDirectiveLine(metadata.policy.review_policy_text),
@@ -340,6 +341,8 @@ export class Mirror {
     const reportText = scopedFindings ? JSON.stringify({ findings }) : session.finalText;
     return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript,
       prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings,
+      rollback_exports_recorded: true,
+      rollback_removed_paths: exportedRollbackPaths(findings, prior.findings, exportedEntries),
       suggestions: result.pass ? session.json.suggestions : [], exit,
       diff: await readFile(join(work, 'repo', 'review', 'diff.patch'), 'utf8') };
   }

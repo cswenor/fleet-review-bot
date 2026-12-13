@@ -1,32 +1,45 @@
 import { createHash } from 'node:crypto';
+import { resolutionCitations } from './transcript.mjs';
 
 const MAX_ROLLBACK_PATHS = 100;
-// Match from the start of a prose token, not inside a repository path.
-const ORIGINAL_REFERENCE = /(?:^|[\s`])[(["']*(?:\.\/)*(?:\/work\/repo\/)?review\/original\/(F[1-9]\d*)\.txt[)\]",;'.]*(?=$|[:\s`])/gu;
+
+function addRollbackPath(paths, path) {
+  if (typeof path !== 'string' || path.includes('\0')
+    || path.split('/').some((part) => !part || part === '.' || part === '..')) return false;
+  paths.add(path);
+  return paths.size <= MAX_ROLLBACK_PATHS;
+}
+
+export function exportedRollbackPaths(findings, priorFindings, entries) {
+  const paths = new Set();
+  for (const { id, status } of findings) {
+    // The exporter emits this artifact only when the original source is absent.
+    if (status !== 'resolved' || !entries.has(`review/original/${id}.txt`)) continue;
+    const source = priorFindings.find((prior) => prior.id === id)?.blocker_origin?.file;
+    if (!addRollbackPath(paths, source)) return null;
+  }
+  return [...paths];
+}
 
 // null is sticky: unknown evidence or overflow must never become an empty set.
 export function rollbackRemovedPaths(...receipts) {
   const paths = new Set();
-  const add = (path) => {
-    if (typeof path !== 'string' || path.includes('\0')
-      || path.split('/').some((part) => !part || part === '.' || part === '..')) return false;
-    paths.add(path);
-    return paths.size <= MAX_ROLLBACK_PATHS;
-  };
+  const add = (path) => addRollbackPath(paths, path);
   for (const receipt of receipts) {
     if (receipt === null) return null;
     const saved = receipt.rollback_removed_paths;
     if (saved !== undefined) {
       if (!Array.isArray(saved) || saved.length > MAX_ROLLBACK_PATHS || !saved.every(add)) return null;
     }
+    if (receipt.rollback_exports_recorded === true) continue;
     for (const finding of receipt.findings ?? []) {
-      if (finding.status !== 'resolved' || typeof finding.resolution_reason !== 'string') continue;
-      for (const [, referencedId] of finding.resolution_reason.matchAll(ORIGINAL_REFERENCE)) {
-        const prior = receipt.priorFindings?.find(({ id }) => id === referencedId);
-        // Only this receipt's prior findings could have supplied original artifacts.
-        // Keep failing closed if the resolved finding's own origin is missing.
-        if (!prior && referencedId !== finding.id) continue;
-        if (!add(prior?.blocker_origin?.file)) return null;
+      if (finding.status !== 'resolved') continue;
+      const citation = `review/original/${finding.id}.txt`;
+      for (const { path } of resolutionCitations(finding.resolution_reason)) {
+        if (path !== citation) continue;
+        const source = receipt.priorFindings?.find(({ id }) => id === finding.id)?.blocker_origin?.file;
+        if (!add(source)) return null;
+        break;
       }
     }
   }
