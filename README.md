@@ -238,6 +238,21 @@ wait for a passing result before merging. If the stale approval must no longer
 count in the meantime, have a maintainer with review dismissal permission
 dismiss it on GitHub.
 
+**Known limitation (TASK-293):** A delayed `synchronize` webhook from when a PR
+was a draft can interrupt runner preparation or cancel an accepted rereview
+even after the PR is ready. If that happens, comment `/rereview` again once
+the PR is ready and wait for the new result.
+
+**Known limitation (TASK-294):** A pending draft conversion can cancel a
+review at a publication checkpoint before the bot reads the PR's current
+state, even if the PR is already ready. Comment `/rereview` again once the PR
+is ready and wait for the new result.
+
+The [draft conversion fix (#57)](https://github.com/cswenor/fleet-review-bot/pull/57)
+skips cancellation in the conversion handler only when a live GitHub read
+confirms the PR is ready. If that lookup fails, the handler still cancels
+the review. This does not change the earlier publication checkpoint.
+
 Missing approvals revoke only queue prefixes containing that PR or its shared
 head, not unrelated approved groups; periodic reconciliation reevaluates
 current groups after approval returns.
