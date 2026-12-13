@@ -296,10 +296,12 @@ generic summaries.
 Known head/check receipts are scoped to App and repository in SQLite and survive
 restart. For an unverified group receipt, the `RETENTION_DAYS` window starts at
 the first complete sweep that misses the head after its last recorded
-observation. A later recorded observation resets that window. Near expiry,
-pruning can run before the next sweep records a replacement PR head first
-seen during drift handling (TASK-292). An expired receipt no longer blocks
-PR-only approval for that SHA.
+observation. A later recorded observation resets that window, including when
+a webhook evaluation confirms a replacement PR head after the original head
+moves. This reset is best effort: if saving it fails, the bot logs the failure
+and keeps the prior expiry window without changing the existing denial or
+delivery retry behavior. An expired receipt no longer blocks PR-only approval
+for that SHA.
 A remote write first makes its durable receipt unknown, so a crash or
 lost response forces a GitHub read before any publication shortcut. Incomplete
 PR/queue discovery or revocation fails the refresh and attempts to revoke every

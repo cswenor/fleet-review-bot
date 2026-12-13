@@ -303,6 +303,15 @@ export class ApprovalGate {
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
+    const observeReplacement = (sha) => {
+      // A failed reset keeps the old clock without blocking denial or causing replay.
+      try { this.#observe(sha); }
+      catch { this.log({ event: 'app_approval_drift_retention_reset_failed', head: sha }); }
+    };
+    const noteChangedHead = (sha) => {
+      changedHead = sha;
+      observeReplacement(sha);
+    };
     const recordReceiptError = (error, supplemental) => {
       if (!error) return;
       if (supplemental) {
@@ -346,7 +355,7 @@ export class ApprovalGate {
               nativeDeniedHead = sha;
               blockedPull = true;
             } } : undefined,
-            onPullHeadChanged: (sha) => { changedHead = sha; },
+            onPullHeadChanged: noteChangedHead,
           });
         }
       }
@@ -373,7 +382,7 @@ export class ApprovalGate {
         try {
           if (confirmListed) {
             const current = await withGitHubPriority('presentation',
-              () => this.confirmReceiptPull(unapprovedPull, number, head, (sha) => { changedHead = sha; }));
+              () => this.confirmReceiptPull(unapprovedPull, number, head, noteChangedHead));
             if (current?.head.sha === head) unapprovedPull = undefined;
           }
           if (changedHead) await failChangedHead(changedHead);
@@ -400,7 +409,10 @@ export class ApprovalGate {
             if (unapprovedPull !== undefined) {
               if (confirmListed || !this.dependencies.values().some(sharedOnly)) return;
               const current = await this.confirmReceiptPull(unapprovedPull, number, head,
-                (sha) => { lateChangedHead = sha; });
+                (sha) => {
+                  lateChangedHead = sha;
+                  observeReplacement(sha);
+                });
               if (current?.head.sha !== head) return;
             }
             const { error } = await this.revokeReceiptGroups(number, sharedHead, sharedOnly);
