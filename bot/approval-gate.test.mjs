@@ -81,6 +81,9 @@ test('App-owned exact-head authority revokes a dismissed approval independently 
   await f.delivery('pull_request_review', 'dismissed');
   assert.equal(result(f).conclusion, 'failure');
   assert.ok(f.writes.every((write) => write.name === APPROVAL_GATE && write.head_sha === sha('a')));
+  f.reviews.set(1, approved());
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'success', 'a previously classified ordinary head can recover');
 });
 
 test('delayed events cannot authorize a new head using an older approved review', async () => {
@@ -2113,6 +2116,48 @@ test('a PR denial stamps its own receipt separately from queue checks it invalid
   assert.equal(origin(sha('a')), 'ordinary');
   assert.equal(origin(sha('d')), 'unverified_synthetic');
 });
+
+for (const [veto, event] of [['dismissal', 'dismissal'], ['hold', 'hold'], ['hold', 'dismissal'], ['dismissal', 'hold']]) {
+  test(`a confirmed ${veto} during a signed ${event} fences an unclassified SHA until group verification`, async (t) => {
+    const f = queuedFixture();
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const openGate = () => new ApprovalGate({ github: f.github, store, wait: async () => {} });
+    const target = f.payload.merge_group.head_sha;
+    const entry = f.queue.pop();
+    const denied = f.pulls[2];
+    denied.head.sha = target;
+    const peer = pr(4, target);
+    f.pulls.push(peer);
+    f.reviews.set(peer.number, approved(target));
+    const gate = openGate();
+    if (veto === 'dismissal') f.reviews.set(denied.number, [{ ...approved(target)[0], state: 'DISMISSED' }]);
+    else denied.labels = [{ name: 'hold' }];
+    if (event === 'dismissal') {
+      await gate.delivery('pull_request_review', { action: 'dismissed', repository: { full_name: repository },
+        pull_request: denied });
+    } else {
+      await gate.delivery('pull_request', { action: 'labeled', holdApplied: true,
+        repository: { full_name: repository }, pull_request: denied });
+    }
+    if (veto === 'dismissal') f.pulls.splice(2, 1); // Closed: no longer in the open PR list.
+    else denied.head.sha = sha('f');
+    assert.equal(result(f, target).conclusion, 'failure');
+
+    const restarted = openGate();
+    const before = f.writes.length;
+    await restarted.delivery('pull_request_review', { action: 'submitted', repository: { full_name: repository },
+      pull_request: peer });
+    await restarted.reconcile();
+    assert.equal(result(f, target).conclusion, 'failure');
+    assert.ok(!f.writes.slice(before).some((write) => write.head_sha === target && write.conclusion === 'success'));
+    assert.equal(result(f).conclusion, 'success', 'an unrelated ordinary head still approves');
+
+    f.queue.push(entry);
+    await restarted.delivery('merge_group', f.payload);
+    assert.equal(result(f, target).conclusion, 'success');
+  });
+}
 
 test('an early approval denial records an exact built queue head as synthetic', async (t) => {
   const f = queuedFixture();

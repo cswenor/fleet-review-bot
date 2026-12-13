@@ -234,7 +234,7 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload, { noteBlockedPullHead, nativeBlock, onPullHeadChanged, onInitialListFailure } = {}) {
+  async evaluate(eventName, payload, { noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onInitialListFailure } = {}) {
     let failed = false;
     let groupVerified = false;
     const incomplete = [];
@@ -246,14 +246,18 @@ export class ApprovalGate {
       noteBuiltDenial: (sha) => {
         if (!this.#protectsSyntheticHead(sha)) this.#stampOrigin(sha, 'unverified_synthetic');
       },
-      noteBlockedPullHead, nativeBlock, onPullHeadChanged,
-      publishStatus: (sha, state, description, diagnostic, synthetic) => {
+      noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged,
+      publishStatus: (sha, state, description, diagnostic, synthetic, confirmedVeto) => {
         if (state === 'pending' || eventName === 'merge_group' || synthetic) this.#observe(sha);
         if (eventName === 'merge_group') {
           return this.publish(sha, state, description, diagnostic,
             groupVerified ? 'verified_synthetic' : 'unverified_synthetic');
         }
-        if (synthetic) return this.publish(sha, state, description, diagnostic, 'unverified_synthetic');
+        // A pending check or earlier failure alone does not classify the SHA.
+        const ordinary = this.origins.get(sha) === 'ordinary' && this.dependencies.get(sha)?.length === 0;
+        if (synthetic || (confirmedVeto && !ordinary && !this.#protectsSyntheticHead(sha))) {
+          return this.publish(sha, state, description, diagnostic, 'unverified_synthetic');
+        }
         if (state === 'pending' && (this.#awaitsGroupVerification(sha) || this.#protectsSyntheticHead(sha))) return;
         if (state === 'success') {
           // Apply the new fence only at publication, after drift and revocation handling.
@@ -347,6 +351,7 @@ export class ApprovalGate {
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
+            signedVeto: dismissed || held,
             noteBlockedPullHead: dismissed || held ? (reviewedPull) => {
               blockedPull = true;
               unapprovedPull = reviewedPull;

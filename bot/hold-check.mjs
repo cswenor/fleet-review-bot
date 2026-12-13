@@ -102,7 +102,7 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  nativeBlock, onPullHeadChanged, noteBuiltDenial, settleGroup = (resolve) => resolve(),
+  signedVeto, nativeBlock, onPullHeadChanged, noteBuiltDenial, settleGroup = (resolve) => resolve(),
   rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
@@ -141,9 +141,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const pull = event.pull_request;
   const target = group?.head_sha ?? pull?.head?.sha;
   requireData(SHA.test(target), 'Missing event target SHA');
-  const status = async (sha, state, description, diagnostic, synthetic = false) => {
+  const status = async (sha, state, description, diagnostic, synthetic = false, confirmedVeto = false) => {
     requireData(SHA.test(sha), 'Invalid status SHA');
-    if (publishStatus) return publishStatus(sha, state, description, diagnostic, synthetic);
+    if (publishStatus) return publishStatus(sha, state, description, diagnostic, synthetic, confirmedVeto);
     await github.rest.repos.createCommitStatus({ ...repo, sha, state, context: 'merge-gate', description,
       target_url: `${context.serverUrl ?? 'https://github.com'}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}` });
   };
@@ -157,6 +157,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     reviewer = { id: data.id, login };
   };
   let pullHeadBlocked = false;
+  let confirmedVeto = false;
   let nativeDeniedHead;
   let unapprovedPull;
   let headChanged = false;
@@ -192,6 +193,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     const result = inspectPull(candidate, checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
     if (!result.pass && result.sha === target) {
+      if (signedVeto && result.number === pull.number && result.gate.held) confirmedVeto = true;
       pullHeadBlocked = true;
       observeNativeVeto(candidate, result);
     }
@@ -222,7 +224,11 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     requireData(complete, 'Review pagination limit exceeded');
     const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha;
-    if (!approved && sha === target) unapprovedPull = number;
+    if (!approved && sha === target) {
+      unapprovedPull = number;
+      if (signedVeto && number === pull.number
+        && latest?.review.state === 'DISMISSED' && latest.review.commit_id === sha) confirmedVeto = true;
+    }
     requireData(approved, 'Missing configured Review App exact-head approval');
   };
   let stage = 'setup';
@@ -390,7 +396,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage, reason, group_head: target,
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
-    await status(target, 'failure', 'Hold gate blocked or live membership could not be verified', diagnostic, syntheticAlias);
+    await status(target, 'failure', 'Hold gate blocked or live membership could not be verified',
+      diagnostic, syntheticAlias, confirmedVeto);
     if (!group && (base || reviewApp)) {
       // Hold-only callers retain conservative base-wide revocation. When App
       // approvals are required, ordinary unapproved PRs are expected: revoke
