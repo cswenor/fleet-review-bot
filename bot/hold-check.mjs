@@ -102,7 +102,8 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  nativeBlock, onPullHeadChanged, settleGroup = (resolve) => resolve(), rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
+  nativeBlock, onPullHeadChanged, noteSyntheticAlias, settleGroup = (resolve) => resolve(),
+  rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -124,7 +125,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       requireData(complete, 'Review-signal PR pagination limit exceeded');
       let pass = true;
       for (const pr of pulls) {
-        const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead,
+        const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteSyntheticAlias,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -169,8 +170,12 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       noteHeadChange(candidate.number, candidate.head?.sha);
     }
   };
-  const observeQueuePage = onPullHeadChanged && ((entries) => {
-    for (const { pullRequest } of entries) noteHeadChange(pullRequest?.number, pullRequest?.headRefOid);
+  const observeQueuePage = (onPullHeadChanged || noteSyntheticAlias) && ((entries) => {
+    for (const { pullRequest, headCommit } of entries) {
+      noteHeadChange(pullRequest?.number, pullRequest?.headRefOid);
+      // A matching SHA proves synthetic origin, not verified group membership.
+      if (headCommit?.oid === target) noteSyntheticAlias?.(target);
+    }
   });
   const observeNativeVeto = (candidate, inspected) => {
     if (!nativeBlock || candidate?.number !== pull.number) return;

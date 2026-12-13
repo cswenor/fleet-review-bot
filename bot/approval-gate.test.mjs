@@ -1722,6 +1722,41 @@ test('approval receipt origin distinguishes PR failures from unverified and veri
   assert.equal(origin(sha('e')), 'verified_synthetic', 'a failed rediscovery does not erase prior proof');
 });
 
+test('ordinary PR failures record synthetic origin when the PR aliases a live queue head', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store });
+  const target = sha('e');
+  const pull = f.pulls[2];
+  pull.head.sha = target;
+  f.reviews.set(pull.number, approved(target));
+  await gate.delivery('pull_request_review', {
+    action: 'submitted', repository: { full_name: repository }, pull_request: pull,
+  });
+  assert.equal(result(f, target).conclusion, 'failure');
+  assert.equal(store.get('SELECT origin FROM approval_gate_heads WHERE head_sha=?', target).origin, 'unverified_synthetic');
+});
+
+test('empty queue sweeps retain unverified origin until a complete snapshot retires the head', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const newGate = () => new ApprovalGate({ github: f.github, store, wait: async () => {} });
+  const target = sha('e');
+  const entries = f.queue.splice(0);
+  await newGate().delivery('merge_group', f.payload);
+  assert.equal(result(f, target).conclusion, 'failure');
+  const receipt = () => store.get('SELECT origin FROM approval_gate_heads WHERE head_sha=?', target);
+  await newGate().reconcile();
+  assert.equal(receipt()?.origin, 'unverified_synthetic');
+
+  f.queue.push(entries[0]);
+  f.refs.pop();
+  await newGate().reconcile();
+  assert.equal(receipt(), undefined);
+});
+
 test('legacy group receipts retain conservative guards without acquiring verified origin', async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-legacy-origin-'));

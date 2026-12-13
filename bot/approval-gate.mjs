@@ -200,6 +200,7 @@ export class ApprovalGate {
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.#protectsSyntheticHead(sha),
+      noteSyntheticAlias: (sha) => this.#recordOrigin(sha, 'unverified_synthetic'),
       noteBlockedPullHead, nativeBlock, onPullHeadChanged,
       publishStatus: (sha, state, description, diagnostic, synthetic) => {
         if (synthetic || eventName === 'merge_group') {
@@ -486,8 +487,9 @@ export class ApprovalGate {
       if (failures.length) throw new AggregateError(failures, 'Approval-gate reconciliation incomplete');
     } finally {
       if (complete) for (const sha of this.checks.keys()) {
-        // An empty queue skipped ref discovery, so it cannot retire a known group.
-        if (this.observed.has(sha) || (!entries.length && this.#protectsSyntheticHead(sha))) continue;
+        // An empty queue skipped ref discovery, so it cannot retire synthetic evidence.
+        if (this.observed.has(sha) || (!entries.length
+          && (this.origins.get(sha) === 'unverified_synthetic' || this.#protectsSyntheticHead(sha)))) continue;
         this.store?.run('DELETE FROM approval_gate_heads WHERE app_id=? AND repo=? AND head_sha=?',
           this.github.appId, this.github.repo, sha);
         this.checks.delete(sha);
