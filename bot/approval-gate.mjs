@@ -58,7 +58,15 @@ export class ApprovalGate {
       rest: {
         pulls: {
           get: ({ pull_number }) => get(`${this.base}/pulls/${pull_number}`),
-          list: ({ page, per_page }) => get(`${this.base}/pulls?state=open&per_page=${per_page}&page=${page}`),
+          list: ({ page, per_page }, onInitialListFailure) => {
+            const path = `${this.base}/pulls?state=open&per_page=${per_page}&page=${page}`;
+            const request = get(path);
+            if (page !== 1 || !onInitialListFailure) return request;
+            return request.catch((error) => {
+              if (githubRequestNotDispatched(error, 'GET', path)) onInitialListFailure(error);
+              throw error;
+            });
+          },
           listReviews: ({ pull_number, page, per_page }) => get(`${this.base}/pulls/${pull_number}/reviews?per_page=${per_page}&page=${page}`),
         },
         git: { getRef: ({ ref }) => get(`${this.base}/git/ref/${ref}`) },
@@ -226,12 +234,12 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload, { noteBlockedPullHead, nativeBlock, onPullHeadChanged } = {}) {
+  async evaluate(eventName, payload, { noteBlockedPullHead, nativeBlock, onPullHeadChanged, onInitialListFailure } = {}) {
     let failed = false;
     let groupVerified = false;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
-    const pass = await runHoldCheck({ github: this.adapter,
+    const pass = await runHoldCheck({ github: this.adapter, onInitialListFailure,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.#protectsSyntheticHead(sha),
@@ -462,17 +470,21 @@ export class ApprovalGate {
   async reconcile() {
     if (this.now() < this.nextAt) return;
     this.nextAt = this.now() + this.intervalMs;
+    let until;
     try {
-      await this.#reconcileDue();
+      await this.#reconcileDue((error) => {
+        if (error.code === 'github_budget_deferred') until = error.serverBackoffUntil;
+      });
     } catch (error) {
       this.sweep = { lastReturnedAt: this.sweep.lastReturnedAt,
-        failure: deferredSweep(error) || this.now() < this.github.retryAt ? 'deferred' : 'error' };
+        failure: until || deferredSweep(error) || this.now() < this.github.retryAt ? 'deferred' : 'error',
+        ...(until ? { reason: 'github_ledger_backoff', until } : {}) };
       throw error;
     }
     this.sweep = { lastReturnedAt: this.now(), failure: null };
   }
 
-  async #reconcileDue() {
+  async #reconcileDue(onInitialListFailure) {
     this.observed = new Set();
     let complete = false;
     let entries;
@@ -480,7 +492,7 @@ export class ApprovalGate {
     try {
       let refs = [];
       try {
-        try { await this.evaluate('approval_reconcile', { action: 'reconcile' }); }
+        try { await this.evaluate('approval_reconcile', { action: 'reconcile' }, { onInitialListFailure }); }
         catch (error) {
           if (!error.scopedApproval) throw error;
           failures.push(error);

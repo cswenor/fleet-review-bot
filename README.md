@@ -264,7 +264,11 @@ until that sweep. `/health` reports `approvalGateSweep.lastReturnedAt`, when
 the sweep last returned without throwing. This tracks execution, not live
 verification: a refused or unverifiable group can still receive a red check.
 `/health` returns 503 if a sweep throws or the scheduler skips a due sweep
-because the GitHub client is already rate limited. `/ready` is unchanged.
+because the GitHub client is already rate limited. If an active shared GitHub
+backoff blocks the initial open-PR list of a due sweep, `approvalGateSweep`
+reports `failure: "deferred"`, `reason: "github_ledger_backoff"` and `until`
+(the shared backoff deadline in Unix milliseconds, not a later budget reset).
+Later sweep failures do not get this reason. `/ready` is unchanged.
 Only publication receipts and immutable Bot identity are cached; approval,
 hold and queue authority are always read afresh. Unchanged results are not
 republished, avoiding check-event churn and unnecessary review API consumption.
