@@ -111,6 +111,14 @@ function originalBlocker(resultJson, id) {
     finding.id === id && finding.severity === 'blocking' && finding.status === 'new') : undefined;
 }
 
+function matchesBaselineOrigin(claim, prior, blocker) {
+  const origin = blocker?.blocker_origin;
+  return origin?.matches_current === true && prior?.blocker_origin?.matches_current === true
+    && prior.first_review_id === blocker.first_review_id && prior.blocker_origin.sha === origin.sha
+    && claim.file === blocker.file && claim.category === blocker.category && claim.title === blocker.title
+    && claim.scenario === blocker.scenario;
+}
+
 export class Store {
   constructor(path) {
     this.db = new DatabaseSync(path);
@@ -349,6 +357,17 @@ export class Store {
         intent.findings = intent.findings.map((finding) => requiresVerdict(finding) ? finding : assigned[index++]);
         intent.findingsAssigned = true;
       }
+      if (intent.result.pass && !intent.carried_forward_from && intent.result.baselineIds?.length) {
+        const blockers = new Map(this.findings(current.pr, true).map((blocker) => [blocker.id, blocker]));
+        const rejected = new Set(intent.baseline_origin_rejected_ids);
+        for (const id of intent.result.baselineIds) {
+          const claim = intent.findings.find((finding) => finding.id === id);
+          const prior = intent.priorFindings?.find((finding) => finding.id === id);
+          if (!claim || !matchesBaselineOrigin(claim, prior, blockers.get(id))) rejected.add(id);
+        }
+        // Scope must already be fenced if the head changes during judging.
+        if (rejected.size) intent.baseline_origin_rejected_ids = [...rejected];
+      }
       intent.publication_id = current.publication_id ?? current.id;
       intent.publication_state ??= 'pending';
       this.update(current.id, { status: 'publishing', result_json: JSON.stringify(intent) });
@@ -370,7 +389,7 @@ export class Store {
     const candidates = review.findings.filter(({ id, status }) =>
       (status === 'resolved' || proposed.has(id)) && !result.freshPolicyReclassifiedIds?.includes(id));
     if (!candidates.length) return { accepted, unverified };
-    const blockers = new Set(this.findings(pr, true).map(({ id }) => id));
+    const blockers = new Map(this.findings(pr, true).map((blocker) => [blocker.id, blocker]));
     const validated = new Set(verdict?.reason ? undefined : verdict?.validatedPolicyReclassifiedIds);
     const baselines = new Set(result.baselineIds);
     for (const finding of candidates) {
@@ -379,23 +398,41 @@ export class Store {
       if (proposed.has(id)) {
         if (validated.has(id) && status === 'still_open' && ['P2', 'P3'].includes(severity)) accepted.push(finding);
       } else if (baselines.has(id)) {
-        if (verdict?.validatedBaselineIds?.includes(id) && !verdict.reason && status === 'resolved') accepted.push(finding);
+        if (verdict?.validatedBaselineIds?.includes(id) && !verdict.reason && status === 'resolved'
+          && !review.baseline_origin_rejected_ids?.includes(id)
+          && matchesBaselineOrigin(finding, review.priorFindings?.find((prior) => prior.id === id), blockers.get(id))) {
+          accepted.push(finding);
+        }
       } else if (verifiesCodeFix(verdict, id)) accepted.push(finding);
       else unverified.push(id);
     }
     return { accepted, unverified };
   }
   recordVerdict(row, review) {
-    this.#publishingReview(row);
+    const current = this.#publishingReview(row);
     if (review.verdict?.temporaryPolicyIds?.length) {
       review.result.freshPolicyReclassifiedIds = [...new Set([
         ...(review.result.freshPolicyReclassifiedIds ?? []), ...review.verdict.temporaryPolicyIds,
       ])];
     }
     if (!review.carried_forward_from) {
-      const { unverified } = this.#priorSettlements(review, row.pr);
+      const { accepted, unverified } = this.#priorSettlements(review, row.pr);
+      const baselineIds = review.verdict?.validatedBaselineIds;
+      if (baselineIds?.length) {
+        const settled = new Set(accepted.map(({ id }) => id));
+        const rejected = baselineIds.filter((id) => !settled.has(id));
+        if (rejected.length) {
+          review.verdict.validatedBaselineIds = baselineIds.filter((id) => settled.has(id));
+          review.verdict.decision = 'block';
+          review.baseline_origin_rejected_ids = [...new Set([...review.baseline_origin_rejected_ids ?? [], ...rejected])];
+        }
+      }
       if (unverified.length) review.unverifiedResolvedIds = unverified;
       else delete review.unverifiedResolvedIds;
+    }
+    if (review.result.pass) {
+      review.waitingForHuman = review.verdict?.decision === 'ambiguous'
+        && !review.verdict.reason && current.ambiguous_rereviews >= 1;
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }
@@ -444,6 +481,10 @@ export class Store {
   latest(pr, head = null) {
     return head ? this.get("SELECT * FROM reviews WHERE pr=? AND head_sha=? AND status='completed' ORDER BY id DESC LIMIT 1", pr, head)
       : this.get("SELECT * FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
+  }
+  hasBaselineOriginRejectionAfter(pr, reviewId) {
+    return Boolean(this.get(`SELECT 1 FROM reviews WHERE pr=? AND id>?
+      AND json_array_length(result_json, '$.baseline_origin_rejected_ids')>0 LIMIT 1`, pr, reviewId));
   }
   exhaustedFailure(pr, head) {
     return this.get(`SELECT id, reason FROM reviews WHERE pr=? AND head_sha=? AND status='failed'

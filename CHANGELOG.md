@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep blockers open when an unchanged-baseline claim does not match the original finding or its origin is missing. Use a full review on the next run rather than reusing that blocked result.
+
 ## 0.2.10
 
 - **Before upgrading, let all in-flight review carries finish publishing.** If a carry was still pending at upgrade, post `/rereview` after it finishes and wait for a fresh review of the current head before merging. Do not rely on the recovered success ([#77](https://github.com/cswenor/fleet-review-bot/pull/77)).

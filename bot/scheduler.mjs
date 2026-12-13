@@ -830,7 +830,10 @@ export class Scheduler {
       const branchUpdate = CARRY_REASONS.includes(row.reason) && previous?.head_sha !== row.head_sha;
       const explicitCheckRerequest = ['rerequested', 'rerequest_recovered'].includes(row.reason);
       const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
-      const reusable = previousReport?.carry?.kind !== 'deferral_settlement';
+      // Supersession can cancel publication after the origin check. Do not
+      // bypass that rejection by reusing the older completed review.
+      const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
+        && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
         && !explicitCheckRerequest && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr, settledBaseline) : null;
@@ -1343,7 +1346,6 @@ export class Scheduler {
         review.carry.verdict_rescored = true;
       } else if (!review.verdict) review.verdict = await this.verdict.evaluate(review);
       if (review.verdict?.reason === 'verdict_unavailable') review.result.reasons = ['verdict_unavailable'];
-      review.waitingForHuman = review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews >= 1;
     }
     await guard();
     this.store.recordVerdict(row, review);
