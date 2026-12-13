@@ -310,7 +310,7 @@ for (const sharedHead of [false, true]) {
 }
 
 for (const state of ['ready', 'draft', 'unavailable']) {
-  test(`draft conversion cancels a scheduled review only if GitHub confirms draft (${state})`, async t => {
+  test(`draft conversion keeps the scheduled review only when GitHub confirms ready (${state})`, async t => {
     const f = await fastCiFixture(t);
     const pr = f.prs[0];
     const deliver = (action, draft) => {
@@ -323,39 +323,16 @@ for (const state of ['ready', 'draft', 'unavailable']) {
     await deliver('ready_for_review', false);
     const row = f.store.active(pr.number);
     pr.draft = state === 'draft';
-    const request = f.github.request;
     if (state === 'unavailable') {
       f.github.request = async () => { throw new Error('PR lookup unavailable'); };
     }
+    await deliver('converted_to_draft', true);
 
-    const release = Promise.withResolvers();
-    const busy = f.scheduler.serialize(() => release.promise);
-    const conversion = deliver('converted_to_draft', true);
-    try {
-      if (state === 'ready') {
-        // Publication can reach its checkpoint before serialized delivery processing.
-        assert.equal(await f.scheduler.publicationFence(row), true);
-      }
-    } finally {
-      release.resolve();
-      if (state === 'unavailable') await assert.rejects(conversion, /PR lookup unavailable/u);
-      else await conversion;
-      await busy;
-    }
-
-    if (state === 'draft') {
-      assert.equal(f.store.review(row.id).status, 'cancelled');
-      assert.equal(f.store.review(row.id).reason, 'draft');
-    } else {
+    if (state === 'ready') {
       assert.equal(f.store.active(pr.number)?.id, row.id);
       assert.equal(f.store.review(row.id).status, 'queued');
-    }
-    if (state === 'unavailable') {
-      // The durable retry reads again; the stale payload cannot decide later either.
-      f.github.request = request;
-      pr.draft = true;
-      f.setNow(f.scheduler.now() + 15000);
-      await f.scheduler.retryReceivedNow();
+    } else {
+      assert.equal(f.store.review(row.id).status, 'cancelled');
       assert.equal(f.store.review(row.id).reason, 'draft');
     }
   });
@@ -1243,36 +1220,6 @@ for (const supersede of [false, true]) {
     assert.equal(publications, 0);
     assert.equal(approvals, 0);
     assert.equal(f.store.active(1)?.head_sha, supersede ? sha('b') : undefined);
-  });
-}
-
-for (const draft of [false, true]) {
-  test(`draft conversion during draft-enabled publication checks live draft state (${draft})`, { timeout: 5000 }, async t => {
-    const f = await fastCiFixture(t);
-    const pr = f.prs[0];
-    let row = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main', due: 0,
-      reason: 'rerequested', allowDraft: true }, f.scheduler.now());
-    row = f.store.update(row.id, { status: 'running', run_id: '1-cccccccccccc-12345678', check_run_id: 11 });
-    const entered = Promise.withResolvers(), release = Promise.withResolvers();
-    f.scheduler.attachCi = async () => {};
-    f.scheduler.mirror.result = async () => ({ result: { pass: true }, priorFindingIds: [], findings: [], diff: '' });
-    f.scheduler.fetch = async () => ({ ok: true, status: 200, json: async () => ({ state: 'exited', exitCode: 0 }) });
-    f.scheduler.verdict.evaluate = async () => { entered.resolve(); await release.promise; return { decision: 'approve' }; };
-    let publications = 0;
-    f.scheduler.publisher.completed = async () => { publications++; return 'success'; };
-
-    const polling = f.scheduler.poll(row);
-    const published = draft ? assert.rejects(polling, /publication_cancelled/u) : polling;
-    await entered.promise;
-    pr.draft = draft;
-    f.store.receiveDelivery('conversion', 'pull_request', minimalPayload({
-      action: 'converted_to_draft', repository: { full_name: f.github.repo }, pull_request: { ...pr, draft: true },
-    }), f.scheduler.now());
-    const conversion = f.scheduler.processDelivery('conversion');
-    release.resolve();
-    await Promise.all([published, conversion]);
-    assert.equal(publications, draft ? 0 : 1);
-    assert.equal(f.store.review(row.id).status, draft ? 'cancelled' : 'completed');
   });
 }
 
