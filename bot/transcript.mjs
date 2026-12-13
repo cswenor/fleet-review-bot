@@ -119,8 +119,8 @@ function isReadSelector(suffix) {
 
 export function* resolutionCitations(text) {
   if (typeof text !== 'string') return;
-  // A comma belongs to the line list, not the boundary of a valid prefix.
-  for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`);]|\.(?=$|[\s`);]))/gu)) {
+  // Only a comma before a prose word (separated by whitespace) ends a bare citation.
+  for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`);]|\.(?!\d)|,(?=\s+\p{L}))/gu)) {
     const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
     if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${match[2]}`)) {
       yield { path, lines: match[2] };

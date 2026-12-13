@@ -307,7 +307,8 @@ test('closure requires each supplied prior finding exactly once with an explicit
   assert.equal(check([{ ...finding, status: 'still_open', resolution_reason: '' }]).pass, true);
   const realReason = 'apps/worker/src/runners/infra-alert.ts:329-349 loads … apps/worker/src/lib/infra-review.ts:432-453 …';
   for (const citation of [realReason, 'path:12', 'path:12-30', 'path:12,40', 'path:12-30,40',
-    '`path:12-30`', 'path:12)', 'path:12.', 'Fixed at `path:12`, before retrying.', 'path:12;', 'path:12-30,40-50',
+    '`path:12-30`', 'path:12)', 'path:12.', 'Fixed at path:12, before retrying.',
+    'Fixed at `path:12`, before retrying.', 'path:12;', 'path:12-30,40-50',
     './src/example.mjs:12', '/work/repo/src/example.mjs:12', 'review/head/src/example.mjs:12',
     'review/base/src/example.mjs:12', 'review/head/CLAUDE.md:12', 'review/base/removed.mjs:1',
     './review/head/CLAUDE.md:12', '/work/repo/review/base/removed.mjs:1',

@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { resolutionCitations } from './transcript.mjs';
 
 const MAX_ROLLBACK_PATHS = 100;
 
@@ -20,13 +19,12 @@ export function rollbackRemovedPaths(...receipts) {
     }
     for (const finding of receipt.findings ?? []) {
       if (finding.status !== 'resolved') continue;
-      const citation = `review/original/${finding.id}.txt`;
-      for (const { path } of resolutionCitations(finding.resolution_reason)) {
-        if (path !== citation) continue;
-        const source = receipt.priorFindings?.find(({ id }) => id === finding.id)?.blocker_origin?.file;
-        if (!add(source)) return null;
-        break;
-      }
+      // An original-file reference is a potential rollback dependency even if
+      // its line list was rejected and a different citation justified settlement.
+      const reference = `review/original/${finding.id}.txt:`;
+      if (typeof finding.resolution_reason !== 'string' || !finding.resolution_reason.includes(reference)) continue;
+      const source = receipt.priorFindings?.find(({ id }) => id === finding.id)?.blocker_origin?.file;
+      if (!add(source)) return null;
     }
   }
   return [...paths];

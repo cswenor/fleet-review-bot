@@ -300,7 +300,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const rollbackPrior = { ...deltaPrior, result_json: JSON.stringify({
     ...JSON.parse(deltaPrior.result_json), priorFindings: deletionPriors,
     findings: [{ ...originalBlocker, id: deletionPriors[0].id, status: 'resolved',
-      resolution_reason: `Removed the original entry point at ${originPath}:1.` }],
+      resolution_reason: `Removed the original entry point at ${originPath}:1,0 and updated feature.txt:1.` }],
     verdict: { decision: 'approve', validatedCodeFixIds: [deletionPriors[0].id] },
   }) };
   assert.equal((await mirror.carry({ ...sameHead, head_sha: followup }, rollbackPrior, pr)).carried_forward_from, followup);
