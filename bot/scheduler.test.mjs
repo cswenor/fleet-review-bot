@@ -338,6 +338,55 @@ for (const state of ['ready', 'draft', 'unavailable']) {
   });
 }
 
+for (const state of ['ready', 'draft', 'unavailable']) {
+  test(`draft synchronize preserves an accepted /rereview only when GitHub confirms ready (${state})`, async t => {
+    const f = await fastCiFixture(t);
+    const pr = f.prs[0];
+    const repo = { full_name: f.github.repo };
+    const deliver = (id, event, payload) => {
+      f.store.receiveDelivery(id, event, minimalPayload({ repository: repo, ...payload }), f.scheduler.now());
+      return f.scheduler.processDelivery(id);
+    };
+    await deliver('ready', 'pull_request', { action: 'ready_for_review', pull_request: pr });
+    await deliver('command', 'issue_comment', { action: 'created',
+      issue: { number: pr.number, pull_request: {} },
+      comment: { id: 700, created_at: new Date(f.scheduler.now()).toISOString(), body: '/rereview', user: builder },
+    });
+    const row = f.store.active(pr.number);
+    assert.equal(row.reason, 'comment_rereview');
+
+    const publisher = new Publisher({ github: f.github, store: f.store });
+    f.scheduler.publisher.draft = publisher.draft.bind(publisher);
+    f.github.paginate = async () => [];
+    pr.draft = state === 'draft';
+    const published = [];
+    f.github.request = async (method, path, body) => {
+      if (method === 'POST' && path === `/repos/${f.github.repo}/check-runs`) {
+        published.push(body.external_id);
+        return { id: 701 };
+      }
+      assert.equal(method, 'GET');
+      assert.equal(path, `/repos/${f.github.repo}/pulls/${pr.number}`);
+      if (state === 'unavailable') throw new Error('PR lookup unavailable');
+      return pr;
+    };
+    const synchronize = deliver('sync', 'pull_request', { action: 'synchronize', pull_request: { ...pr, draft: true } });
+    if (state === 'unavailable') await assert.rejects(synchronize, /PR lookup unavailable/);
+    else await synchronize;
+
+    if (state === 'ready') {
+      assert.equal(f.store.active(pr.number)?.id, row.id);
+      assert.equal(f.store.review(row.id).reason, 'comment_rereview');
+    } else {
+      assert.equal(f.store.review(row.id).status, 'cancelled');
+      assert.equal(f.store.review(row.id).reason, 'draft');
+    }
+    assert.deepEqual(published, state === 'draft' ? [`draft:${pr.number}:${pr.head.sha}`] : []);
+    assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='sync'").state,
+      state === 'unavailable' ? 'received' : 'processed');
+  });
+}
+
 for (const state of ['open', 'closed']) {
   for (const legacy of [false, true]) {
     test(`a draft check rerequest stays bound to its ${state} PR on a shared head (legacy: ${legacy})`, async t => {
