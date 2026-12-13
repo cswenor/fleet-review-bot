@@ -1701,6 +1701,60 @@ test('restart resumes original publication after accepted COMMENT or ambiguous c
   }
 });
 
+test('superseding an origin-rejected publication cannot reuse an older review', async (t) => {
+  const f = await fixture(t);
+  const original = publicationRow(f);
+  const first = verdictReport(f);
+  first.findings = [{ severity: 'blocking', status: 'new', file: 'a.mjs', line: 4,
+    title: 'Missing guard', scenario: 'Unsupported path fails', category: 'correctness' }];
+  first.verdict = { decision: 'block' };
+  f.store.publicationIntent(original, first);
+  f.store.completePublication(original, first, 'failure', 2);
+
+  const rejected = publicationRow(f);
+  const review = verdictReport(f);
+  review.priorFindings = f.store.findings(1, true);
+  const [blocker] = review.priorFindings;
+  review.result.baselineIds = [blocker.id];
+  review.findings = [{ ...blocker, status: 'resolved', scenario: 'Different defect',
+    baseline_base_line: 3, introduced_by_pr: false }];
+  review.verdict = { decision: 'approve', validatedBaselineIds: [blocker.id] };
+  f.store.publicationIntent(rejected, review);
+  f.store.recordVerdict(rejected, review);
+
+  const getPr = f.github.request;
+  let liveHead = sha('b');
+  f.github.request = async () => {
+    const pr = await getPr();
+    pr.head.sha = liveHead;
+    return pr;
+  };
+  await assert.rejects(f.scheduler.checkpoint(rejected, review), /publication_cancelled/u);
+  assert.equal(f.store.review(rejected.id).status, 'cancelled');
+  assert.equal(f.store.latest(1).id, original.id);
+
+  let carries = 0, prepared;
+  f.scheduler.mirror.carry = async () => { carries++; return null; };
+  f.scheduler.mirror.prepare = async (...args) => { prepared = args; return { base_sha: sha('d') }; };
+  const start = async () => {
+    const row = await f.scheduler.enqueue({ pr: 1, head_sha: liveHead, base_ref: 'main', due: 0, reason: 'synchronize' });
+    await f.scheduler.start(row);
+    return f.store.review(row.id);
+  };
+  const next = await start();
+  assert.equal(prepared[6], false, 'the cancelled rejection disallows delta from the older review');
+  assert.equal(carries, 0, 'the older verdict cannot carry either');
+
+  const full = { ...verdictReport(f), head_sha: liveHead, verdict: { decision: 'block' },
+    findings: [{ ...blocker, status: 'still_open' }] };
+  f.store.publicationIntent(next, full);
+  f.store.completePublication(next, full, 'failure', 3);
+  liveHead = sha('e');
+  await start();
+  assert.equal(prepared[6], true, 'a newer completed full review restores delta eligibility');
+  assert.equal(carries, 1);
+});
+
 test('conversation evidence survives a completed non-pass review after the findings were judged', async (t) => {
   const f = await fixture(t);
   const judged = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' }, 1);

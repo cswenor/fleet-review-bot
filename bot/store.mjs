@@ -470,6 +470,10 @@ export class Store {
     return head ? this.get("SELECT * FROM reviews WHERE pr=? AND head_sha=? AND status='completed' ORDER BY id DESC LIMIT 1", pr, head)
       : this.get("SELECT * FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
   }
+  hasBaselineOriginRejectionAfter(pr, reviewId) {
+    return Boolean(this.get(`SELECT 1 FROM reviews WHERE pr=? AND id>?
+      AND json_extract(result_json, '$.baseline_origin_rejected')=1 LIMIT 1`, pr, reviewId));
+  }
   exhaustedFailure(pr, head) {
     return this.get(`SELECT id, reason FROM reviews WHERE pr=? AND head_sha=? AND status='failed'
       AND attempt>=2 ORDER BY id DESC LIMIT 1`, pr, head);
