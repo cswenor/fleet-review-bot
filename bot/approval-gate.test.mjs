@@ -1723,6 +1723,179 @@ test('approval receipt origin distinguishes PR failures from unverified and veri
   assert.equal(openGate().isKnownSyntheticHead(sha('e')), false);
 });
 
+for (const context of ['group delivery', 'legacy receipt', 'direct alias denial']) {
+  test(`App cannot approve a shared SHA with unverified ${context}`, async (t) => {
+    const f = queuedFixture();
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const openGate = () => new ApprovalGate({ github: f.github, store, wait: async () => {} });
+    const target = f.payload.merge_group.head_sha;
+    const peers = [f.pulls[2], pr(4, target)];
+    peers[0].head.sha = target;
+    f.pulls.push(peers[1]);
+    for (const { number } of peers) f.reviews.set(number, approved(target));
+    const submit = (gate, pull) => gate.delivery('pull_request_review', {
+      action: 'submitted', repository: { full_name: repository }, pull_request: pull,
+    });
+
+    if (context === 'direct alias denial') await submit(openGate(), peers[0]);
+    const member = f.queue.pop();
+    if (context !== 'direct alias denial') await openGate().delivery('merge_group', f.payload);
+    if (context === 'legacy receipt') store.run('UPDATE approval_gate_heads SET origin=NULL WHERE head_sha=?', target);
+    const before = f.writes.length;
+    const gate = openGate();
+    // An ordinary denial followed by a different PR's approval must not
+    // erase the check's group context while the built entry is absent.
+    f.reviews.set(peers[0].number, []);
+    await submit(gate, peers[0]);
+    f.reviews.set(peers[0].number, approved(target));
+    await submit(openGate(), peers[1]);
+    await openGate().reconcile();
+    assert.equal(result(f, target).conclusion, 'failure');
+    assert.ok(!f.writes.slice(before).some((write) => write.head_sha === target && write.conclusion === 'success'));
+    assert.equal(result(f, f.pulls[0].head.sha).conclusion, 'success', 'ordinary PR approval is unchanged');
+
+    f.queue.push(member);
+    await openGate().delivery('merge_group', f.payload);
+    assert.equal(result(f, target).conclusion, 'success');
+  });
+}
+
+test('an unseen unverified group survives restart and ages out through scheduled pruning', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  const root = await mkdtemp(join(tmpdir(), 'approval-retention-'));
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  const openGate = () => new ApprovalGate({ github: f.github, store, now: f.gate.now, wait: async () => {} });
+  const target = f.payload.merge_group.head_sha;
+  f.queue.pop();
+  f.refs.pop();
+  await openGate().delivery('merge_group', f.payload);
+  await openGate().reconcile(); // Another built entry is visible; this SHA is not.
+  assert.equal(result(f, target).conclusion, 'failure');
+
+  const gate = openGate();
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, now: f.gate.now,
+    retentionDays: 2, workRoot: root, sessionsRoot: root, mergeLaneEnabled: false });
+  f.advance(86400000);
+  await scheduler.prune();
+  const peer = f.pulls[2];
+  peer.head.sha = target;
+  f.reviews.set(peer.number, approved(target));
+  const submit = () => gate.delivery('pull_request_review', {
+    action: 'submitted', repository: { full_name: repository }, pull_request: peer,
+  });
+  await submit();
+  assert.equal(result(f, target).conclusion, 'failure');
+
+  // Subsequent absence starts a new window, rather than inheriting the old one.
+  peer.state = 'closed';
+  f.pulls.pop();
+  await gate.reconcile();
+  f.advance(86400001);
+  await scheduler.prune();
+  peer.state = 'open';
+  f.pulls.push(peer);
+  await submit();
+  assert.equal(result(f, target).conclusion, 'failure');
+  f.pulls.pop();
+  peer.state = 'closed';
+  await gate.reconcile();
+  f.advance(2 * 86400000 + 1);
+  await scheduler.prune();
+  peer.state = 'open';
+  f.pulls.push(peer);
+  await submit();
+  assert.equal(result(f, target).conclusion, 'success', 'the expired receipt no longer fences the PR');
+});
+
+test('failed check lookup and precautionary revocation do not prevent receipt expiry', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now, wait: async () => {} });
+  const target = f.payload.merge_group.head_sha;
+  f.queue.pop();
+  f.refs.pop();
+  const paginate = f.github.paginate;
+  f.github.paginate = async () => { throw new Error('check lookup unavailable'); };
+  await assert.rejects(gate.delivery('merge_group', f.payload), /could not be fully revoked/);
+  f.github.paginate = paginate;
+  await gate.reconcile();
+
+  f.advance(86400000);
+  const graphql = f.github.graphql;
+  f.github.graphql = async () => { throw new Error('queue discovery unavailable'); };
+  await assert.rejects(gate.reconcile(), /queue discovery unavailable/);
+  f.github.graphql = graphql;
+
+  f.advance(86400001);
+  await gate.reconcile();
+  gate.prune(f.gate.now() - 2 * 86400000);
+  const peer = f.pulls[2];
+  peer.head.sha = target;
+  f.reviews.set(peer.number, approved(target));
+  await gate.delivery('pull_request_review', {
+    action: 'submitted', repository: { full_name: repository }, pull_request: peer,
+  });
+  assert.equal(result(f, target).conclusion, 'success', 'the failed sweep did not restart the absence window');
+});
+
+test('an unknown receipt does not suppress drift revocation for a group sharing its SHA', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const openGate = () => new ApprovalGate({ github: f.github, store });
+  const sharedHead = f.pulls[0].head.sha;
+  const peer = f.pulls[2];
+  peer.head.sha = sharedHead;
+  f.reviews.set(peer.number, approved(sharedHead));
+  await openGate().reconcile();
+  assert.equal(result(f, sha('d')).conclusion, 'success');
+  store.run('UPDATE approval_gate_heads SET origin=NULL WHERE head_sha=?', sharedHead);
+
+  const next = sha('9');
+  f.queue.push({ position: 3, state: 'QUEUED', headCommit: null, baseCommit: null,
+    pullRequest: { number: peer.number, headRefOid: next } });
+  await openGate().delivery('pull_request_review', {
+    action: 'submitted', repository: { full_name: repository }, pull_request: peer,
+  });
+  assert.equal(result(f, sha('d')).conclusion, 'failure');
+  assert.equal(result(f, next).conclusion, 'failure');
+});
+
+test('an unresolved group receipt prevents a PR evaluation from retaining an earlier green check', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const openGate = () => new ApprovalGate({ github: f.github, store, wait: async () => {} });
+  const target = f.payload.merge_group.head_sha;
+  const member = f.queue.pop();
+  f.pulls[2].head.sha = target;
+  f.reviews.set(3, approved(target));
+  const submit = () => openGate().delivery('pull_request_review', {
+    action: 'submitted', repository: { full_name: repository }, pull_request: f.pulls[2],
+  });
+  await submit();
+  assert.equal(result(f, target).conclusion, 'success');
+
+  const request = f.github.request;
+  f.github.request = async (method, path, body) => {
+    if (method === 'PATCH') throw new Error('check update unavailable');
+    return request(method, path, body);
+  };
+  await assert.rejects(openGate().delivery('merge_group', f.payload), /could not be fully revoked/);
+  f.github.request = request;
+
+  await submit();
+  assert.equal(result(f, target).conclusion, 'failure');
+  assert.match(result(f, target).output.summary, /Queue membership unverified/u);
+
+  f.queue.push(member);
+  await openGate().delivery('merge_group', f.payload);
+  assert.equal(result(f, target).conclusion, 'success');
+});
+
 test('a PR denial stamps its own receipt separately from queue checks it invalidates', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');

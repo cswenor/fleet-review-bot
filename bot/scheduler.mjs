@@ -1839,6 +1839,7 @@ export class Scheduler {
   }
   async prune() {
     const cutoff = this.now() - this.retentionDays * 86400000;
+    this.approvalGate?.prune(cutoff);
     const active = new Set(this.store.all("SELECT run_id FROM reviews WHERE status IN ('running','queued','publishing')").map((row) => row.run_id));
     for (const root of [this.workRoot, this.sessionsRoot]) {
       for (const name of await readdir(root)) {

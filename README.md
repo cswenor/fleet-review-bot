@@ -260,7 +260,13 @@ summary. Indirect PR-event and reconciliation fallback revocations retain their
 generic summaries.
 
 Known head/check receipts are scoped to App and repository in SQLite and survive
-restart. A remote write first makes its durable receipt unknown, so a crash or
+restart. For an unverified group receipt, the `RETENTION_DAYS` window starts at
+the first complete sweep that misses the head after its last recorded
+observation. A later recorded observation resets that window. Near expiry,
+pruning can run before the next sweep records a replacement PR head first
+seen during drift handling (TASK-292). An expired receipt no longer blocks
+PR-only approval for that SHA.
+A remote write first makes its durable receipt unknown, so a crash or
 lost response forces a GitHub read before any publication shortcut. Incomplete
 PR/queue discovery or revocation fails the refresh and attempts to revoke every
 known check; receipts remain until a complete live snapshot proves a head retired.
@@ -288,7 +294,7 @@ a manifest alone cannot enforce repository selection.
 Do not add workflow concurrency to the gate or its caller: GitHub replaces pending runs even with `cancel-in-progress: false`, which can discard a held PR's status revocation. Every trigger must run its live-state evaluation.
 
 Because commit statuses are SHA-scoped, the gate checks every open PR sharing the event head, across paginated live membership, before granting success. A held/draft/incomplete PR on another branch with the same commit conservatively blocks that shared authority.
-PR events also refuse to authorize a head currently used by an observed synthetic queue entry: only a merge-group evaluation may grant that authority. Queue lookups cover every base represented in open PRs; unavailable membership fails closed.
+PR events also refuse to authorize a head currently used by an observed synthetic queue entry: only a merge-group evaluation may grant that authority. A missing queue entry does not override an existing App receipt with unverified or unknown group provenance. Queue lookups cover every base represented in open PRs; unavailable membership fails closed.
 
 GitHub webhooks/checks are asynchronous. For an emergency hold after auto-merge is armed or a queue group starts, also disable auto-merge/dequeue the PR and verify removal; a delayed workflow cannot revoke a merge GitHub already completed. Do not describe label delivery as a synchronous atomic merge fence.
 
