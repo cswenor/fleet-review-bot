@@ -54,8 +54,10 @@ export class Publisher {
         || current.check_run_id !== row.check_run_id) throw new Error('publication_cancelled');
     };
     const appId = Number(this.github.appId ?? REVIEW_APP_ID);
+    // Presentation cleanup must not start or join the shared installation-token refresh.
+    const options = { cachedTokenOnly: true };
     const checks = await this.github.paginate(
-      `/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?check_name=codex-review&app_id=${appId}&filter=all`, 'check_runs', guard);
+      `/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?check_name=codex-review&app_id=${appId}&filter=all`, 'check_runs', guard, options);
     for (const check of checks) {
       if (check.app?.id !== appId || check.name !== 'codex-review'
         || check.head_sha !== row.head_sha || check.external_id !== row.check_external_id) continue;
@@ -63,7 +65,7 @@ export class Publisher {
       if (check.id === row.check_run_id) continue;
       if (check.status === 'queued' || check.status === 'in_progress') {
         // GitHub treats neutral as passing; a newer orphan must not mask a failure.
-        await this.terminal({ ...row, check_run_id: check.id }, 'cancelled', 'Late check for a terminal review attempt.', guard);
+        await this.terminal({ ...row, check_run_id: check.id }, 'cancelled', 'Late check for a terminal review attempt.', guard, options);
       }
     }
     // A later POST from the same attempt can still appear after this listing.
@@ -149,7 +151,7 @@ export class Publisher {
     await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'in_progress', started_at: new Date(this.now()).toISOString() }, guard);
   }
-  async terminal(row, conclusion, summary, guard) {
+  async terminal(row, conclusion, summary, guard, options) {
     if (!row.check_run_id) return;
     if (guard) guard();
     // An uncertain terminal PATCH must not leave an older output receipt reusable.
@@ -159,7 +161,7 @@ export class Publisher {
     }
     await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(),
-      output: { title: `codex-review ${conclusion} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } }, guard);
+      output: { title: `codex-review ${conclusion} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } }, guard, options);
   }
   async draft(pr, head_sha, guard = async () => {}) {
     const identity = { check_external_id: `draft:${pr}:${head_sha}`, head_sha };

@@ -4154,6 +4154,66 @@ test('a slow orphan lookup does not block a hold delivery for another PR', async
   assert.deepEqual(writes, [], 'a check that became canonical during lookup is not cancelled');
 });
 
+test('cold orphan cleanup cannot consume the auth refresh of a concurrent approval read', async t => {
+  const { store, scheduler, setNow } = await fixture(t);
+  const row = store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+  const late = { id: 92, app: { id: 1001 }, name: 'codex-review', head_sha: row.head_sha,
+    external_id: 'review:1:attempt', status: 'queued' };
+  store.update(row.id, { status: 'failed', check_external_id: late.external_id, check_cleanup_scans: 3, check_cleanup_at: 0 });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const release = Promise.withResolvers();
+  let blockRefresh = false, presentationRemaining = 1, installations = 0;
+  const github = new GitHubApp({ repo: scheduler.github.repo, appId: late.app.id, now: scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    budget: {
+      reserve(priority) {
+        if (priority === 'presentation' && presentationRemaining-- <= 0) {
+          throw new GitHubBudgetDeferred(priority, scheduler.now() + 1000, 'reserve');
+        }
+      },
+      settle() {},
+    },
+    fetchImpl: async (url, options) => {
+      if (url.endsWith('/installation')) {
+        installations++;
+        if (blockRefresh) await release.promise;
+        return Response.json({ id: 3 });
+      }
+      if (url.endsWith('/access_tokens')) {
+        return Response.json({ token: 'fixture', expires_at: new Date(scheduler.now() + 3600000).toISOString() });
+      }
+      if (url.includes('/pulls?')) return Response.json([]);
+      if (url.endsWith('/pulls/2')) return Response.json({ state: 'open' });
+      if (url.includes('/check-runs?')) return Response.json({ check_runs: [late] });
+      if (url.endsWith(`/check-runs/${late.id}`) && options.method === 'PATCH') {
+        return Response.json(Object.assign(late, JSON.parse(options.body)));
+      }
+      throw new Error(`Unexpected request: ${options.method} ${url}`);
+    },
+  });
+  scheduler.github = github;
+  scheduler.publisher = new Publisher({ store, github, now: scheduler.now });
+  await scheduler.tickNow();
+  assert.equal(installations, 1);
+  setNow(scheduler.now() + 3400000);
+  blockRefresh = true;
+  const sweep = scheduler.executionPump();
+  await new Promise(resolve => setImmediate(resolve));
+  const approvalRead = github.request('GET', `/repos/${github.repo}/pulls/2`);
+  release.resolve();
+  const [, pr] = await Promise.all([sweep, approvalRead]);
+  assert.equal(pr.state, 'open');
+  assert.equal(installations, 2, 'only the approval read refreshed authentication');
+  assert.equal(presentationRemaining, 1, 'cleanup deferred before spending any auth charge');
+  assert.equal(late.status, 'queued');
+
+  presentationRemaining = 2;
+  await scheduler.tickNow();
+  await scheduler.executionPump();
+  assert.equal(installations, 2, 'warm cleanup reuses the approval token for listing and cancellation');
+  assert.equal(late.conclusion, 'cancelled');
+});
+
 test('failed queued creation releases its lease and restart adopts only the exact external identity', async t => {
   const f = await fixture(t);
   const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);

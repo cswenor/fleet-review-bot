@@ -1396,6 +1396,7 @@ export class Scheduler {
         await withGitHubPriority('presentation', () => this.publisher.settleOrphanedChecks(row, allowed));
       } catch (error) {
         if (error.message === 'publication_cancelled') continue;
+        if (error.message === 'github_cached_token_unavailable') break;
         if (error.code === 'github_budget_deferred') {
           this.reconcileSoon(Math.max(1000, error.retryAt - this.now()));
           break;
