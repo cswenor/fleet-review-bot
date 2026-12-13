@@ -181,6 +181,15 @@ export class ApprovalGate {
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
       noteBlockedPullHead, nativeBlock, onPullHeadChanged,
+      freshApprovalNeeded: (number, sha) => {
+        // Pending and cancelled work does not replace a settled full review.
+        // A carried verdict is not a fresh review of this exact PR/head.
+        const latest = this.store?.get(`SELECT status, conclusion FROM reviews
+          WHERE pr=? AND head_sha=? AND base_ref='main'
+          AND (status IN ('failed','completed') OR (status='publishing' AND conclusion='neutral'))
+          AND json_extract(result_json,'$.carried_forward_from') IS NULL ORDER BY id DESC LIMIT 1`, number, sha);
+        return latest && (latest.status !== 'completed' || latest.conclusion !== 'success');
+      },
       publishStatus: (sha, state, description, diagnostic) => {
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
@@ -212,6 +221,21 @@ export class ApprovalGate {
       throw error;
     }
     return pass && !failed;
+  }
+
+  async reviewSettled(row) {
+    // Existing checks may have been published before this settled result. Use
+    // the same live PR/queue evaluation as a review webhook, even for attempts
+    // that ended before posting any native review. A missed refresh is swept.
+    if (![...this.affectedPull(row.pr, row.head_sha)].some((sha) => this.checks.has(sha))) return;
+    try {
+      await this.delivery('pull_request_review', {
+        action: 'submitted', repository: { full_name: this.github.repo },
+        pull_request: { number: row.pr, head: { sha: row.head_sha } },
+      });
+    } catch {
+      this.log({ event: 'app_approval_review_refresh_failed', pr: row.pr, head: row.head_sha });
+    }
   }
 
   isSignedRevocation(event, payload) {

@@ -940,12 +940,14 @@ export class Scheduler {
     if (this.pendingCancels.has(row.id)) return this.cancel(row.pr, this.pendingCancels.get(row.id));
     if ((current.result_json || current.execution_exit_json) && ['github_timeout', 'mirror_timeout'].includes(reason)) {
       // An unavailable publisher does not erase its durable identity or rerun the reviewer.
-      this.store.update(row.id, { reason, conclusion: 'neutral' });
+      const failed = this.store.update(row.id, { reason, conclusion: 'neutral' });
+      await this.approvalGate?.reviewSettled(failed);
       try { await this.publisher.terminal(row, 'neutral', reason); }
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
       return;
     }
-    this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now() });
+    const failed = this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now() });
+    await this.approvalGate?.reviewSettled(failed);
     await this.publisher.terminal(row, 'neutral', reason);
     if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),
       reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) });
@@ -1301,6 +1303,8 @@ export class Scheduler {
       catch (error) {
         if (this.deferBudget(error, row.pr, 'approval')) return;
         if (error.message !== 'publication_cancelled') this.recordPollFailure(completed, error, 'approval_reconcile_pending');
+      } finally {
+        await this.approvalGate?.reviewSettled(completed);
       }
       this.reconcileSoon(0);
       if (review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews < 1) {

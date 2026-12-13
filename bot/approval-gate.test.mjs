@@ -22,7 +22,7 @@ const pr = (number, head = sha('a')) => ({ number, state: 'open', draft: false, 
 const approved = (head = sha('a')) => [{ id: 1, user: bot, state: 'APPROVED', commit_id: head,
   submitted_at: '2026-11-12T12:00:00Z' }];
 
-function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository } = {}) {
+function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository, store = null } = {}) {
   const root = `/repos/${repo}`;
   const checks = [];
   const writes = [];
@@ -63,7 +63,7 @@ function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository } =
       throw new Error(`Unexpected fixture endpoint: ${method} ${path}`);
     },
   };
-  const gate = new ApprovalGate({ github, now: () => clock, log: (event) => logs.push(event) });
+  const gate = new ApprovalGate({ github, store, now: () => clock, log: (event) => logs.push(event) });
   const delivery = (event, action, pull = pulls[0]) => gate.delivery(event,
     { action, repository: { full_name: repo }, pull_request: pull });
   return { gate, github, checks, writes, logs, reviews, pulls, delivery, advance: (ms = 300001) => { clock += ms; } };
@@ -80,6 +80,63 @@ test('App-owned exact-head authority revokes a dismissed approval independently 
   await f.delivery('pull_request_review', 'dismissed');
   assert.equal(result(f).conclusion, 'failure');
   assert.ok(f.writes.every((write) => write.name === APPROVAL_GATE && write.head_sha === sha('a')));
+});
+
+test('a later admission failure or inconclusive same-head review revokes App authority until a full pass', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const head = sha('a');
+  const group = sha('d');
+  const pulls = [pr(1), pr(2)];
+  const queue = [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
+    pullRequest: { number: 1, headRefOid: head } }];
+  const refs = [{ ref: 'refs/heads/gh-readonly-queue/main/pr-1-fixture', object: { sha: group } }];
+  const f = fixture({ store, pulls, queue, refs });
+  const enqueue = () => store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: f.gate.now(),
+    reason: 'comment_rereview' }, f.gate.now());
+  const settle = (conclusion, status = 'completed', report = null) =>
+    store.update(enqueue().id, { status, conclusion, result_json: report && JSON.stringify(report) });
+
+  settle('success');
+  await f.gate.reconcile();
+  assert.equal(result(f).conclusion, 'success');
+  assert.equal(result(f, group).conclusion, 'success');
+
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: f.gate,
+    publisher: new Publisher({ github: f.github, store }), mode: 'advisory', mergeLaneEnabled: false });
+  await scheduler.fail(enqueue(), 'policy_unavailable');
+  assert.equal(result(f).conclusion, 'failure');
+  assert.match(result(f).output.summary, /fresh passing review is needed/);
+  assert.equal(result(f, group).conclusion, 'failure');
+
+  settle('success');
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'success');
+  f.advance();
+  await f.gate.reconcile();
+  assert.equal(result(f, group).conclusion, 'success');
+
+  settle('neutral');
+  settle('success', 'completed', { carried_forward_from: sha('b') });
+  f.advance();
+  await f.gate.reconcile();
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal(result(f, group).conclusion, 'failure');
+
+  // The GitHub check is SHA-scoped while both PRs are open, not the review ledger.
+  queue.pop();
+  pulls.shift();
+  await f.delivery('pull_request_review', 'submitted', pulls[0]);
+  assert.equal(result(f).conclusion, 'success');
+  assert.deepEqual(f.reviews.get(1), approved());
+
+  pulls.unshift(pr(1));
+  settle('success');
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'success');
+  f.reviews.set(1, [{ ...approved()[0], state: 'CHANGES_REQUESTED' }]);
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'failure');
 });
 
 test('delayed events cannot authorize a new head using an older approved review', async () => {
