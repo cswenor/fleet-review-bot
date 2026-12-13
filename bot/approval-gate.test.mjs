@@ -6,6 +6,7 @@ import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Store } from './store.mjs';
 import { GitHubBudget, githubPriority } from './github-budget.mjs';
 import { GitHubApp } from './github-app.mjs';
@@ -1687,6 +1688,85 @@ for (const [stage, reason, arrange, member] of [
   });
 }
 
+test('approval receipt origin distinguishes PR failures from unverified and verified groups after restart', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const openGate = () => new ApprovalGate({ github: f.github, store, wait: async () => {} });
+  const origin = (head) => store.get('SELECT origin FROM approval_gate_heads WHERE head_sha=?', head).origin;
+  const gate = openGate();
+  const member = f.queue.pop();
+  f.reviews.set(2, []);
+  await gate.delivery('pull_request_review', {
+    action: 'submitted', repository: { full_name: repository }, pull_request: f.pulls[1],
+  });
+  assert.equal(result(f, sha('b')).conclusion, 'failure');
+  assert.equal(origin(sha('b')), 'ordinary');
+
+  await gate.delivery('merge_group', f.payload);
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+  assert.equal(origin(sha('e')), 'unverified_synthetic');
+  const restarted = openGate();
+  assert.equal(restarted.isKnownSyntheticHead(sha('b')), false);
+  assert.equal(restarted.isKnownSyntheticHead(sha('e')), false);
+
+  f.queue.push(member);
+  const writes = f.writes.length;
+  await restarted.delivery('merge_group', f.payload);
+  assert.equal(f.writes.length, writes, 'proof upgrades the origin even if the check remains failed');
+  assert.equal(origin(sha('e')), 'verified_synthetic');
+  const verified = openGate();
+  assert.equal(verified.isKnownSyntheticHead(sha('e')), true);
+  f.queue.pop();
+  await verified.delivery('merge_group', f.payload);
+  assert.equal(origin(sha('e')), 'unverified_synthetic', 'only proof from this evaluation stamps a verified origin');
+  assert.equal(openGate().isKnownSyntheticHead(sha('e')), false);
+});
+
+test('a PR denial stamps its own receipt separately from queue checks it invalidates', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store });
+  f.reviews.set(1, []);
+  await gate.delivery('pull_request_review', {
+    action: 'dismissed', repository: { full_name: repository }, pull_request: f.pulls[0],
+  });
+  const origin = (head) => store.get('SELECT origin FROM approval_gate_heads WHERE head_sha=?', head).origin;
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal(result(f, sha('d')).conclusion, 'failure');
+  assert.equal(origin(sha('a')), 'ordinary');
+  assert.equal(origin(sha('d')), 'unverified_synthetic');
+});
+
+test('legacy group receipts retain conservative guards without acquiring verified origin', async (t) => {
+  const f = queuedFixture();
+  const directory = await mkdtemp(join(tmpdir(), 'approval-legacy-origin-'));
+  const path = join(directory, 'state.sqlite');
+  const target = sha('e');
+  const old = new DatabaseSync(path);
+  try {
+    old.exec(`CREATE TABLE approval_gate_heads(app_id INTEGER NOT NULL,repo TEXT NOT NULL,head_sha TEXT NOT NULL,
+      check_run_id INTEGER,conclusion TEXT,dependencies_json TEXT,PRIMARY KEY(app_id,repo,head_sha))`);
+    old.prepare('INSERT INTO approval_gate_heads VALUES(?,?,?,?,?,?)')
+      .run(f.github.appId, repository, target, 42, 'failure', JSON.stringify([{ number: 2, head: sha('b') }]));
+  } finally { old.close(); }
+  const store = new Store(path);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const gate = new ApprovalGate({ github: f.github, store });
+  assert.equal(gate.isKnownSyntheticHead(target), false);
+
+  f.queue.length = 0;
+  f.refs.length = 0;
+  f.pulls[2].head.sha = target;
+  f.reviews.set(f.pulls[2].number, approved(target));
+  await gate.reconcile();
+  const receipt = store.get('SELECT origin,conclusion FROM approval_gate_heads WHERE head_sha=?', target);
+  assert.equal(receipt.origin, null);
+  assert.equal(receipt.conclusion, 'failure');
+  assert.equal(result(f, target), undefined, 'PR authority alone did not publish for the legacy group head');
+});
+
 test('a later failure reason is logged after restart without rewriting an already failed check', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
@@ -1708,10 +1788,14 @@ test('a later failure reason is logged after restart without rewriting an alread
   assert.equal(result(f, sha('e')).conclusion, 'failure');
 });
 
-test('per-head reconciliation reports the missing ref without failing another group', async () => {
+test('per-head reconciliation reports the missing ref without failing another group', async (t) => {
   const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, log: (event) => f.logs.push(event) });
   f.refs.pop();
-  await f.gate.reconcile();
+  await gate.reconcile();
+  assert.equal(store.get('SELECT origin FROM approval_gate_heads WHERE head_sha=?', sha('e')).origin, 'unverified_synthetic');
   assert.equal(result(f, sha('d')).conclusion, 'success');
   const failed = result(f, sha('e'));
   assert.equal(failed.conclusion, 'failure');
