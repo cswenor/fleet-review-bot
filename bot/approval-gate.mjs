@@ -113,7 +113,7 @@ export class ApprovalGate {
       description += `. Stage: ${stage}; reason: ${reason}; group: ${group_head}${member_head ? `; member: ${member_head}` : ''}.`;
     }
     if (!SHA.test(sha)) throw new Error('Invalid approval-gate SHA');
-    this.#observe(sha);
+    this.observed?.add(sha);
     // A PR-side denial must not erase the group's claim on the same check.
     if (state !== 'success' && origin === 'ordinary'
       && (this.#awaitsGroupVerification(sha) || this.#protectsSyntheticHead(sha))) origin = null;
@@ -122,6 +122,8 @@ export class ApprovalGate {
       const inserted = this.store?.run('INSERT OR IGNORE INTO approval_gate_heads(app_id,repo,head_sha,origin) VALUES(?,?,?,?)',
         this.github.appId, this.github.repo, sha, origin);
       if (inserted?.changes && origin !== null) this.origins.set(sha, origin);
+      // An unresolved write still belongs in future sweeps and retention.
+      if (origin === 'unverified_synthetic') this.checks.set(sha, undefined);
     }
     // Record group context even if the check lookup or write fails.
     if (origin === 'unverified_synthetic') this.#stampOrigin(sha, origin);
@@ -235,16 +237,13 @@ export class ApprovalGate {
       isKnownSyntheticHead: (sha) => this.#protectsSyntheticHead(sha),
       noteBlockedPullHead, nativeBlock, onPullHeadChanged,
       publishStatus: (sha, state, description, diagnostic, synthetic) => {
+        if (state === 'pending' || eventName === 'merge_group' || synthetic) this.#observe(sha);
         if (eventName === 'merge_group') {
           return this.publish(sha, state, description, diagnostic,
             groupVerified ? 'verified_synthetic' : 'unverified_synthetic');
         }
         if (synthetic) return this.publish(sha, state, description, diagnostic, 'unverified_synthetic');
-        if (state === 'pending' && (this.#awaitsGroupVerification(sha) || this.#protectsSyntheticHead(sha))) {
-          // Keep the receipt live without changing the existing check.
-          this.#observe(sha);
-          return;
-        }
+        if (state === 'pending' && (this.#awaitsGroupVerification(sha) || this.#protectsSyntheticHead(sha))) return;
         if (state === 'success') {
           // Apply the new fence only at publication, after drift and revocation handling.
           if (this.#awaitsGroupVerification(sha)) {
@@ -498,6 +497,7 @@ export class ApprovalGate {
         if (isUnbuiltQueueEntry(entry)) continue;
         const sha = entry?.headCommit?.oid;
         built.add(sha);
+        this.#observe(sha);
         try {
           const matches = refs.filter((ref) => ref.object?.sha === sha
             && ref.ref?.startsWith('refs/heads/gh-readonly-queue/main/'));
@@ -522,7 +522,10 @@ export class ApprovalGate {
       for (const ref of refs) {
         const sha = ref.object?.sha;
         if (ref.ref?.startsWith('refs/heads/gh-readonly-queue/main/')
-          && this.checks.has(sha) && !built.has(sha)) unmatched.add(sha);
+          && this.checks.has(sha) && !built.has(sha)) {
+          this.#observe(sha);
+          unmatched.add(sha);
+        }
       }
       if (unmatched.size) {
         try { await this.revokeKnown(unmatched); }

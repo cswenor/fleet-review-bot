@@ -1809,6 +1809,38 @@ test('an unseen unverified group survives restart and ages out through scheduled
   assert.equal(result(f, target).conclusion, 'success', 'the expired receipt no longer fences the PR');
 });
 
+test('failed check lookup and precautionary revocation do not prevent receipt expiry', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now, wait: async () => {} });
+  const target = f.payload.merge_group.head_sha;
+  f.queue.pop();
+  f.refs.pop();
+  const paginate = f.github.paginate;
+  f.github.paginate = async () => { throw new Error('check lookup unavailable'); };
+  await assert.rejects(gate.delivery('merge_group', f.payload), /could not be fully revoked/);
+  f.github.paginate = paginate;
+  await gate.reconcile();
+
+  f.advance(86400000);
+  const graphql = f.github.graphql;
+  f.github.graphql = async () => { throw new Error('queue discovery unavailable'); };
+  await assert.rejects(gate.reconcile(), /queue discovery unavailable/);
+  f.github.graphql = graphql;
+
+  f.advance(86400001);
+  await gate.reconcile();
+  gate.prune(f.gate.now() - 2 * 86400000);
+  const peer = f.pulls[2];
+  peer.head.sha = target;
+  f.reviews.set(peer.number, approved(target));
+  await gate.delivery('pull_request_review', {
+    action: 'submitted', repository: { full_name: repository }, pull_request: peer,
+  });
+  assert.equal(result(f, target).conclusion, 'success', 'the failed sweep did not restart the absence window');
+});
+
 test('an unknown receipt does not suppress drift revocation for a group sharing its SHA', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
