@@ -172,6 +172,21 @@ A review that uses this opt-in cannot be carried forward or become the baseline
 for a partial review.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
+**Known limitations of fix citations.** The reviewer reports fix citations as
+prose `path:line` references.
+
+- **TASK-214:** A missing or unrecognized citation can make the entire
+  re-review inconclusive instead of reporting the prior finding as still open.
+  A neutral result is not proof that the finding was fixed.
+- **TASK-206:** The prose parser does not reliably recognize paths containing
+  spaces. Confirm the exact file and change before treating the finding as fixed.
+- **TASK-215:** A citation can pass validation by naming an exported reviewer
+  input rather than the changed artifact. Confirm the citation against the
+  actual change, not merely a file in the review workspace.
+
+When a citation is ambiguous, verify the fix independently before relying on
+the bot's review.
+
 Judge request failures produce a `verdict_unavailable` container log event with
 sanitized diagnostics, including the HTTP status and provider error type when available.
 
