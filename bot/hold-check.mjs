@@ -370,8 +370,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     // Preserve the final live read and its normal failure path, even after queue drift.
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
     // A missing built entry does not prove that the known queue ref is gone.
-    // Leave its existing check alone; only a group evaluation can grant success.
-    if (!group && isKnownSyntheticHead(target)) return false;
+    // Only a group evaluation can grant success for a known synthetic head.
+    if (!group && await isKnownSyntheticHead(target)) return false;
     if (headChanged) {
       // A drift-only denial reuses the already validated queue read.
       entries = mainEntries;

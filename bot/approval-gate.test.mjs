@@ -1723,6 +1723,75 @@ test('approval receipt origin distinguishes PR failures from unverified and veri
   assert.equal(openGate().isKnownSyntheticHead(sha('e')), false);
 });
 
+for (const context of ['group delivery', 'legacy receipt']) {
+  test(`App cannot approve a shared SHA with unverified ${context}`, async (t) => {
+    const f = queuedFixture();
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const openGate = () => new ApprovalGate({ github: f.github, store, wait: async () => {} });
+    const target = f.payload.merge_group.head_sha;
+    const peers = [f.pulls[2], pr(4, target)];
+    peers[0].head.sha = target;
+    f.pulls.push(peers[1]);
+    for (const { number } of peers) f.reviews.set(number, approved(target));
+    const submit = (gate, pull) => gate.delivery('pull_request_review', {
+      action: 'submitted', repository: { full_name: repository }, pull_request: pull,
+    });
+
+    const member = f.queue.pop();
+    await openGate().delivery('merge_group', f.payload);
+    if (context === 'legacy receipt') store.run('UPDATE approval_gate_heads SET origin=NULL WHERE head_sha=?', target);
+    const before = f.writes.length;
+    const gate = openGate();
+    // An ordinary denial followed by a different PR's approval must not
+    // erase the check's group context while the built entry is absent.
+    f.reviews.set(peers[0].number, []);
+    await submit(gate, peers[0]);
+    f.reviews.set(peers[0].number, approved(target));
+    await submit(openGate(), peers[1]);
+    await openGate().reconcile();
+    assert.equal(result(f, target).conclusion, 'failure');
+    assert.ok(!f.writes.slice(before).some((write) => write.head_sha === target && write.conclusion === 'success'));
+    assert.equal(result(f, f.pulls[0].head.sha).conclusion, 'success', 'ordinary PR approval is unchanged');
+
+    f.queue.push(member);
+    await openGate().delivery('merge_group', f.payload);
+    assert.equal(result(f, target).conclusion, 'success');
+  });
+}
+
+test('an unresolved group receipt prevents a PR evaluation from retaining an earlier green check', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const openGate = () => new ApprovalGate({ github: f.github, store, wait: async () => {} });
+  const target = f.payload.merge_group.head_sha;
+  const member = f.queue.pop();
+  f.pulls[2].head.sha = target;
+  f.reviews.set(3, approved(target));
+  const submit = () => openGate().delivery('pull_request_review', {
+    action: 'submitted', repository: { full_name: repository }, pull_request: f.pulls[2],
+  });
+  await submit();
+  assert.equal(result(f, target).conclusion, 'success');
+
+  const request = f.github.request;
+  f.github.request = async (method, path, body) => {
+    if (method === 'PATCH') throw new Error('check update unavailable');
+    return request(method, path, body);
+  };
+  await assert.rejects(openGate().delivery('merge_group', f.payload), /could not be fully revoked/);
+  f.github.request = request;
+
+  await submit();
+  assert.equal(result(f, target).conclusion, 'failure');
+  assert.match(result(f, target).output.summary, /Queue membership unverified/u);
+
+  f.queue.push(member);
+  await openGate().delivery('merge_group', f.payload);
+  assert.equal(result(f, target).conclusion, 'success');
+});
+
 test('a PR denial stamps its own receipt separately from queue checks it invalidates', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');

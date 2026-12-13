@@ -79,8 +79,8 @@ export class ApprovalGate {
     this.origins.set(sha, origin);
   }
 
-  // Origin describes the writer's evaluation, not the identity or current
-  // authority of the SHA. An origin-less revocation preserves the prior stamp.
+  // The origin records evaluation provenance, not current approval. Ordinary
+  // writes and origin-less revocations cannot clear known group context.
   async publish(sha, state, description, diagnostic, origin = 'ordinary') {
     if (diagnostic) {
       const { stage, reason, group_head, member_head } = diagnostic;
@@ -89,11 +89,17 @@ export class ApprovalGate {
     }
     if (!SHA.test(sha)) throw new Error('Invalid approval-gate SHA');
     this.observed?.add(sha);
+    // A PR-side denial must not erase the group's claim on the same check.
+    if (origin === 'ordinary' && this.#protectsSyntheticHead(sha)) origin = null;
     let existing = this.checks.get(sha);
     if (existing === undefined) {
       const inserted = this.store?.run('INSERT OR IGNORE INTO approval_gate_heads(app_id,repo,head_sha,origin) VALUES(?,?,?,?)',
         this.github.appId, this.github.repo, sha, origin);
       if (inserted?.changes && origin !== null) this.origins.set(sha, origin);
+    }
+    // Record group context even if the check lookup or write fails.
+    if (origin === 'unverified_synthetic') this.#stampOrigin(sha, origin);
+    if (existing === undefined) {
       const path = `${this.base}/commits/${sha}/check-runs?check_name=${APPROVAL_GATE}&filter=all`;
       let checks;
       try {
@@ -176,10 +182,14 @@ export class ApprovalGate {
     return this.origins.get(sha) === 'verified_synthetic';
   }
 
+  #awaitsGroupVerification(sha) {
+    const origin = this.origins.get(sha);
+    return origin === 'unverified_synthetic' || (origin === undefined && this.checks.has(sha));
+  }
+
   #protectsSyntheticHead(sha) {
-    // Retain the existing deny-only membership guards, regardless of the
-    // latest writer. Stored members never upgrade unknown origin to verified.
-    return this.isKnownSyntheticHead(sha) || Boolean(this.dependencies.get(sha)?.length);
+    return this.#awaitsGroupVerification(sha) || this.isKnownSyntheticHead(sha)
+      || Boolean(this.dependencies.get(sha)?.length);
   }
 
   affectedPull(number, head) {
@@ -197,7 +207,13 @@ export class ApprovalGate {
     const pass = await runHoldCheck({ github: this.adapter,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
-      isKnownSyntheticHead: (sha) => this.#protectsSyntheticHead(sha),
+      isKnownSyntheticHead: async (sha) => {
+        if (this.#awaitsGroupVerification(sha)) {
+          await this.publish(sha, 'failure', 'Queue membership unverified; merge-group evaluation required', undefined, null);
+          return true;
+        }
+        return this.#protectsSyntheticHead(sha);
+      },
       noteBlockedPullHead, nativeBlock, onPullHeadChanged,
       publishStatus: (sha, state, description, diagnostic, synthetic) => {
         if (eventName === 'merge_group') {
@@ -401,10 +417,10 @@ export class ApprovalGate {
     };
   }
 
-  async revokeKnown(heads = this.checks.keys(), originOnCreate = 'ordinary') {
+  async revokeKnown(heads = this.checks.keys(), syntheticOrigin = null) {
     let failed = false;
     for (const sha of [...heads]) {
-      const origin = this.checks.has(sha) || this.origins.has(sha) ? null : originOnCreate;
+      const origin = syntheticOrigin ?? (this.checks.has(sha) || this.origins.has(sha) ? null : 'ordinary');
       try { await this.publish(sha, 'failure', 'Live approval membership unavailable; prior authority revoked', undefined, origin); }
       catch { failed = true; }
     }
