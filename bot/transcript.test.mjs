@@ -338,7 +338,7 @@ test('a rollback cites its own inspected original blocker, not another historica
   });
   assert.equal(check(target, target).pass, true);
   assert.ok(check(target, 'review/original/F2.txt').reasons.includes('prior_findings_incomplete'));
-  for (const citation of ['review/original/F2.txt', 'review/prior/removed.mjs']) {
+  for (const citation of ['review/original/F2.txt', 'review/prior/removed.mjs', `${target} `]) {
     assert.ok(check(citation, target).reasons.includes('prior_findings_incomplete'));
   }
 });

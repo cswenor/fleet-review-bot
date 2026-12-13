@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { resolutionCitations } from './transcript.mjs';
 
 const MAX_ROLLBACK_PATHS = 100;
+// A reference can establish a dependency without supplying a valid line locator.
+const ORIGINAL_REFERENCE = /(?:^|[\s`(])(?:\.\/)*(?:\/work\/repo\/)?review\/original\/(F\d+)\.txt(?=$|[:\s`),;]|\.(?=$|[\s`),.;]))/gu;
 
 // null is sticky: unknown evidence or overflow must never become an empty set.
 export function rollbackRemovedPaths(...receipts) {
@@ -19,13 +20,10 @@ export function rollbackRemovedPaths(...receipts) {
       if (!Array.isArray(saved) || saved.length > MAX_ROLLBACK_PATHS || !saved.every(add)) return null;
     }
     for (const finding of receipt.findings ?? []) {
-      if (finding.status !== 'resolved') continue;
-      const citation = `review/original/${finding.id}.txt`;
-      for (const { path } of resolutionCitations(finding.resolution_reason)) {
-        if (path !== citation) continue;
-        const source = receipt.priorFindings?.find(({ id }) => id === finding.id)?.blocker_origin?.file;
+      if (finding.status !== 'resolved' || typeof finding.resolution_reason !== 'string') continue;
+      for (const [, referencedId] of finding.resolution_reason.matchAll(ORIGINAL_REFERENCE)) {
+        const source = receipt.priorFindings?.find(({ id }) => id === referencedId)?.blocker_origin?.file;
         if (!add(source)) return null;
-        break;
       }
     }
   }

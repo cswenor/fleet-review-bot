@@ -315,10 +315,15 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     store.completePublication(running, report, 'success', 3);
     return store.latest(rollbackHead.pr);
   }
-  const rollbackReceipt = { ...JSON.parse(rollbackPrior.result_json), rollback_removed_paths: ['other-removed.txt'] };
-  const legacyRollback = completeReview(structuredClone(rollbackReceipt), 'synchronize');
-  // Simulate receipts written before this migration: the rollback was already superseded.
-  store.update(legacyRollback.id, { result_json: JSON.stringify(rollbackReceipt) });
+  const malformedReceipt = JSON.parse(rollbackPrior.result_json);
+  malformedReceipt.findings[0].resolution_reason =
+    `Removed the call at review/head/feature.txt:1; old entry point: ${originPath} :1.`;
+  const malformedRollback = completeReview(structuredClone(malformedReceipt), 'synchronize');
+  assert.deepEqual(JSON.parse(malformedRollback.result_json).rollback_removed_paths, ['pr-only.txt']);
+  // Simulate a superseded legacy receipt without the dependency from the malformed reference.
+  store.update(malformedRollback.id, {
+    result_json: JSON.stringify({ ...malformedReceipt, rollback_removed_paths: ['other-removed.txt'] }),
+  });
   const cleanReview = JSON.parse(original.result_json);
   const legacyClean = store.enqueue({ ...rollbackHead, due: 0, reason: 'rerequested' }, 0);
   store.update(legacyClean.id, { status: 'completed', base_sha: base, conclusion: 'success',
@@ -344,6 +349,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal((await mirror.carry(restored, deltaPrior, pr)).base_sha, restoredBase,
     'the normalized patch alone still permits carry');
   assert.equal(await mirror.carry(restored, rollbackPrior, pr), null);
+  assert.equal(await mirror.carry(restored, malformedRollback, pr), null, 'restoring the recorded path requires a fresh review');
   const carriedRollback = { ...rollbackPrior, head_sha: mergedHead, base_sha: equivalentBase,
     result_json: JSON.stringify(stillAbsent) };
   assert.equal(await mirror.carry(restored, carriedRollback, pr), null, 'carrying once does not discard the deletion dependency');
