@@ -168,7 +168,14 @@ export class ApprovalGate {
     return latest;
   }
 
-  async denyExistingGreen(sha, description, { remember = false } = {}) {
+  async denyReviewBlocker(sha) {
+    // A check at the PR SHA can also belong to a synthetic group. Only the
+    // normal gate evaluation may classify a cold or unverified head.
+    if (this.origins.get(sha) !== 'ordinary' || this.dependencies.get(sha)?.length !== 0) return;
+    await this.#denyExistingGreen(sha, 'Codex review found an unresolved blocker');
+  }
+
+  async #denyExistingGreen(sha, description, { remember = false } = {}) {
     let check = this.checks.get(sha);
     if (check === undefined) check = await this.#findCheck(sha);
     if (check?.status !== 'completed' || check.conclusion !== 'success') return;
@@ -538,7 +545,7 @@ export class ApprovalGate {
       // Spend the sweep's budget on existing denials first. A failed
       // listed-head write must not discard a hold already confirmed on its replacement.
       for (const sha of heldReplacements) {
-        try { await this.denyExistingGreen(sha, 'Live replacement PR head is held', { remember: true }); }
+        try { await this.#denyExistingGreen(sha, 'Live replacement PR head is held', { remember: true }); }
         catch (error) { failure ??= error; }
       }
       if (failure) throw failure;

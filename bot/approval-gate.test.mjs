@@ -86,23 +86,30 @@ test('App-owned exact-head authority revokes a dismissed approval independently 
   assert.equal(result(f).conclusion, 'success', 'a previously classified ordinary head can recover');
 });
 
-for (const scenario of ['cached', 'cold', 'missing', 'lost response']) {
-  test(`blocker publication revokes only the existing exact-head App check (${scenario})`, async (t) => {
-    const head = sha('a');
+for (const scenario of ['cached', 'cold', 'missing', 'synthetic alias', 'lost response', 'rate limited']) {
+  test(`blocker publication revokes only a classified ordinary exact-head App check (${scenario})`, async (t) => {
+    const synthetic = scenario === 'synthetic alias';
+    const head = sha(synthetic ? 'e' : 'a');
     const peer = sha('b');
-    const f = fixture({ pulls: [pr(1, head), pr(2, peer)] });
+    const f = synthetic ? queuedFixture() : fixture({ pulls: [pr(1, head), pr(2, peer)] });
+    const target = f.pulls[synthetic ? 2 : 0];
+    const number = target.number;
     const store = new Store(':memory:');
     t.after(() => store.close());
     const makeGate = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
     const gate = makeGate();
     const evaluate = (owner) => owner.delivery('pull_request_review', {
-      action: 'submitted', repository: { full_name: f.github.repo }, pull_request: f.pulls[0],
+      action: 'submitted', repository: { full_name: f.github.repo }, pull_request: target,
     });
-    if (scenario !== 'missing') {
-      // A cold GitHub check has no local receipt in the publishing process.
+    if (synthetic) {
+      target.head.sha = head;
+      f.reviews.set(number, approved(head));
+      await gate.delivery('merge_group', f.payload);
+      assert.equal(gate.isKnownSyntheticHead(head), true);
+    } else if (scenario !== 'missing') {
       await evaluate(scenario === 'cold' ? f.gate : gate);
-      assert.equal(result(f, head)?.conclusion, 'success');
     }
+    if (scenario !== 'missing') assert.equal(result(f, head)?.conclusion, 'success');
     await f.delivery('pull_request_review', 'submitted', f.pulls[1]);
     const original = result(f, head);
     const unrelatedChecks = [result(f, peer),
@@ -115,10 +122,16 @@ for (const scenario of ['cached', 'cold', 'missing', 'lost response']) {
     const before = receipt();
     f.writes.length = 0;
     const request = f.github.request;
+    const backoff = Object.assign(new Error('GitHub rate limited'), { code: 'github_rate_limited' });
     f.github.request = async (method, path, body) => {
+      if (f.github.retryAt > f.gate.now()) throw backoff;
       if (path.endsWith('/check-runs/99')) {
         f.writes.push({ name: 'codex-review', head_sha: head, ...body });
         return {};
+      }
+      if (scenario === 'rate limited' && method === 'PATCH') {
+        f.github.retryAt = f.gate.now() + 1000;
+        throw backoff;
       }
       const response = await request(method, path, body);
       if (scenario === 'lost response' && method === 'PATCH' && response.conclusion === 'failure') {
@@ -126,13 +139,13 @@ for (const scenario of ['cached', 'cold', 'missing', 'lost response']) {
       }
       return response;
     };
-    const previous = store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    const previous = store.enqueue({ pr: number, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 1);
     store.saveFindings(previous, [{ id: null, status: 'new', severity: 'blocking', file: 'bot/example.mjs',
       line: 1, title: 'Blocker', scenario: 'Bug remains' }]);
     store.update(previous.id, { status: 'completed' });
-    const next = store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'rerequested' }, 2);
+    const next = store.enqueue({ pr: number, head_sha: head, base_ref: 'main', due: 0, reason: 'rerequested' }, 2);
     const row = store.update(next.id, { status: 'running', check_run_id: 99 });
-    const review = { repo: f.github.repo, pr: 1, head_sha: head, base_sha: sha('d'),
+    const review = { repo: f.github.repo, pr: number, head_sha: head, base_sha: sha('d'),
       findings: [], priorFindingIds: [], suggestions: [], diff: '', result: { pass: false, reasons: ['prior_findings_incomplete'] } };
     store.publicationIntent(row, review);
     const logs = [];
@@ -143,24 +156,30 @@ for (const scenario of ['cached', 'cold', 'missing', 'lost response']) {
 
     assert.equal(store.review(row.id).conclusion, 'failure');
     assert.equal(store.review(row.id).status, 'completed');
+    const patched = ['cached', 'lost response'].includes(scenario);
     assert.deepEqual(f.writes.map(({ name, head_sha, conclusion }) => [name, head_sha, conclusion]),
-      [['codex-review', head, 'failure'], ...(scenario === 'missing' ? [] : [[APPROVAL_GATE, head, 'failure']])]);
+      [['codex-review', head, 'failure'], ...(patched ? [[APPROVAL_GATE, head, 'failure']] : [])]);
     for (const check of unrelatedChecks) assert.deepEqual(f.checks.find(({ id }) => id === check.id), check);
-    assert.equal(logs.filter(({ event }) => event === 'app_approval_blocker_revocation_failed').length,
-      scenario === 'lost response' ? 1 : 0);
+    const uncertain = ['lost response', 'rate limited'].includes(scenario);
+    assert.equal(logs.filter(({ event }) => event === 'app_approval_blocker_revocation_failed').length, uncertain ? 1 : 0);
     if (!before) {
-      assert.equal(receipt(), undefined, 'check discovery must not insert a receipt');
+      assert.equal(receipt(), undefined, 'blocker publication must not insert a receipt');
+      if (scenario === 'cold') {
+        await evaluate(gate);
+        assert.equal(receipt()?.conclusion, 'success', 'cold evaluation in the same process still recognizes ordinary approval');
+      }
+    } else if (synthetic) {
+      assert.deepEqual(receipt(), before, 'preserve the verified group receipt sharing this head');
     } else {
       assert.deepEqual({ ...receipt() }, { ...before,
-        check_run_id: scenario === 'lost response' ? null : original.id,
-        conclusion: scenario === 'lost response' ? null : 'failure' });
+        check_run_id: uncertain ? null : original.id, conclusion: uncertain ? null : 'failure' });
       let reads = 0;
       const paginate = f.github.paginate;
       f.github.paginate = (...args) => { reads++; return paginate(...args); };
+      f.advance();
       await evaluate(makeGate());
-      assert.equal(reads, scenario === 'lost response' ? 1 : 0);
-      assert.equal(f.writes.at(-1)?.conclusion, 'success', 'the retained approval can re-publish green');
-      assert.equal(receipt().conclusion, 'success');
+      assert.equal(reads, uncertain ? 1 : 0);
+      assert.equal(receipt().conclusion, 'success', 'the retained approval can restore green after restart');
     }
   });
 }

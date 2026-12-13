@@ -255,12 +255,13 @@ pagination block the gate. New heads have no success until evaluated.
 
 **Known limitation (TASK-193):** When `codex-review` fails for a blocker,
 including an inconclusive re-review with an open blocker in the PR's findings
-ledger, the bot tries to fail an existing green `app-approval` on that commit.
-This does not revoke the earlier GitHub App approval or change synthetic
-merge-group checks. If the check update fails or a later evaluation sees the
-retained approval, `app-approval` can be green while the blocker remains.
-Require both checks where supported; do not treat green `app-approval` alone
-as evidence that no blocker remains.
+ledger, the bot tries to fail an existing green `app-approval` on that commit
+if it has already classified the commit as an ordinary PR head with no group
+dependencies. Unclassified and synthetic merge-group checks are left alone.
+The earlier GitHub App approval is not revoked. If the check is skipped, the
+update fails, or a later evaluation sees the retained approval, `app-approval`
+can be green while the blocker remains. Require both checks where supported;
+do not treat green `app-approval` alone as evidence that no blocker remains.
 
 **Known limitation (TASK-277):** If a re-review of an already approved commit
 fails to start or ends inconclusive, the earlier App approval can still count

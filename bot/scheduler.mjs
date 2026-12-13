@@ -1303,6 +1303,15 @@ export class Scheduler {
         return this.fail(row, 'pr_context_changed', true);
       }
       if (!completed) return;
+      // Finalize review publication before an optional GitHub write can put
+      // the shared client into backoff. Do not replay a completed review.
+      if (completed.conclusion === 'failure' && this.approvalGate) {
+        try { await this.approvalGate.denyReviewBlocker(completed.head_sha); }
+        catch (error) {
+          this.log({ event: 'app_approval_blocker_revocation_failed', pr: completed.pr,
+            head_sha: completed.head_sha, cause: safeErrorCause(error) });
+        }
+      }
       this.dirtySweep({ pr: row.pr, headSha: row.head_sha });
       this.releasedRuns.delete(row.run_id);
       // Only completed-row reconciliation retries approval and evidence. A
@@ -1348,12 +1357,6 @@ export class Scheduler {
     await guard();
     this.store.recordVerdict(row, review);
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
-    if (conclusion === 'failure' && this.approvalGate) {
-      try { await this.approvalGate.denyExistingGreen(row.head_sha, 'Codex review found an unresolved blocker'); }
-      catch (error) {
-        this.log({ event: 'app_approval_blocker_revocation_failed', pr: row.pr, head_sha: row.head_sha, cause: safeErrorCause(error) });
-      }
-    }
     await guard();
     if (this.pendingCancels.has(row.id)) {
       await this.cancel(row.pr, this.pendingCancels.get(row.id));
