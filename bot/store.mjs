@@ -806,7 +806,7 @@ export class Store {
     const first = this.get('SELECT head_sha, result_json FROM reviews WHERE pr=? AND id=?', row.pr, row.first_review_id);
     const original = originalBlocker(first?.result_json, row.finding_id);
     if (!original) return null;
-    return { sha: first.head_sha, file: original.file,
+    return { sha: first.head_sha, file: original.file, line: original.line,
       matches_current: original.file === row.file && original.category === row.category
         && original.title === row.title && original.scenario === row.scenario };
   }

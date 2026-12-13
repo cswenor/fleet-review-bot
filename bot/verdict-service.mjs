@@ -1,6 +1,7 @@
 import { buildVerdictRequest, callJev, scoreVerdict } from './verdict.mjs';
 import { sanitize } from './evidence.mjs';
 import { substantivePolicy } from './review-policy.mjs';
+import { hasExactBlockerOrigin } from './finding-origin.mjs';
 
 function settlementInputs(review) {
   const policyIds = review.result.policyReclassifiedIds ?? [], baselineIds = review.result.baselineIds ?? [];
@@ -45,9 +46,9 @@ function authorizedEvidence({ policyChanges, trustedPolicy }, options) {
 const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'trusted_policy']);
 
 export class VerdictService {
-  constructor({ mirror, token, judgeToken, log = (entry) => console.error(JSON.stringify(entry)),
+  constructor({ store, mirror, token, judgeToken, log = (entry) => console.error(JSON.stringify(entry)),
     secrets = [], fetchImpl = fetch, judgeImpl = callJev }) {
-    Object.assign(this, { mirror, token, judgeToken, log, secrets, fetchImpl, judgeImpl });
+    Object.assign(this, { store, mirror, token, judgeToken, log, secrets, fetchImpl, judgeImpl });
   }
   async evaluate(review) {
     if (!review.result.pass) return null;
@@ -58,6 +59,13 @@ export class VerdictService {
       const thresholds = await this.mirror.thresholds(review.policy.revision);
       const inputs = settlementInputs(review);
       const { priors, fixIds, policyIds, baselineIds } = inputs;
+      const fixPriors = priors.filter(({ id }) => fixIds.includes(id)).flatMap((prior) => {
+        if (!prior.blocker_origin) return [prior]; // Legacy full-review evidence.
+        if (hasExactBlockerOrigin(prior)) return [prior];
+        const origin = this.store.blockerDescription(review.pr, prior.id);
+        // Never let a fix for just one report clear both call sites.
+        return origin ? [{ ...origin, latest_report: prior }] : [];
+      });
       const judgePolicyIds = policyIds.filter((id) => !review.result.freshPolicyReclassifiedIds?.includes(id));
       const policyChanges = judgePolicyIds.length ? await this.mirror.policyChanges(review, judgePolicyIds) : {};
       const options = { secrets: [this.token, this.judgeToken, ...this.secrets], limit: Infinity };
@@ -65,7 +73,7 @@ export class VerdictService {
         trustedPolicy: baselineIds.length ? substantivePolicy(review.policy.review_policy_text) : undefined },
       { ...options, neutralizeMentions: false });
       const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText,
-        priorFindings: priors.filter(({ id }) => fixIds.includes(id)),
+        priorFindings: fixPriors,
         policyPriors: priors.filter(({ id }) => judgePolicyIds.includes(id)),
         baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), ...evidence,
         replies: review.replies, structuredFindings: review.findings, model: thresholds.model });
@@ -78,6 +86,7 @@ export class VerdictService {
       const response = await this.judgeImpl({ gatewayUrl: 'https://api.typesafe.ai', token: this.judgeToken, body, fetchImpl: this.fetchImpl });
       return { ...response, request_ids: [response.requestId], thresholds,
         ...score(review, response, thresholds, inputs, {
+          eligibleFixIds: fixPriors.map(({ id }) => id),
           policy: Object.keys(evidence.policyChanges),
           baselines: evidence.trustedPolicy ? baselineIds : [],
         }) };

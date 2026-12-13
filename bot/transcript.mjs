@@ -140,7 +140,7 @@ function citesPolicyCriterion(text, directiveLine) {
 }
 
 function completePriorFindings(report, priors, entries, inspected, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies,
-  policyReclassifiedIds, baselineIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds, freshPolicyFallbackIds) {
+  policyReclassifiedIds, baselineIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds, freshPolicyFallbackIds, originFallbackIds) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
   for (const entry of entries) {
@@ -160,7 +160,8 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     const { id, severity } = prior;
     const finding = byId.get(id);
     if (finding?.baseline_base_line !== undefined) {
-      if (severity !== 'blocking' || !files.has(`review/base/${finding.file}`)
+      // Widen inspection without granting new identity-sensitive settlement authority.
+      if (originFallbackIds.includes(id) || severity !== 'blocking' || !files.has(`review/base/${finding.file}`)
         || !files.has(`review/head/${finding.file}`)
         || !inspected(`review/base/${finding.file}`) || !inspected(`review/head/${finding.file}`)
         || !citesPolicyCriterion(finding.resolution_reason, policyDirectiveLine)) return false;
@@ -184,7 +185,8 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     const legacy = /^[0-9a-f]{64}$/u.test(priorHash ?? '') && /^[0-9a-f]{64}$/u.test(currentHash ?? '')
       && priorHash !== currentHash && citesPolicyCriterion(finding.resolution_reason, policyDirectiveLine);
     const headPath = `review/head/${prior.file}`;
-    const fresh = freshDowngrades.includes(finding.severity) && prior.blocker_origin?.matches_current === true
+    const fresh = !originFallbackIds.includes(id) && freshDowngrades.includes(finding.severity)
+      && prior.blocker_origin?.matches_current === true
       && finding.file === prior.file && finding.category === prior.category && finding.title === prior.title
       && finding.scenario === prior.scenario && files.has(headPath) && inspected(headPath);
     if (!legacy && !fresh) return false;
@@ -197,7 +199,7 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
 export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = false, exitCode, signal,
   headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
   reviewCriteriaHash, trustedFullReviewPolicy, policyDirectiveLine = freshDowngradeDirectiveLine(trustedFullReviewPolicy), priorPolicies = {},
-  reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true }) {
+  reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true, originFallbackIds = [] }) {
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
   if (signal) reasons.push('killed');
@@ -246,7 +248,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
       || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries, inspected,
         reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies, policyReclassifiedIds, baselineIds,
         inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined,
-        freshPolicyReclassifiedIds, freshPolicyFallbackIds))) {
+        freshPolicyReclassifiedIds, freshPolicyFallbackIds, originFallbackIds))) {
     reasons.push('prior_findings_incomplete');
   }
   if (!inspected(patch) || !changedTargets.some(inspected)) reasons.push('no_source_inspection');

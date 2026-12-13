@@ -10,9 +10,9 @@ const sha = 'a'.repeat(40), revision = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
   approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 };
 const answers = { blocking_defect: { noul: 0.01 }, most_severe: { probabilities: { blocking: 0.01, non_blocking: 0.01, none: 0.98 } } };
-function fixture({ model = 'jev-1.13.0', failure = false } = {}) {
+function fixture({ model = 'jev-1.13.0', failure = false, store } = {}) {
   const calls = [], logs = [];
-  const service = new VerdictService({ token: 'fixture-token', judgeToken: 'fixture-judge-token',
+  const service = new VerdictService({ store, token: 'fixture-token', judgeToken: 'fixture-judge-token',
     log: (event) => logs.push(event),
     mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }) },
     judgeImpl: async (request) => { calls.push(request); if (failure) throw new Error('Failure with fixture-judge-token');
@@ -313,6 +313,65 @@ test('a blocked round settles only the verified fixes and keeps them settled on 
   store.completePublication(current, review, 'failure', 2);
   assert.deepEqual(store.findings(1, true).map(({ id }) => id), ['F2', 'F3']);
   assert.equal(store.findings(1)[0].status, 'resolved');
+});
+
+test('same-ID code fixes must account for both recorded reports', async (t) => {
+  const original = { severity: 'blocking', status: 'new', file: 'retry.mjs', line: 4, category: 'correctness',
+    title: 'Retry gap', scenario: 'Timeout loses a job' };
+  const otherFile = { ...original, file: 'output.mjs', line: 12, title: 'Duplicate output', scenario: 'Job prints twice' };
+  const otherLine = { ...original, line: 12 }; // Distinct instance, indistinguishable apart from location.
+  for (const [name, latest, cited, legacy, separatelyOpen, settled] of [
+    ['replacement fix', otherFile, [otherFile], false, false, false],
+    ['original fix with replacement omitted', otherFile, [original], false, false, false],
+    ['original fix with replacement reported separately', otherFile, [original], false, true, false],
+    ['same-file replacement fix', otherLine, [otherLine], false, false, false],
+    ['both reports addressed', otherFile, [original, otherFile], false, false, true],
+    ['line move linked in fix evidence', otherLine, [original, otherLine], false, false, true],
+    ['exact origin', original, [original], false, false, true],
+    ['legacy origin missing in a full review', otherFile, [otherFile], true, false, true],
+  ]) await t.test(name, async (t) => {
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const queue = () => store.update(store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha,
+      due: 0, reason: 'rerequested' }, 1).id, { status: 'running' });
+    const first = queue();
+    if (legacy) {
+      store.saveFindings(first, [original]);
+      store.update(first.id, { status: 'completed' });
+    } else {
+      const firstReport = { result: { pass: true }, findings: [original] };
+      store.publicationIntent(first, firstReport);
+      store.completePublication(first, firstReport, 'failure', 2);
+    }
+    const [{ id }] = store.findings(1, true);
+    const second = queue();
+    const secondReport = { result: { pass: true }, findings: [{ ...latest, id, status: 'still_open' }] };
+    store.publicationIntent(second, secondReport);
+    store.completePublication(second, secondReport, 'failure', 3);
+
+    const { service, review } = fixture({ store });
+    review.pr = 1;
+    review.review_route = { scope: 'full' };
+    review.priorFindings = store.findings(1, true);
+    review.findings = [{ ...cited[0], id, status: 'resolved',
+      resolution_reason: `Fixed at ${cited.map(({ file, line }) => `${file}:${line}`).join(' and ')}` }];
+    if (separatelyOpen) review.findings.push(otherFile);
+    service.judgeImpl = async ({ body }) => {
+      const [prior] = body.state.prior_findings;
+      const explanation = body.state.finding_resolutions[0].resolution_reason;
+      const supports = ({ file, line }) => explanation.includes(`${file}:${line}`);
+      return { model: thresholds.model, answers: { ...answers,
+        prior_resolved_F1: { noul: Number(supports(prior) && (!prior.latest_report || supports(prior.latest_report))) } } };
+    };
+    const current = queue();
+    store.publicationIntent(current, review);
+    review.verdict = await service.evaluate(review);
+    store.recordVerdict(current, review);
+    assert.deepEqual(review.verdict.validatedCodeFixIds, settled ? [id] : []);
+    assert.equal(review.verdict.decision, settled ? 'approve' : separatelyOpen ? 'block' : 'ambiguous');
+    store.completePublication(current, review, settled ? 'success' : 'failure', 4);
+    assert.deepEqual(store.findings(1, true).map(({ id }) => id), settled ? [] : separatelyOpen ? ['F1', 'F2'] : [id]);
+  });
 });
 
 test('baseline proposals need intact policy and independent judge acceptance before settling', async (t) => {

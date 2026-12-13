@@ -376,13 +376,14 @@ test('an opted-in fresh exact-head review can re-rate a prior blocker without a 
     title: 'Retry gap', scenario: 'An uncommon retry can lose a receipt', status: 'still_open' };
   const { inspectionTargets, exportedEntries } = inspectionFixture(['src/example.mjs']);
   const check = ({ policy = `${directive} P2, P3`, patch = 'review/diff.patch', changes = {},
-    disposition = {}, legacy = false, headDirectory = false, origin = { matches_current: true } } = {}) => classify(
+    disposition = {}, legacy = false, headDirectory = false, origin = { matches_current: true },
+    originFallbackIds } = {}) => classify(
     parseSession(fixture({ result: { ...report, ...changes, findings: [{ ...finding, ...disposition }] } })
       .replace('review/diff.patch', patch)
       .replace('review/head/src/example.mjs:1-40', `review/head/src/example.mjs${headDirectory ? '' : ':1-40'}`)),
     { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch',
       ...(headDirectory ? ['review/head/src/example.mjs/', 'review/head/src/example.mjs/index.mjs'] : [])],
-      inspectionPatch: patch, trustedFullReviewPolicy: policy,
+      inspectionPatch: patch, trustedFullReviewPolicy: policy, originFallbackIds,
       priorFindings: [{ ...finding, severity: 'blocking', blocker_origin: origin }], reviewPolicyHash: 'c'.repeat(64),
       priorPolicies: { F10: { sha256: (legacy ? 'b' : 'c').repeat(64) } } });
   for (const [policy, severity] of [[`${directive} P2, P3`, 'P2'], [`\r\n \r\n${directive} P2\r\n# Policy`, 'P2'],
@@ -398,6 +399,7 @@ test('an opted-in fresh exact-head review can re-rate a prior blocker without a 
     { disposition: { file: 'src/neighbor.mjs' } }, { disposition: { category: 'test' } },
     { disposition: { title: 'Another retry' } }, { disposition: { scenario: 'An unrelated call needs merging' } },
     { headDirectory: true }, { origin: null },
+    { originFallbackIds: ['F10'], disposition: { line: 42 } },
     { patch: 'review/delta.patch' }, { changes: { reviewed_sha: 'f'.repeat(40) } },
     { changes: { inputs_sufficient: false } }, { changes: { prior_findings_checked: false } }]) {
     const result = check(input);
@@ -442,6 +444,7 @@ test('a baseline disposition requires an existing blocker, both scoped reads, an
     return classify(session, { priorFindings: [{ id: 'F1', severity }], ...extra });
   };
   assert.deepEqual(check().baselineIds, ['F1']);
+  assert.ok(check({ originFallbackIds: ['F1'] }).reasons.includes('prior_findings_incomplete'));
   const noBaseline = check({ value: { ...finding, baseline_base_line: null,
     resolution_reason: 'Fixed in src/example.mjs:12.' }, baseRead: false });
   assert.deepEqual(noBaseline.reasons, []);

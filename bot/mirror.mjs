@@ -5,6 +5,7 @@ import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
 import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
+import { hasExactBlockerOrigin } from './finding-origin.mjs';
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
 import { validJob } from './runner.mjs';
@@ -234,17 +235,24 @@ export class Mirror {
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       const policy = await this.policyReceipt(mainSha);
-      const baselineReview = allowDelta && previous?.status === 'completed' && previous.head_sha !== row.head_sha
+      const baselineReview = allowDelta && row.reason !== 'delta_origin_changed'
+        && previous?.status === 'completed' && previous.head_sha !== row.head_sha
         && (!settledBaseline || baseSha === previous.base_sha)
         ? this.#matchingPrior(row, previous, pr) : null;
       const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
         ? previous.head_sha : undefined;
+      const originFallback = deltaBase || row.reason === 'delta_origin_changed'
+        || (row.reason === 'ambiguous_rereview' && previous?.head_sha === row.head_sha
+          && JSON.parse(previous.result_json)?.originFallbackIds?.length);
+      const originFallbackIds = originFallback ? findings.filter((finding) => !hasExactBlockerOrigin(finding))
+        .map(({ id }) => id) : [];
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
       const prior = { prior_head_sha: previous?.head_sha ?? null, findings };
       const outDir = join(this.workRoot, row.run_id);
       const exported = await exportWorkspace({ gitDir: this.gitDir, mainRef: mainSha, baseSha,
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },
-        priorFindings: prior, replies, outDir, reviewPolicy: policy.review_policy_text, deltaBase, priorBaseSha: previous?.base_sha });
+        priorFindings: prior, replies, outDir, reviewPolicy: policy.review_policy_text,
+        deltaBase: originFallbackIds.length ? undefined : deltaBase, priorBaseSha: previous?.base_sha });
       const thinking = exported.delta ? this.reviewThinking : this.reviewRound1Thinking;
       const review_route = { model: this.reviewModel, thinking, scope: exported.delta ? 'delta' : 'full' };
       if (exported.delta) review_route.full_review = baselineReview.review_route.full_review ?? {
@@ -255,6 +263,7 @@ export class Mirror {
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
         policy, review_route,
+        ...(originFallbackIds.length && { originFallbackIds }),
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
           .map(({ id, blocker_policy }) => [id, blocker_policy])),
         pr_context_sha256: prContextDigest(pr) };
@@ -330,6 +339,7 @@ export class Mirror {
       reviewPolicyHash: metadata.policy.review_policy_sha256,
       reviewCriteriaHash: metadata.policy.review_policy_criteria_sha256, priorPolicies: metadata.priorPolicies,
       policyDirectiveLine: freshDowngradeDirectiveLine(metadata.policy.review_policy_text),
+      originFallbackIds: metadata.originFallbackIds,
       trustedFullReviewPolicy: metadata.review_route.scope === 'full' ? metadata.policy.review_policy_text : undefined,
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
       allowModelFallback: false,

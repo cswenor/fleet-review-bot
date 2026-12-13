@@ -2008,6 +2008,27 @@ test('advisory replies do not fence review; an explicit same-head command still 
   assert.equal(f.store.findings(1).find(({ id }) => id === target)?.status, 'new');
 });
 
+test('recovery replaces an incompatible pending delta with a full-review retry', async (t) => {
+  const f = await fixture(t);
+  const { target } = sameHeadPrior(f);
+  const row = publicationRow(f, 2);
+  const [blocker] = f.store.findings(1, true);
+  const prior = { ...blocker, blocker_origin: { ...blocker.blocker_origin, line: undefined } };
+  const report = { ...verdictReport(f), review_route: { scope: 'delta' }, priorFindings: [prior],
+    pr_context_sha256: prContextDigest(await f.github.request('GET')),
+    findings: [{ ...blocker, status: 'resolved' }], verdict: { decision: 'approve', validatedCodeFixIds: [target] } };
+  f.store.publicationIntent(row, report);
+  f.scheduler.publisher.completed = () => assert.fail('an incompatible delta must not publish the saved verdict');
+  await f.scheduler.recover();
+  assert.equal(f.store.review(row.id).conclusion, 'neutral');
+  assert.equal(f.store.review(row.id).reason, 'delta_origin_terminal_pending');
+  await f.scheduler.recover();
+  const retry = f.store.active(1);
+  assert.equal(retry.reason, 'delta_origin_changed');
+  assert.equal(retry.attempt, 2);
+  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
+});
+
 test('recovery cannot publish a legacy deferral settlement as a fresh review', async (t) => {
   const f = await fixture(t);
   const row = publicationRow(f);

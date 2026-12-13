@@ -146,12 +146,12 @@ proposed fix, the independent reviewer should inspect the affected artifact
 The judge evaluates whether the review gives a concrete, cited explanation of
 how that change addresses the blocker; it does not inspect the artifact itself.
 
-**Known limitation (Fleet TASK-332):** Fix validation uses the latest
-description under a finding ID. If a re-review reused the ID for a different
-defect, a fix for that replacement can clear the original blocker. Before
-merging, compare the first and latest reports and verify the original defect
-separately. Report distinct defects as separate findings; a green check alone
-does not establish that the original was fixed.
+If a blocker's original location or description does not match its latest
+report, the bot runs a full review instead of a delta review. A cited code fix
+must account for both reports when the original is available. If an older
+blocker has no original report, compare its review history before merging.
+Report distinct defects as separate findings. After a reused ID, a real fix
+may remain open if the review cannot account for both reports (Fleet TASK-335).
 
 An unchanged-baseline finding can close only if the independent reviewer reads
 pinned base and head source and cites both to show the PR did not introduce,

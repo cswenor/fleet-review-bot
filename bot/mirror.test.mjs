@@ -180,7 +180,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const store = new Store(':memory:');
   t.after(() => store.close());
   const first = store.enqueue({ pr: 7, base_ref: 'main', head_sha: stale, due: 0, reason: 'synchronize' }, 1);
-  const originalBlocker = { id: null, file: 'pr-only.txt', severity: 'blocking', status: 'new', line: 1,
+  const originalBlocker = { id: null, file: 'pr-only.txt', severity: 'blocking', status: 'new', line: 1, category: 'correctness',
     title: 'Broken entry point', scenario: 'Original file fails' };
   const firstReview = { result: { pass: true }, findings: [originalBlocker] };
   const running = store.update(first.id, { status: 'running' });
@@ -227,11 +227,33 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
 
   await writeFile(join(source, 'feature.txt'), 'second review\n');
   const followup = commit('Follow-up to reviewed head');
-  const prepareUpdate = (id, prior, { context = pr, allowDelta = true } = {}) => mirror.prepare(
-    { ...sameHead, head_sha: followup, run_id: id }, context, [], prior, null, null, allowDelta);
+  const prepareUpdate = (id, prior, { context = pr, allowDelta = true, findings = deletionPriors, reason } = {}) => mirror.prepare(
+    { ...sameHead, head_sha: followup, run_id: id, reason }, context, findings, prior, null, null, allowDelta);
   const delta = await prepareUpdate('delta', original);
   assert.equal(delta.review_route.scope, 'delta');
   assert.deepEqual(delta.review_route.full_review, { head_sha: current, thinking: 'high' });
+  const [blocker] = deletionPriors;
+  const moved = { ...blocker, line: 2 };
+  const full = await prepareUpdate('line-move', original, { findings: [moved] });
+  assert.equal(full.review_route.scope, 'full');
+  assert.deepEqual(full.originFallbackIds, ['F1']);
+  for (const [run, changes] of [
+    ['same-file-replacement', { line: 3, blocker_origin: { ...blocker.blocker_origin, matches_current: false } }],
+    ['different-file-replacement', { file: 'baseline.txt', blocker_origin: { ...blocker.blocker_origin, matches_current: false } }],
+    ['no-origin-line', { blocker_origin: { ...blocker.blocker_origin, line: undefined } }],
+    ['no-origin', { blocker_origin: null }],
+  ]) {
+    const metadata = await prepareUpdate(run, original, { findings: [{ ...blocker, ...changes }] });
+    assert.equal(metadata.review_route.scope, 'full', run);
+    assert.deepEqual(metadata.originFallbackIds, ['F1']);
+    await assert.rejects(readFile(join(root, 'work', run, 'repo', 'review', 'delta.patch')), { code: 'ENOENT' });
+  }
+  const retried = await prepareUpdate('scope-rerun', original, { reason: 'delta_origin_changed' });
+  assert.equal(retried.review_route.scope, 'full', 'a replacement run cannot dispatch a second delta');
+  const sameHeadRetry = await prepareUpdate('same-head-origin-retry', {
+    ...original, head_sha: followup, result_json: JSON.stringify(full),
+  }, { reason: 'ambiguous_rereview', findings: [moved] });
+  assert.deepEqual(sameHeadRetry.originFallbackIds, ['F1'], 'automatic rereview cannot restore the withheld authority');
   const deltaPrior = { ...original, head_sha: followup, result_json: JSON.stringify({
     ...JSON.parse(original.result_json), ...delta,
     result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'medium' } },

@@ -17,6 +17,7 @@ import { prepareInOrder } from './read-preparation.mjs';
 import { withGitHubPriority } from './github-budget.mjs';
 import { githubRequestRejected } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
+import { hasExactBlockerOrigin } from './finding-origin.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
@@ -439,7 +440,7 @@ export class Scheduler {
   }
   pendingRestart(pr, head) {
     return this.store.get(`SELECT * FROM reviews AS pending WHERE pr=? AND head_sha=?
-      AND status='failed' AND reason='restart_terminal_pending'
+      AND status='failed' AND reason IN ('restart_terminal_pending','delta_origin_terminal_pending')
       AND NOT EXISTS (SELECT 1 FROM reviews AS newer WHERE newer.pr=pending.pr AND newer.id>pending.id)
       ORDER BY id DESC LIMIT 1`, pr, head);
   }
@@ -660,27 +661,30 @@ export class Scheduler {
     }
   }
   async resumeRestartTerminals() {
-    for (const row of this.store.all("SELECT * FROM reviews WHERE status='failed' AND reason='restart_terminal_pending' ORDER BY id")) {
+    for (const row of this.store.all(`SELECT * FROM reviews WHERE status='failed'
+      AND reason IN ('restart_terminal_pending','delta_origin_terminal_pending') ORDER BY id`)) {
       if (this.frozenCarrier(row.pr)) continue;
       if (row.allow_draft && !this.#canRerunDraft(row)) {
         this.store.update(row.id, { reason: 'native_rerequest_origin_unverified' });
         continue;
       }
       try {
-        await this.publisher.terminal(row, 'neutral', 'restart');
+        const scopeFallback = row.reason === 'delta_origin_terminal_pending';
+        const reason = scopeFallback ? 'delta_origin_changed' : 'restart';
+        await this.publisher.terminal(row, 'neutral', reason);
         const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
         const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
-        if (row.attempt < 2 && retryAllowed() && !replaced()) {
+        if ((scopeFallback || row.attempt < 2) && retryAllowed() && !replaced()) {
           await this.disarm(row.pr);
           // The replacement and completion marker commit together. A crash after
           // the remote PATCH can repeat it, but cannot consume another attempt.
           this.store.transaction(() => {
             if (retryAllowed() && !replaced()) this.store.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref,
-              due: this.now(), reason: 'restart', attempt: row.attempt + 1,
+              due: this.now(), reason, attempt: scopeFallback ? row.attempt : row.attempt + 1,
               ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) }, this.now());
-            this.store.update(row.id, { reason: 'restart' });
+            this.store.update(row.id, { reason });
           });
-        } else this.store.update(row.id, { reason: 'restart' });
+        } else this.store.update(row.id, { reason });
       } catch (error) {
         if (!(['github_rate_limited', 'github_budget_deferred'].includes(error.code) && Number.isSafeInteger(error.retryAt))
           && error.message !== 'github_timeout' && !(error.github?.status >= 500 && error.github.status <= 599)) throw error;
@@ -1323,6 +1327,14 @@ export class Scheduler {
   async #publishNow(row, review) {
     const guard = () => this.checkpoint(row, review);
     await guard();
+    if (review.review_route?.scope === 'delta' && review.priorFindings?.some((finding) =>
+      finding.severity === 'blocking' && !hasExactBlockerOrigin(finding))) {
+      // The delta may have discarded findings outside its scope. Journal the
+      // neutral terminal write and replacement for the restart recovery path.
+      this.store.update(row.id, { status: 'failed', reason: 'delta_origin_terminal_pending',
+        conclusion: 'neutral', finished_at: this.now() });
+      return;
+    }
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();
     if (review.carry?.kind === 'deferral_settlement') return this.fail(row, 'review_policy_changed', true);
