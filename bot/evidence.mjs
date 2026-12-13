@@ -20,7 +20,7 @@ export function sanitize(text, { secrets = [], limit = 65000, neutralizeMentions
   const suffix = '\n…[truncated]';
   return result.length > limit ? result.slice(0, Math.max(0, limit - suffix.length)) + suffix : result;
 }
-export function buildCheckOutput(review, { secrets = [] } = {}) {
+export function buildCheckOutput(review, { secrets = [], blockerDescription } = {}) {
   const evidence = review.result?.evidence ?? {};
   const clean = (value) => sanitize(typeof value === 'string' ? value : JSON.stringify(value ?? 'none'), { secrets });
   const policy = review.policy ?? {};
@@ -52,8 +52,22 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
     ['approval', review.approval ?? 'none'], ['carry', review.carry ?? 'none'],
     ['findings.source_head', review.source_review_head ?? review.head_sha],
   ];
-  const table = ['| id | severity | status | file:line | title |', '|---|---|---|---|---|',
-    ...findings.map((finding) => `| ${finding.id} | ${finding.severity} | ${finding.status} | ${finding.file}:${finding.line} | ${finding.title} |`)];
+  const table = ['| id | severity | status | file:line | title |', '|---|---|---|---|---|'];
+  const details = [];
+  for (const finding of findings) {
+    const { id, severity, status, resolution_reason } = finding;
+    const useOrigin = review.priorFindingIds?.includes(id) && (status === 'still_open'
+      || (status === 'resolved' && !review.result?.baselineIds?.includes(id)));
+    const description = useOrigin ? blockerDescription?.(id) : finding;
+    const location = description ? `${useOrigin ? 'originally ' : ''}${description.file}:${description.line}` : '';
+    const title = description?.title ?? `finding ${id}`;
+    table.push(`| ${id} | ${severity} | ${status} | ${location} | ${title} |`);
+    details.push(`${id} ${severity} ${status}${location ? `: ${location}` : ''}\n${title}`
+      + (description ? `\nCategory: ${description.category ?? 'unavailable'}\nScenario: ${description.scenario}` : '')
+      + `\nResolution: ${resolution_reason ?? ''}`
+      + (description?.category === 'simplicity'
+        ? `\nStock replacement: ${description.stock_replacement}\nIntroduced by PR: ${description.introduced_by_pr}` : ''));
+  }
   const manifest = findings.map(({ id, severity, status, file, line }) => ({
     id, severity, status, path: clean(file), line,
   }));
@@ -68,8 +82,7 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
       + (findings.some(({ severity }) => severity === 'P2' || severity === 'P3')
         ? '\nP2/P3 are advisory; no fix, deferral, or reply is required.' : '')
       + '\n\n' + table.join('\n'), { secrets }),
-    text: sanitize(findings.map((finding) => `${finding.id} ${finding.severity} ${finding.status}: ${finding.file}:${finding.line}\n${finding.title}\nCategory: ${finding.category ?? 'unavailable'}\nScenario: ${finding.scenario}\nResolution: ${finding.resolution_reason ?? ''}`
-      + (finding.category === 'simplicity' ? `\nStock replacement: ${finding.stock_replacement}\nIntroduced by PR: ${finding.introduced_by_pr}` : '')).join('\n\n')
+    text: sanitize(details.join('\n\n')
       + '\n\nSuggestions:\n' + (review.suggestions ?? []).map((suggestion) => `${suggestion.file}:${suggestion.line} ${suggestion.text}`).join('\n'),
       { secrets, limit: 65_000 - suffix.length }) + suffix,
   };

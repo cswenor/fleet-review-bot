@@ -106,6 +106,11 @@ function newBatch(record) {
   }));
 }
 
+function originalBlocker(resultJson, id) {
+  return resultJson ? JSON.parse(resultJson).findings?.find((finding) =>
+    finding.id === id && finding.severity === 'blocking' && finding.status === 'new') : undefined;
+}
+
 export class Store {
   constructor(path) {
     this.db = new DatabaseSync(path);
@@ -792,11 +797,14 @@ export class Store {
   hasSettledBaseline(pr) {
     return Boolean(this.get('SELECT 1 FROM findings WHERE pr=? AND baseline_settled=1 LIMIT 1', pr));
   }
+  blockerDescription(pr, id) {
+    const first = this.get(`SELECT r.result_json FROM findings f
+      JOIN reviews r ON r.pr=f.pr AND r.id=f.first_review_id WHERE f.pr=? AND f.finding_id=?`, pr, id);
+    return originalBlocker(first?.result_json, id);
+  }
   #blockerOrigin(row) {
     const first = this.get('SELECT head_sha, result_json FROM reviews WHERE pr=? AND id=?', row.pr, row.first_review_id);
-    if (!first?.result_json) return null;
-    const original = JSON.parse(first.result_json).findings?.find((finding) =>
-      finding.id === row.finding_id && finding.severity === 'blocking' && finding.status === 'new');
+    const original = originalBlocker(first?.result_json, row.finding_id);
     if (!original) return null;
     return { sha: first.head_sha, file: original.file,
       matches_current: original.file === row.file && original.category === row.category

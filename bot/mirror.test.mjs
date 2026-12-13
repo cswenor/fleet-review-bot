@@ -559,6 +559,31 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const [change] = Object.values(await mirror.policyChanges(criteriaChange, [blockerId]));
   assert.match(change, /^\+Uncommon retries are advisory\.$/mu, 'judge still gets the verified policy diff');
   assert.doesNotMatch(change, /Fresh full-review prior blocker downgrades/u, 'judge cannot use the switch as a criterion');
+  const rewritePublisher = new Publisher({ github: publisher.github, store: rewriteStore, now: () => 3 });
+  for (const hasOrigin of [true, false]) {
+    if (!hasOrigin) rewriteStore.run('UPDATE reviews SET result_json=NULL WHERE id=?', rewriteSeed.first_review_id);
+    for (const status of ['still_open', 'resolved']) {
+      const review = await rerate(`rewrite-output-${hasOrigin}-${status}`, {
+        ledger: rewriteStore, findingPath: 'review/head/feature.txt', severity: 'blocking', status,
+        resolution_reason: status === 'resolved' ? 'Fixed at feature.txt:1.' : undefined,
+      });
+      assert.equal(review.result.pass, true, JSON.stringify(review.result.reasons));
+      review.verdict = status === 'resolved'
+        ? { decision: 'approve', validatedCodeFixIds: [rewrittenId] } : { decision: 'block' };
+      // An intent saved before upgrading has no publication-only description snapshot.
+      delete review.priorBlockerDescriptions;
+      const start = writes.length;
+      await rewritePublisher.completed({ check_run_id: 500, check_external_id: review.transcript.sha256 }, review, review.diff);
+      const check = writes.at(-1).body;
+      const comment = writes.slice(start).find(({ path }) => path.endsWith('/reviews')).body.body;
+      for (const text of [check.output.summary, check.output.text, comment]) {
+        assert.match(text, hasOrigin ? /Retry gap/u : new RegExp(`finding ${rewrittenId}`, 'u'));
+        assert.doesNotMatch(text, /Unrelated defect|Another path fails/u);
+      }
+      if (hasOrigin) assert.match(check.output.text, /An uncommon retry in @\u200Bscope\/pkg fails/u);
+      assert.equal(check.conclusion, status === 'resolved' ? 'success' : 'failure');
+    }
+  }
   git('switch', '-q', 'rebased');
   git('update-ref', 'refs/heads/main', current);
   assert.equal(await mirror.carry(sameHead, original, pr), null, 'changed base patch invalidates exact-head reuse even with identical policy');
