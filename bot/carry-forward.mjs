@@ -18,6 +18,7 @@ export function rollbackRemovedPaths(...receipts) {
     if (saved !== undefined) {
       if (!Array.isArray(saved) || saved.length > MAX_ROLLBACK_PATHS || !saved.every(add)) return null;
     }
+    if (Object.hasOwn(receipt, 'findings') && !Array.isArray(receipt.findings)) return null;
     for (const finding of receipt.findings ?? []) {
       if (finding.status !== 'resolved') continue;
       const citation = `review/original/${finding.id}.txt`;

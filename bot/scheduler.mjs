@@ -25,6 +25,7 @@ const FAST_CI_RECHECK_MS = 60000;
 const COMMENT_COVERAGE_MARGIN_MS = 30000;
 // Reasons eligible for branch-update carry, which does not read comments.
 const CARRY_REASONS = ['synchronize', 'reconcile'];
+const ROLLBACK_HISTORY_UNVERIFIED = 'rollback_history_unverified';
 const minorFinding = (finding) => ['P2', 'P3'].includes(finding.severity);
 
 class PriorityDiscoveryUnavailable extends Error {
@@ -829,8 +830,10 @@ export class Scheduler {
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
       const branchUpdate = CARRY_REASONS.includes(row.reason) && previous?.head_sha !== row.head_sha;
       const explicitCheckRerequest = ['rerequested', 'rerequest_recovered'].includes(row.reason);
-      const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
-      const reusable = previousReport?.carry?.kind !== 'deferral_settlement';
+      const forceFull = row.reason === ROLLBACK_HISTORY_UNVERIFIED;
+      const previousReport = !forceFull && !explicitCheckRerequest && previous?.result_json
+        ? JSON.parse(previous.result_json) : null;
+      const reusable = !forceFull && previousReport?.carry?.kind !== 'deferral_settlement';
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
         && !explicitCheckRerequest && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr, settledBaseline) : null;
@@ -1030,7 +1033,7 @@ export class Scheduler {
         this.store.publicationIntent(row, review);
         this.refill().catch((error) => this.recordPollFailure(row, error, 'review_refill_failed'));
         await this.releaseRun(row);
-        return this.serialize(() => this.publishNow(this.store.review(row.id), review));
+        return this.serialize(() => this.publishNow(this.store.review(row.id), review, true));
       }
     }
     let exit = row.execution_exit_json ? JSON.parse(row.execution_exit_json) : null;
@@ -1293,11 +1296,11 @@ export class Scheduler {
     await this.publisher.updateEvidence(row, review);
     return receipt;
   }
-  publishNow(row, review) {
+  publishNow(row, review, resumed = false) {
     if (this.frozenCarrier(row.pr)) return Promise.resolve();
     return withGitHubPriority(this.reviewGitHubPriority(row), async () => {
       let completed;
-      try { completed = await this.#publishNow(row, review); }
+      try { completed = await this.#publishNow(row, review, resumed); }
       catch (error) {
         if (error.message !== 'pr_context_changed') throw error;
         return this.fail(row, 'pr_context_changed', true);
@@ -1320,7 +1323,7 @@ export class Scheduler {
       if (this.shepherd) this.statusDue.add(row.pr);
     });
   }
-  async #publishNow(row, review) {
+  async #publishNow(row, review, resumed) {
     const guard = () => this.checkpoint(row, review);
     await guard();
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
@@ -1336,6 +1339,24 @@ export class Scheduler {
       if (this.store.findings(row.pr, true).some(({ id }) => !covered.has(id))) {
         return this.fail(row, 'review_policy_changed', true);
       }
+    }
+    const rollbackPaths = resumed && review.result.pass && review.carried_forward_from && review.rollback_history_seeded !== true
+      ? this.store.rollbackHistory(row.pr, review) : undefined;
+    if (rollbackPaths === null || (rollbackPaths?.length && !await this.mirror.rollbackPathsAbsent(row.head_sha, rollbackPaths))) {
+      // Retire the old check before replacing the pending carry. On interruption
+      // the durable intent is still pending and recovery repeats the proof.
+      await guard();
+      await this.publisher.terminal(row, 'neutral', ROLLBACK_HISTORY_UNVERIFIED);
+      await this.disarm(row.pr);
+      await guard();
+      this.store.transaction(() => {
+        const now = this.now();
+        this.store.update(row.id, { status: 'failed', reason: ROLLBACK_HISTORY_UNVERIFIED, conclusion: 'neutral', finished_at: now });
+        this.store.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref, due: now,
+          reason: ROLLBACK_HISTORY_UNVERIFIED, attempt: row.attempt, ambiguousRereviews: row.ambiguous_rereviews,
+          allowDraft: Boolean(row.allow_draft) }, now);
+      });
+      return;
     }
     if (review.result.pass) {
       if (review.carried_forward_from && !review.carry.verdict_rescored) {

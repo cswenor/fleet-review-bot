@@ -164,6 +164,19 @@ export class Mirror {
     return prior;
   }
 
+  async rollbackPathsAbsent(headSha, removed, signal) {
+    if (removed === null) return false;
+    if (!removed.length) return true;
+    try {
+      const { stdout } = await this.command([`--git-dir=${this.gitDir}`,
+        '--literal-pathspecs', 'ls-tree', '-z', headSha, '--', ...removed], { signal });
+      return stdout.length === 0;
+    } catch (error) {
+      if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
+      return false;
+    }
+  }
+
   carry(row, previous, pr, settledBaseline = false) {
     const work = this.chain.then(async () => {
       const prior = this.#matchingPrior(row, previous, pr);
@@ -184,16 +197,7 @@ export class Mirror {
           patchFingerprint: (base, head) => this.patchFingerprint(base, head, signal) });
         if (proven && row.head_sha !== previous.head_sha) {
           // A normalized diff cannot tell whether main restored a file whose removal settled a blocker.
-          const removed = rollbackRemovedPaths(prior);
-          if (removed === null) return null;
-          if (removed.length) {
-            try {
-              if ((await git('--literal-pathspecs', 'ls-tree', '-z', row.head_sha, '--', ...removed)).length) return null;
-            } catch (error) {
-              if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
-              return null;
-            }
-          }
+          if (!await this.rollbackPathsAbsent(row.head_sha, rollbackRemovedPaths(prior), signal)) return null;
         }
       } catch (error) {
         // An expired/unavailable old Git object cannot prove reuse; inspect the current head afresh.
