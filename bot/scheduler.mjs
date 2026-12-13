@@ -21,7 +21,6 @@ import { findingsForPublication } from './verdict.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
 const FAST_CI_RECHECK_MS = 60000;
-const ORPHAN_CHECK_LOOKBACK_MS = 1800000;
 // A comment this long before a review started was visible when the review read the PR (clock-skew margin).
 const COMMENT_COVERAGE_MARGIN_MS = 30000;
 // Reasons eligible for branch-update carry, which does not read comments.
@@ -1379,9 +1378,9 @@ export class Scheduler {
     // A timed-out POST can become visible after terminal cleanup's adoption
     // read. Use the durable nonce even when the PR is closed or moved on.
     for (const row of this.store.all(`SELECT * FROM reviews
-      WHERE status IN ('cancelled','failed') AND check_run_id IS NULL AND check_external_id IS NOT NULL
-      AND finished_at>=? AND json_extract(result_json,'$.cancellation_terminal_pending') IS NULL
-      ORDER BY id`, this.now() - ORPHAN_CHECK_LOOKBACK_MS)) {
+      WHERE status IN ('cancelled','failed','completed') AND check_cleanup_at<=?
+      AND json_extract(result_json,'$.cancellation_terminal_pending') IS NULL
+      ORDER BY check_cleanup_at,id`, this.now())) {
       if (this.frozenCarrier(row.pr)) continue;
       try {
         await withRequestPhase('terminal_checks', row.pr, () =>

@@ -3952,54 +3952,104 @@ test('queued creation cancellation adopts accepted POST and terminalizes only it
   assert.equal(f.scheduler.publisher.queuedPending.size, 0);
 });
 
-test('reconcile settles late checks after terminal cleanup missed the timed-out POST', async t => {
-  const f = await fixture(t);
-  const checks = [], patches = [], reads = [];
-  let posted;
-  const request = f.github.request;
-  f.github.paginate = async path => {
-    if (path.includes('/pulls?')) return [];
-    assert.match(path, new RegExp(`/commits/${sha('c')}/check-runs\\?`, 'u'));
-    reads.push(path);
-    return checks;
-  };
-  f.github.request = async (method, path, body) => {
-    if (method === 'POST' && path.endsWith('/check-runs')) {
-      posted = { id: 91, ...body, app: { id: f.github.appId } };
-      throw new Error('github_timeout');
-    }
-    if (method === 'PATCH') {
-      const id = Number(path.split('/').at(-1));
-      patches.push(id);
-      const check = checks.find(value => value.id === id);
-      return Object.assign(check, body);
-    }
-    return request(method, path, body);
-  };
-  f.scheduler.publisher = new Publisher({ store: f.store, github: f.github, now: f.scheduler.now });
-  await assert.rejects(f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }),
-    /github_timeout/u);
-  const row = f.store.active(1);
-  await f.scheduler.cancel(1, 'closed');
-  assert.equal(f.store.review(row.id).check_run_id, null);
-  assert.deepEqual(patches, []);
+for (const outcome of ['two timeouts', 'budget deferral', 'retry succeeds', 'first POST succeeds']) {
+  test(`late-check reconcile after ${outcome}`, async t => {
+    const f = await fixture(t);
+    const checks = [], created = [], patches = [];
+    let reads = 0, deferred = false;
+    let nextScan = f.scheduler.now();
+    const request = f.github.request;
+    f.github.paginate = async path => {
+      if (path.includes('/pulls?')) return [];
+      assert.ok(path.startsWith(`/repos/${f.github.repo}/commits/${sha('c')}/check-runs?`));
+      reads++;
+      if (deferred) throw new GitHubBudgetDeferred('presentation', nextScan, 'reserve');
+      return checks;
+    };
+    f.github.request = async (method, path, body) => {
+      if (method === 'POST' && path.endsWith('/check-runs')) {
+        const check = { id: 91 + created.length, ...body, app: { id: f.github.appId } };
+        created.push(check);
+        if (outcome === 'first POST succeeds' || (outcome === 'retry succeeds' && created.length === 2)) {
+          checks.push(check);
+          return check;
+        }
+        throw new Error('github_timeout');
+      }
+      if (method === 'PATCH') {
+        const id = Number(path.split('/').at(-1));
+        patches.push(id);
+        return Object.assign(checks.find(value => value.id === id), body);
+      }
+      return request(method, path, body);
+    };
+    f.scheduler.publisher = new Publisher({ store: f.store, github: f.github, now: f.scheduler.now });
+    const enqueue = f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' });
+    if (outcome === 'first POST succeeds') await enqueue;
+    else await assert.rejects(enqueue, /github_timeout/u);
+    const row = f.store.active(1);
+    if (outcome === 'two timeouts') await assert.rejects(f.scheduler.publisher.queued(row), /github_timeout/u);
+    if (outcome === 'retry succeeds') {
+      const retry = await f.scheduler.publisher.queued(row);
+      // A completed review already published its canonical verdict.
+      Object.assign(created[1], { status: 'completed', conclusion: 'success' });
+      f.store.update(row.id, { status: 'completed', conclusion: 'success', finished_at: f.scheduler.now() });
+      assert.equal(retry.check_run_id, 92);
+    } else await f.scheduler.cancel(1, 'closed');
 
-  checks.push(posted, { ...posted, id: 92, status: 'in_progress' },
-    { ...posted, id: 93, app: { id: 1002 } }, { ...posted, id: 94, name: 'another-check' },
-    { ...posted, id: 95, external_id: 'another-attempt' }, { ...posted, id: 96, head_sha: sha('b') },
-    { ...posted, id: 97, status: 'completed', conclusion: 'success' });
-  await f.scheduler.tickNow();
-  assert.deepEqual(patches, [91, 92]);
-  assert.deepEqual(checks.slice(0, 2).map(check => [check.status, check.conclusion]),
-    [['completed', 'cancelled'], ['completed', 'cancelled']]);
-  assert.deepEqual(checks.slice(2).map(check => check.status), ['queued', 'queued', 'queued', 'queued', 'completed']);
-  assert.equal(f.store.review(row.id).check_run_id, 91);
+    const beforeSweep = reads;
+    if (outcome === 'first POST succeeds') {
+      await f.scheduler.tickNow();
+      assert.equal(reads, beforeSweep, 'confirmed first POST adds no reconciliation read');
+      assert.deepEqual(patches, [91], 'ordinary cancellation still patches only its canonical check');
+      return;
+    }
+    assert.deepEqual(patches, []);
+    const [late, sibling] = created;
+    const unrelated = [
+      { ...late, id: 93, app: { id: 1002 } }, { ...late, id: 94, name: 'another-check' },
+      { ...late, id: 95, external_id: 'another-attempt' }, { ...late, id: 96, head_sha: sha('b') },
+    ];
+    checks.push(late, ...unrelated);
 
-  const lookupCount = reads.length;
-  await f.scheduler.reconcile();
-  assert.equal(reads.length, lookupCount, 'known terminal check IDs need no orphan lookup');
-  assert.deepEqual(patches, [91, 92]);
-});
+    if (outcome === 'budget deferral') {
+      nextScan += 3600000;
+      deferred = true;
+      await f.scheduler.tickNow();
+      assert.deepEqual(patches, [], 'the budget rejects the first sweep');
+      f.setNow(nextScan);
+      deferred = false;
+    }
+    await f.scheduler.tickNow();
+    assert.deepEqual(patches, [91], 'the next permitted sweep recovers the first late run');
+    assert.equal(late.status, 'completed');
+    assert.equal(late.conclusion, outcome === 'retry succeeds' ? 'neutral' : 'cancelled');
+    for (const check of unrelated) assert.equal(check.status, 'queued');
+
+    if (outcome === 'two timeouts') {
+      sibling.status = 'in_progress';
+      checks.push(sibling);
+    }
+    const afterFirstScan = reads;
+    await f.scheduler.reconcile();
+    assert.equal(reads, afterFirstScan, 'an early reconcile cannot spend the next scan');
+    f.setNow(nextScan + 300000);
+    await f.scheduler.tickNow();
+    assert.deepEqual(patches, outcome === 'two timeouts' ? [91, 92] : [91]);
+    if (sibling) {
+      assert.equal(sibling.status, 'completed');
+      assert.equal(sibling.conclusion, outcome === 'two timeouts' ? 'cancelled' : 'success');
+    }
+    assert.equal(f.store.review(row.id).check_run_id, outcome === 'retry succeeds' ? 92 : 91);
+
+    f.setNow(nextScan + 600000);
+    await f.scheduler.tickNow();
+    const afterLastScan = reads;
+    f.setNow(nextScan + 900000);
+    await f.scheduler.tickNow();
+    assert.equal(reads, afterLastScan, 'successful reconciliation scans are bounded');
+  });
+}
 
 test('failed queued creation releases its lease and restart adopts only the exact external identity', async t => {
   const f = await fixture(t);
