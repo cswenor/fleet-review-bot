@@ -303,11 +303,10 @@ export class ApprovalGate {
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
-    let retentionObservationError;
     const observeReplacement = (sha) => {
-      // Retention bookkeeping must not interrupt the existing denial paths.
+      // A failed reset keeps the old clock without blocking denial or causing replay.
       try { this.#observe(sha); }
-      catch (error) { retentionObservationError ??= error; }
+      catch { this.log({ event: 'app_approval_drift_retention_reset_failed', head: sha }); }
     };
     const noteChangedHead = (sha) => {
       changedHead = sha;
@@ -427,7 +426,6 @@ export class ApprovalGate {
       }
     }
     if (receiptRevocationError) throw receiptRevocationError;
-    if (retentionObservationError) throw retentionObservationError;
   }
 
   async confirmReceiptPull(reviewedPull, number, head, observeDrift) {

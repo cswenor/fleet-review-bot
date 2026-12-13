@@ -1969,11 +1969,12 @@ for (const source of ['live PR read', 'queue page', 'receipt confirmation']) {
   });
 }
 
-test('failure to reset replacement retention does not leave its check green', async (t) => {
+test('a failed replacement retention reset denies the head without failing delivery', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
   t.after(() => store.close());
-  const newGate = () => new ApprovalGate({ github: f.github, store, now: f.gate.now, wait: async () => {} });
+  const newGate = () => new ApprovalGate({ github: f.github, store, now: f.gate.now, wait: async () => {},
+    log: (event) => f.logs.push(event) });
   const replacement = f.payload.merge_group.head_sha;
   await newGate().delivery('merge_group', f.payload);
   assert.equal(result(f, replacement).conclusion, 'success');
@@ -2003,10 +2004,11 @@ test('failure to reset replacement retention does not leave its check green', as
     }
     return request(method, endpoint, body);
   };
-  await assert.rejects(gate.delivery('pull_request_review', {
+  await gate.delivery('pull_request_review', {
     action: 'dismissed', repository: { full_name: repository }, pull_request: pull,
-  }), unavailable);
+  });
   assert.equal(result(f, replacement).conclusion, 'failure');
+  assert.ok(f.logs.some(({ event, head }) => event === 'app_approval_drift_retention_reset_failed' && head === replacement));
 });
 
 test('failed check lookup and precautionary revocation do not prevent receipt expiry', async (t) => {
