@@ -273,7 +273,6 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let entries;
   let mainEntries;
   let base;
-  let queueExists = false;
   let syntheticAlias = false;
   try {
     await status(target, 'pending', 'Inspecting live holds and complete queue membership');
@@ -364,10 +363,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // A PR branch may point directly at a synthetic queue commit. Its PR
       // event cannot grant that SHA authority without checking group members.
       for (const branch of shared.bases) {
-        const queued = await readQueue(github, repo, branch, (page) => {
-          queueExists = true;
-          observeQueuePage?.(page);
-        });
+        const queued = await readQueue(github, repo, branch, observeQueuePage);
         if (branch === 'main') mainEntries = queued;
         syntheticAlias = queued.some((entry) => entry.headCommit?.oid === target);
         requireData(!syntheticAlias, 'PR head aliases a synthetic queue head');
@@ -377,7 +373,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
     // A missing built entry does not prove that the known queue ref is gone.
     // Only a group evaluation can grant success for a known synthetic head.
-    if (!group && await isKnownSyntheticHead(target, queueExists)) return false;
+    if (!group && isKnownSyntheticHead(target)) return false;
     if (headChanged) {
       // A drift-only denial reuses the already validated queue read.
       entries = mainEntries;

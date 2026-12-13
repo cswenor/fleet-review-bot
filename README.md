@@ -288,7 +288,7 @@ a manifest alone cannot enforce repository selection.
 Do not add workflow concurrency to the gate or its caller: GitHub replaces pending runs even with `cancel-in-progress: false`, which can discard a held PR's status revocation. Every trigger must run its live-state evaluation.
 
 Because commit statuses are SHA-scoped, the gate checks every open PR sharing the event head, across paginated live membership, before granting success. A held/draft/incomplete PR on another branch with the same commit conservatively blocks that shared authority.
-PR events also refuse to authorize a head currently used by an observed synthetic queue entry: only a merge-group evaluation may grant that authority. A missing queue entry does not clear an unverified App receipt. Legacy receipts with unknown origin also block approval unless live data proves there is no queue and the receipt has no recorded group members. Queue lookups cover every base represented in open PRs; unavailable membership fails closed.
+PR events also refuse to authorize a head currently used by an observed synthetic queue entry: only a merge-group evaluation may grant that authority. A missing queue entry does not clear an unverified App receipt, including a legacy receipt with unknown origin. Queue lookups cover every base represented in open PRs; unavailable membership fails closed.
 
 GitHub webhooks/checks are asynchronous. For an emergency hold after auto-merge is armed or a queue group starts, also disable auto-merge/dequeue the PR and verify removal; a delayed workflow cannot revoke a merge GitHub already completed. Do not describe label delivery as a synchronous atomic merge fence.
 

@@ -1761,33 +1761,27 @@ for (const context of ['group delivery', 'legacy receipt', 'direct alias denial'
   });
 }
 
-test('an ordinary legacy receipt regains App approval only when there is positively no queue', async (t) => {
-  const f = fixture();
+test('an unknown receipt does not suppress drift revocation for a group sharing its SHA', async (t) => {
+  const f = queuedFixture();
   const store = new Store(':memory:');
   t.after(() => store.close());
   const openGate = () => new ApprovalGate({ github: f.github, store });
-  const submit = () => openGate().delivery('pull_request_review', {
-    action: 'submitted', repository: { full_name: repository }, pull_request: f.pulls[0],
+  const sharedHead = f.pulls[0].head.sha;
+  const peer = f.pulls[2];
+  peer.head.sha = sharedHead;
+  f.reviews.set(peer.number, approved(sharedHead));
+  await openGate().reconcile();
+  assert.equal(result(f, sha('d')).conclusion, 'success');
+  store.run('UPDATE approval_gate_heads SET origin=NULL WHERE head_sha=?', sharedHead);
+
+  const next = sha('9');
+  f.queue.push({ position: 3, state: 'QUEUED', headCommit: null, baseCommit: null,
+    pullRequest: { number: peer.number, headRefOid: next } });
+  await openGate().delivery('pull_request_review', {
+    action: 'submitted', repository: { full_name: repository }, pull_request: peer,
   });
-  await submit();
-  assert.equal(result(f).conclusion, 'success');
-  store.run('UPDATE approval_gate_heads SET origin=NULL WHERE head_sha=?', sha('a'));
-
-  const graphql = f.github.graphql;
-  const emptyQueue = async () => ({ repository: { mergeQueue: { entries: {
-    nodes: [], totalCount: 0, pageInfo: { hasNextPage: false, endCursor: null },
-  } } } });
-  f.github.graphql = emptyQueue;
-  await submit();
-  assert.equal(result(f).conclusion, 'failure');
-
-  f.github.graphql = graphql;
-  await submit();
-  assert.equal(result(f).conclusion, 'success');
-
-  f.github.graphql = emptyQueue;
-  await submit();
-  assert.equal(result(f).conclusion, 'success', 'the prior no-queue evaluation established ordinary provenance');
+  assert.equal(result(f, sha('d')).conclusion, 'failure');
+  assert.equal(result(f, next).conclusion, 'failure');
 });
 
 test('an unresolved group receipt prevents a PR evaluation from retaining an earlier green check', async (t) => {
