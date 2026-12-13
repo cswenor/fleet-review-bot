@@ -391,18 +391,29 @@ export class Scheduler {
       return;
     }
     if (operation.type === 'enqueue') return this.enqueue(operation);
-    if (operation.type === 'markDraft' || (operation.type === 'cancel' && operation.reason === 'draft')) {
-      // Skip stale draft deliveries only when the live read confirms ready.
-      // On lookup failure retain the existing cancellation behavior.
-      const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`).catch(() => null);
-      if (pr?.draft === false) return;
+    if (operation.type === 'cancel') {
+      if (operation.reason === 'draft') {
+        // Skip a stale conversion only when the live read confirms ready.
+        // On lookup failure retain the existing cancellation behavior.
+        const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`).catch(() => null);
+        if (pr?.draft === false) return;
+      }
+      return this.cancel(operation.pr, operation.reason);
     }
-    if (operation.type === 'cancel') return this.cancel(operation.pr, operation.reason);
     if (operation.type === 'markDraft') {
-      await this.cancel(operation.pr, 'draft');
+      let firstRead = true;
       try {
         return await this.publisher.draft(operation.pr, operation.head_sha, async () => {
-          const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
+          const decideCancellation = firstRead;
+          firstRead = false;
+          let pr;
+          try {
+            pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
+          } finally {
+            // Use the existing pre-lookup guard read to decide cancellation once.
+            // A failed lookup still cancels and leaves the delivery retryable.
+            if (decideCancellation && pr?.draft !== false) await this.cancel(operation.pr, 'draft');
+          }
           if (pr.base?.ref !== 'main' || pr.state !== 'open' || !pr.draft || pr.head.sha !== operation.head_sha) throw new Error('publication_cancelled');
         });
       } catch (error) { if (error.message !== 'publication_cancelled') throw error; }

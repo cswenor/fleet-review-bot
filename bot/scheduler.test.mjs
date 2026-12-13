@@ -387,6 +387,40 @@ for (const state of ['ready', 'draft', 'unavailable']) {
   });
 }
 
+test('draft synchronize can still post the draft check at the existing request-budget boundary', async t => {
+  const f = await fastCiFixture(t);
+  const pr = { ...f.prs[0], draft: true };
+  const budget = new GitHubBudget({ store: f.store, scope: 'draft-sync', limits: {
+    presentation: { charge: 2, wire: 2 }, review: { charge: 13, wire: 13 },
+  } });
+  const published = [];
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, budget,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      const path = new URL(url).pathname;
+      if (method === 'GET' && path.endsWith(`/pulls/${pr.number}`)) return Response.json(pr);
+      if (method === 'GET' && path.endsWith('/check-runs')) return Response.json({ check_runs: [] });
+      if (method === 'POST' && path.endsWith('/check-runs')) {
+        published.push(JSON.parse(body).external_id);
+        return Response.json({ id: 700 });
+      }
+      throw new Error(`Unexpected draft request: ${method} ${path}`);
+    },
+  });
+  github.cachedToken = { token: 'fixture-token', expiresAt: Date.now() + 3600000 };
+  f.scheduler.github = github;
+  f.scheduler.publisher = new Publisher({ github, store: f.store });
+  f.store.receiveDelivery('draft-sync-budget', 'pull_request', minimalPayload({
+    action: 'synchronize', repository: { full_name: github.repo }, pull_request: pr,
+  }), f.scheduler.now());
+
+  // The budget covers the POST but not its post-dispatch guard. The check must
+  // exist remotely even when the delivery cannot yet record its completion.
+  await assert.rejects(f.scheduler.processDelivery('draft-sync-budget'), { code: 'github_budget_deferred' });
+  assert.deepEqual(published, [`draft:${pr.number}:${pr.head.sha}`]);
+});
+
 for (const state of ['open', 'closed']) {
   for (const legacy of [false, true]) {
     test(`a draft check rerequest stays bound to its ${state} PR on a shared head (legacy: ${legacy})`, async t => {
