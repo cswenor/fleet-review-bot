@@ -387,6 +387,61 @@ for (const state of ['ready', 'draft', 'unavailable']) {
   });
 }
 
+test('stale draft synchronize does not abandon an accepted /rereview in preparation', async t => {
+  const f = await fastCiFixture(t, ['Fast / lint']);
+  const [pr] = f.prs;
+  f.state.checks = [fastRun(10, 'Fast / lint')];
+  const repo = { full_name: f.github.repo };
+  f.store.receiveDelivery('command', 'issue_comment', minimalPayload({ action: 'created',
+    repository: repo, issue: { number: pr.number, pull_request: {} },
+    comment: { id: 700, created_at: new Date(f.scheduler.now()).toISOString(), body: '/rereview', user: builder },
+  }), f.scheduler.now());
+  await f.scheduler.processDelivery('command');
+  const row = f.store.active(pr.number);
+  assert.equal(row.reason, 'comment_rereview');
+
+  const preparing = Promise.withResolvers(), resumePreparation = Promise.withResolvers();
+  f.scheduler.mirror.prepare = async () => {
+    preparing.resolve();
+    await resumePreparation.promise;
+    return { base_sha: sha('d') };
+  };
+  const draftRead = Promise.withResolvers(), resumeDraftRead = Promise.withResolvers();
+  const publisher = new Publisher({ github: f.github, store: f.store });
+  f.scheduler.publisher.draft = publisher.draft.bind(publisher);
+  const pumping = f.scheduler.executionPump();
+  await preparing.promise;
+
+  const request = f.github.request;
+  let holdNextRead = true;
+  f.github.request = async (...args) => {
+    if (holdNextRead) {
+      holdNextRead = false;
+      draftRead.resolve();
+      await resumeDraftRead.promise;
+    }
+    return request(...args);
+  };
+  f.store.receiveDelivery('sync', 'pull_request', minimalPayload({
+    action: 'synchronize', repository: repo, pull_request: { ...pr, draft: true },
+  }), f.scheduler.now());
+  const synchronizing = f.scheduler.processDelivery('sync');
+  try {
+    await draftRead.promise;
+    resumePreparation.resolve();
+    await pumping;
+  } finally {
+    resumePreparation.resolve();
+    resumeDraftRead.resolve();
+    await Promise.all([pumping, synchronizing]);
+  }
+
+  const started = f.store.review(row.id);
+  assert.equal(started.status, 'running');
+  assert.equal(started.reason, 'comment_rereview');
+  assert.deepEqual(f.posts(), [['POST', `http://runner:8081/runs/${started.run_id}`]]);
+});
+
 test('draft synchronize can still post the draft check at the existing request-budget boundary', async t => {
   const f = await fastCiFixture(t);
   const pr = { ...f.prs[0], draft: true };

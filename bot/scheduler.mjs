@@ -236,6 +236,10 @@ export class Scheduler {
     const row = this.store.active(operation.pr) ?? this.store.latest(operation.pr);
     if (!row || !(operation.type === 'cancel' || operation.type === 'markDraft'
       || (operation.type === 'enqueue' && (operation.head_sha !== row.head_sha || operation.reason === 'rerequested')))) return null;
+    // A draft snapshot must not abort an accepted comment review's preparation
+    // before the serialized handler can decide from the live PR.
+    if (operation.type === 'markDraft' && row.reason === 'comment_rereview'
+      && (row.status === 'queued' || this.preparing.has(row.id))) return null;
     this.pendingCancels.set(row.id, operation.type === 'enqueue' ? 'superseded' : operation.type === 'markDraft' ? 'draft' : operation.reason);
     return row.id;
   }

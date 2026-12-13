@@ -54,6 +54,13 @@ blocker, push a fix or post an explicit `/rereview` PR comment. You can also
 re-run a `codex-review` check whose receipt identifies the PR. Only the check
 rerun bypasses the fast CI gate for a model run.
 
+A delayed commit-update webhook with a draft snapshot does not stop a queued
+or preparing `/rereview` just because its payload says draft. The bot reads the
+current PR before deciding whether to cancel. A current draft or failed lookup
+still cancels locally. If that lookup uses the last available GitHub API request,
+the old check may still show queued or in progress until the bot can retry its
+cancellation update.
+
 The bot adds a Fleet divergence marker at four distinct source-reviewed heads.
 Repeat reviews on a head and carried-forward results do not add rounds. The
 marker reports review rounds, not diff growth or same-file recurrence. Fleet
