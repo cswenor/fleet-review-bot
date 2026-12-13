@@ -1972,6 +1972,49 @@ for (const source of ['live PR read', 'queue page', 'receipt confirmation']) {
   });
 }
 
+for (const resetFails of [false, true]) {
+  test(`periodic sweep observes a near-expiry replacement (reset fails: ${resetFails})`, async (t) => {
+    const f = queuedFixture();
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now, wait: async () => {},
+      log: (event) => f.logs.push(event) });
+    const replacement = f.payload.merge_group.head_sha;
+    f.queue.pop();
+    f.refs.pop();
+    await gate.delivery('merge_group', f.payload);
+    await gate.reconcile();
+
+    const retention = 2 * 86400000;
+    f.advance(retention - 1);
+    const pull = f.pulls[0];
+    const request = f.github.request;
+    f.github.request = (method, endpoint, body) => method === 'GET' && endpoint === `${root}/pulls/${pull.number}`
+      ? { ...pull, head: { sha: replacement } }
+      : request(method, endpoint, body);
+    if (resetFails) {
+      store.db.exec(`CREATE TRIGGER reject_drift_reset BEFORE UPDATE OF unobserved_since ON approval_gate_heads
+        WHEN OLD.head_sha = '${replacement}' AND NEW.unobserved_since IS NULL
+        BEGIN SELECT RAISE(ABORT, 'fixture drift reset failed'); END;`);
+    }
+
+    await gate.reconcile();
+    assert.equal(gate.sweep.failure, null);
+    assert.equal(result(f).conclusion, 'failure', 'the listed head still fails the live check');
+
+    f.advance(2);
+    gate.prune(f.gate.now() - retention); // Past the old expiry, before the next due sweep.
+    const receipt = store.get('SELECT unobserved_since FROM approval_gate_heads WHERE head_sha=?', replacement);
+    if (resetFails) {
+      assert.equal(receipt, undefined, 'failed reset keeps the old expiry');
+      assert.ok(f.logs.some(({ event, head }) =>
+        event === 'app_approval_drift_retention_reset_failed' && head === replacement));
+    } else {
+      assert.equal(receipt?.unobserved_since, null, 'the replacement receipt survived the old expiry');
+    }
+  });
+}
+
 test('a failed replacement retention reset denies the head without failing delivery', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');
