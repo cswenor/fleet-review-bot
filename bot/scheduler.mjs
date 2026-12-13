@@ -1413,13 +1413,14 @@ export class Scheduler {
       this.reconcileSoonAt = null;
       try {
         await this.reconcileNow();
-        this.orphanSweepDue = true;
       } catch (error) {
         if (!this.deferBudget(error, null, 'sweep')) {
           this.reconcileCounts.failed++;
           this.log({ event: 'reconcile_sweep_failed' });
         }
       } finally {
+        // The pump uses durable terminal attempts, not the open-PR discovery result.
+        this.orphanSweepDue = true;
         this.lastReconcileAt = this.now();
         this.lastLaneReconcileAt = this.now();
         this.lastReconcileCounts = this.reconcileCounts;

@@ -4056,18 +4056,19 @@ for (const outcome of ['two timeouts', 'budget deferral', 'retry succeeds', 'fir
 
 for (const obstacle of ['canonical rejection', 'discovery outage']) {
   test(`orphan sweep handles ${obstacle}`, async t => {
-    const { store, scheduler, setNow } = await fixture(t);
+    const { store, scheduler } = await fixture(t);
     const row = store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
     const check = { app: { id: 1001 }, name: 'codex-review', head_sha: row.head_sha, external_id: 'review:1:attempt' };
     const canonical = { ...check, id: 91, status: 'in_progress' };
     const late = { ...check, id: 92, status: 'queued' };
+    const foreign = { ...late, id: 93, app: { id: 1002 } };
     const rejected = obstacle === 'canonical rejection';
     store.update(row.id, { check_external_id: check.external_id, check_cleanup_scans: 3, check_cleanup_at: 0,
       ...(rejected ? { check_run_id: canonical.id } : { status: 'failed', conclusion: 'neutral' }) });
 
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
     const patches = [];
-    let discoveryAttempts = 0, discoveryFailed = !rejected;
+    let discoveryAttempts = 0;
     const github = new GitHubApp({ appId: check.app.id, repo: scheduler.github.repo, now: scheduler.now,
       privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }), sleep: async () => {},
       fetchImpl: async (url, options) => {
@@ -4075,10 +4076,10 @@ for (const obstacle of ['canonical rejection', 'discovery outage']) {
         if (url.endsWith('/access_tokens')) return Response.json({ token: 'fixture-token', expires_at: new Date(4600000).toISOString() });
         if (url.includes('/pulls?')) {
           discoveryAttempts++;
-          return discoveryFailed ? new Response('unavailable', { status: 503 }) : Response.json([]);
+          return rejected ? Response.json([]) : new Response('unavailable', { status: 503 });
         }
         if (url.includes(`/commits/${row.head_sha}/check-runs?`)) {
-          return Response.json({ check_runs: rejected ? [canonical, late] : [late] });
+          return Response.json({ check_runs: rejected ? [canonical, late] : [late, foreign] });
         }
         assert.equal(options.method, 'PATCH');
         const id = Number(url.split('/').at(-1));
@@ -4092,14 +4093,7 @@ for (const obstacle of ['canonical rejection', 'discovery outage']) {
     if (rejected) await assert.rejects(scheduler.cancel(1, 'closed'), /PATCH.*HTTP 422/u);
     await scheduler.tickNow();
     await scheduler.executionPump();
-    if (!rejected) {
-      assert.equal(discoveryAttempts, 3, 'repository-wide discovery exhausts its own retries');
-      assert.deepEqual(patches, [], 'no successful sweep generation yet');
-      discoveryFailed = false;
-      setNow(scheduler.now() + 300000);
-      await scheduler.tickNow();
-      await scheduler.executionPump();
-    }
+    if (!rejected) assert.equal(discoveryAttempts, 3, 'repository-wide discovery exhausts its own retries');
     assert.equal(late.status, 'completed');
     assert.equal(late.conclusion, 'cancelled');
     if (rejected) {
@@ -4110,7 +4104,7 @@ for (const obstacle of ['canonical rejection', 'discovery outage']) {
   });
 }
 
-test('a slow orphan lookup does not block a hold delivery for another PR', async t => {
+test('a slow orphan lookup after failed discovery does not block a hold delivery for another PR', async t => {
   const f = await fixture(t);
   const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
   f.store.update(row.id, { status: 'failed', check_external_id: 'review:1:attempt', check_cleanup_scans: 3, check_cleanup_at: 0 });
@@ -4129,8 +4123,9 @@ test('a slow orphan lookup does not block a hold delivery for another PR', async
   f.scheduler.publisher = new Publisher({ store: f.store, github: f.github, now: f.scheduler.now });
   f.github.appId = late.app.id;
   f.github.paginate = async path => {
-    if (!path.includes('/check-runs?')) return [];
-    entered.resolve();
+    if (path.includes('/pulls?')) throw new Error('open PR discovery unavailable');
+    assert.ok(path.includes('/check-runs?'));
+    entered.resolve(true);
     await release.promise;
     return [late];
   };
@@ -4139,11 +4134,12 @@ test('a slow orphan lookup does not block a hold delivery for another PR', async
     if (method === 'PATCH') writes.push(path);
   };
   const work = f.scheduler.tick().then(() => f.scheduler.tick());
-  await entered.promise;
-  f.store.receiveDelivery('late-check-hold', 'pull_request', { action: 'labeled', label: { name: 'hold' },
-    repository: { full_name: f.github.repo }, pull_request: { number: 2 } }, f.scheduler.now());
-  const delivery = f.scheduler.processDelivery('late-check-hold');
+  let delivery;
   try {
+    assert.equal(await Promise.race([entered.promise, work.then(() => false)]), true, 'the orphan lookup must start');
+    f.store.receiveDelivery('late-check-hold', 'pull_request', { action: 'labeled', label: { name: 'hold' },
+      repository: { full_name: f.github.repo }, pull_request: { number: 2 } }, f.scheduler.now());
+    delivery = f.scheduler.processDelivery('late-check-hold');
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(holdRevoked, true, 'the revocation must run while the unrelated check lookup is still blocked');
     f.store.update(row.id, { check_run_id: late.id });
