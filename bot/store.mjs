@@ -394,7 +394,7 @@ export class Store {
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }
-  rollbackHistory(pr, review) {
+  #rollbackHistory(pr, review) {
     const latest = this.get("SELECT id, result_json FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
     if (!latest) return rollbackRemovedPaths(review);
     const parse = (text) => {
@@ -429,7 +429,7 @@ export class Store {
         }
       }
       // Commit the backfill with completion so failed attempts cannot mark a PR as seeded.
-      review.rollback_removed_paths = this.rollbackHistory(row.pr, review);
+      review.rollback_removed_paths = this.#rollbackHistory(row.pr, review);
       review.rollback_history_seeded = true;
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
     });

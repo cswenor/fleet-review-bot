@@ -100,9 +100,14 @@ completed reviews for that PR for files whose removal settled a blocker. If
 one of those files returns, the bot reviews the new head instead of reusing
 the previous review. If the history cannot establish which files were removed
 or exceeds the limit, the bot requires a fresh review rather than reusing a
-result on a different head. The same check runs before a pending legacy carry
-can publish after an upgrade. If the check cannot prove the removed files are
-still absent, the old check fails and a full review is queued.
+result on a different head.
+
+Before upgrading to the release containing [the rollback-history backfill](https://github.com/cswenor/fleet-review-bot/pull/75),
+wait for all in-flight carries to finish publishing. A legacy carry that was
+still pending when the bot upgraded can publish a successful check before the
+backfill runs. For any affected PR, post `/rereview` after the recovered carry
+finishes and wait for a fresh review of the current head before merging. Do
+not rely on the carried result.
 
 Give the fast PR jobs repository-unique check names: the bot selects by exact name
 and head SHA, not by workflow or App. Do not list checks that depend on the

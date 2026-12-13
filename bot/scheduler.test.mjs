@@ -13,7 +13,6 @@ import { Shepherd } from './shepherd.mjs';
 import { minimalPayload } from './webhook.mjs';
 import { readSelectionDrainRequest } from './merge-drain.mjs';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import { GitHubApp } from './github-app.mjs';
 import { createWebhookServer } from './server.mjs';
 import { GitHubBudget, GitHubBudgetDeferred } from './github-budget.mjs';
@@ -2008,94 +2007,6 @@ test('advisory replies do not fence review; an explicit same-head command still 
   assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
   assert.equal(f.store.findings(1).find(({ id }) => id === target)?.status, 'new');
 });
-
-for (const scenario of ['restored', 'blocked carry', 'absent', 'malformed findings', 'unreadable latest',
-  'over budget', 'missing Git head', 'interrupted refusal']) {
-  test(`legacy carry recovery requires bounded rollback proof: ${scenario}`, async (t) => {
-    const f = await fixture(t);
-    const git = (...args) => execFileSync('git', ['-C', f.root, ...args], { encoding: 'utf8' }).trim();
-    git('init', '-q', 'source');
-    if (scenario === 'restored' || scenario === 'blocked carry') {
-      await writeFile(join(f.root, 'source', 'rolled-back.txt'), 'restored\n');
-      git('-C', 'source', 'add', '--', 'rolled-back.txt');
-    }
-    git('-C', 'source', '-c', 'user.name=Example', '-c', 'user.email=example@example.invalid',
-      'commit', '-q', '--allow-empty', '-m', 'Exact pending head');
-    git('clone', '-q', '--bare', 'source', 'mirror.git');
-    const head = scenario === 'missing Git head' ? sha('c') : git('--git-dir=mirror.git', 'rev-parse', 'HEAD');
-    const pr = await f.github.request('GET');
-    pr.number = 1;
-    pr.head.sha = head;
-    pr.user = { id: 42, login: 'author' };
-    f.github.request = async () => pr;
-    const clean = { ...verdictReport(f), head_sha: sha('a'), rollback_removed_paths: [],
-      pr_context_sha256: prContextDigest(pr), verdict: { decision: 'approve' } };
-    const legacy = (report) => {
-      const row = f.store.enqueue({ pr: 1, head_sha: clean.head_sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 0);
-      f.store.run("UPDATE reviews SET status='completed', result_json=? WHERE id=?", report, row.id);
-    };
-    legacy(JSON.stringify(scenario === 'malformed findings'
-      ? { ...clean, findings: {} } : { ...clean, rollback_removed_paths: ['rolled-back.txt'] }));
-    if (scenario === 'over budget') for (let i = 0; i < 99; ++i) legacy(JSON.stringify(clean));
-    legacy(scenario === 'unreadable latest' ? '{' : JSON.stringify(clean));
-    const pending = f.store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'synchronize', attempt: 2 }, 0);
-    const running = f.store.update(pending.id, { status: 'running', check_run_id: pending.id + 10, bot_revision: sha('a') });
-    const blockers = scenario === 'blocked carry' ? f.store.saveFindings(running, [reviewFinding('blocking')]) : [];
-    f.store.publicationIntent(running, { ...clean, head_sha: head, carried_forward_from: clean.head_sha,
-      priorFindings: blockers, findings: blockers, verdict: { decision: blockers.length ? 'block' : 'approve' },
-      carry: { verdict_rescored: true } });
-    f.scheduler.revision = sha('b');
-    const mirror = new Mirror({ github: f.github, stateRoot: f.root });
-    f.scheduler.mirror = mirror;
-    const published = [];
-    f.scheduler.publisher.completed = async (_row, review) => {
-      published.push(review.head_sha);
-      return 'success';
-    };
-
-    if (scenario === 'interrupted refusal') {
-      const terminal = f.scheduler.publisher.terminal;
-      const command = mirror.command;
-      mirror.command = async () => { throw new Error('mirror_timeout'); };
-      f.scheduler.publisher.terminal = async (...args) => {
-        await terminal(...args);
-        throw new Error('github_timeout');
-      };
-      await f.scheduler.recover();
-      assert.deepEqual(published, []);
-      assert.equal(f.store.review(pending.id).status, 'publishing', 'the failed check may already be visible');
-      mirror.command = command;
-      f.scheduler.publisher.terminal = terminal;
-    }
-    await f.scheduler.recover();
-
-    if (scenario === 'absent') {
-      assert.deepEqual(published, [head]);
-      const completed = f.store.review(pending.id);
-      assert.equal(completed.conclusion, 'success');
-      assert.deepEqual(JSON.parse(completed.result_json).rollback_removed_paths, ['rolled-back.txt']);
-    } else {
-      assert.deepEqual(published, []);
-      const failedCheck = ['check', pending.id, 'failure', 'rollback_history_unverified'];
-      assert.deepEqual(f.calls, scenario === 'interrupted refusal' ? [failedCheck, failedCheck] : [failedCheck]);
-      if (scenario === 'unreadable latest') {
-        const due = f.scheduler.now() - 1;
-        await f.scheduler.commentRereview({ pr: 1, commenter: pr.user, created_at: f.scheduler.now(), due });
-        assert.equal(f.store.active(1)?.due_at, due, 'the comment request was absorbed');
-      }
-      const fresh = f.store.active(1);
-      assert.equal(fresh?.head_sha, head);
-      assert.equal(fresh.reason, 'rollback_history_unverified');
-      mirror.prepare = async (_row, _pr, _findings, _previous, _since, sameHeadProof, delta) => {
-        assert.equal(sameHeadProof, null);
-        assert.equal(delta, false, 'the replacement must review the full head');
-        return { base_sha: sha('d') };
-      };
-      await f.scheduler.start(fresh);
-      assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1, 'a fresh reviewer starts');
-    }
-  });
-}
 
 test('recovery cannot publish a legacy deferral settlement as a fresh review', async (t) => {
   const f = await fixture(t);

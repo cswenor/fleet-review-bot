@@ -25,7 +25,6 @@ const FAST_CI_RECHECK_MS = 60000;
 const COMMENT_COVERAGE_MARGIN_MS = 30000;
 // Reasons eligible for branch-update carry, which does not read comments.
 const CARRY_REASONS = ['synchronize', 'reconcile'];
-const ROLLBACK_HISTORY_UNVERIFIED = 'rollback_history_unverified';
 const minorFinding = (finding) => ['P2', 'P3'].includes(finding.severity);
 
 class PriorityDiscoveryUnavailable extends Error {
@@ -500,8 +499,7 @@ export class Scheduler {
     if (active?.head_sha === head && active.status === 'queued') {
       // An explicit command requires reading discussion unless a full manual check rerun already will.
       this.store.update(active.id, { due_at: operation.due,
-        ...(!this.#canRerunDraft(active) ? { reason: active.reason === ROLLBACK_HISTORY_UNVERIFIED
-          ? active.reason : 'comment_rereview', allow_draft: 0 } : {}) });
+        ...(!this.#canRerunDraft(active) ? { reason: 'comment_rereview', allow_draft: 0 } : {}) });
       if (this.shepherd) this.statusDue.add(pr.number);
       return done('absorbed');
     }
@@ -831,10 +829,8 @@ export class Scheduler {
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
       const branchUpdate = CARRY_REASONS.includes(row.reason) && previous?.head_sha !== row.head_sha;
       const explicitCheckRerequest = ['rerequested', 'rerequest_recovered'].includes(row.reason);
-      const forceFull = row.reason === ROLLBACK_HISTORY_UNVERIFIED;
-      const previousReport = !forceFull && !explicitCheckRerequest && previous?.result_json
-        ? JSON.parse(previous.result_json) : null;
-      const reusable = !forceFull && previousReport?.carry?.kind !== 'deferral_settlement';
+      const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
+      const reusable = previousReport?.carry?.kind !== 'deferral_settlement';
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
         && !explicitCheckRerequest && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr, settledBaseline) : null;
@@ -1034,7 +1030,7 @@ export class Scheduler {
         this.store.publicationIntent(row, review);
         this.refill().catch((error) => this.recordPollFailure(row, error, 'review_refill_failed'));
         await this.releaseRun(row);
-        return this.serialize(() => this.publishNow(this.store.review(row.id), review, true));
+        return this.serialize(() => this.publishNow(this.store.review(row.id), review));
       }
     }
     let exit = row.execution_exit_json ? JSON.parse(row.execution_exit_json) : null;
@@ -1297,11 +1293,11 @@ export class Scheduler {
     await this.publisher.updateEvidence(row, review);
     return receipt;
   }
-  publishNow(row, review, resumed = false) {
+  publishNow(row, review) {
     if (this.frozenCarrier(row.pr)) return Promise.resolve();
     return withGitHubPriority(this.reviewGitHubPriority(row), async () => {
       let completed;
-      try { completed = await this.#publishNow(row, review, resumed); }
+      try { completed = await this.#publishNow(row, review); }
       catch (error) {
         if (error.message !== 'pr_context_changed') throw error;
         return this.fail(row, 'pr_context_changed', true);
@@ -1324,7 +1320,7 @@ export class Scheduler {
       if (this.shepherd) this.statusDue.add(row.pr);
     });
   }
-  async #publishNow(row, review, resumed) {
+  async #publishNow(row, review) {
     const guard = () => this.checkpoint(row, review);
     await guard();
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
@@ -1340,30 +1336,6 @@ export class Scheduler {
       if (this.store.findings(row.pr, true).some(({ id }) => !covered.has(id))) {
         return this.fail(row, 'review_policy_changed', true);
       }
-    }
-    if (resumed && review.result.pass && review.carried_forward_from
-      && review.rollback_history_seeded !== true && !review.carry.rollback_history_refused) {
-      const paths = this.store.rollbackHistory(row.pr, review);
-      if (paths === null || (paths.length && !await this.mirror.rollbackPathsAbsent(row.head_sha, paths))) {
-        await guard();
-        // Latch the refusal before touching GitHub so recovery cannot reconsider it.
-        review.carry.rollback_history_refused = true;
-        this.store.recordVerdict(row, review);
-      }
-    }
-    if (review.carry?.rollback_history_refused) {
-      // GitHub treats neutral as passing for required checks.
-      await this.publisher.terminal(row, 'failure', ROLLBACK_HISTORY_UNVERIFIED);
-      await this.disarm(row.pr);
-      await guard();
-      this.store.transaction(() => {
-        const now = this.now();
-        this.store.update(row.id, { status: 'failed', reason: ROLLBACK_HISTORY_UNVERIFIED, conclusion: 'failure', finished_at: now });
-        this.store.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref, due: now,
-          reason: ROLLBACK_HISTORY_UNVERIFIED, attempt: row.attempt, ambiguousRereviews: row.ambiguous_rereviews,
-          allowDraft: Boolean(row.allow_draft) }, now);
-      });
-      return;
     }
     if (review.result.pass) {
       if (review.carried_forward_from && !review.carry.verdict_rescored) {
