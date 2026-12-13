@@ -1961,6 +1961,38 @@ test('a later failure reason is logged after restart without rewriting an alread
   assert.equal(result(f, sha('e')).conclusion, 'failure');
 });
 
+test('reconciliation marks a revoked unmatched queue ref unverified without relabeling ordinary denials', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const openGate = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const target = f.payload.merge_group.head_sha;
+  const peer = f.pulls[2];
+  const ordinary = f.pulls[0].head.sha;
+  const receipt = (head) => store.get('SELECT origin FROM approval_gate_heads WHERE head_sha=?', head).origin;
+
+  f.queue.pop();
+  peer.head.sha = target;
+  f.reviews.set(peer.number, approved(target));
+  await openGate().delivery('pull_request_review', {
+    action: 'submitted', repository: { full_name: repository }, pull_request: peer,
+  });
+  assert.equal(result(f, target).conclusion, 'success');
+  assert.equal(receipt(target), 'ordinary');
+
+  // The PR no longer points at this SHA, but its exact ref is still visible
+  // alongside another built group. The sweep, not a PR event, must revoke it.
+  peer.head.sha = sha('f');
+  f.reviews.set(peer.number, approved(peer.head.sha));
+  f.reviews.set(1, []);
+  await openGate().reconcile();
+
+  assert.equal(result(f, target).conclusion, 'failure');
+  assert.equal(receipt(target), 'unverified_synthetic');
+  assert.equal(result(f, ordinary).conclusion, 'failure');
+  assert.equal(receipt(ordinary), 'ordinary');
+});
+
 test('per-head reconciliation reports the missing ref without failing another group', async (t) => {
   const f = queuedFixture();
   const store = new Store(':memory:');

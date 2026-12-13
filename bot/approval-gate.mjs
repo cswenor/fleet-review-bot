@@ -528,7 +528,7 @@ export class ApprovalGate {
         }
       }
       if (unmatched.size) {
-        try { await this.revokeKnown(unmatched); }
+        try { await this.revokeKnown(unmatched, 'unverified_synthetic'); }
         catch (error) { failures.push(error); }
       }
       complete = failures.length === 0;
