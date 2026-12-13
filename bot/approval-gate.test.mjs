@@ -411,20 +411,18 @@ test('a failed receipt cleanup keeps approval sweep health unhealthy after a lat
   assert.equal(store.get('SELECT head_sha FROM approval_gate_heads'), undefined);
 });
 
-test('a due ledger refusal is reported before the first approval receipt exists', async (t) => {
-  const f = fixture();
+test('a due initial list reports the shared deadline even when cold auth is also over its hourly budget', async (t) => {
+  const now = () => 100_000;
   const store = new Store(':memory:');
-  const budget = new GitHubBudget({ store, scope: 'first-sweep-ledger', now: f.gate.now });
-  f.github.budget = budget;
-  const request = f.github.request;
-  f.github.request = async (...args) => {
-    const reservation = budget.reserve();
-    try { return await request(...args); }
-    finally { budget.settle(reservation); }
-  };
-  const scheduler = new Scheduler({ store, github: f.github, approvalGate: f.gate, now: f.gate.now,
-    mode: 'advisory', mergeLaneEnabled: false });
-  const server = createWebhookServer({ store, scheduler, secret: 'fixture-no-receipts', now: f.gate.now,
+  const budget = new GitHubBudget({ store, scope: 'first-sweep-ledger', now,
+    limits: { presentation: { charge: 1 }, review: { charge: 1 } } });
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  let dispatched = 0;
+  const github = new GitHubApp({ appId: 1007, privateKey, repo: repository, budget, now,
+    fetchImpl: async () => { dispatched++; throw new Error('unexpected dispatch'); } });
+  const gate = new ApprovalGate({ github, now });
+  const scheduler = new Scheduler({ store, github, approvalGate: gate, now, mode: 'advisory', mergeLaneEnabled: false });
+  const server = createWebhookServer({ store, scheduler, secret: 'fixture-no-receipts', now,
     fetchImpl: async () => ({ ok: true }) });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { await new Promise((resolve) => server.close(resolve)); store.close(); });
@@ -433,8 +431,43 @@ test('a due ledger refusal is reported before the first approval receipt exists'
   const response = await fetch(`http://127.0.0.1:${server.address().port}/health`);
   assert.equal(response.status, 503);
   assert.deepEqual((await response.json()).approvalGateSweep, {
-    lastReturnedAt: null, failure: 'deferred', reason: 'github_ledger_backoff', until: f.gate.now() + 10_000,
+    lastReturnedAt: null, failure: 'deferred', reason: 'github_ledger_backoff', until: now() + 10_000,
   });
+  assert.equal(dispatched, 0);
+});
+
+test('queue drift remains a generic sweep failure when ledger backoff blocks the fallback', async (t) => {
+  const f = fixture();
+  await f.gate.reconcile();
+  const lastReturnedAt = f.gate.now();
+  const store = new Store(':memory:');
+  const budget = new GitHubBudget({ store, scope: 'queue-drift-ledger', now: f.gate.now });
+  f.github.budget = budget;
+  const request = f.github.request;
+  f.github.request = async (...args) => {
+    const reservation = budget.reserve();
+    try { return await request(...args); }
+    finally { budget.settle(reservation); }
+  };
+  f.github.graphql = async (_query, { after }) => {
+    budget.settle(budget.reserve(), { status: 200, headers: after ? { 'retry-after': '10' } : {} });
+    return { repository: { mergeQueue: { entries: {
+      nodes: [{ position: after ? 2 : 1 }], totalCount: after ? 3 : 2,
+      pageInfo: { hasNextPage: !after, endCursor: 'page-1' },
+    } } } };
+  };
+  f.pulls.length = 0;
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: f.gate, now: f.gate.now,
+    mode: 'advisory', mergeLaneEnabled: false });
+  const server = createWebhookServer({ store, scheduler, secret: 'fixture-queue-drift', now: f.gate.now,
+    fetchImpl: async () => ({ ok: true }) });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise((resolve) => server.close(resolve)); store.close(); });
+  f.advance();
+  await assert.rejects(scheduler.tickNow(), /known approval-gate authority could not be fully revoked/iu);
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/health`);
+  assert.equal(response.status, 503);
+  assert.deepEqual((await response.json()).approvalGateSweep, { lastReturnedAt, failure: 'error' });
 });
 
 async function retrySignedRevocationThroughBackoff(t, event, action) {

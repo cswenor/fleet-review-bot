@@ -250,6 +250,7 @@ export class GitHubApp {
           : new GitHubBudgetDeferred(priority, error.retryAt, error.reason);
         deferred.cause = error;
         deferred.serverBackoff = localBackoff;
+        if (error.serverBackoffUntil !== undefined) deferred.serverBackoffUntil = error.serverBackoffUntil;
         requestDispatch.set(deferred, { method, path, notDispatched: true });
         throw deferred;
       }

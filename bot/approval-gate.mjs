@@ -9,20 +9,6 @@ const SHA = /^[0-9a-f]{40}$/u;
 const HEAD_CHANGED = 'PR head changed during evaluation; re-evaluating';
 const QUEUE_REFS = 'refs/heads/gh-readonly-queue/main/';
 const deferredSweep = (error) => ['github_budget_deferred', 'github_rate_limited'].includes(error?.code);
-const ledgerDeadline = Symbol('approval sweep ledger deferral');
-function ledgerBackoffUntil(error) {
-  if (error?.code === 'github_budget_deferred' && error.reason === 'github_server_backoff') return error.retryAt;
-  if (error instanceof AggregateError) {
-    let until = 0;
-    for (const failure of error.errors) {
-      const deadline = ledgerBackoffUntil(failure);
-      if (!deadline) return 0;
-      until = Math.max(until, deadline);
-    }
-    return until;
-  }
-  return error?.[ledgerDeadline] ?? 0;
-}
 const isDismissal = (event, payload) => event === 'pull_request_review' && payload.action === 'dismissed';
 const isHoldAddition = (event, payload) => event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
 
@@ -240,16 +226,15 @@ export class ApprovalGate {
     }).concat(SHA.test(head) ? [head] : []));
   }
 
-  async evaluate(eventName, payload, { noteBlockedPullHead, nativeBlock, onPullHeadChanged } = {}) {
+  async evaluate(eventName, payload, { noteBlockedPullHead, nativeBlock, onPullHeadChanged, onInitialListFailure } = {}) {
     let failed = false;
     let groupVerified = false;
     const incomplete = [];
-    let globalLedgerUntil = 0;
     const core = {
       setFailed: () => { failed = true; },
-      error: (_message, pull, error) => {
+      error: (_message, pull, initialListError) => {
         incomplete.push(pull);
-        if (!pull) globalLedgerUntil = ledgerBackoffUntil(error);
+        if (initialListError) onInitialListFailure?.(initialListError);
       },
     };
     const pass = await runHoldCheck({ github: this.adapter,
@@ -297,7 +282,6 @@ export class ApprovalGate {
       await this.revokeKnown(heads);
       const error = new Error('Approval-gate membership or revocation incomplete');
       error.scopedApproval = incomplete.every(Boolean);
-      if (incomplete.length === 1 && globalLedgerUntil) error[ledgerDeadline] = globalLedgerUntil;
       throw error;
     }
     return pass && !failed;
@@ -469,21 +453,12 @@ export class ApprovalGate {
 
   async revokeKnown(heads = this.checks.keys(), syntheticOrigin = null) {
     let failed = false;
-    let until = 0;
     for (const sha of [...heads]) {
       const origin = syntheticOrigin ?? (this.checks.has(sha) || this.origins.has(sha) ? null : 'ordinary');
       try { await this.publish(sha, 'failure', 'Live approval membership unavailable; prior authority revoked', undefined, origin); }
-      catch (error) {
-        failed = true;
-        const deadline = ledgerBackoffUntil(error);
-        until = deadline && until !== null ? Math.max(until, deadline) : null;
-      }
+      catch { failed = true; }
     }
-    if (failed) {
-      const error = new Error('Known approval-gate authority could not be fully revoked');
-      if (until) error[ledgerDeadline] = until;
-      throw error;
-    }
+    if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
   }
 
   deferSweep(reason) {
@@ -493,20 +468,21 @@ export class ApprovalGate {
   async reconcile() {
     if (this.now() < this.nextAt) return;
     this.nextAt = this.now() + this.intervalMs;
+    let until;
     try {
-      await this.#reconcileDue();
+      await this.#reconcileDue((error) => {
+        if (error.code === 'github_budget_deferred') until = error.serverBackoffUntil;
+      });
     } catch (error) {
-      const rateLimited = this.now() < this.github.retryAt;
-      const until = rateLimited ? 0 : ledgerBackoffUntil(error);
       this.sweep = { lastReturnedAt: this.sweep.lastReturnedAt,
-        failure: until || deferredSweep(error) || rateLimited ? 'deferred' : 'error',
+        failure: until || deferredSweep(error) || this.now() < this.github.retryAt ? 'deferred' : 'error',
         ...(until ? { reason: 'github_ledger_backoff', until } : {}) };
       throw error;
     }
     this.sweep = { lastReturnedAt: this.now(), failure: null };
   }
 
-  async #reconcileDue() {
+  async #reconcileDue(onInitialListFailure) {
     this.observed = new Set();
     let complete = false;
     let entries;
@@ -514,7 +490,7 @@ export class ApprovalGate {
     try {
       let refs = [];
       try {
-        try { await this.evaluate('approval_reconcile', { action: 'reconcile' }); }
+        try { await this.evaluate('approval_reconcile', { action: 'reconcile' }, { onInitialListFailure }); }
         catch (error) {
           if (!error.scopedApproval) throw error;
           failures.push(error);
