@@ -49,6 +49,10 @@ the bot starts and processes other checks. `/health` returns 503 and lists the
 affected reviews, PRs and check runs under `cancellationTerminalRejections`
 until they settle. The bot waits at least one minute before retrying that check.
 
+The bot can cancel a leftover queued check from a terminal review attempt even
+when listing open PRs fails. Cleanup only touches matching checks from this App
+and defers when cached authentication or the request budget is unavailable.
+
 Finding replies are read as evidence, not treated as review requests. For a
 blocker, push a fix or post an explicit `/rereview` PR comment. You can also
 re-run a `codex-review` check whose receipt identifies the PR. Only the check
