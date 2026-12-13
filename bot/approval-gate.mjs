@@ -303,6 +303,16 @@ export class ApprovalGate {
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
+    let retentionObservationError;
+    const observeReplacement = (sha) => {
+      // Retention bookkeeping must not interrupt the existing denial paths.
+      try { this.#observe(sha); }
+      catch (error) { retentionObservationError ??= error; }
+    };
+    const noteChangedHead = (sha) => {
+      changedHead = sha;
+      observeReplacement(sha);
+    };
     const recordReceiptError = (error, supplemental) => {
       if (!error) return;
       if (supplemental) {
@@ -346,10 +356,7 @@ export class ApprovalGate {
               nativeDeniedHead = sha;
               blockedPull = true;
             } } : undefined,
-            onPullHeadChanged: (sha) => {
-              this.#observe(sha);
-              changedHead = sha;
-            },
+            onPullHeadChanged: noteChangedHead,
           });
         }
       }
@@ -376,7 +383,7 @@ export class ApprovalGate {
         try {
           if (confirmListed) {
             const current = await withGitHubPriority('presentation',
-              () => this.confirmReceiptPull(unapprovedPull, number, head, (sha) => { changedHead = sha; }));
+              () => this.confirmReceiptPull(unapprovedPull, number, head, noteChangedHead));
             if (current?.head.sha === head) unapprovedPull = undefined;
           }
           if (changedHead) await failChangedHead(changedHead);
@@ -403,7 +410,10 @@ export class ApprovalGate {
             if (unapprovedPull !== undefined) {
               if (confirmListed || !this.dependencies.values().some(sharedOnly)) return;
               const current = await this.confirmReceiptPull(unapprovedPull, number, head,
-                (sha) => { lateChangedHead = sha; });
+                (sha) => {
+                  lateChangedHead = sha;
+                  observeReplacement(sha);
+                });
               if (current?.head.sha !== head) return;
             }
             const { error } = await this.revokeReceiptGroups(number, sharedHead, sharedOnly);
@@ -417,25 +427,21 @@ export class ApprovalGate {
       }
     }
     if (receiptRevocationError) throw receiptRevocationError;
+    if (retentionObservationError) throw retentionObservationError;
   }
 
   async confirmReceiptPull(reviewedPull, number, head, observeDrift) {
-    let current;
     try {
       // A complete review list does not prove that the PR still shares this head.
-      current = await this.github.request('GET', `${this.base}/pulls/${reviewedPull}`);
+      const current = await this.github.request('GET', `${this.base}/pulls/${reviewedPull}`);
+      if (current?.number === reviewedPull && SHA.test(current.head?.sha)) {
+        if (reviewedPull === number && current.head.sha !== head
+          && (current.state === 'open' || current.state === 'closed')) observeDrift?.(current.head.sha);
+        if (current.state === 'open') return current;
+      }
     } catch (error) {
       this.log({ event: error.code === 'github_budget_deferred'
         ? 'app_approval_receipt_revocation_deferred' : 'app_approval_receipt_review_head_unverified', pr: number, head });
-      return;
-    }
-    if (current?.number === reviewedPull && SHA.test(current.head?.sha)) {
-      if (reviewedPull === number && current.head.sha !== head
-        && (current.state === 'open' || current.state === 'closed')) {
-        this.#observe(current.head.sha);
-        observeDrift?.(current.head.sha);
-      }
-      if (current.state === 'open') return current;
     }
   }
 

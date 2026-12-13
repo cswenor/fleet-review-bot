@@ -1940,7 +1940,8 @@ for (const source of ['live PR read', 'queue page', 'receipt confirmation']) {
       if (source === 'receipt confirmation') f.reviews.set(pull.number, []);
       let liveReads = 0;
       f.github.request = (method, endpoint, body) => {
-        if (method === 'GET' && endpoint === `${root}/pulls/${pull.number}` && ++liveReads === 2) {
+        if (method === 'GET' && endpoint === `${root}/pulls/${pull.number}`
+          && ++liveReads === (source === 'receipt confirmation' ? 3 : 2)) {
           pull.head.sha = replacement;
         }
         return request(method, endpoint, body);
@@ -1967,6 +1968,46 @@ for (const source of ['live PR read', 'queue page', 'receipt confirmation']) {
     assert.equal(result(f, replacement).conclusion, 'failure');
   });
 }
+
+test('failure to reset replacement retention does not leave its check green', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const newGate = () => new ApprovalGate({ github: f.github, store, now: f.gate.now, wait: async () => {} });
+  const replacement = f.payload.merge_group.head_sha;
+  await newGate().delivery('merge_group', f.payload);
+  assert.equal(result(f, replacement).conclusion, 'success');
+  // Model an unverified receipt whose earlier denial was never dispatched.
+  store.run("UPDATE approval_gate_heads SET origin='unverified_synthetic' WHERE head_sha=?", replacement);
+  f.queue.pop();
+  f.refs.pop();
+  const gate = newGate();
+  await gate.reconcile();
+  f.queue.length = 0;
+
+  const run = store.run.bind(store);
+  const unavailable = new Error('Retention store temporarily unavailable');
+  store.run = (sql, ...args) => {
+    if (sql.includes('SET unobserved_since=NULL') && args.at(-1) === replacement) {
+      store.run = run;
+      throw unavailable;
+    }
+    return run(sql, ...args);
+  };
+  const pull = f.pulls[0];
+  const request = f.github.request;
+  let liveReads = 0;
+  f.github.request = (method, endpoint, body) => {
+    if (method === 'GET' && endpoint === `${root}/pulls/${pull.number}` && ++liveReads === 2) {
+      pull.head.sha = replacement;
+    }
+    return request(method, endpoint, body);
+  };
+  await assert.rejects(gate.delivery('pull_request_review', {
+    action: 'dismissed', repository: { full_name: repository }, pull_request: pull,
+  }), unavailable);
+  assert.equal(result(f, replacement).conclusion, 'failure');
+});
 
 test('failed check lookup and precautionary revocation do not prevent receipt expiry', async (t) => {
   const f = queuedFixture();
