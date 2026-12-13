@@ -1701,7 +1701,8 @@ test('restart resumes original publication after accepted COMMENT or ambiguous c
   }
 });
 
-test('superseding an origin-rejected publication cannot reuse an older review', async (t) => {
+for (const timing of ['during judge call', 'after verdict checkpoint']) test(
+  `superseding an origin-rejected publication ${timing} cannot reuse an older review`, async (t) => {
   const f = await fixture(t);
   const original = publicationRow(f);
   const first = verdictReport(f);
@@ -1718,18 +1719,28 @@ test('superseding an origin-rejected publication cannot reuse an older review', 
   review.result.baselineIds = [blocker.id];
   review.findings = [{ ...blocker, status: 'resolved', scenario: 'Different defect',
     baseline_base_line: 3, introduced_by_pr: false }];
-  review.verdict = { decision: 'approve', validatedBaselineIds: [blocker.id] };
+  const judgment = { decision: 'approve', validatedBaselineIds: [blocker.id] };
   f.store.publicationIntent(rejected, review);
-  f.store.recordVerdict(rejected, review);
 
   const getPr = f.github.request;
-  let liveHead = sha('b');
+  let liveHead = sha('c');
   f.github.request = async () => {
     const pr = await getPr();
     pr.head.sha = liveHead;
     return pr;
   };
-  await assert.rejects(f.scheduler.checkpoint(rejected, review), /publication_cancelled/u);
+  if (timing === 'during judge call') {
+    f.scheduler.verdict.evaluate = async () => {
+      liveHead = sha('b');
+      return judgment;
+    };
+    await assert.rejects(f.scheduler.publishNow(rejected, review), /publication_cancelled/u);
+  } else {
+    review.verdict = judgment;
+    f.store.recordVerdict(rejected, review);
+    liveHead = sha('b');
+    await assert.rejects(f.scheduler.checkpoint(rejected, review), /publication_cancelled/u);
+  }
   assert.equal(f.store.review(rejected.id).status, 'cancelled');
   assert.equal(f.store.latest(1).id, original.id);
 
