@@ -6,7 +6,10 @@ const DISABLE = `mutation($input: DisablePullRequestAutoMergeInput!) {
   disablePullRequestAutoMerge(input: $input) { pullRequest { id } }
 }`;
 const APPROVE_BODY = 'Automated review verdict: approve. This approval is for the exact commit_id; required CI checks govern merging.';
+const FRESH_REVIEW_BODY = 'A fresh passing review is needed. The later automated review did not pass on this exact commit.';
 export const ownUser = (user) => user?.id === REVIEW_BOT.id && user.login === REVIEW_BOT.login;
+const decisiveReview = (review) => ownUser(review.user)
+  && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state);
 // Orca/OMP workers push and comment as the builder App's bot user.
 export const builderUser = (user) => user?.id === BUILDER_BOT.id && user?.login === BUILDER_BOT.login;
 const AUTHORIZATION_ERRORS = new Set([
@@ -56,9 +59,42 @@ export class Approval {
     return pr;
   }
   async find(row, marker = null, guard = async () => {}) {
-    return (await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard))
-      .find((review) => ownUser(review.user) && review.commit_id === row.head_sha && review.state === 'APPROVED'
-        && (marker === null || review.body?.split('\n', 1)[0] === marker));
+    const reviews = await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard);
+    // GitHub lists reviews chronologically. An older APPROVE is only a
+    // receipt, not current authority after a later decisive review.
+    const receipt = marker === null ? reviews.findLast(decisiveReview)
+      : reviews.find((review) => ownUser(review.user) && review.body?.split('\n', 1)[0] === marker);
+    if (receipt?.commit_id === row.head_sha && receipt.state === 'APPROVED') return receipt;
+  }
+  async requestFreshReview(row, guard = async () => {}) {
+    const path = `/repos/${this.github.repo}/pulls/${row.pr}`;
+    const live = async () => {
+      const pr = await this.github.request('GET', path, undefined, guard);
+      return pr.state === 'open' && pr.base?.ref === 'main' && row.base_ref === 'main'
+        && pr.head?.sha === row.head_sha && pr.head?.repo?.full_name === this.github.repo
+        && pr.base?.repo?.full_name === this.github.repo;
+    };
+    if (!await live()) return;
+    const marker = `<!-- codex-review fresh-review ${row.publication_id} -->`;
+    const reviews = await this.github.paginate(`${path}/reviews`, null, guard);
+    if (reviews.some((review) => ownUser(review.user) && review.commit_id === row.head_sha
+      && review.state === 'CHANGES_REQUESTED' && review.body?.split('\n', 1)[0] === marker)) return;
+    const latest = reviews.findLast(decisiveReview);
+    if (latest?.commit_id !== row.head_sha || latest.state !== 'APPROVED') return;
+    const moved = new Error('fresh_review_head_changed');
+    try {
+      const receipt = await this.github.request('POST', `${path}/reviews`, {
+        commit_id: row.head_sha, event: 'REQUEST_CHANGES', body: `${marker}\n${FRESH_REVIEW_BODY}`,
+      }, async (phase) => {
+        await guard();
+        if (phase === 'before_send' && !await live()) throw moved;
+      });
+      if (!ownUser(receipt?.user) || receipt.commit_id !== row.head_sha || receipt.state !== 'CHANGES_REQUESTED') {
+        throw new Error('fresh_review_receipt_invalid');
+      }
+    } catch (error) {
+      if (error !== moved) throw error;
+    }
   }
   async humanChangesRequested(row, guard) {
     const reviews = await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard);

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApprovalGate, APPROVAL_GATE } from './approval-gate.mjs';
-import { REPOSITORY, REVIEW_BOT } from './identity.mjs';
+import { REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
+import { Approval } from './approval.mjs';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -82,155 +83,84 @@ test('App-owned exact-head authority revokes a dismissed approval independently 
   assert.ok(f.writes.every((write) => write.name === APPROVAL_GATE && write.head_sha === sha('a')));
 });
 
-test('a later admission failure or inconclusive same-head review revokes App authority until a full pass', async (t) => {
+function nativeReviewFixture(t) {
   const store = new Store(':memory:');
   t.after(() => store.close());
   const head = sha('a');
-  const group = sha('d');
-  const pulls = [pr(1), pr(2)];
-  const queue = [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
-    pullRequest: { number: 1, headRefOid: head } }];
-  const refs = [{ ref: 'refs/heads/gh-readonly-queue/main/pr-1-fixture', object: { sha: group } }];
-  const f = fixture({ store, pulls, queue, refs });
-  const enqueue = () => store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: f.gate.now(),
-    reason: 'comment_rereview' }, f.gate.now());
-  const settle = (conclusion, status = 'completed', report = null) =>
-    store.update(enqueue().id, { status, conclusion, result_json: report && JSON.stringify(report) });
-
-  settle('success');
-  await f.gate.reconcile();
-  assert.equal(result(f).conclusion, 'success');
-  assert.equal(result(f, group).conclusion, 'success');
-
-  const scheduler = new Scheduler({ store, github: f.github, approvalGate: f.gate,
-    publisher: new Publisher({ github: f.github, store }), mode: 'advisory', mergeLaneEnabled: false });
-  store.update(enqueue().id, { status: 'failed', conclusion: 'neutral', review_scope: null });
-  await f.delivery('pull_request_review', 'submitted');
-  assert.equal(result(f).conclusion, 'success', 'Historical failures without a scope or verdict do not veto');
-  const preparation = store.update(enqueue().id, { status: 'running', review_scope: 'delta' });
-  scheduler.deferStart(preparation, { retryAt: f.gate.now() + 1 });
-  await scheduler.fail(store.review(preparation.id), 'policy_unavailable');
-  f.advance();
-  await f.gate.reconcile();
-  assert.equal(result(f).conclusion, 'failure');
-  assert.match(result(f).output.summary, /fresh passing review is needed/);
-  assert.equal(result(f, group).conclusion, 'failure');
-
-  settle('success');
-  await f.delivery('pull_request_review', 'submitted');
-  assert.equal(result(f).conclusion, 'success');
-  f.advance();
-  await f.gate.reconcile();
-  assert.equal(result(f, group).conclusion, 'success');
-
-  settle('neutral');
-  settle('success', 'completed', { carried_forward_from: sha('b') });
-  const delta = settle('success', 'completed', { review_route: { scope: 'delta' } });
-  // The original native APPROVE can exist without a local receipt if its POST
-  // response was lost. Adopting it later must not erase the full non-pass.
-  store.reserveApproval(delta, 'PR_1', f.gate.now());
-  store.updateApproval(delta.publication_id, { outcome: 'approved', github_review_id: 1 }, f.gate.now());
-  f.advance();
-  await f.gate.reconcile();
-  assert.equal(result(f).conclusion, 'failure');
-  assert.equal(result(f, group).conclusion, 'failure');
-
-  // The GitHub check is SHA-scoped while both PRs are open, not the review ledger.
-  queue.pop();
-  pulls.shift();
-  await f.delivery('pull_request_review', 'submitted', pulls[0]);
-  assert.equal(result(f).conclusion, 'success');
-  assert.deepEqual(f.reviews.get(1), approved());
-
-  pulls.unshift(pr(1));
-  settle('success');
-  await f.delivery('pull_request_review', 'submitted');
-  assert.equal(result(f).conclusion, 'success');
-  f.reviews.set(1, [{ ...approved()[0], state: 'CHANGES_REQUESTED' }]);
-  await f.delivery('pull_request_review', 'submitted');
-  assert.equal(result(f).conclusion, 'failure');
-});
-
-test('runner admission failure vetoes an approved full review but not a prepared delta', async (t) => {
-  for (const scope of ['delta', 'full']) await t.test(scope, async (t) => {
-    const store = new Store(':memory:');
-    t.after(() => store.close());
-    const head = sha('a');
-    const f = fixture({ store });
-    f.pulls[0].head.repo = { full_name: repository };
-    const enqueue = () => store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: f.gate.now(),
-      reason: 'synchronize' }, f.gate.now());
-    const original = store.update(enqueue().id, { status: 'completed', conclusion: 'success' });
-    store.reserveApproval(original, 'PR_1', f.gate.now());
-    store.updateApproval(original.publication_id, { outcome: 'approved', github_review_id: 1 }, f.gate.now());
-    await f.delivery('pull_request_review', 'submitted');
-    assert.equal(result(f).conclusion, 'success');
-
-    const row = store.update(enqueue().id, { check_run_id: 99 });
-    const publisher = new Publisher({ github: f.github, store });
-    const { request } = f.github;
-    f.github.request = (method, path, ...args) =>
-      method === 'PATCH' && path === `${root}/check-runs/99` ? {} : request(method, path, ...args);
-    const scheduler = new Scheduler({ store, github: f.github, publisher, approvalGate: f.gate, now: f.gate.now,
-      mirror: { prepare: async () => ({ base_sha: sha('c'), review_route: { scope } }) },
-      fetchImpl: async () => new Response(null, { status: 503 }), mode: 'advisory', mergeLaneEnabled: false });
-    await scheduler.start(row);
-    assert.equal(store.review(row.id).status, 'failed');
-    await f.delivery('pull_request_review', 'submitted');
-    assert.equal(result(f).conclusion, scope === 'delta' ? 'success' : 'failure');
-  });
-});
-
-test('a lost review publication receipt cannot hide a durable inconclusive verdict from App evaluation', async (t) => {
-  const store = new Store(':memory:');
-  t.after(() => store.close());
-  const head = sha('a');
-  const f = fixture({ store });
-  const enqueue = () => store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: f.gate.now(),
-    reason: 'comment_rereview' }, f.gate.now());
-  store.update(enqueue().id, { status: 'completed', conclusion: 'success' });
-  await f.delivery('pull_request_review', 'submitted');
-  assert.equal(result(f).conclusion, 'success');
-
-  const unjudged = store.update(enqueue().id, { status: 'running' });
-  store.publicationIntent(unjudged, { pr: 1, head_sha: head, result: { pass: false } });
-  await f.delivery('pull_request_review', 'submitted');
-  assert.equal(result(f).conclusion, 'success', 'An unjudged intent is not a recorded non-pass');
-  store.update(unjudged.id, { status: 'cancelled' });
-  const pending = store.update(enqueue().id, { status: 'running', check_run_id: 99 });
-  const report = { pr: 1, head_sha: head, findings: [], priorFindingIds: [], result: { pass: true },
-    verdict: { decision: 'ambiguous' }, review_route: { scope: 'full' } };
-  store.publicationIntent(pending, report);
-  const publisher = new Publisher({ github: f.github, store });
-  const scheduler = new Scheduler({ store, github: f.github, publisher, approvalGate: f.gate,
-    mode: 'advisory', mergeLaneEnabled: false });
-  const { request } = f.github;
-  let published;
-  f.github.request = async (method, path, body, ...args) => {
-    if (method === 'PATCH' && path === `${root}/check-runs/99`) {
-      published = body;
-      throw new Error('codex-review response lost');
-    }
-    return request(method, path, body, ...args);
+  const pulls = [1, 2].map((number) => ({ ...pr(number), node_id: `PR_${number}`,
+    head: { sha: head, repo: { full_name: REPOSITORY } },
+    base: { ref: 'main', repo: { full_name: REPOSITORY } } }));
+  const f = fixture({ store, pulls, repo: REPOSITORY });
+  f.github.appId = REVIEW_APP_ID;
+  const { request, paginate } = f.github;
+  const reviewWrites = [];
+  let beforeReviewSend = () => {};
+  let loseResponse = false;
+  f.github.paginate = (path, ...args) => {
+    const number = /\/pulls\/(\d+)\/reviews$/u.exec(path)?.[1];
+    return number ? structuredClone(f.reviews.get(Number(number))) : paginate(path, ...args);
   };
-  await assert.rejects(scheduler.publishNow(store.review(pending.id), report), /codex-review response lost/);
-  assert.equal(published.conclusion, 'neutral');
+  f.github.request = async (method, path, body, guard, ...args) => {
+    const number = /\/pulls\/(\d+)\/reviews$/u.exec(path)?.[1];
+    if (method !== 'POST' || !number) return request(method, path, body, guard, ...args);
+    beforeReviewSend();
+    await guard('before_send');
+    const reviews = f.reviews.get(Number(number));
+    const receipt = { ...body, id: reviews.length + 1, user: bot,
+      state: body.event === 'APPROVE' ? 'APPROVED' : 'CHANGES_REQUESTED',
+      submitted_at: new Date(Date.parse(reviews.at(-1).submitted_at) + 1000).toISOString() };
+    reviews.push(receipt);
+    reviewWrites.push({ number: Number(number), ...receipt });
+    if (loseResponse) { loseResponse = false; throw new Error('native review response lost'); }
+    return receipt;
+  };
+  const approval = new Approval({ store, github: f.github, mode: 'approve', mergeLaneEnabled: false, admit: async () => true });
+  const publisher = new Publisher({ github: f.github, store });
+  const scheduler = new Scheduler({ store, github: f.github, publisher, approval, approvalGate: f.gate,
+    now: f.gate.now, mode: 'approve', mergeLaneEnabled: false });
+  const enqueue = () => store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: f.gate.now(),
+    reason: 'comment_rereview' }, f.gate.now());
+  return { ...f, store, scheduler, approval, enqueue, reviewWrites,
+    loseResponse: () => { loseResponse = true; }, atSend: (fn) => { beforeReviewSend = fn; } };
+}
 
-  // A fresh evaluation must not keep green just because the row is still publishing.
-  const restarted = new ApprovalGate({ github: f.github, store, now: f.gate.now });
-  await restarted.reconcile();
-  assert.equal(result(f).conclusion, 'failure');
-
-  const passing = { ...report, verdict: { decision: 'approve' } };
-  store.update(pending.id, { status: 'cancelled' });
-  const successor = store.update(enqueue().id, { status: 'running' });
-  store.publicationIntent(successor, passing);
-  store.recordVerdict(successor, passing);
-  await f.delivery('pull_request_review', 'submitted');
-  assert.equal(result(f).conclusion, 'failure', 'Superseding a non-pass does not clear it before the new pass settles');
-  store.completePublication(successor, passing, 'success', f.gate.now());
+test('failed admission replaces only that PR’s native approval, including after a lost response', async (t) => {
+  const f = nativeReviewFixture(t);
   await f.delivery('pull_request_review', 'submitted');
   assert.equal(result(f).conclusion, 'success');
+  f.loseResponse();
+  await f.scheduler.fail(f.enqueue(), 'policy_unavailable');
+  const row = f.store.review(1);
+  await f.scheduler.publishTerminalReview(row);
+  assert.deepEqual(f.reviewWrites.map(({ number, event, commit_id }) => [number, event, commit_id]),
+    [[1, 'REQUEST_CHANGES', sha('a')]]);
+  assert.match(f.reviewWrites[0].body, /A fresh passing review is needed/);
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal(f.reviews.get(2).at(-1).state, 'APPROVED');
+
+  const pass = f.enqueue();
+  const report = { result: { pass: true }, verdict: { decision: 'approve' } };
+  assert.equal((await f.approval.run(pass, report)).outcome, 'approved');
+  assert.equal(f.reviews.get(1).at(-1).state, 'APPROVED', 'A new pass must not adopt the superseded approval');
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'success');
+});
+
+test('inconclusive publication requests a fresh review only while the reviewed head is live', async (t) => {
+  for (const moved of [false, true]) await t.test(moved ? 'new head at send' : 'same head', async (t) => {
+    const f = nativeReviewFixture(t);
+    const pending = f.store.update(f.enqueue().id, { status: 'running', check_run_id: 99 });
+    const report = { pr: 1, head_sha: sha('a'), findings: [], priorFindingIds: [], result: { pass: true },
+      verdict: { decision: 'ambiguous', reason: 'verdict_unavailable' } };
+    f.store.publicationIntent(pending, report);
+    if (moved) {
+      f.atSend(() => { f.pulls[0].head.sha = sha('b'); });
+      await assert.rejects(f.scheduler.publishNow(f.store.review(pending.id), report), /publication_cancelled/);
+    } else await f.scheduler.publishNow(f.store.review(pending.id), report);
+    assert.deepEqual(f.reviewWrites.map(({ event, commit_id }) => [event, commit_id]),
+      moved ? [] : [['REQUEST_CHANGES', sha('a')]]);
+  });
 });
 
 test('delayed events cannot authorize a new head using an older approved review', async () => {

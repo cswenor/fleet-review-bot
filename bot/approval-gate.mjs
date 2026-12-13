@@ -181,7 +181,6 @@ export class ApprovalGate {
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
       noteBlockedPullHead, nativeBlock, onPullHeadChanged,
-      freshApprovalNeeded: (number, sha) => this.store?.freshApprovalNeeded(number, sha),
       publishStatus: (sha, state, description, diagnostic) => {
         if (eventName !== 'merge_group') {
           if (state === 'pending' && this.isKnownSyntheticHead(sha)) {

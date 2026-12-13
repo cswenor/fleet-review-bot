@@ -599,7 +599,7 @@ export class Scheduler {
     for (const row of rows) {
       if (row.status !== 'running' || row.fast_ci_admission !== 'preparing' || this.frozenCarrier(row.pr)) continue;
       if (row.run_id) await this.#discardUnstartedWorkspace(row);
-      this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, fast_ci_admission: null, review_scope: 'unselected' });
+      this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, fast_ci_admission: null });
     }
     // Priority discovery is retryable execution work, not a prerequisite for
     // durable recovery or installing HTTP intake and the ordinary execution timer.
@@ -629,8 +629,7 @@ export class Scheduler {
         await this.fail(row, 'review_evidence_failed');
         continue;
       }
-      this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion: 'neutral',
-        finished_at: this.now(), review_scope: row.review_scope ?? 'unselected' });
+      this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion: 'neutral', finished_at: this.now() });
       if (row.run_id) { try { await this.runner('DELETE', row.run_id); } catch { /* Runner may also have restarted. */ } }
     }
     await this.resumeRestartTerminals();
@@ -717,7 +716,7 @@ export class Scheduler {
       || current.pr !== row.pr || current.head_sha !== row.head_sha || current.result_json || current.execution_exit_json) return current;
     // Revoke only this still-local preparation. Never await its promise here:
     // it can itself be waiting for serialized publication behind this delivery.
-    const queued = this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, fast_ci_admission: null, review_scope: 'unselected' });
+    const queued = this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, fast_ci_admission: null });
     lease.revoked = true;
     return queued;
   }
@@ -796,7 +795,7 @@ export class Scheduler {
     const run_id = `${row.id}-${row.head_sha.slice(0, 12)}-${randomBytes(4).toString('hex')}`;
     const needsFastCi = this.#requiresFastCi(row);
     row = this.store.update(row.id, { status: 'running', run_id, started_at: this.now(),
-      bot_revision: this.revision, fast_ci_admission: needsFastCi ? 'preparing' : null, review_scope: 'unselected' });
+      bot_revision: this.revision, fast_ci_admission: needsFastCi ? 'preparing' : null });
     const preparation = { run_id, head_sha: row.head_sha, revoked: false, fastCiInvalidated: false };
     this.preparing.set(row.id, preparation);
     let runnerRequested = false;
@@ -872,7 +871,7 @@ export class Scheduler {
           && ledgerMatches(previousReport), settledBaseline);
       workspacePrepared = true;
       if (!currentPreparation()) return;
-      this.store.update(row.id, { base_sha: metadata.base_sha, review_scope: metadata.review_route?.scope ?? 'full' });
+      this.store.update(row.id, { base_sha: metadata.base_sha });
       if (!await this.executionFence(row) || !currentPreparation()) return;
       preparation.fastCiInvalidated = false;
       if (needsFastCi && !await this.#fastCiPassed(row)) {
@@ -915,7 +914,11 @@ export class Scheduler {
         : error.code === 'workspace_too_large' ? 'workspace_too_large'
         : error.message === 'policy_unavailable' ? 'policy_unavailable'
         : error.message === 'verdict_unavailable' ? 'verdict_unavailable' : 'workspace_export_failed';
-      if (!publishing || ['github_timeout', 'mirror_timeout'].includes(reason)) await this.serialize(() => this.fail(row, reason));
+      if (!publishing || ['github_timeout', 'mirror_timeout'].includes(reason)) {
+        await this.serialize(() => {
+          if (!preparation.revoked && this.store.review(row.id)?.run_id === row.run_id) return this.fail(row, reason);
+        });
+      }
     } finally {
       if (!runnerRequested && this.pendingCommentRereview(row)) this.#requeuePreparation(row);
       if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
@@ -930,7 +933,7 @@ export class Scheduler {
       // The runner has not been called. A rate window must not consume an
       // attempt or strand a model that was never started.
       this.store.update(row.id, { status: 'queued', due_at: Math.max(current.due_at, error.retryAt),
-        run_id: null, started_at: null, fast_ci_admission: null, review_scope: 'unselected' });
+        run_id: null, started_at: null, fast_ci_admission: null });
     }
     this.recordPollFailure(row, error, 'review_start_deferred');
   }
@@ -946,8 +949,9 @@ export class Scheduler {
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
       return;
     }
-    this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now(),
-      review_scope: current.review_scope ?? 'unselected' });
+    const failed = this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now(),
+      terminal_review_pending: Number(Boolean(this.approvalGate && this.approval)) });
+    if (failed.terminal_review_pending) await this.publishTerminalReview(failed);
     await this.publisher.terminal(row, 'neutral', reason);
     if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),
       reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) });
@@ -959,6 +963,18 @@ export class Scheduler {
       this.pollNow(this.store.review(row.id)).finally(() => this.polling.delete(row.id))));
     this.polling.set(row.id, work);
     return work;
+  }
+  async publishTerminalReview(row) {
+    if (this.frozenCarrier(row.pr) || !this.approvalGate || !this.approval) return;
+    const newerSuccess = this.store.get(`SELECT 1 FROM reviews
+      WHERE pr=? AND head_sha=? AND id>? AND status='completed' AND conclusion='success' LIMIT 1`,
+    row.pr, row.head_sha, row.id);
+    try {
+      if (!newerSuccess) await this.approval.requestFreshReview(row);
+      this.store.update(row.id, { terminal_review_pending: 0 });
+    } catch (error) {
+      this.recordPollFailure(row, error, 'terminal_review_pending');
+    }
   }
   async checkpoint(row, review) {
     if (!await this.publicationFence(row, review)) throw new Error('publication_cancelled');
@@ -1339,6 +1355,10 @@ export class Scheduler {
     }
     await guard();
     this.store.recordVerdict(row, review);
+    if (this.approvalGate && !review.carried_forward_from
+      && (!review.result.pass || review.verdict?.decision !== 'approve')) {
+      await this.approval?.requestFreshReview(row, guard);
+    }
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
     await guard();
     if (this.pendingCancels.has(row.id)) {
@@ -1953,6 +1973,9 @@ export class Scheduler {
       if (this.now() < this.github?.retryAt) {
         this.approvalGate?.deferSweep('github_rate_limited');
         return;
+      }
+      for (const row of this.store.all('SELECT * FROM reviews WHERE terminal_review_pending=1 ORDER BY id')) {
+        await this.publishTerminalReview(row);
       }
       await this.approvalGate?.reconcile();
       await this.resumeRestartTerminals();

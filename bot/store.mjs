@@ -196,7 +196,9 @@ export class Store {
     const reviewColumns = new Set(this.all('PRAGMA table_info(reviews)').map(({ name }) => name));
     if (!reviewColumns.has('fast_ci_admission')) this.db.exec('ALTER TABLE reviews ADD COLUMN fast_ci_admission TEXT');
     if (!reviewColumns.has('check_external_id')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_external_id TEXT');
-    if (!reviewColumns.has('review_scope')) this.db.exec('ALTER TABLE reviews ADD COLUMN review_scope TEXT');
+    if (!reviewColumns.has('terminal_review_pending')) {
+      this.db.exec('ALTER TABLE reviews ADD COLUMN terminal_review_pending INTEGER NOT NULL DEFAULT 0');
+    }
     this.run('UPDATE reviews SET publication_id=id WHERE publication_id IS NULL');
     if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'ambiguous_rereviews')) {
       this.db.exec('ALTER TABLE reviews ADD COLUMN ambiguous_rereviews INTEGER NOT NULL DEFAULT 0');
@@ -400,20 +402,6 @@ export class Store {
   latest(pr, head = null) {
     return head ? this.get("SELECT * FROM reviews WHERE pr=? AND head_sha=? AND status='completed' ORDER BY id DESC LIMIT 1", pr, head)
       : this.get("SELECT * FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
-  }
-  freshApprovalNeeded(pr, head) {
-    // A native receipt may adopt an older approval; review rows alone order
-    // the veto and its recovery. Admission failures without recorded scope or
-    // verdict predate scope tracking. Publication intent isn't a verdict.
-    const latest = this.get(`SELECT status, conclusion FROM reviews
-      WHERE pr=? AND head_sha=? AND base_ref='main'
-      AND (status='completed' OR (status='failed' AND (review_scope IS NOT NULL OR verdict_json IS NOT NULL))
-        OR (verdict_json IS NOT NULL AND json_extract(verdict_json,'$.decision') IS NOT 'approve'))
-      AND review_scope IS NOT 'delta'
-      AND json_extract(result_json,'$.carried_forward_from') IS NULL
-      AND json_extract(result_json,'$.review_route.scope') IS NOT 'delta'
-      ORDER BY id DESC LIMIT 1`, pr, head);
-    return Boolean(latest && (latest.status !== 'completed' || latest.conclusion !== 'success'));
   }
   exhaustedFailure(pr, head) {
     return this.get(`SELECT id, reason FROM reviews WHERE pr=? AND head_sha=? AND status='failed'
@@ -662,8 +650,8 @@ export class Store {
   enqueue({ pr, head_sha, base_ref, due, reason, allowDraft = false, attempt = 1, ambiguousRereviews = 0 }, now) {
     if (base_ref !== 'main') throw new Error('Unsupported review target');
     return this.transaction(() => {
-      const result = this.run(`INSERT INTO reviews(pr,head_sha,base_ref,status,reason,attempt,allow_draft,due_at,created_at,ambiguous_rereviews,rerequest_watermark,review_scope)
-        VALUES(?,?,?,'queued',?,?,?,?,?,?,(SELECT COALESCE(MAX(id),0) FROM rerequests),'unselected')`,
+      const result = this.run(`INSERT INTO reviews(pr,head_sha,base_ref,status,reason,attempt,allow_draft,due_at,created_at,ambiguous_rereviews,rerequest_watermark)
+        VALUES(?,?,?,'queued',?,?,?,?,?,?,(SELECT COALESCE(MAX(id),0) FROM rerequests))`,
       pr, head_sha, base_ref, reason, attempt, Number(allowDraft), due, now, ambiguousRereviews);
       const id = Number(result.lastInsertRowid);
       this.run('UPDATE reviews SET publication_id=? WHERE id=?', id, id);
@@ -674,7 +662,7 @@ export class Store {
     });
   }
   update(id, values) {
-    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','fast_ci_admission','check_external_id','review_scope']);
+    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','fast_ci_admission','check_external_id','terminal_review_pending']);
     const keys = Object.keys(values);
     if (!keys.length || keys.some((key) => !allowed.has(key))) throw new Error('Invalid review update');
     return this.transaction(() => {

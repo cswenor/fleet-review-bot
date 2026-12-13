@@ -101,11 +101,8 @@ function snapshot(members) {
   return JSON.stringify(members, (key, value) => key === 'state' ? undefined : value);
 }
 
-const FRESH_REVIEW_REQUIRED = 'A fresh passing review is needed';
-
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  nativeBlock, onPullHeadChanged, freshApprovalNeeded, settleGroup = (resolve) => resolve(),
-  rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
+  nativeBlock, onPullHeadChanged, settleGroup = (resolve) => resolve(), rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -128,7 +125,6 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       let pass = true;
       for (const pr of pulls) {
         const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead,
-          freshApprovalNeeded,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -201,7 +197,6 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (checkLiveBase) requireData(candidate.base.ref === expected.base, 'Live PR base changed');
     return result;
   };
-  let staleApproval = false;
   const requireApproval = async (number, sha) => {
     if (!reviewer) return;
     let latest;
@@ -228,8 +223,6 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha;
     if (!approved && sha === target) unapprovedPull = number;
     requireData(approved, 'Missing configured Review App exact-head approval');
-    staleApproval = Boolean(freshApprovalNeeded?.(number, sha));
-    requireData(!staleApproval, FRESH_REVIEW_REQUIRED);
   };
   let stage = 'setup';
   let reason = 'evaluation_failed';
@@ -394,8 +387,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage, reason, group_head: target,
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
-    await status(target, 'failure', staleApproval ? FRESH_REVIEW_REQUIRED
-      : 'Hold gate blocked or live membership could not be verified', diagnostic);
+    await status(target, 'failure', 'Hold gate blocked or live membership could not be verified', diagnostic);
     if (!group && (base || reviewApp)) {
       // Hold-only callers retain conservative base-wide revocation. When App
       // approvals are required, ordinary unapproved PRs are expected: revoke
