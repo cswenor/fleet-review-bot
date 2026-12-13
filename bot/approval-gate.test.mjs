@@ -1912,6 +1912,27 @@ test('a PR denial stamps its own receipt separately from queue checks it invalid
   assert.equal(origin(sha('d')), 'unverified_synthetic');
 });
 
+test('an early approval denial records an exact built queue head as synthetic', async (t) => {
+  const f = queuedFixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store });
+  const denied = f.pulls[2];
+  const target = f.payload.merge_group.head_sha;
+  denied.head.sha = target;
+  f.reviews.set(denied.number, []);
+
+  await gate.delivery('pull_request_review', {
+    action: 'dismissed', repository: { full_name: repository }, pull_request: denied,
+  });
+
+  const receipt = store.get('SELECT origin,conclusion FROM approval_gate_heads WHERE head_sha=?', target);
+  assert.equal(receipt.conclusion, 'failure');
+  assert.equal(receipt.origin, 'unverified_synthetic');
+  assert.deepEqual(f.writes.map((write) => [write.head_sha, write.status, write.conclusion]),
+    [[target, 'in_progress', undefined], [target, 'completed', 'failure']]);
+});
+
 test('legacy group receipts retain conservative guards without acquiring verified origin', async (t) => {
   const f = queuedFixture();
   const directory = await mkdtemp(join(tmpdir(), 'approval-legacy-origin-'));
