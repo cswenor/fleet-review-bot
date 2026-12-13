@@ -102,7 +102,7 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  signedVeto, nativeBlock, onPullHeadChanged, noteBuiltDenial, settleGroup = (resolve) => resolve(),
+  signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, settleGroup = (resolve) => resolve(),
   rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
@@ -126,6 +126,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       let pass = true;
       for (const pr of pulls) {
         const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
+          onLiveReplacement: onPullHeadChanged,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -236,7 +237,12 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   let memberHead;
   const livePull = async (number, head, base) => {
     const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
-    if (onPullHeadChanged && data?.number === number) observeLiveHead(data);
+    if (data?.number === number) {
+      if (onPullHeadChanged) observeLiveHead(data);
+      // Sweep drift is retention evidence only; keep the existing denial path.
+      if (onLiveReplacement && (data.state === 'open' || data.state === 'closed')
+        && SHA.test(data.head?.sha) && data.head.sha !== head) onLiveReplacement(data.head.sha);
+    }
     const result = inspectAuthorityPull(data, { number, head, base });
     await requireApproval(number, result.sha);
     if (reviewer && group) {

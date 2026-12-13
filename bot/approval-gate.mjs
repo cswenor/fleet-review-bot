@@ -293,6 +293,12 @@ export class ApprovalGate {
     return pass && !failed;
   }
 
+  #observeReplacement(sha) {
+    // A failed reset keeps the old clock without blocking denial or causing replay.
+    try { this.#observe(sha); }
+    catch { this.log({ event: 'app_approval_drift_retention_reset_failed', head: sha }); }
+  }
+
   isSignedRevocation(event, payload) {
     return payload?.repository?.full_name === this.github.repo
       && (isDismissal(event, payload) || isHoldAddition(event, payload));
@@ -307,14 +313,9 @@ export class ApprovalGate {
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
-    const observeReplacement = (sha) => {
-      // A failed reset keeps the old clock without blocking denial or causing replay.
-      try { this.#observe(sha); }
-      catch { this.log({ event: 'app_approval_drift_retention_reset_failed', head: sha }); }
-    };
     const noteChangedHead = (sha) => {
       changedHead = sha;
-      observeReplacement(sha);
+      this.#observeReplacement(sha);
     };
     const recordReceiptError = (error, supplemental) => {
       if (!error) return;
@@ -416,7 +417,7 @@ export class ApprovalGate {
               const current = await this.confirmReceiptPull(unapprovedPull, number, head,
                 (sha) => {
                   lateChangedHead = sha;
-                  observeReplacement(sha);
+                  this.#observeReplacement(sha);
                 });
               if (current?.head.sha !== head) return;
             }
@@ -509,8 +510,11 @@ export class ApprovalGate {
     try {
       let refs = [];
       try {
-        try { await this.evaluate('approval_reconcile', { action: 'reconcile' }, { onInitialListFailure }); }
-        catch (error) {
+        try {
+          await this.evaluate('approval_reconcile', { action: 'reconcile' }, {
+            onInitialListFailure, onPullHeadChanged: (sha) => this.#observeReplacement(sha),
+          });
+        } catch (error) {
           if (!error.scopedApproval) throw error;
           failures.push(error);
         }
