@@ -57,8 +57,8 @@ export class Publisher {
       // A completed review's canonical check still owns its published verdict.
       if (row.status === 'completed' && check.id === row.check_run_id) continue;
       if (check.status === 'queued' || check.status === 'in_progress') {
-        await this.terminal({ ...row, check_run_id: check.id },
-          row.status === 'cancelled' ? 'cancelled' : 'neutral', 'Late check for a terminal review attempt.');
+        // GitHub treats neutral as passing; a newer orphan must not mask a failure.
+        await this.terminal({ ...row, check_run_id: check.id }, 'cancelled', 'Late check for a terminal review attempt.');
       } else if (check.status !== 'completed') continue;
       checkId ??= check.id;
     }

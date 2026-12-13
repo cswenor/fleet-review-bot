@@ -3991,9 +3991,9 @@ for (const outcome of ['two timeouts', 'budget deferral', 'retry succeeds', 'fir
     if (outcome === 'two timeouts') await assert.rejects(f.scheduler.publisher.queued(row), /github_timeout/u);
     if (outcome === 'retry succeeds') {
       const retry = await f.scheduler.publisher.queued(row);
-      // A completed review already published its canonical verdict.
-      Object.assign(created[1], { status: 'completed', conclusion: 'success' });
-      f.store.update(row.id, { status: 'completed', conclusion: 'success', finished_at: f.scheduler.now() });
+      // The retry published a blocking verdict before the original POST landed.
+      Object.assign(created[1], { status: 'completed', conclusion: 'failure' });
+      f.store.update(row.id, { status: 'completed', conclusion: 'failure', finished_at: f.scheduler.now() });
       assert.equal(retry.check_run_id, 92);
     } else await f.scheduler.cancel(1, 'closed');
 
@@ -4006,6 +4006,7 @@ for (const outcome of ['two timeouts', 'budget deferral', 'retry succeeds', 'fir
     }
     assert.deepEqual(patches, []);
     const [late, sibling] = created;
+    if (outcome === 'retry succeeds') late.id = 98; // GitHub created the timed-out run last.
     const unrelated = [
       { ...late, id: 93, app: { id: 1002 } }, { ...late, id: 94, name: 'another-check' },
       { ...late, id: 95, external_id: 'another-attempt' }, { ...late, id: 96, head_sha: sha('b') },
@@ -4021,9 +4022,9 @@ for (const outcome of ['two timeouts', 'budget deferral', 'retry succeeds', 'fir
       deferred = false;
     }
     await f.scheduler.tickNow();
-    assert.deepEqual(patches, [91], 'the next permitted sweep recovers the first late run');
+    assert.deepEqual(patches, [late.id], 'the next permitted sweep recovers the first late run');
     assert.equal(late.status, 'completed');
-    assert.equal(late.conclusion, outcome === 'retry succeeds' ? 'neutral' : 'cancelled');
+    assert.equal(late.conclusion, 'cancelled', 'a newer required check must not turn a blocking review green');
     for (const check of unrelated) assert.equal(check.status, 'queued');
 
     if (outcome === 'two timeouts') {
@@ -4035,10 +4036,10 @@ for (const outcome of ['two timeouts', 'budget deferral', 'retry succeeds', 'fir
     assert.equal(reads, afterFirstScan, 'an early reconcile cannot spend the next scan');
     f.setNow(nextScan + 300000);
     await f.scheduler.tickNow();
-    assert.deepEqual(patches, outcome === 'two timeouts' ? [91, 92] : [91]);
+    assert.deepEqual(patches, outcome === 'two timeouts' ? [91, 92] : [late.id]);
     if (sibling) {
       assert.equal(sibling.status, 'completed');
-      assert.equal(sibling.conclusion, outcome === 'two timeouts' ? 'cancelled' : 'success');
+      assert.equal(sibling.conclusion, outcome === 'two timeouts' ? 'cancelled' : 'failure');
     }
     assert.equal(f.store.review(row.id).check_run_id, outcome === 'retry succeeds' ? 92 : 91);
 
