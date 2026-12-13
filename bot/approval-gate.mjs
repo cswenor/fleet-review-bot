@@ -58,7 +58,15 @@ export class ApprovalGate {
       rest: {
         pulls: {
           get: ({ pull_number }) => get(`${this.base}/pulls/${pull_number}`),
-          list: ({ page, per_page }) => get(`${this.base}/pulls?state=open&per_page=${per_page}&page=${page}`),
+          list: ({ page, per_page }, onInitialListFailure) => {
+            const path = `${this.base}/pulls?state=open&per_page=${per_page}&page=${page}`;
+            const request = get(path);
+            if (page !== 1 || !onInitialListFailure) return request;
+            return request.catch((error) => {
+              if (githubRequestNotDispatched(error, 'GET', path)) onInitialListFailure(error);
+              throw error;
+            });
+          },
           listReviews: ({ pull_number, page, per_page }) => get(`${this.base}/pulls/${pull_number}/reviews?per_page=${per_page}&page=${page}`),
         },
         git: { getRef: ({ ref }) => get(`${this.base}/git/ref/${ref}`) },
@@ -230,14 +238,8 @@ export class ApprovalGate {
     let failed = false;
     let groupVerified = false;
     const incomplete = [];
-    const core = {
-      setFailed: () => { failed = true; },
-      error: (_message, pull, initialListError) => {
-        incomplete.push(pull);
-        if (initialListError) onInitialListFailure?.(initialListError);
-      },
-    };
-    const pass = await runHoldCheck({ github: this.adapter,
+    const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
+    const pass = await runHoldCheck({ github: this.adapter, onInitialListFailure,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.#protectsSyntheticHead(sha),

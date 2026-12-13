@@ -103,21 +103,17 @@ function snapshot(members) {
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
   nativeBlock, onPullHeadChanged, noteBuiltDenial, settleGroup = (resolve) => resolve(),
-  rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
+  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
     const pulls = [];
     const seen = new Set();
-    let awaitingInitialList = false;
     try {
       requireData(context.payload?.action === 'reconcile', 'Unsupported approval reconcile');
       let complete = false;
       for (let page = 1; page <= MAX_PAGES; page++) {
-        awaitingInitialList = page === 1;
-        const response = await github.rest.pulls.list({ ...context.repo, state: 'open', per_page: 100, page });
-        awaitingInitialList = false;
-        const { data } = response;
+        const { data } = await github.rest.pulls.list({ ...context.repo, state: 'open', per_page: 100, page }, onInitialListFailure);
         requireData(Array.isArray(data) && data.length <= 100, 'Unknown review-signal PR page');
         for (const pr of data) {
           requireData(Number.isSafeInteger(pr?.number) && !seen.has(pr.number), 'Unknown review-signal membership');
@@ -135,7 +131,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       }
       return pass;
     } catch (error) {
-      core.error(error.message, undefined, awaitingInitialList ? error : undefined);
+      core.error(error.message);
       return false;
     }
   }
