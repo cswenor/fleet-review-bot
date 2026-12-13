@@ -146,7 +146,9 @@ proposed fix, the independent reviewer should inspect the affected artifact
 The judge evaluates whether the review gives a concrete, cited explanation of
 how that change addresses the blocker; it does not inspect the artifact itself.
 It uses the original recorded description and location, so a fix for a different
-defect reported under the same ID does not settle the original blocker. Legacy
+defect reported under the same ID does not settle the original blocker. When the
+latest and original descriptions do not match, a cited fix requires a full
+review so the reviewer can report both defects even outside the latest changes. Legacy
 blockers without an original receipt still use the latest recorded description
 and location.
 An unchanged-baseline finding can close only if the independent reviewer reads

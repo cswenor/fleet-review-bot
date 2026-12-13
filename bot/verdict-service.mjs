@@ -58,10 +58,12 @@ export class VerdictService {
       const thresholds = await this.mirror.thresholds(review.policy.revision);
       const inputs = settlementInputs(review);
       const { priors, fixIds, policyIds, baselineIds } = inputs;
-      // Use the first report even when a pending review predates the origin field.
-      // Fall back only if the ledger has no indication that a receipt exists.
-      const fixPriors = priors.filter(({ id }) => fixIds.includes(id)).map((prior) =>
-        this.store.blockerDescription(review.pr, prior.id) ?? (prior.blocker_origin ? null : prior)).filter(Boolean);
+      const fixPriors = priors.filter(({ id }) => fixIds.includes(id)).map((prior) => {
+        const original = this.store.blockerDescription(review.pr, prior.id);
+        // An already prepared delta cannot safely separate the original and a replacement.
+        if (original && review.review_route?.scope === 'delta' && prior.blocker_origin?.matches_current !== true) return null;
+        return original ?? (prior.blocker_origin ? null : prior);
+      }).filter(Boolean);
       const judgePolicyIds = policyIds.filter((id) => !review.result.freshPolicyReclassifiedIds?.includes(id));
       const policyChanges = judgePolicyIds.length ? await this.mirror.policyChanges(review, judgePolicyIds) : {};
       const options = { secrets: [this.token, this.judgeToken, ...this.secrets], limit: Infinity };

@@ -320,9 +320,10 @@ test('cited fixes settle the original blocker, not a replacement under the same 
     title: 'Retry gap', scenario: 'Timeout loses a job' };
   const replacement = { ...original, status: 'still_open', file: 'output.mjs', line: 12,
     title: 'Duplicate output', scenario: 'A finished job prints twice' };
-  for (const [name, hasOrigin, citedFix, accepted] of [
+  for (const [name, hasOrigin, citedFix, accepted, scope = 'full'] of [
     ['replacement fix', true, replacement, false],
     ['original fix', true, original, true],
+    ['original fix in a pending delta', true, original, false, 'delta'],
     ['legacy blocker without a receipt', false, replacement, true],
   ]) await t.test(name, async (t) => {
     const store = new Store(':memory:');
@@ -346,13 +347,14 @@ test('cited fixes settle the original blocker, not a replacement under the same 
 
     const { service, review } = fixture({ store });
     review.pr = 1;
+    review.review_route = { scope };
     review.priorFindings = store.findings(1, true);
     assert.equal(review.priorFindings[0].file, replacement.file);
     review.findings = [{ ...citedFix, id, status: 'resolved',
       resolution_reason: `Fixed ${citedFix.title} at ${citedFix.file}:${citedFix.line}` }];
     service.judgeImpl = async ({ body }) => {
       const [prior] = body.state.prior_findings;
-      const match = prior.file === citedFix.file && prior.line === citedFix.line &&
+      const match = prior?.file === citedFix.file && prior.line === citedFix.line &&
         prior.title === citedFix.title && prior.scenario === citedFix.scenario;
       return { model: thresholds.model, answers: { ...answers, prior_resolved_F1: { noul: match ? 1 : 0 } } };
     };

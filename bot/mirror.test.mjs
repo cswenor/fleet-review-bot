@@ -227,8 +227,8 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
 
   await writeFile(join(source, 'feature.txt'), 'second review\n');
   const followup = commit('Follow-up to reviewed head');
-  const prepareUpdate = (id, prior, { context = pr, allowDelta = true } = {}) => mirror.prepare(
-    { ...sameHead, head_sha: followup, run_id: id }, context, [], prior, null, null, allowDelta);
+  const prepareUpdate = (id, prior, { context = pr, allowDelta = true, findings = [] } = {}) => mirror.prepare(
+    { ...sameHead, head_sha: followup, run_id: id }, context, findings, prior, null, null, allowDelta);
   const delta = await prepareUpdate('delta', original);
   assert.equal(delta.review_route.scope, 'delta');
   assert.deepEqual(delta.review_route.full_review, { head_sha: current, thinking: 'high' });
@@ -250,6 +250,9 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     `${git('diff', '--find-renames', `${current}..${followup}`)}\n`);
   for (const [id, prior, options] of [
     ['explicit-full', original, { allowDelta: false }],
+    ['replacement-blocker', original, { findings: deletionPriors.map((prior) => ({
+      ...prior, file: 'baseline.txt', blocker_origin: { ...prior.blocker_origin, matches_current: false },
+    })) }],
     ['missing-prior', { ...original, head_sha: 'f'.repeat(40) }],
     ['missing-prior-base', { ...original, base_sha: 'f'.repeat(40) }],
     ['carried-prior', { ...original, result_json: JSON.stringify(proof) }],
