@@ -407,11 +407,12 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
         // revokes unmatched known refs when it reads a nonempty queue.
         // An early PR denial may already have written this exact built head.
-        // Record its synthetic origin even if the PR is not a group member.
+        // Stamp missing group provenance, but do not downgrade a known group
+        // unless its members actually match the ordinary revocation predicate.
         const affected = entries.filter((entry) => !isUnbuiltQueueEntry(entry) && (!reviewApp
           || groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
             .some((member) => member.pullRequest.number === pull.number || member.pullRequest.headRefOid === target)
-          || entry.headCommit.oid === target));
+          || (entry.headCommit.oid === target && !isKnownSyntheticHead(target))));
         for (const sha of new Set(affected.map((entry) => entry?.headCommit?.oid))) {
           await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required', undefined, true);
         }
