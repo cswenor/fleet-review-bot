@@ -275,6 +275,7 @@ export class ApprovalGate {
       },
       noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement,
       hasPublishedBlocker: (number, head) => this.store?.hasPublishedBlocker(this.github.repo, number, head),
+      revokePublishedBlockers: (heads) => this.#revokePublishedHeads(heads),
       publishStatus: async (sha, state, description, diagnostic, synthetic, confirmedVeto) => {
         if (state === 'pending' || eventName === 'merge_group' || synthetic) this.#observe(sha);
         let origin;
@@ -503,12 +504,15 @@ export class ApprovalGate {
   }
 
   async revokeForPublishedBlocker(number, head) {
-    if (!this.store?.hasPublishedBlocker(this.github.repo, number, head)) return;
-    const heads = new Set([head]);
+    if (this.store?.hasPublishedBlocker(this.github.repo, number, head)) await this.#revokePublishedHeads(new Set([head]));
+  }
+
+  async #revokePublishedHeads(blocked) {
+    const heads = new Set(blocked);
     for (const [sha, members] of this.dependencies) {
       // A member's same-SHA peers are checked too. Include legacy unresolved
       // synthetic receipts, but not unrelated ordinary head checks.
-      if (members?.some((member) => member.head === head)
+      if (members?.some((member) => blocked.has(member.head))
         || (!members && this.#awaitsGroupVerification(sha))) heads.add(sha);
     }
     await this.revokeKnown(heads, null, 'Published review blocker remains open; re-evaluation required');

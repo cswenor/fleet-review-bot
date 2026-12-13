@@ -72,6 +72,16 @@ function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository, st
 
 const result = (f, head = sha('a')) => f.checks.filter((check) => check.head_sha === head && check.name === APPROVAL_GATE).at(-1);
 
+function recordReview(store, repo, pr, head, decision, findings, { status = 'completed', ...extra } = {}) {
+  const row = store.enqueue({ pr, head_sha: head, base_ref: 'main', due: 0, reason: 'comment_rereview' }, 100000);
+  const verdict = { decision };
+  return store.update(row.id, { status, verdict_json: JSON.stringify(verdict), result_json: JSON.stringify({
+    repo, pr, head_sha: head, result: { pass: true }, findings, verdict, ...extra,
+  }) });
+}
+
+const openBlocker = { id: 'F1', severity: 'blocking', status: 'still_open' };
+
 test('App-owned exact-head authority revokes a dismissed approval independently of PR workflows', async () => {
   const f = fixture();
   await f.delivery('pull_request_review', 'submitted');
@@ -97,14 +107,7 @@ test('a same-head published blocker denies direct and synthetic App authority un
   const mergeGroup = { action: 'checks_requested', merge_group: {
     head_sha: groupHead, base_sha: sha('c'), base_ref: 'refs/heads/main', head_ref: groupRef,
   } };
-  const publish = (decision, findings, { status = 'completed', ...extra } = {}) => {
-    const row = store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'comment_rereview' }, 100000);
-    const verdict = { decision };
-    // Persist the same structured evidence consumed after a restart or upgrade.
-    return store.update(row.id, { status, verdict_json: JSON.stringify(verdict), result_json: JSON.stringify({
-      repo: f.github.repo, pr: 1, head_sha: head, result: { pass: true }, findings, verdict, ...extra,
-    }) });
-  };
+  const publish = (decision, findings, extra) => recordReview(store, repository, 1, head, decision, findings, extra);
 
   await f.gate.reconcile();
   assert.equal(result(f, head).conclusion, 'success');
@@ -141,6 +144,47 @@ test('a same-head published blocker denies direct and synthetic App authority un
   f.reviews.set(1, approved());
   await recovered.evaluate('merge_group', mergeGroup);
   assert.equal(result(f, groupHead).conclusion, 'success');
+});
+
+test('a saved blocker does not hide a live replacement head sharing an existing green check', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const head = sha('a'), replacement = sha('b');
+  const f = fixture({ store, pulls: [pr(1, head), pr(2, replacement)] });
+  await f.gate.reconcile();
+  assert.equal(result(f, replacement).conclusion, 'success');
+
+  recordReview(store, repository, 1, head, 'block', [openBlocker]);
+  const request = f.github.request;
+  let reads = 0;
+  f.github.request = async (method, path, body) => {
+    if (method === 'GET' && path === `${root}/pulls/1` && ++reads === 3) f.pulls[0].head.sha = replacement;
+    return request(method, path, body);
+  };
+  await f.delivery('pull_request', 'edited');
+  assert.equal(result(f, head).conclusion, 'failure');
+  assert.equal(result(f, replacement).conclusion, 'failure', 'late live read rejects the old approval for the replacement');
+});
+
+test('restart sweep denies omitted queue groups from their saved dependency on a published blocker', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const head = sha('a'), groupHead = sha('d');
+  const queue = [
+    { position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: groupHead }, pullRequest: { number: 1, headRefOid: head } },
+  ];
+  const f = fixture({ store, queue, refs: [
+    { ref: 'refs/heads/gh-readonly-queue/main/pr-1-fixture', object: { sha: groupHead } },
+  ] });
+  await f.gate.reconcile();
+  assert.equal(result(f, groupHead).conclusion, 'success');
+
+  recordReview(store, repository, 1, head, 'block', [openBlocker]);
+  queue.length = 0; // The ref and its good check survive a temporarily empty queue view.
+  const recovered = new ApprovalGate({ github: f.github, store, now: () => 400001 });
+  await recovered.reconcile();
+  assert.equal(result(f, head).conclusion, 'failure');
+  assert.equal(result(f, groupHead).conclusion, 'failure');
 });
 
 test('delayed events cannot authorize a new head using an older approved review', async () => {

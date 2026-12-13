@@ -102,7 +102,7 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, hasPublishedBlocker,
+  signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, hasPublishedBlocker, revokePublishedBlockers,
   settleGroup = (resolve) => resolve(),
   rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure }) {
   if (context.eventName === 'approval_reconcile') {
@@ -127,7 +127,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       let pass = true;
       for (const pr of pulls) {
         const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
-          onLiveReplacement, hasPublishedBlocker,
+          onLiveReplacement, hasPublishedBlocker, revokePublishedBlockers,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -159,6 +159,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     reviewer = { id: data.id, login };
   };
   let pullHeadBlocked = false;
+  let blockedReviewHeads;
   let confirmedVeto = false;
   let nativeDeniedHead;
   let unapprovedPull;
@@ -206,7 +207,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (!reviewer) return;
     if (hasPublishedBlocker?.(number, sha)) {
       if (sha === target) pullHeadBlocked = true;
-      throw new Error('Published review blocker remains open');
+      (blockedReviewHeads ??= new Set()).add(sha);
+      // Deny at the success boundary, without skipping the live reads that
+      // catch stale authority on a replacement head.
     }
     let latest;
     let complete = false;
@@ -397,6 +400,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       throw new Error('PR head changed during evaluation');
     }
     stage = 'publish';
+    reason = 'published_blocker';
+    requireData(!blockedReviewHeads, 'Published review blocker remains open');
     reason = 'evaluation_failed';
     await status(target, 'success', 'Live hold, draft, and Gate checks passed');
     return true;
@@ -442,5 +447,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     core.setFailed(error.message);
     return false;
+  } finally {
+    // The live queue view can omit a group with a still-live check.
+    if (blockedReviewHeads) await revokePublishedBlockers?.(blockedReviewHeads);
   }
 }
