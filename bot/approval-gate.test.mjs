@@ -118,6 +118,7 @@ test('a later admission failure or inconclusive same-head review revokes App aut
 
   settle('neutral');
   settle('success', 'completed', { carried_forward_from: sha('b') });
+  settle('success', 'completed', { review_route: { scope: 'delta' } });
   f.advance();
   await f.gate.reconcile();
   assert.equal(result(f).conclusion, 'failure');
@@ -137,6 +138,46 @@ test('a later admission failure or inconclusive same-head review revokes App aut
   f.reviews.set(1, [{ ...approved()[0], state: 'CHANGES_REQUESTED' }]);
   await f.delivery('pull_request_review', 'submitted');
   assert.equal(result(f).conclusion, 'failure');
+});
+
+test('a same-head admission failure revokes only related receipts when live queue entries are omitted', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const head = sha('b');
+  const firstGroup = sha('d');
+  const affected = sha('e');
+  const queue = [
+    { position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: firstGroup }, pullRequest: { number: 1, headRefOid: sha('a') } },
+    { position: 2, baseCommit: { oid: firstGroup }, headCommit: { oid: affected }, pullRequest: { number: 2, headRefOid: head } },
+  ];
+  const refs = queue.map((entry, i) => ({ ref: `refs/heads/gh-readonly-queue/main/pr-${i + 1}-fixture`, object: { sha: entry.headCommit.oid } }));
+  const f = fixture({ store, pulls: [pr(1), pr(2, head)], queue, refs });
+  const enqueue = () => store.enqueue({ pr: 2, head_sha: head, base_ref: 'main', due: f.gate.now(),
+    reason: 'comment_rereview' }, f.gate.now());
+  store.update(enqueue().id, { status: 'completed', conclusion: 'success' });
+  await f.gate.reconcile();
+  assert.equal(result(f, affected).conclusion, 'success');
+
+  const entries = queue.splice(0); // Keep the synthetic refs live.
+  const failed = store.update(enqueue().id, { status: 'failed', conclusion: 'neutral' });
+  await f.gate.reviewSettled(failed);
+  assert.equal(result(f, head).conclusion, 'failure');
+  assert.equal(result(f, firstGroup).conclusion, 'success');
+  assert.equal(result(f, affected).conclusion, 'failure');
+  assert.match(result(f, affected).output.summary, /fresh passing review is needed/);
+
+  store.update(enqueue().id, { status: 'completed', conclusion: 'success' });
+  queue.push(...entries);
+  f.advance();
+  await f.gate.reconcile();
+  assert.equal(result(f, affected).conclusion, 'success');
+
+  queue.length = 0;
+  store.update(enqueue().id, { status: 'completed', conclusion: 'neutral' });
+  const restarted = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await restarted.reconcile();
+  assert.equal(result(f, firstGroup).conclusion, 'success');
+  assert.equal(result(f, affected).conclusion, 'failure');
 });
 
 test('delayed events cannot authorize a new head using an older approved review', async () => {

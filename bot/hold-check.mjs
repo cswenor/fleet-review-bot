@@ -101,8 +101,10 @@ function snapshot(members) {
   return JSON.stringify(members, (key, value) => key === 'state' ? undefined : value);
 }
 
+export const FRESH_REVIEW_REQUIRED = 'A fresh passing review is needed';
+
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  nativeBlock, onPullHeadChanged, freshApprovalNeeded, settleGroup = (resolve) => resolve(),
+  nativeBlock, onPullHeadChanged, freshApprovalNeeded, noteStaleApproval, settleGroup = (resolve) => resolve(),
   rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
@@ -125,7 +127,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       requireData(complete, 'Review-signal PR pagination limit exceeded');
       let pass = true;
       for (const pr of pulls) {
-        const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, freshApprovalNeeded,
+        const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead,
+          freshApprovalNeeded, noteStaleApproval,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -198,7 +201,6 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (checkLiveBase) requireData(candidate.base.ref === expected.base, 'Live PR base changed');
     return result;
   };
-  const freshReviewRequired = 'A fresh passing review is needed';
   let staleApproval = false;
   const requireApproval = async (number, sha) => {
     if (!reviewer) return;
@@ -227,7 +229,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (!approved && sha === target) unapprovedPull = number;
     requireData(approved, 'Missing configured Review App exact-head approval');
     staleApproval = Boolean(freshApprovalNeeded?.(number, sha));
-    requireData(!staleApproval, freshReviewRequired);
+    if (staleApproval) {
+      noteStaleApproval?.(number, sha);
+      throw new Error(FRESH_REVIEW_REQUIRED);
+    }
   };
   let stage = 'setup';
   let reason = 'evaluation_failed';
@@ -392,7 +397,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage, reason, group_head: target,
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
-    await status(target, 'failure', staleApproval ? freshReviewRequired
+    await status(target, 'failure', staleApproval ? FRESH_REVIEW_REQUIRED
       : 'Hold gate blocked or live membership could not be verified', diagnostic);
     if (!group && (base || reviewApp)) {
       // Hold-only callers retain conservative base-wide revocation. When App
@@ -414,7 +419,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
           || groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
             .some((member) => member.pullRequest.number === pull.number || member.pullRequest.headRefOid === target)));
         for (const sha of new Set(affected.map((entry) => entry?.headCommit?.oid))) {
-          await status(sha, 'failure', staleApproval ? freshReviewRequired
+          await status(sha, 'failure', staleApproval ? FRESH_REVIEW_REQUIRED
             : 'PR hold or approval invalidated queue authority; re-evaluation required');
         }
       } catch (invalidationError) {

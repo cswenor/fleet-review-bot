@@ -1,7 +1,7 @@
 import { REVIEW_BOT } from './identity.mjs';
 import { githubPriority, withGitHubPriority } from './github-budget.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
-import { isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
+import { FRESH_REVIEW_REQUIRED, isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const APPROVAL_GATE = 'app-approval';
@@ -175,19 +175,23 @@ export class ApprovalGate {
   async evaluate(eventName, payload, { noteBlockedPullHead, nativeBlock, onPullHeadChanged } = {}) {
     let failed = false;
     const incomplete = [];
+    const stale = new Map();
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
     const pass = await runHoldCheck({ github: this.adapter,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
       noteBlockedPullHead, nativeBlock, onPullHeadChanged,
+      noteStaleApproval: (number, head) => stale.set(number, head),
       freshApprovalNeeded: (number, sha) => {
-        // Pending and cancelled work does not replace a settled full review.
-        // A carried verdict is not a fresh review of this exact PR/head.
+        // Include admission failures without a report. A carried or delta
+        // verdict does not replace a full review of this exact PR/head.
         const latest = this.store?.get(`SELECT status, conclusion FROM reviews
           WHERE pr=? AND head_sha=? AND base_ref='main'
           AND (status IN ('failed','completed') OR (status='publishing' AND conclusion='neutral'))
-          AND json_extract(result_json,'$.carried_forward_from') IS NULL ORDER BY id DESC LIMIT 1`, number, sha);
+          AND json_extract(result_json,'$.carried_forward_from') IS NULL
+          AND json_extract(result_json,'$.review_route.scope') IS NOT 'delta'
+          ORDER BY id DESC LIMIT 1`, number, sha);
         return latest && (latest.status !== 'completed' || latest.conclusion !== 'success');
       },
       publishStatus: (sha, state, description, diagnostic) => {
@@ -212,6 +216,16 @@ export class ApprovalGate {
           }
         }
       } });
+    // The live queue read can omit a still-live group. Apply the same
+    // confirmed head veto to durable group receipts, including on a sweep.
+    for (const [number, head] of stale) {
+      const matches = (members) => members?.some((member) => member.head === head);
+      if (!this.dependencies.values().some(matches)) continue;
+      const current = await this.confirmReceiptPull(number, number, head);
+      if (current?.head.sha !== head) continue;
+      const { error } = await this.revokeReceiptGroups(number, head, matches, FRESH_REVIEW_REQUIRED);
+      if (error) incomplete.push({ number, head });
+    }
     if (incomplete.length) {
       const heads = new Set(incomplete.flatMap((pull) => pull
         ? [...this.affectedPull(pull.number, pull.head)] : [...this.checks.keys()]));
@@ -378,13 +392,13 @@ export class ApprovalGate {
     }
   }
 
-  async revokeReceiptGroups(number, head, matches) {
+  async revokeReceiptGroups(number, head, matches, summary = 'Queue approval or hold authority blocked; re-evaluation required') {
     let failed = false;
     let deferred = false;
     for (const [sha, members] of this.dependencies) {
       if (!matches(members)) continue;
       try {
-        if (await this.publish(sha, 'failure', 'Queue approval or hold authority blocked; re-evaluation required') === false) {
+        if (await this.publish(sha, 'failure', summary) === false) {
           this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });
           deferred = true;
           break;
