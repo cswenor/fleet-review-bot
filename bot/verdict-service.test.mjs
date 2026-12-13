@@ -316,14 +316,16 @@ test('a blocked round settles only the verified fixes and keeps them settled on 
 });
 
 test('cited fixes settle the original blocker, not a replacement under the same ID', async (t) => {
-  const original = { severity: 'blocking', status: 'new', file: 'retry.mjs', line: 4,
+  const original = { severity: 'blocking', status: 'new', file: 'retry.mjs', line: 4, category: 'correctness',
     title: 'Retry gap', scenario: 'Timeout loses a job' };
   const replacement = { ...original, status: 'still_open', file: 'output.mjs', line: 12,
     title: 'Duplicate output', scenario: 'A finished job prints twice' };
-  for (const [name, hasOrigin, citedFix, accepted, scope = 'full'] of [
+  for (const [name, hasOrigin, citedFix, accepted, scope = 'full', latest = replacement] of [
     ['replacement fix', true, replacement, false],
     ['original fix', true, original, true],
     ['original fix in a pending delta', true, original, false, 'delta'],
+    ['original fix from a delta after a same-file replacement', true, original, false, 'delta', { ...original, line: 12 }],
+    ['same-location blocker fix from a delta', true, original, true, 'delta', original],
     ['legacy blocker without a receipt', false, replacement, true],
   ]) await t.test(name, async (t) => {
     const store = new Store(':memory:');
@@ -341,7 +343,7 @@ test('cited fixes settle the original blocker, not a replacement under the same 
     }
     const [{ id }] = store.findings(1, true);
     const second = queue();
-    const replacementReview = { result: { pass: true }, findings: [{ ...replacement, id }] };
+    const replacementReview = { result: { pass: true }, findings: [{ ...latest, id, status: 'still_open' }] };
     store.publicationIntent(second, replacementReview);
     store.completePublication(second, replacementReview, 'failure', 3);
 
@@ -349,7 +351,8 @@ test('cited fixes settle the original blocker, not a replacement under the same 
     review.pr = 1;
     review.review_route = { scope };
     review.priorFindings = store.findings(1, true);
-    assert.equal(review.priorFindings[0].file, replacement.file);
+    assert.equal(review.priorFindings[0].file, latest.file);
+    assert.equal(review.priorFindings[0].line, latest.line);
     review.findings = [{ ...citedFix, id, status: 'resolved',
       resolution_reason: `Fixed ${citedFix.title} at ${citedFix.file}:${citedFix.line}` }];
     service.judgeImpl = async ({ body }) => {

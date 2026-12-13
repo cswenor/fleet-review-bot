@@ -234,9 +234,10 @@ export class Mirror {
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       const policy = await this.policyReceipt(mainSha);
-      // A replacement may need its own finding even when its file is outside the delta.
+      // A replacement can have the same description at a different call site.
       const baselineReview = allowDelta && previous?.status === 'completed' && previous.head_sha !== row.head_sha
-        && !findings.some(({ blocker_origin }) => blocker_origin?.matches_current === false)
+        && !findings.some(({ blocker_origin: origin, file, line }) =>
+          origin && (origin.matches_current !== true || origin.file !== file || origin.line !== line))
         && (!settledBaseline || baseSha === previous.base_sha)
         ? this.#matchingPrior(row, previous, pr) : null;
       const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)

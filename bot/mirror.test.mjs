@@ -180,7 +180,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const store = new Store(':memory:');
   t.after(() => store.close());
   const first = store.enqueue({ pr: 7, base_ref: 'main', head_sha: stale, due: 0, reason: 'synchronize' }, 1);
-  const originalBlocker = { id: null, file: 'pr-only.txt', severity: 'blocking', status: 'new', line: 1,
+  const originalBlocker = { id: null, file: 'pr-only.txt', severity: 'blocking', status: 'new', line: 1, category: 'correctness',
     title: 'Broken entry point', scenario: 'Original file fails' };
   const firstReview = { result: { pass: true }, findings: [originalBlocker] };
   const running = store.update(first.id, { status: 'running' });
@@ -229,8 +229,8 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const followup = commit('Follow-up to reviewed head');
   const prepareUpdate = (id, prior, { context = pr, allowDelta = true, findings = [] } = {}) => mirror.prepare(
     { ...sameHead, head_sha: followup, run_id: id }, context, findings, prior, null, null, allowDelta);
-  const delta = await prepareUpdate('delta', original);
-  assert.equal(delta.review_route.scope, 'delta');
+  const delta = await prepareUpdate('delta', original, { findings: deletionPriors });
+  assert.equal(delta.review_route.scope, 'delta', 'matching origin location still permits delta review');
   assert.deepEqual(delta.review_route.full_review, { head_sha: current, thinking: 'high' });
   const deltaPrior = { ...original, head_sha: followup, result_json: JSON.stringify({
     ...JSON.parse(original.result_json), ...delta,
@@ -252,6 +252,9 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     ['explicit-full', original, { allowDelta: false }],
     ['replacement-blocker', original, { findings: deletionPriors.map((prior) => ({
       ...prior, file: 'baseline.txt', blocker_origin: { ...prior.blocker_origin, matches_current: false },
+    })) }],
+    ['same-file-replacement', original, { findings: deletionPriors.map((prior) => ({
+      ...prior, line: prior.line + 1,
     })) }],
     ['missing-prior', { ...original, head_sha: 'f'.repeat(40) }],
     ['missing-prior-base', { ...original, base_sha: 'f'.repeat(40) }],

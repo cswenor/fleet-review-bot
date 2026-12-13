@@ -61,7 +61,8 @@ export class VerdictService {
       const fixPriors = priors.filter(({ id }) => fixIds.includes(id)).map((prior) => {
         const original = this.store.blockerDescription(review.pr, prior.id);
         // An already prepared delta cannot safely separate the original and a replacement.
-        if (original && review.review_route?.scope === 'delta' && prior.blocker_origin?.matches_current !== true) return null;
+        if (original && review.review_route?.scope === 'delta' && (prior.blocker_origin?.matches_current !== true
+          || original.file !== prior.file || original.line !== prior.line)) return null;
         return original ?? (prior.blocker_origin ? null : prior);
       }).filter(Boolean);
       const judgePolicyIds = policyIds.filter((id) => !review.result.freshPolicyReclassifiedIds?.includes(id));
