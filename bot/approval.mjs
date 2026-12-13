@@ -75,12 +75,12 @@ export class Approval {
         && pr.base?.repo?.full_name === this.github.repo;
     };
     if (!await live()) return;
-    const marker = `<!-- codex-review fresh-review ${row.publication_id} -->`;
     const reviews = await this.github.paginate(`${path}/reviews`, null, guard);
-    if (reviews.some((review) => ownUser(review.user) && review.commit_id === row.head_sha
-      && review.state === 'CHANGES_REQUESTED' && review.body?.split('\n', 1)[0] === marker)) return;
     const latest = reviews.findLast(decisiveReview);
+    // A prior successful request is now the decisive review. Never use a
+    // SQLite ID to adopt a remote write: restores can reuse local IDs.
     if (latest?.commit_id !== row.head_sha || latest.state !== 'APPROVED') return;
+    const marker = `<!-- codex-review fresh-review ${latest.id} -->`;
     const moved = new Error('fresh_review_head_changed');
     try {
       const receipt = await this.github.request('POST', `${path}/reviews`, {

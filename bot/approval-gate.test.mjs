@@ -95,6 +95,7 @@ function nativeReviewFixture(t) {
   const { request, paginate } = f.github;
   const reviewWrites = [];
   let beforeReviewSend = () => {};
+  let failSend = false;
   let loseResponse = false;
   f.github.paginate = (path, ...args) => {
     const number = /\/pulls\/(\d+)\/reviews$/u.exec(path)?.[1];
@@ -105,6 +106,7 @@ function nativeReviewFixture(t) {
     if (method !== 'POST' || !number) return request(method, path, body, guard, ...args);
     beforeReviewSend();
     await guard('before_send');
+    if (failSend) { failSend = false; throw new Error('native review write unavailable'); }
     const reviews = f.reviews.get(Number(number));
     const receipt = { ...body, id: reviews.length + 1, user: bot,
       state: body.event === 'APPROVE' ? 'APPROVED' : 'CHANGES_REQUESTED',
@@ -120,7 +122,7 @@ function nativeReviewFixture(t) {
     now: f.gate.now, mode: 'approve', mergeLaneEnabled: false });
   const enqueue = () => store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: f.gate.now(),
     reason: 'comment_rereview' }, f.gate.now());
-  return { ...f, store, scheduler, approval, enqueue, reviewWrites,
+  return { ...f, store, scheduler, approval, enqueue, reviewWrites, failSend: () => { failSend = true; },
     loseResponse: () => { loseResponse = true; }, atSend: (fn) => { beforeReviewSend = fn; } };
 }
 
@@ -145,6 +147,46 @@ test('failed admission replaces only that PR’s native approval, including afte
   assert.equal(f.reviews.get(1).at(-1).state, 'APPROVED', 'A new pass must not adopt the superseded approval');
   await f.delivery('pull_request_review', 'submitted');
   assert.equal(result(f).conclusion, 'success');
+});
+
+test('an unpublished native request survives a later successful judge check', async (t) => {
+  const f = nativeReviewFixture(t);
+  const failed = f.enqueue();
+  f.failSend();
+  await f.scheduler.fail(failed, 'policy_unavailable');
+  assert.equal(f.reviews.get(1).at(-1).state, 'APPROVED');
+
+  const pending = f.store.update(f.enqueue().id, { status: 'running', check_run_id: 99 });
+  const report = { pr: 1, head_sha: sha('a'), findings: [], priorFindingIds: [], result: { pass: true },
+    verdict: { decision: 'approve' } };
+  f.store.publicationIntent(pending, report);
+  await f.scheduler.publishNow(f.store.review(pending.id), report);
+  assert.equal(f.store.review(pending.id).conclusion, 'success');
+
+  await f.scheduler.publishTerminalReview(f.store.review(failed.id));
+  assert.equal(f.reviews.get(1).at(-1).state, 'CHANGES_REQUESTED');
+});
+
+test('restart recovery requests changes after the last same-head review attempt is interrupted', async (t) => {
+  const f = nativeReviewFixture(t);
+  const review = f.store.enqueue({ pr: 1, head_sha: sha('a'), base_ref: 'main', due: f.gate.now(),
+    reason: 'comment_rereview', attempt: 2 }, f.gate.now());
+  f.store.update(review.id, { status: 'running', check_run_id: 99 });
+  await f.scheduler.recover();
+  assert.equal(f.store.review(review.id).reason, 'restart');
+  assert.equal(f.reviews.get(1).at(-1).state, 'CHANGES_REQUESTED');
+});
+
+test('a remote changes request for a reused local publication ID does not suppress a new request', async (t) => {
+  const f = nativeReviewFixture(t);
+  const failed = f.enqueue();
+  f.reviews.get(1).push({ ...approved()[0], id: 2, state: 'CHANGES_REQUESTED',
+    body: `<!-- codex-review fresh-review ${failed.publication_id} -->`,
+    submitted_at: '2026-11-12T12:01:00Z' },
+  { ...approved()[0], id: 3, submitted_at: '2026-11-12T12:02:00Z' });
+  await f.scheduler.fail(failed, 'policy_unavailable');
+  assert.equal(f.reviews.get(1).at(-1).state, 'CHANGES_REQUESTED');
+  assert.equal(f.reviewWrites.length, 1);
 });
 
 test('inconclusive publication requests a fresh review only while the reviewed head is live', async (t) => {

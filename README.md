@@ -90,6 +90,11 @@ persist their GitHub receipts with the new image. Then stop it and restore the
 paired pre-upgrade SQLite snapshot offline before starting the old image.
 Restoring SQLite does not undo remote writes: reconcile any GitHub checks or
 findings comments created after the snapshot before resuming the old image.
+If the App has posted a native request for a fresh review, roll back only to a
+build that checks the latest decisive native review before reusing an approval.
+Older writers can adopt the superseded approval instead of posting a new one
+after a pass. If no compatible rollback build is available, keep intake stopped
+and use a forward fix; a database restore cannot reconcile that native decision.
 
 Give the fast PR jobs repository-unique check names: the bot selects by exact name
 and head SHA, not by workflow or App. Do not list checks that depend on the

@@ -629,9 +629,11 @@ export class Scheduler {
         await this.fail(row, 'review_evidence_failed');
         continue;
       }
-      this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion: 'neutral', finished_at: this.now() });
+      this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion: 'neutral',
+        finished_at: this.now(), terminal_review_pending: Number(Boolean(this.approvalGate && this.approval)) });
       if (row.run_id) { try { await this.runner('DELETE', row.run_id); } catch { /* Runner may also have restarted. */ } }
     }
+    await this.resumeTerminalReviews();
     await this.resumeRestartTerminals();
     if (waitForPublications) {
       await this.reconcileRerequests();
@@ -964,13 +966,16 @@ export class Scheduler {
     this.polling.set(row.id, work);
     return work;
   }
+  async resumeTerminalReviews() {
+    if (!this.approvalGate || !this.approval) return;
+    for (const row of this.store.all('SELECT * FROM reviews WHERE terminal_review_pending=1 ORDER BY id')) {
+      await this.publishTerminalReview(row);
+    }
+  }
   async publishTerminalReview(row) {
     if (this.frozenCarrier(row.pr) || !this.approvalGate || !this.approval) return;
-    const newerSuccess = this.store.get(`SELECT 1 FROM reviews
-      WHERE pr=? AND head_sha=? AND id>? AND status='completed' AND conclusion='success' LIMIT 1`,
-    row.pr, row.head_sha, row.id);
     try {
-      if (!newerSuccess) await this.approval.requestFreshReview(row);
+      await this.approval.requestFreshReview(row);
       this.store.update(row.id, { terminal_review_pending: 0 });
     } catch (error) {
       this.recordPollFailure(row, error, 'terminal_review_pending');
@@ -1263,6 +1268,10 @@ export class Scheduler {
     if (review.publication_id !== row.id) throw new Error('Invalid approval publication identity');
     row = { ...row, publication_id: review.publication_id };
     this.approvalCheckpoint(row);
+    // A judge/check pass is not native approval. Settle older native changes
+    // requests first so a delayed retry cannot supersede a fresh APPROVE.
+    if (this.approvalGate && this.store.get(`SELECT 1 FROM reviews
+      WHERE pr=? AND head_sha=? AND id<? AND terminal_review_pending=1 LIMIT 1`, row.pr, row.head_sha, row.id)) return;
     const alreadyApproved = ['approved', 'merged_direct'].includes(this.store.approvalForReview(row.id)?.outcome);
     const receipt = await this.approval.run(row, review, async () => this.approvalCheckpoint(row));
     if (requiresCurrentPrContext(review) && (!receipt || alreadyApproved
@@ -1974,9 +1983,7 @@ export class Scheduler {
         this.approvalGate?.deferSweep('github_rate_limited');
         return;
       }
-      for (const row of this.store.all('SELECT * FROM reviews WHERE terminal_review_pending=1 ORDER BY id')) {
-        await this.publishTerminalReview(row);
-      }
+      await this.resumeTerminalReviews();
       await this.approvalGate?.reconcile();
       await this.resumeRestartTerminals();
       await this.reconcileRerequests();
