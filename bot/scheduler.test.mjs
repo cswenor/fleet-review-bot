@@ -1829,18 +1829,19 @@ test('ambiguous verdict re-reviews exactly once then waits without approval', as
   assert.equal(judges, 2); assert.equal(f.store.active(1), undefined);
   assert.equal(closure.waitingForHuman, true);
 });
-test('requested second ambiguity parks recovery; only a new explicit request starts another cycle', async (t) => {
+for (const conclusion of ['neutral', 'failure']) test(`requested second ambiguity parks recovery with a ${conclusion} check`, async (t) => {
   const f = await fixture(t); nativeApprovalFixture(f);
   const { row: old } = completedApprovalRow(f);
   let judges = 0;
   f.scheduler.verdict.evaluate = async () => { judges++; return { decision: 'ambiguous', model: 'jev-1.13.0' }; };
-  f.scheduler.publisher.completed = async () => 'neutral';
+  f.scheduler.publisher.completed = async () => conclusion;
   f.store.receiveDelivery('parked-request', 'check_run', rerequestPayload(f), f.scheduler.now());
   await f.scheduler.processDelivery('parked-request');
   for (let i = 0; i < 2; i++) {
     const row = f.store.update(f.store.active(1).id, { status: 'running' });
     const report = verdictReport(f); f.store.publicationIntent(row, report);
     await f.scheduler.publishNow(row, report);
+    assert.equal(f.store.get('SELECT satisfied_by_review_id FROM rerequests').satisfied_by_review_id, null);
   }
   const request = f.store.get('SELECT * FROM rerequests');
   assert.equal(judges, 2);
@@ -2332,6 +2333,42 @@ function nativeApprovalFixture(f) {
   f.scheduler.publisher.updateEvidence = async () => {};
   return { pr, calls, reviews };
 }
+for (const verified of [false, true]) test(`a ${verified ? 'verified' : 'still unverified'} fix on a previously App-approved head`, async (t) => {
+  const f = await fixture(t);
+  const native = nativeApprovalFixture(f);
+  const approved = completedApprovalRow(f);
+  await f.scheduler.approveCompleted(approved.row, approved.report);
+  assert.equal(native.reviews.find(({ state }) => state === 'APPROVED')?.commit_id, native.pr.head.sha);
+
+  const { target } = sameHeadPrior(f);
+  const request = f.github.request;
+  f.github.request = async (method, path, body, guard) => {
+    if (method === 'PATCH' && path.includes('/check-runs/')) {
+      await guard();
+      native.calls.push({ method, path, body });
+      return {};
+    }
+    const result = await request(method, path, body, guard);
+    if (method === 'POST' && body.event === 'COMMENT') result.state = 'COMMENTED';
+    return result;
+  };
+  f.scheduler.publisher = new Publisher({ github: f.github, store: f.store, now: f.scheduler.now });
+  f.scheduler.verdict.evaluate = async () => ({
+    decision: verified ? 'approve' : 'ambiguous', validatedCodeFixIds: verified ? [target] : [],
+  });
+  const row = publicationRow(f);
+  const priorFindings = f.store.findings(1, true);
+  const report = { ...verdictReport(f), priorFindings, priorFindingIds: [target], sameHeadRereview: true,
+    pr_context_sha256: prContextDigest(native.pr),
+    findings: [{ ...priorFindings[0], status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }] };
+  f.store.publicationIntent(row, report);
+  await f.scheduler.publishNow(f.store.review(row.id), report);
+  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), verified ? [] : [target]);
+  const check = native.calls.find(({ method, path }) => method === 'PATCH' && path.endsWith(`/check-runs/${row.check_run_id}`));
+  assert.equal(check?.body.conclusion, verified ? 'success' : 'failure');
+  assert.match(check.body.output.text, verified ? /blocking resolved/u : /blocking still_open/u);
+});
+
 function completedApprovalRow(f) {
   const row = publicationRow(f), report = verdictReport(f);
   report.verdict = { decision: 'approve', model: 'jev-1.13.0' };

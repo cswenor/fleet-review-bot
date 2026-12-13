@@ -4,6 +4,7 @@ import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
+import { findingsForPublication } from './verdict.mjs';
 
 const CHECK_CLEANUP_SCANS = 3;
 const CHECK_CLEANUP_INTERVAL_MS = 300000;
@@ -230,8 +231,11 @@ export class Publisher {
     }
   }
   async completed(row, review, diff, guard = async () => {}) {
-    const conclusion = !review.result.pass ? 'neutral'
-      : review.verdict?.decision === 'approve' ? 'success' : review.verdict?.decision === 'block' ? 'failure' : 'neutral';
+    const decision = review.result.pass ? review.verdict?.decision : undefined;
+    // The check is a merge signal, not the verdict used for re-review retries.
+    const blocked = decision === 'block' || findingsForPublication(review)
+      .some(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
+    const conclusion = blocked ? 'failure' : decision === 'approve' ? 'success' : 'neutral';
     review.outcome = conclusion;
     await this.guarded(guard, () => this.postReview(review, diff, row, guard));
     const output = buildCheckOutput(review, { secrets: this.secrets });

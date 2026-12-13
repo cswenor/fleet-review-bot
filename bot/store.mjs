@@ -265,13 +265,15 @@ export class Store {
     // Delta evidence cannot fulfill an explicit request for a full review.
     if (review.review_route?.scope === 'delta') return;
     // A human decision gate keeps the fence but terminates automatic recovery.
-    if (row.conclusion === 'neutral' && review.waitingForHuman === true) {
+    if (review.waitingForHuman === true) {
       if (gated) return;
       this.run(`UPDATE rerequests SET parked=1 WHERE pr=? AND head_sha=? AND id<=?
         AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, row.pr, row.head_sha, row.rerequest_watermark);
       return;
     }
-    if (!['success', 'failure'].includes(row.conclusion) || review.result?.pass !== true) return;
+    // A red check can carry an effective blocker even when its verdict is inconclusive.
+    if (!['success', 'failure'].includes(row.conclusion) || review.result?.pass !== true
+      || review.verdict?.decision === 'ambiguous') return;
     this.run(`UPDATE rerequests SET satisfied_by_review_id=? WHERE pr=? AND head_sha=? AND id<=?
       AND (?=0 OR parked=1) AND satisfied_by_review_id IS NULL AND moot_at IS NULL`,
     row.id, row.pr, row.head_sha, row.rerequest_watermark, gated);
