@@ -140,9 +140,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const pull = event.pull_request;
   const target = group?.head_sha ?? pull?.head?.sha;
   requireData(SHA.test(target), 'Missing event target SHA');
-  const status = async (sha, state, description, diagnostic) => {
+  const status = async (sha, state, description, diagnostic, synthetic = false) => {
     requireData(SHA.test(sha), 'Invalid status SHA');
-    if (publishStatus) return publishStatus(sha, state, description, diagnostic);
+    if (publishStatus) return publishStatus(sha, state, description, diagnostic, synthetic);
     await github.rest.repos.createCommitStatus({ ...repo, sha, state, context: 'merge-gate', description,
       target_url: `${context.serverUrl ?? 'https://github.com'}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}` });
   };
@@ -408,7 +408,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
           || groupMembers({ head_sha: entry?.headCommit?.oid, base_sha: entry?.baseCommit?.oid }, entries)
             .some((member) => member.pullRequest.number === pull.number || member.pullRequest.headRefOid === target)));
         for (const sha of new Set(affected.map((entry) => entry?.headCommit?.oid))) {
-          await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required');
+          await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required', undefined, true);
         }
       } catch (invalidationError) {
         core.error(`Queue authority could not be fully invalidated: ${invalidationError.message}`,

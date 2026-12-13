@@ -27,6 +27,7 @@ export class ApprovalGate {
     this.log = log;
     this.checks = new Map();
     this.dependencies = new Map();
+    this.origins = new Map();
     this.observed = null;
     let identity;
     for (const receipt of store?.all('SELECT * FROM approval_gate_heads WHERE app_id=? AND repo=?',
@@ -44,6 +45,7 @@ export class ApprovalGate {
         throw new Error('Invalid durable approval-gate dependencies');
       }
       this.dependencies.set(receipt.head_sha, dependencies);
+      if (receipt.origin !== null) this.origins.set(receipt.head_sha, receipt.origin);
     }
     const [owner, repo] = github.repo.split('/');
     this.repo = { owner, repo };
@@ -70,13 +72,25 @@ export class ApprovalGate {
     };
   }
 
-  async publish(sha, state, description, diagnostic) {
+  #recordOrigin(sha, origin) {
+    // Preserve stronger evidence for this SHA across revocations and check deduplication.
+    const previous = this.origins.get(sha);
+    if (!origin || previous === origin || previous === 'verified_synthetic'
+      || (origin === 'ordinary' && (previous === 'unverified_synthetic' || this.#protectsSyntheticHead(sha)))) return;
+    this.store?.run(`INSERT INTO approval_gate_heads(app_id,repo,head_sha,origin) VALUES(?,?,?,?)
+      ON CONFLICT(app_id,repo,head_sha) DO UPDATE SET origin=excluded.origin`,
+    this.github.appId, this.github.repo, sha, origin);
+    this.origins.set(sha, origin);
+  }
+
+  async publish(sha, state, description, diagnostic, origin) {
     if (diagnostic) {
       const { stage, reason, group_head, member_head } = diagnostic;
       this.log({ event: 'app_approval_group_failed', stage, reason, group_head, ...(member_head ? { member_head } : {}) });
       description += `. Stage: ${stage}; reason: ${reason}; group: ${group_head}${member_head ? `; member: ${member_head}` : ''}.`;
     }
     if (!SHA.test(sha)) throw new Error('Invalid approval-gate SHA');
+    this.#recordOrigin(sha, origin);
     this.observed?.add(sha);
     let existing = this.checks.get(sha);
     if (existing === undefined) {
@@ -153,16 +167,22 @@ export class ApprovalGate {
     const previous = this.dependencies.get(sha) ?? [];
     const dependencies = [...new Map([...previous, ...members].map((member) =>
       [`${member.number}:${member.head}`, member])).values()];
-    this.store?.run('INSERT OR IGNORE INTO approval_gate_heads(app_id,repo,head_sha) VALUES(?,?,?)',
-      this.github.appId, this.github.repo, sha);
-    this.store?.run('UPDATE approval_gate_heads SET dependencies_json=? WHERE app_id=? AND repo=? AND head_sha=?',
-      JSON.stringify(dependencies), this.github.appId, this.github.repo, sha);
+    const origin = members.length ? 'verified_synthetic' : this.origins.get(sha) ?? null;
+    this.store?.run(`INSERT INTO approval_gate_heads(app_id,repo,head_sha,dependencies_json,origin) VALUES(?,?,?,?,?)
+      ON CONFLICT(app_id,repo,head_sha) DO UPDATE SET dependencies_json=excluded.dependencies_json,origin=excluded.origin`,
+    this.github.appId, this.github.repo, sha, JSON.stringify(dependencies), origin);
     this.dependencies.set(sha, dependencies);
+    if (origin !== null) this.origins.set(sha, origin);
   }
 
   isKnownSyntheticHead(sha) {
-    // PR receipts have no members; a group receipt has a verified nonempty prefix.
-    return Boolean(this.dependencies.get(sha)?.length);
+    return this.origins.get(sha) === 'verified_synthetic';
+  }
+
+  #protectsSyntheticHead(sha) {
+    // Legacy members remain useful for withholding PR-only success and cleanup.
+    // They never upgrade unknown origin to verified.
+    return this.isKnownSyntheticHead(sha) || Boolean(this.dependencies.get(sha)?.length);
   }
 
   affectedPull(number, head) {
@@ -179,18 +199,19 @@ export class ApprovalGate {
     const pass = await runHoldCheck({ github: this.adapter,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
-      isKnownSyntheticHead: (sha) => this.isKnownSyntheticHead(sha),
+      isKnownSyntheticHead: (sha) => this.#protectsSyntheticHead(sha),
       noteBlockedPullHead, nativeBlock, onPullHeadChanged,
-      publishStatus: (sha, state, description, diagnostic) => {
-        if (eventName !== 'merge_group') {
-          if (state === 'pending' && this.isKnownSyntheticHead(sha)) {
-            // Keep the receipt live without changing the existing check.
-            this.observed?.add(sha);
-            return;
-          }
-          if (state === 'success') this.remember(sha, []);
+      publishStatus: (sha, state, description, diagnostic, synthetic) => {
+        if (synthetic || eventName === 'merge_group') {
+          return this.publish(sha, state, description, diagnostic, 'unverified_synthetic');
         }
-        return this.publish(sha, state, description, diagnostic);
+        if (state === 'pending' && this.#protectsSyntheticHead(sha)) {
+          // Keep the receipt live without changing the existing check.
+          this.observed?.add(sha);
+          return;
+        }
+        if (state === 'success') this.remember(sha, []);
+        return this.publish(sha, state, description, diagnostic, 'ordinary');
       },
       rememberGroup: (sha, members) => this.remember(sha,
         members.map((member) => ({ number: member.pullRequest.number, head: member.pullRequest.headRefOid }))),
@@ -277,9 +298,11 @@ export class ApprovalGate {
       }
     } catch (error) {
       chargeRevocationAttempt?.(); // Ordinary failures still count before fallback runs.
-      await this.revokeKnown(event === 'merge_group'
-        ? [payload.merge_group?.head_sha].filter((sha) => SHA.test(sha))
-        : this.affectedPull(number, head));
+      if (event === 'merge_group') {
+        await this.revokeKnown([payload.merge_group?.head_sha].filter((sha) => SHA.test(sha)), undefined, 'unverified_synthetic');
+      } else {
+        await this.revokeKnown(this.affectedPull(number, head));
+      }
       throw error;
     } finally {
       if (blockedPull || changedHead) {
@@ -289,7 +312,7 @@ export class ApprovalGate {
         const confirmListed = unapprovedPull !== undefined
           && this.dependencies.values().some((members) => members?.some(listedAtHead));
         const failChangedHead = async (sha) => {
-          if (await this.publish(sha, 'failure', HEAD_CHANGED) === false) {
+          if (await this.publish(sha, 'failure', HEAD_CHANGED, undefined, 'ordinary') === false) {
             throw new Error('Changed PR head revocation deferred');
           }
         };
@@ -375,10 +398,10 @@ export class ApprovalGate {
     };
   }
 
-  async revokeKnown(heads = this.checks.keys(), summary = 'Live approval membership unavailable; prior authority revoked') {
+  async revokeKnown(heads = this.checks.keys(), summary = 'Live approval membership unavailable; prior authority revoked', origin) {
     let failed = false;
     for (const sha of [...heads]) {
-      try { await this.publish(sha, 'failure', summary); }
+      try { await this.publish(sha, 'failure', summary, undefined, origin); }
       catch { failed = true; }
     }
     if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
@@ -434,14 +457,15 @@ export class ApprovalGate {
             && ref.ref?.startsWith('refs/heads/gh-readonly-queue/main/'));
           if (matches.length !== 1) {
             await this.publish(sha, 'failure', 'Current synthetic queue ref could not be verified',
-              typeof sha === 'string' && SHA.test(sha) ? { stage: 'resolve', reason: 'ref_unverified', group_head: sha } : undefined);
+              typeof sha === 'string' && SHA.test(sha) ? { stage: 'resolve', reason: 'ref_unverified', group_head: sha } : undefined,
+              'unverified_synthetic');
             continue;
           }
           await this.evaluate('merge_group', { action: 'checks_requested', merge_group: {
             head_sha: sha, base_sha: entry?.baseCommit?.oid, base_ref: 'refs/heads/main', head_ref: matches[0].ref,
           } });
         } catch (error) {
-          try { await this.revokeKnown([sha]); }
+          try { await this.revokeKnown([sha], undefined, 'unverified_synthetic'); }
           catch (revocationError) { failures.push(revocationError); }
           failures.push(error);
         }
@@ -455,7 +479,7 @@ export class ApprovalGate {
           && this.checks.has(sha) && !built.has(sha)) unmatched.add(sha);
       }
       if (unmatched.size) {
-        try { await this.revokeKnown(unmatched); }
+        try { await this.revokeKnown(unmatched, undefined, 'unverified_synthetic'); }
         catch (error) { failures.push(error); }
       }
       complete = failures.length === 0;
@@ -463,11 +487,12 @@ export class ApprovalGate {
     } finally {
       if (complete) for (const sha of this.checks.keys()) {
         // An empty queue skipped ref discovery, so it cannot retire a known group.
-        if (this.observed.has(sha) || (!entries.length && this.isKnownSyntheticHead(sha))) continue;
+        if (this.observed.has(sha) || (!entries.length && this.#protectsSyntheticHead(sha))) continue;
         this.store?.run('DELETE FROM approval_gate_heads WHERE app_id=? AND repo=? AND head_sha=?',
           this.github.appId, this.github.repo, sha);
         this.checks.delete(sha);
         this.dependencies.delete(sha);
+        this.origins.delete(sha);
       }
       this.observed = null;
     }
