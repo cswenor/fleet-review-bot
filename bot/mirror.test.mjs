@@ -296,6 +296,31 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const afterClean = { ...sameHead, head_sha: mergedHead };
   assert.equal((await mirror.carry(afterClean, deltaPrior, pr)).base_sha, equivalentBase);
   assert.equal(await mirror.carry(afterClean, deltaPrior, pr, true), null, 'a clean delta receipt cannot waive a prior baseline dependency');
+
+  const rollbackPrior = { ...deltaPrior, result_json: JSON.stringify({
+    ...JSON.parse(deltaPrior.result_json), priorFindings: deletionPriors,
+    findings: [{ ...originalBlocker, id: deletionPriors[0].id, status: 'resolved',
+      resolution_reason: `Removed the original entry point at ${originPath}:1.` }],
+    verdict: { decision: 'approve', validatedCodeFixIds: [deletionPriors[0].id] },
+  }) };
+  assert.equal((await mirror.carry({ ...sameHead, head_sha: followup }, rollbackPrior, pr)).carried_forward_from, followup);
+  const stillAbsent = await mirror.carry(afterClean, rollbackPrior, pr);
+  assert.equal(stillAbsent.carried_forward_from, followup);
+
+  git('switch', '-q', 'main');
+  await writeFile(join(source, 'pr-only.txt'), 'original broken entry point\n');
+  const restoredBase = commit('Restore the original entry point on main');
+  git('switch', '-qc', 'rollback-file-back', restoredBase);
+  await writeFile(join(source, 'feature.txt'), 'second review\n');
+  const restoredHead = commit('Rebase the unchanged PR patch over the restored file');
+  const restored = { ...sameHead, head_sha: restoredHead };
+  assert.equal((await mirror.carry(restored, deltaPrior, pr)).base_sha, restoredBase,
+    'the normalized patch alone still permits carry');
+  assert.equal(await mirror.carry(restored, rollbackPrior, pr), null);
+  const carriedRollback = { ...rollbackPrior, head_sha: mergedHead, base_sha: equivalentBase,
+    result_json: JSON.stringify(stillAbsent) };
+  assert.equal(await mirror.carry(restored, carriedRollback, pr), null, 'carrying once does not discard the deletion dependency');
+
   git('switch', '-q', 'main');
   await writeFile(join(source, 'feature.txt'), 'main fix\n');
   const movedBase = commit('Fix on main');
