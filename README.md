@@ -54,8 +54,8 @@ when listing open PRs fails. Cleanup only touches matching checks from this App
 and defers when cached authentication or the request budget is unavailable.
 
 When a prior blocker stays open or is reported fixed, the check and review
-comment describe the original blocker. If the original description is missing,
-they show only a neutral finding label such as `finding F1`.
+comment describe the original blocker. If that description is unavailable,
+they identify the blocker by a neutral label such as `finding F1`.
 
 Finding replies are read as evidence, not treated as review requests. For a
 blocker, push a fix or post an explicit `/rereview` PR comment. You can also

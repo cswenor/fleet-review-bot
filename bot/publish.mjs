@@ -177,7 +177,11 @@ export class Publisher {
       if (error.message === 'publication_cancelled' || !await this.findCheck(identity, guard)) throw error;
     }
   }
-  async postReview(review, diff, row, guard = async () => {}) {
+  #checkOutput(review) {
+    return buildCheckOutput(review, { secrets: this.secrets,
+      blockerDescription: (id) => this.store.blockerDescription(review.pr, id) });
+  }
+  async postReview(review, diff, row, guard = async () => {}, output) {
     if (!review.result.pass || review.carried_forward_from) return;
     if (!review.findings.length && !review.priorFindingIds.length
       && !(review.sameHeadRereview && review.suggestions?.length)) return;
@@ -188,11 +192,11 @@ export class Publisher {
       && clean(finding.file) === finding.file)
       .map((finding) => ({ path: finding.file, line: finding.line, side: 'RIGHT',
         body: prose(`<!-- codex-review finding ${finding.id} -->\n${finding.severity}: ${finding.title}\n\n${finding.scenario}`) }));
-    const output = buildCheckOutput(review, { secrets: this.secrets });
     if (!review.postedReviewId) {
       const marker = `<!-- codex-review review ${row.check_external_id ?? review.publication_id ?? row.publication_id ?? row.id} -->`;
       let receipt = await this.findReview(review, marker, guard);
       if (!receipt) {
+        output ??= this.#checkOutput(review);
         const findingsBody = prose(`${marker}\n${output.summary}\n\n${output.text}`, 65_000);
         const body = findingsBody + divergenceMarker(this.store, review, 65_000 - findingsBody.length);
         try {
@@ -241,8 +245,8 @@ export class Publisher {
       || this.store.findings(review.pr, true).some(({ id }) => !findings.some((finding) => finding.id === id));
     const conclusion = blocked ? 'failure' : decision === 'approve' ? 'success' : 'neutral';
     review.outcome = conclusion;
-    await this.guarded(guard, () => this.postReview(review, diff, row, guard));
-    const output = buildCheckOutput(review, { secrets: this.secrets });
+    const output = this.#checkOutput(review);
+    await this.guarded(guard, () => this.postReview(review, diff, row, guard, output));
     this.#forgetOutput(row);
     await this.guarded(guard, () => this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(), output }, guard));
@@ -267,7 +271,7 @@ export class Publisher {
   }
   async updateEvidence(row, review) {
     review.outcome = row.conclusion;
-    const output = buildCheckOutput(review, { secrets: this.secrets });
+    const output = this.#checkOutput(review);
     const receipt = this.#outputReceipt(row, review, output);
     // Scheduler serializes publication. This is only an accepted display-output
     // receipt, never review/approval/admission authority or a completion shortcut.

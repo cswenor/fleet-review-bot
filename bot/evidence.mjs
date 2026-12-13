@@ -20,17 +20,7 @@ export function sanitize(text, { secrets = [], limit = 65000, neutralizeMentions
   const suffix = '\n…[truncated]';
   return result.length > limit ? result.slice(0, Math.max(0, limit - suffix.length)) + suffix : result;
 }
-function describeFinding(review, finding) {
-  const { id, status } = finding;
-  if (!review.priorFindingIds?.includes(id) || status === 'new'
-    || (status === 'resolved' && review.result?.baselineIds?.includes(id))) {
-    return { location: `${finding.file}:${finding.line}`, description: finding };
-  }
-  const description = review.priorBlockerDescriptions?.[id];
-  return { location: description ? `originally ${description.file}:${description.line}` : '', description };
-}
-
-export function buildCheckOutput(review, { secrets = [] } = {}) {
+export function buildCheckOutput(review, { secrets = [], blockerDescription } = {}) {
   const evidence = review.result?.evidence ?? {};
   const clean = (value) => sanitize(typeof value === 'string' ? value : JSON.stringify(value ?? 'none'), { secrets });
   const policy = review.policy ?? {};
@@ -66,7 +56,10 @@ export function buildCheckOutput(review, { secrets = [] } = {}) {
   const details = [];
   for (const finding of findings) {
     const { id, severity, status, resolution_reason } = finding;
-    const { location, description } = describeFinding(review, finding);
+    const useOrigin = review.priorFindingIds?.includes(id) && (status === 'still_open'
+      || (status === 'resolved' && !review.result?.baselineIds?.includes(id)));
+    const description = useOrigin ? blockerDescription?.(id) : finding;
+    const location = description ? `${useOrigin ? 'originally ' : ''}${description.file}:${description.line}` : '';
     const title = description?.title ?? `finding ${id}`;
     table.push(`| ${id} | ${severity} | ${status} | ${location} | ${title} |`);
     details.push(`${id} ${severity} ${status}${location ? `: ${location}` : ''}\n${title}`

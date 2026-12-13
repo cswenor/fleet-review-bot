@@ -240,14 +240,7 @@ export class Mirror {
       const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
         ? previous.head_sha : undefined;
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
-      // Keep original descriptions for publication only, outside reviewer and judge inputs.
-      const priorBlockerDescriptions = {};
-      const prior = { prior_head_sha: previous?.head_sha ?? null, findings: findings.map((finding) => {
-        if (!finding.blocker_origin?.description) return finding;
-        const { description, ...origin } = finding.blocker_origin;
-        priorBlockerDescriptions[finding.id] = description;
-        return { ...finding, blocker_origin: origin };
-      }) };
+      const prior = { prior_head_sha: previous?.head_sha ?? null, findings };
       const outDir = join(this.workRoot, row.run_id);
       const exported = await exportWorkspace({ gitDir: this.gitDir, mainRef: mainSha, baseSha,
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },
@@ -261,7 +254,7 @@ export class Mirror {
       await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
-        policy, review_route, priorBlockerDescriptions,
+        policy, review_route,
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
           .map(({ id, blocker_policy }) => [id, blocker_policy])),
         pr_context_sha256: prContextDigest(pr) };

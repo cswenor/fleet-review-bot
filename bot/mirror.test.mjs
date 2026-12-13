@@ -570,6 +570,8 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
       assert.equal(review.result.pass, true, JSON.stringify(review.result.reasons));
       review.verdict = status === 'resolved'
         ? { decision: 'approve', validatedCodeFixIds: [rewrittenId] } : { decision: 'block' };
+      // An intent saved before upgrading has no publication-only description snapshot.
+      delete review.priorBlockerDescriptions;
       const start = writes.length;
       await rewritePublisher.completed({ check_run_id: 500, check_external_id: review.transcript.sha256 }, review, review.diff);
       const check = writes.at(-1).body;
