@@ -106,6 +106,14 @@ the previous review. If the history cannot establish which files were removed
 or exceeds the limit, the bot requires a fresh review rather than reusing a
 result on a different head.
 
+A malformed original-file citation can leave a removed file out of rollback
+history even if other evidence was enough to resolve the blocker. Cite the
+original as `review/original/<finding-ID>.txt:line`, with no space before the
+colon. If a file whose removal resolved a blocker is restored and its citation
+was malformed or is uncertain, comment `/rereview` on the PR and wait for a
+fresh review of the restored head before merging. Do not rely on a carried
+approval in this case.
+
 Before upgrading to the release containing [the rollback-history backfill](https://github.com/cswenor/fleet-review-bot/pull/75),
 wait for all in-flight carries to finish publishing. A legacy carry that was
 still pending when the bot upgraded can publish a successful check before the
