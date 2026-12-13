@@ -193,7 +193,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     const result = inspectPull(candidate, checkLiveBase ? { ...expected, base: candidate.base.ref } : expected);
     if (!result.pass && result.sha === target) {
-      if (signedVeto === 'hold' && result.number === pull.number && result.gate.held) confirmedVeto = true;
+      if (signedVeto && result.number === pull.number && result.gate.held) confirmedVeto = true;
       pullHeadBlocked = true;
       observeNativeVeto(candidate, result);
     }
@@ -226,7 +226,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha;
     if (!approved && sha === target) {
       unapprovedPull = number;
-      if (signedVeto === 'dismissal' && number === pull.number
+      if (signedVeto && number === pull.number
         && latest?.review.state === 'DISMISSED' && latest.review.commit_id === sha) confirmedVeto = true;
     }
     requireData(approved, 'Missing configured Review App exact-head approval');

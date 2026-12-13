@@ -351,7 +351,7 @@ export class ApprovalGate {
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
-            signedVeto: dismissed ? 'dismissal' : held ? 'hold' : undefined,
+            signedVeto: dismissed || held,
             noteBlockedPullHead: dismissed || held ? (reviewedPull) => {
               blockedPull = true;
               unapprovedPull = reviewedPull;

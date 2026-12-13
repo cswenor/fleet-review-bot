@@ -2117,8 +2117,8 @@ test('a PR denial stamps its own receipt separately from queue checks it invalid
   assert.equal(origin(sha('d')), 'unverified_synthetic');
 });
 
-for (const veto of ['dismissal', 'hold']) {
-  test(`a confirmed ${veto} fences an unclassified SHA until group verification`, async (t) => {
+for (const [veto, event] of [['dismissal', 'dismissal'], ['hold', 'hold'], ['hold', 'dismissal'], ['dismissal', 'hold']]) {
+  test(`a confirmed ${veto} during a signed ${event} fences an unclassified SHA until group verification`, async (t) => {
     const f = queuedFixture();
     const store = new Store(':memory:');
     t.after(() => store.close());
@@ -2131,17 +2131,17 @@ for (const veto of ['dismissal', 'hold']) {
     f.pulls.push(peer);
     f.reviews.set(peer.number, approved(target));
     const gate = openGate();
-    if (veto === 'dismissal') {
-      f.reviews.set(denied.number, [{ ...approved(target)[0], state: 'DISMISSED' }]);
+    if (veto === 'dismissal') f.reviews.set(denied.number, [{ ...approved(target)[0], state: 'DISMISSED' }]);
+    else denied.labels = [{ name: 'hold' }];
+    if (event === 'dismissal') {
       await gate.delivery('pull_request_review', { action: 'dismissed', repository: { full_name: repository },
         pull_request: denied });
-      f.pulls.splice(2, 1); // Closed: no longer in the open PR list.
     } else {
-      denied.labels = [{ name: 'hold' }];
       await gate.delivery('pull_request', { action: 'labeled', holdApplied: true,
         repository: { full_name: repository }, pull_request: denied });
-      denied.head.sha = sha('f');
     }
+    if (veto === 'dismissal') f.pulls.splice(2, 1); // Closed: no longer in the open PR list.
+    else denied.head.sha = sha('f');
     assert.equal(result(f, target).conclusion, 'failure');
 
     const restarted = openGate();
