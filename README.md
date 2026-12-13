@@ -145,6 +145,14 @@ proposed fix, the independent reviewer should inspect the affected artifact
 (code, documentation, specification, or configuration) and cite the change.
 The judge evaluates whether the review gives a concrete, cited explanation of
 how that change addresses the blocker; it does not inspect the artifact itself.
+
+**Known limitation (Fleet TASK-332):** Fix validation uses the latest
+description under a finding ID. If a re-review reused the ID for a different
+defect, a fix for that replacement can clear the original blocker. Before
+merging, compare the first and latest reports and verify the original defect
+separately. Report distinct defects as separate findings; a green check alone
+does not establish that the original was fixed.
+
 An unchanged-baseline finding can close only if the independent reviewer reads
 pinned base and head source and cites both to show the PR did not introduce,
 expose, or worsen the issue. The judge evaluates that cited explanation and the
