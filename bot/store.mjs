@@ -403,12 +403,11 @@ export class Store {
   }
   freshApprovalNeeded(pr, head) {
     // A native receipt may adopt an older approval; review rows alone order
-    // the veto and its recovery. Include admission failures without a report
-    // and recorded non-passes that outlive cancellation or lost publication.
+    // the veto and its recovery. Admission failures without recorded scope or
+    // verdict predate scope tracking. Publication intent isn't a verdict.
     const latest = this.get(`SELECT status, conclusion FROM reviews
       WHERE pr=? AND head_sha=? AND base_ref='main'
-      AND (status IN ('failed','completed') OR conclusion='neutral'
-        OR json_extract(result_json,'$.result.pass')=0
+      AND (status='completed' OR (status='failed' AND (review_scope IS NOT NULL OR verdict_json IS NOT NULL))
         OR (verdict_json IS NOT NULL AND json_extract(verdict_json,'$.decision') IS NOT 'approve'))
       AND review_scope IS NOT 'delta'
       AND json_extract(result_json,'$.carried_forward_from') IS NULL
@@ -663,8 +662,8 @@ export class Store {
   enqueue({ pr, head_sha, base_ref, due, reason, allowDraft = false, attempt = 1, ambiguousRereviews = 0 }, now) {
     if (base_ref !== 'main') throw new Error('Unsupported review target');
     return this.transaction(() => {
-      const result = this.run(`INSERT INTO reviews(pr,head_sha,base_ref,status,reason,attempt,allow_draft,due_at,created_at,ambiguous_rereviews,rerequest_watermark)
-        VALUES(?,?,?,'queued',?,?,?,?,?,?,(SELECT COALESCE(MAX(id),0) FROM rerequests))`,
+      const result = this.run(`INSERT INTO reviews(pr,head_sha,base_ref,status,reason,attempt,allow_draft,due_at,created_at,ambiguous_rereviews,rerequest_watermark,review_scope)
+        VALUES(?,?,?,'queued',?,?,?,?,?,?,(SELECT COALESCE(MAX(id),0) FROM rerequests),'unselected')`,
       pr, head_sha, base_ref, reason, attempt, Number(allowDraft), due, now, ambiguousRereviews);
       const id = Number(result.lastInsertRowid);
       this.run('UPDATE reviews SET publication_id=? WHERE id=?', id, id);

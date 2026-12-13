@@ -599,7 +599,7 @@ export class Scheduler {
     for (const row of rows) {
       if (row.status !== 'running' || row.fast_ci_admission !== 'preparing' || this.frozenCarrier(row.pr)) continue;
       if (row.run_id) await this.#discardUnstartedWorkspace(row);
-      this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, fast_ci_admission: null });
+      this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, fast_ci_admission: null, review_scope: 'unselected' });
     }
     // Priority discovery is retryable execution work, not a prerequisite for
     // durable recovery or installing HTTP intake and the ordinary execution timer.
@@ -629,7 +629,8 @@ export class Scheduler {
         await this.fail(row, 'review_evidence_failed');
         continue;
       }
-      this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion: 'neutral', finished_at: this.now() });
+      this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion: 'neutral',
+        finished_at: this.now(), review_scope: row.review_scope ?? 'unselected' });
       if (row.run_id) { try { await this.runner('DELETE', row.run_id); } catch { /* Runner may also have restarted. */ } }
     }
     await this.resumeRestartTerminals();
@@ -716,7 +717,7 @@ export class Scheduler {
       || current.pr !== row.pr || current.head_sha !== row.head_sha || current.result_json || current.execution_exit_json) return current;
     // Revoke only this still-local preparation. Never await its promise here:
     // it can itself be waiting for serialized publication behind this delivery.
-    const queued = this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, fast_ci_admission: null });
+    const queued = this.store.update(row.id, { status: 'queued', run_id: null, started_at: null, fast_ci_admission: null, review_scope: 'unselected' });
     lease.revoked = true;
     return queued;
   }
@@ -795,7 +796,7 @@ export class Scheduler {
     const run_id = `${row.id}-${row.head_sha.slice(0, 12)}-${randomBytes(4).toString('hex')}`;
     const needsFastCi = this.#requiresFastCi(row);
     row = this.store.update(row.id, { status: 'running', run_id, started_at: this.now(),
-      bot_revision: this.revision, fast_ci_admission: needsFastCi ? 'preparing' : null, review_scope: null });
+      bot_revision: this.revision, fast_ci_admission: needsFastCi ? 'preparing' : null, review_scope: 'unselected' });
     const preparation = { run_id, head_sha: row.head_sha, revoked: false, fastCiInvalidated: false };
     this.preparing.set(row.id, preparation);
     let runnerRequested = false;
@@ -871,7 +872,7 @@ export class Scheduler {
           && ledgerMatches(previousReport), settledBaseline);
       workspacePrepared = true;
       if (!currentPreparation()) return;
-      this.store.update(row.id, { base_sha: metadata.base_sha, review_scope: metadata.review_route?.scope ?? null });
+      this.store.update(row.id, { base_sha: metadata.base_sha, review_scope: metadata.review_route?.scope ?? 'full' });
       if (!await this.executionFence(row) || !currentPreparation()) return;
       preparation.fastCiInvalidated = false;
       if (needsFastCi && !await this.#fastCiPassed(row)) {
@@ -929,7 +930,7 @@ export class Scheduler {
       // The runner has not been called. A rate window must not consume an
       // attempt or strand a model that was never started.
       this.store.update(row.id, { status: 'queued', due_at: Math.max(current.due_at, error.retryAt),
-        run_id: null, started_at: null, fast_ci_admission: null });
+        run_id: null, started_at: null, fast_ci_admission: null, review_scope: 'unselected' });
     }
     this.recordPollFailure(row, error, 'review_start_deferred');
   }
@@ -945,7 +946,8 @@ export class Scheduler {
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
       return;
     }
-    this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now() });
+    this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now(),
+      review_scope: current.review_scope ?? 'unselected' });
     await this.publisher.terminal(row, 'neutral', reason);
     if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),
       reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) });

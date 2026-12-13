@@ -104,7 +104,12 @@ test('a later admission failure or inconclusive same-head review revokes App aut
 
   const scheduler = new Scheduler({ store, github: f.github, approvalGate: f.gate,
     publisher: new Publisher({ github: f.github, store }), mode: 'advisory', mergeLaneEnabled: false });
-  await scheduler.fail(enqueue(), 'policy_unavailable');
+  store.update(enqueue().id, { status: 'failed', conclusion: 'neutral', review_scope: null });
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'success', 'Historical failures without a scope or verdict do not veto');
+  const preparation = store.update(enqueue().id, { status: 'running', review_scope: 'delta' });
+  scheduler.deferStart(preparation, { retryAt: f.gate.now() + 1 });
+  await scheduler.fail(store.review(preparation.id), 'policy_unavailable');
   f.advance();
   await f.gate.reconcile();
   assert.equal(result(f).conclusion, 'failure');
@@ -187,6 +192,11 @@ test('a lost review publication receipt cannot hide a durable inconclusive verdi
   await f.delivery('pull_request_review', 'submitted');
   assert.equal(result(f).conclusion, 'success');
 
+  const unjudged = store.update(enqueue().id, { status: 'running' });
+  store.publicationIntent(unjudged, { pr: 1, head_sha: head, result: { pass: false } });
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'success', 'An unjudged intent is not a recorded non-pass');
+  store.update(unjudged.id, { status: 'cancelled' });
   const pending = store.update(enqueue().id, { status: 'running', check_run_id: 99 });
   const report = { pr: 1, head_sha: head, findings: [], priorFindingIds: [], result: { pass: true },
     verdict: { decision: 'ambiguous' }, review_route: { scope: 'full' } };
