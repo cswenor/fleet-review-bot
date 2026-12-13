@@ -165,9 +165,10 @@ applies only to this review's publication. The blocker stays in the ledger, and
 each later review must account for it again. The bot uses the ordinary check
 and App approval lifecycle: an effective blocker in the published findings
 fails `codex-review`, even if the judge could not verify a claimed fix. An
-inconclusive re-review without a published blocker is neutral. A citation of a changed
-trusted criterion can settle the blocker durably if the judge verifies it; if it
-does not, an independently eligible advisory rating can still apply. The judge does
+inconclusive re-review is neutral only if there is no open blocker in the PR's
+findings ledger. A citation of a changed trusted criterion can settle the
+blocker durably if the judge verifies it; if it does not, an independently
+eligible advisory rating can still apply. The judge does
 not receive the opt-in directive as trusted criteria. Adding or removing
 only the opt-in bullet does not change the review criteria when both receipts
 have a criteria fingerprint. Older blocker receipts track only the full policy
@@ -182,7 +183,8 @@ prose `path:line` references.
 
 - **TASK-214:** A missing or unrecognized citation can make the entire
   re-review inconclusive instead of reporting the prior finding as still open.
-  A neutral result is not proof that the finding was fixed.
+  If the PR's findings ledger still has an open blocker, `codex-review` fails
+  even when the structured findings are unavailable.
 - **TASK-206:** The prose parser does not reliably recognize paths containing
   spaces. Confirm the exact file and change before treating the finding as fixed.
 - **TASK-215:** A citation can pass validation by naming an exported reviewer
