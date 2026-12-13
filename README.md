@@ -53,6 +53,10 @@ The bot can cancel a leftover queued check from a terminal review attempt even
 when listing open PRs fails. Cleanup only touches matching checks from this App
 and defers when cached authentication or the request budget is unavailable.
 
+When a prior blocker stays open or is reported fixed, the check and review
+comment describe the original blocker. If the original description is missing,
+they show only a neutral finding label such as `finding F1`.
+
 Finding replies are read as evidence, not treated as review requests. For a
 blocker, push a fix or post an explicit `/rereview` PR comment. You can also
 re-run a `codex-review` check whose receipt identifies the PR. Only the check

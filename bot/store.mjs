@@ -799,6 +799,8 @@ export class Store {
       finding.id === row.finding_id && finding.severity === 'blocking' && finding.status === 'new');
     if (!original) return null;
     return { sha: first.head_sha, file: original.file,
+      description: { file: original.file, line: original.line, title: original.title, scenario: original.scenario,
+        category: original.category, stock_replacement: original.stock_replacement, introduced_by_pr: original.introduced_by_pr },
       matches_current: original.file === row.file && original.category === row.category
         && original.title === row.title && original.scenario === row.scenario };
   }
