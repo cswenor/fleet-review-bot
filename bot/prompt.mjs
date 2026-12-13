@@ -79,8 +79,10 @@ Report contract; a report that breaks it cannot pass review:
   whole-file deletion, read and cite \`review/base/<file>:line\` or the exported
   \`review/original/<finding-ID>.txt:line\` if the file was added and then removed
   within the PR. Explain how the removal addresses the defect.
-  Use plain digits and an ASCII hyphen, separated from other text by spaces,
-  backticks or parentheses, for example \`path/to/file.mjs:62-77\`.
+  Use positive line numbers, an ASCII hyphen for ranges and commas without
+  spaces between list members. Separate citations from other text with spaces,
+  backticks or parentheses, for example \`path/to/file.mjs:62-77\`. Put
+  backticks around a citation before a prose comma.
   The finding's \`file\` field, a bare line number, or “Lines 62–77” is not a citation.
   Changing the severity or whether the same defect counts as blocking is not a fix.
 - A \`simplicity\` finding needs a non-empty \`stock_replacement\` that says how it covers the scenario.

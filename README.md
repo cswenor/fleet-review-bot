@@ -205,7 +205,10 @@ for a partial review.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
 **Known limitations of fix citations.** The reviewer reports fix citations as
-prose `path:line` references.
+prose `path:line` references. A line list such as `path:14,20` takes positive
+line numbers or ranges with no spaces between members. One invalid or empty
+member makes the whole citation unrecognized. Use backticks around a citation
+before a prose comma.
 
 - **TASK-214:** A missing or unrecognized citation can make the entire
   re-review inconclusive instead of reporting the prior finding as still open.

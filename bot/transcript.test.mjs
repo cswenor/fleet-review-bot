@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSession, classifyRun } from './transcript.mjs';
+import { parseSession, classifyRun, resolutionCitations } from './transcript.mjs';
 
 // Sanitized fixtures follow the real JSONL paths documented in transcript.mjs.
 const sha = 'a'.repeat(40);
@@ -281,6 +281,13 @@ test('every successful assistant turn and non-primary model change must be autho
   assert.equal(classify(parseSession(fixture({ fallback: true }))).pass, true);
 });
 
+test('bare citations preserve all valid line-list members', () => {
+  for (const lines of ['14', '14,20,30', '14-16,20,30-32']) {
+    assert.deepEqual([...resolutionCitations(`Fixed at src/example.mjs:${lines}.`)],
+      [{ path: 'src/example.mjs', lines }]);
+  }
+});
+
 test('closure requires each supplied prior finding exactly once with an explicit status and cited resolution', () => {
   const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'src/example.mjs', line: 12,
     title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason: 'Fixed in src/example.mjs:12.' };
@@ -300,7 +307,7 @@ test('closure requires each supplied prior finding exactly once with an explicit
   assert.equal(check([{ ...finding, status: 'still_open', resolution_reason: '' }]).pass, true);
   const realReason = 'apps/worker/src/runners/infra-alert.ts:329-349 loads … apps/worker/src/lib/infra-review.ts:432-453 …';
   for (const citation of [realReason, 'path:12', 'path:12-30', 'path:12,40', 'path:12-30,40',
-    '`path:12-30`', 'path:12)', 'path:12.', 'path:12,', 'path:12;', 'path:12-30,40-50',
+    '`path:12-30`', 'path:12)', 'path:12.', 'Fixed at `path:12`, before retrying.', 'path:12;', 'path:12-30,40-50',
     './src/example.mjs:12', '/work/repo/src/example.mjs:12', 'review/head/src/example.mjs:12',
     'review/base/src/example.mjs:12', 'review/head/CLAUDE.md:12', 'review/base/removed.mjs:1',
     './review/head/CLAUDE.md:12', '/work/repo/review/base/removed.mjs:1',
@@ -312,6 +319,8 @@ test('closure requires each supplied prior finding exactly once with an explicit
   }
   for (const citation of ['https://x:443', 'line 12', '12', '12:30', 'Fixed in release v1.2:3.',
     '12.5:30', 'example.com:443', 'nonexistent.mjs:12', 'src:12', 'empty-dir:12', 'path:30-12',
+    'src/example.mjs:14,0', 'src/example.mjs:14,,20', 'src/example.mjs:14,', 'src/example.mjs:14, 20',
+    'src/example.mjs:14,word', 'src/example.mjs:14,20x', 'src/example.mjs:14,20.5',
     'CLAUDE.md:12', 'removed.mjs:1', 'review/head/nonexistent.mjs:12', 'review/base/nonexistent.mjs:1',
     '(nonexistent.mjs:12)', '((https://x:443))',
     'Lines 62–77 now resolve the newest main push Build image run.', 'path:62–77']) {
