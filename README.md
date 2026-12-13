@@ -145,6 +145,10 @@ proposed fix, the independent reviewer should inspect the affected artifact
 (code, documentation, specification, or configuration) and cite the change.
 The judge evaluates whether the review gives a concrete, cited explanation of
 how that change addresses the blocker; it does not inspect the artifact itself.
+It uses the original recorded description and location, so a fix for a different
+defect reported under the same ID does not settle the original blocker. Legacy
+blockers without an original receipt still use the latest recorded description
+and location.
 An unchanged-baseline finding can close only if the independent reviewer reads
 pinned base and head source and cites both to show the PR did not introduce,
 expose, or worsen the issue. The judge evaluates that cited explanation and the

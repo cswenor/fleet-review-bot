@@ -10,9 +10,9 @@ const sha = 'a'.repeat(40), revision = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
   approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 };
 const answers = { blocking_defect: { noul: 0.01 }, most_severe: { probabilities: { blocking: 0.01, non_blocking: 0.01, none: 0.98 } } };
-function fixture({ model = 'jev-1.13.0', failure = false } = {}) {
+function fixture({ model = 'jev-1.13.0', failure = false, store = { blockerDescription: () => undefined } } = {}) {
   const calls = [], logs = [];
-  const service = new VerdictService({ token: 'fixture-token', judgeToken: 'fixture-judge-token',
+  const service = new VerdictService({ store, token: 'fixture-token', judgeToken: 'fixture-judge-token',
     log: (event) => logs.push(event),
     mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }) },
     judgeImpl: async (request) => { calls.push(request); if (failure) throw new Error('Failure with fixture-judge-token');
@@ -313,6 +313,59 @@ test('a blocked round settles only the verified fixes and keeps them settled on 
   store.completePublication(current, review, 'failure', 2);
   assert.deepEqual(store.findings(1, true).map(({ id }) => id), ['F2', 'F3']);
   assert.equal(store.findings(1)[0].status, 'resolved');
+});
+
+test('cited fixes settle the original blocker, not a replacement under the same ID', async (t) => {
+  const original = { severity: 'blocking', status: 'new', file: 'retry.mjs', line: 4,
+    title: 'Retry gap', scenario: 'Timeout loses a job' };
+  const replacement = { ...original, status: 'still_open', file: 'output.mjs', line: 12,
+    title: 'Duplicate output', scenario: 'A finished job prints twice' };
+  for (const [name, hasOrigin, citedFix, accepted] of [
+    ['replacement fix', true, replacement, false],
+    ['original fix', true, original, true],
+    ['legacy blocker without a receipt', false, replacement, true],
+  ]) await t.test(name, async (t) => {
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const queue = () => store.update(store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha,
+      due: 0, reason: 'rerequested' }, 1).id, { status: 'running' });
+    const first = queue();
+    if (hasOrigin) {
+      const initialReview = { result: { pass: true }, findings: [original] };
+      store.publicationIntent(first, initialReview);
+      store.completePublication(first, initialReview, 'failure', 2);
+    } else {
+      store.saveFindings(first, [original]);
+      store.update(first.id, { status: 'completed' });
+    }
+    const [{ id }] = store.findings(1, true);
+    const second = queue();
+    const replacementReview = { result: { pass: true }, findings: [{ ...replacement, id }] };
+    store.publicationIntent(second, replacementReview);
+    store.completePublication(second, replacementReview, 'failure', 3);
+
+    const { service, review } = fixture({ store });
+    review.pr = 1;
+    review.priorFindings = store.findings(1, true);
+    assert.equal(review.priorFindings[0].file, replacement.file);
+    review.findings = [{ ...citedFix, id, status: 'resolved',
+      resolution_reason: `Fixed ${citedFix.title} at ${citedFix.file}:${citedFix.line}` }];
+    service.judgeImpl = async ({ body }) => {
+      const [prior] = body.state.prior_findings;
+      const match = prior.file === citedFix.file && prior.line === citedFix.line &&
+        prior.title === citedFix.title && prior.scenario === citedFix.scenario;
+      return { model: thresholds.model, answers: { ...answers, prior_resolved_F1: { noul: match ? 1 : 0 } } };
+    };
+    const current = queue();
+    store.publicationIntent(current, review);
+    review.verdict = await service.evaluate(review);
+    store.recordVerdict(current, review);
+    const [finding] = findingsForPublication(review);
+    store.completePublication(current, review, accepted ? 'success' : 'failure', 4);
+    assert.deepEqual(store.findings(1, true).map(({ id }) => id), accepted ? [] : [id]);
+    assert.equal(finding.status, accepted ? 'resolved' : 'still_open');
+    assert.equal(review.verdict.decision, accepted ? 'approve' : 'ambiguous');
+  });
 });
 
 test('baseline proposals need intact policy and independent judge acceptance before settling', async (t) => {
