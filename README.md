@@ -163,8 +163,9 @@ review of the same head. The overall judge and publication gates still apply, an
 a claim that the defect is fixed still goes to the judge. The advisory rating
 applies only to this review's publication. The blocker stays in the ledger, and
 each later review must account for it again. The bot uses the ordinary check
-and App approval lifecycle: a decisive re-review that finds a blocker fails
-the review check; an inconclusive re-review is neutral. A citation of a changed
+and App approval lifecycle: an effective blocker in the published findings
+fails `codex-review`, even if the judge could not verify a claimed fix. An
+inconclusive re-review without a published blocker is neutral. A citation of a changed
 trusted criterion can settle the blocker durably if the judge verifies it; if it
 does not, an independently eligible advisory rating can still apply. The judge does
 not receive the opt-in directive as trusted criteria. Adding or removing
