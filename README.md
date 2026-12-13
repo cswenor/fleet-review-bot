@@ -95,6 +95,13 @@ paired pre-upgrade SQLite snapshot offline before starting the old image.
 Restoring SQLite does not undo remote writes: reconcile any GitHub checks or
 findings comments created after the snapshot before resuming the old image.
 
+On the first completed review after upgrading, the bot checks up to 100 prior
+completed reviews for that PR for files whose removal settled a blocker. If
+one of those files returns, the bot reviews the new head instead of reusing
+the previous review. If the history cannot establish which files were removed
+or exceeds the limit, the bot requires a fresh review rather than reusing a
+result on a different head.
+
 Give the fast PR jobs repository-unique check names: the bot selects by exact name
 and head SHA, not by workflow or App. Do not list checks that depend on the
 review itself. The newest run by check-run ID must pass, and if runs complete
