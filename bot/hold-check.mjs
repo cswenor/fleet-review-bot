@@ -102,7 +102,8 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
-  nativeBlock, onPullHeadChanged, settleGroup = (resolve) => resolve(), rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
+  nativeBlock, onPullHeadChanged, noteBuiltDenial, settleGroup = (resolve) => resolve(),
+  rememberGroup = () => {}, isKnownSyntheticHead = () => false }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -124,7 +125,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       requireData(complete, 'Review-signal PR pagination limit exceeded');
       let pass = true;
       for (const pr of pulls) {
-        const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead,
+        const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -404,6 +405,11 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         }
         if (nativeDeniedHead !== undefined) nativeBlock.notify(nativeDeniedHead);
         entries ??= await readQueue(github, repo, reviewApp ? 'main' : base, observeQueuePage);
+        // An exact built SHA proves deny-only provenance, even if a different
+        // row makes the membership snapshot unusable for group revocation.
+        if (noteBuiltDenial && entries.some((entry) => entry?.headCommit?.oid === target)) {
+          noteBuiltDenial(target);
+        }
         // GitHub checks the rebuilt group, not superseded refs. The App sweep
         // revokes unmatched known refs when it reads a nonempty queue.
         const affected = entries.filter((entry) => !isUnbuiltQueueEntry(entry) && (!reviewApp

@@ -235,6 +235,9 @@ export class ApprovalGate {
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.#protectsSyntheticHead(sha),
+      noteBuiltDenial: (sha) => {
+        if (!this.#protectsSyntheticHead(sha)) this.#stampOrigin(sha, 'unverified_synthetic');
+      },
       noteBlockedPullHead, nativeBlock, onPullHeadChanged,
       publishStatus: (sha, state, description, diagnostic, synthetic) => {
         if (state === 'pending' || eventName === 'merge_group' || synthetic) this.#observe(sha);
