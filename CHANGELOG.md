@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Before upgrading to the release with rollback-history backfill ([#75](https://github.com/cswenor/fleet-review-bot/pull/75)), let all in-flight carries finish publishing. If a carry was still pending at upgrade, request a fresh review with `/rereview` rather than relying on its recovered success.
+
 - `codex-review` fails when the published findings still contain a blocker, including when a claimed fix could not be verified. Inconclusive verdicts still follow the existing re-review retry and parking rules.
 
 - A protected-main review policy can opt in to accepting a P2/P3 downgrade of a prior blocker from a fresh full review of the exact PR head without a per-finding judge question. Fix claims and the overall review and approval gates are unchanged.
