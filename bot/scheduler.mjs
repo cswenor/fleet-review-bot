@@ -639,7 +639,8 @@ export class Scheduler {
         await this.fail(row, 'review_evidence_failed');
         continue;
       }
-      this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion: 'neutral', finished_at: this.now() });
+      this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending',
+        conclusion: this.#failureConclusion(row), finished_at: this.now() });
       if (row.run_id) { try { await this.runner('DELETE', row.run_id); } catch { /* Runner may also have restarted. */ } }
     }
     await this.resumeRestartTerminals();
@@ -948,21 +949,22 @@ export class Scheduler {
     this.recordPollFailure(row, error, 'review_start_deferred');
   }
   #failureConclusion(row) {
-    return row.attempt >= 2 && this.store.findings(row.pr, true).length ? 'failure' : 'neutral';
+    // Retry eligibility does not change whether the current check may pass.
+    return this.store.findings(row.pr, true).length ? 'failure' : 'neutral';
   }
   async fail(row, reason, retry = false) {
     if (this.frozenCarrier(row.pr)) return;
     const current = this.store.review(row.id);
     if (!['queued', 'running', 'publishing'].includes(current.status)) return;
     if (this.pendingCancels.has(row.id)) return this.cancel(row.pr, this.pendingCancels.get(row.id));
+    const conclusion = this.#failureConclusion(row);
     if ((current.result_json || current.execution_exit_json) && ['github_timeout', 'mirror_timeout'].includes(reason)) {
       // An unavailable publisher does not erase its durable identity or rerun the reviewer.
-      this.store.update(row.id, { reason, conclusion: 'neutral' });
-      try { await this.publisher.terminal(row, 'neutral', reason); }
+      this.store.update(row.id, { reason, conclusion });
+      try { await this.publisher.terminal(row, conclusion, reason); }
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
       return;
     }
-    const conclusion = this.#failureConclusion(row);
     this.store.update(row.id, { status: 'failed', reason, conclusion, finished_at: this.now() });
     await this.publisher.terminal(row, conclusion, reason);
     if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),

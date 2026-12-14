@@ -261,7 +261,9 @@ each later review must account for it again. The bot uses the ordinary check
 and App approval lifecycle: an effective blocker in the published findings
 fails `codex-review`, even if the judge could not verify a claimed fix. An
 inconclusive re-review is neutral only if there is no open blocker in the PR's
-findings ledger. A citation of a changed trusted criterion can settle the
+findings ledger. If a blocker remains open, a draft marker, a failed review
+attempt or a restart reports `failure`, even when a retry is still due.
+A citation of a changed trusted criterion can settle the
 blocker durably if the judge verifies it; if it does not, an independently
 eligible advisory rating can still apply. The judge does
 not receive the opt-in directive as trusted criteria. Adding or removing

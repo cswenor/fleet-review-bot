@@ -168,10 +168,15 @@ export class Publisher {
     const identity = { check_external_id: `draft:${pr}:${head_sha}`, head_sha };
     if (await this.findCheck(identity, guard)) return;
     try {
-      await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/check-runs`, {
-        name: 'codex-review', head_sha, external_id: identity.check_external_id, status: 'completed', conclusion: this.draftConclusion,
-        completed_at: new Date(this.now()).toISOString(), output: {
-          title: `codex-review skipped · draft · ${head_sha.slice(0, 12)}`, summary: 'Re-run this check to review the draft.' } }, guard));
+      await this.guarded(guard, () => {
+        const blocked = this.store.findings(pr, true).length > 0;
+        return this.github.request('POST', `/repos/${this.github.repo}/check-runs`, {
+          name: 'codex-review', head_sha, external_id: identity.check_external_id, status: 'completed',
+          conclusion: blocked ? 'failure' : this.draftConclusion,
+          completed_at: new Date(this.now()).toISOString(), output: {
+            title: `codex-review ${blocked ? 'failure' : 'skipped'} · draft · ${head_sha.slice(0, 12)}`,
+            summary: `${blocked ? 'Open review blockers remain. ' : ''}Re-run this check to review the draft.` } }, guard);
+      });
     } catch (error) {
       if (githubRequestNotDispatched(error, 'POST', `/repos/${this.github.repo}/check-runs`)) throw error;
       if (error.message === 'publication_cancelled' || !await this.findCheck(identity, guard)) throw error;
