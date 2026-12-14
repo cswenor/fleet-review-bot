@@ -2103,10 +2103,10 @@ for (const scenario of ['normal', 'explicit', 'pending', 'arrives-during-export'
   });
 }
 
-for (const scenario of ['retained inventory', 'missing inventory', 'retained inventory after carry']) {
+for (const scenario of ['retained inventory', 'missing inventory', 'unreadable inventory', 'legacy carry with a seeded path']) {
   test(`seeded rollback history on PR activity: ${scenario}`, async (t) => {
-    const retained = scenario !== 'missing inventory';
-    const carried = scenario === 'retained inventory after carry';
+    const carried = scenario === 'legacy carry with a seeded path';
+    const retained = carried || scenario === 'retained inventory';
     const f = await fixture(t);
     const pr = { ...await f.github.request('GET'), number: 1 };
     const older = f.store.enqueue({ pr: 1, head_sha: sha('a'), base_ref: 'main', due: 0, reason: 'synchronize' }, 1);
@@ -2118,15 +2118,18 @@ for (const scenario of ['retained inventory', 'missing inventory', 'retained inv
     const seed = (number) => {
       const row = f.store.enqueue({ pr: number, head_sha: pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 1);
       return f.store.update(row.id, { status: 'completed', result_json: JSON.stringify({
-        ...verdictReport(f), rollback_history_seeded: true, rollback_removed_paths: ['known.mjs'],
+        ...verdictReport(f), rollback_history_seeded: true,
+        rollback_removed_paths: carried ? ['known.mjs', 'removed.mjs'] : ['known.mjs'],
         ...(carried && { carried_forward_from: older.head_sha }),
       }) });
     };
     const latest = seed(1), unrelated = seed(2);
+    const inspection = join(f.root, 'work', run_id, 'repo', 'review', 'inspection.json');
     if (retained) {
-      const reviewDir = join(f.root, 'work', run_id, 'repo', 'review');
-      await mkdir(reviewDir, { recursive: true });
-      await writeFile(join(reviewDir, 'inspection.json'), JSON.stringify({ exportedEntries: ['review/original/F1.txt'] }));
+      await mkdir(join(inspection, '..'), { recursive: true });
+      await writeFile(inspection, JSON.stringify({ exportedEntries: ['review/original/F1.txt'] }));
+    } else if (scenario === 'unreadable inventory') {
+      await mkdir(inspection, { recursive: true });
     }
 
     const server = createWebhookServer({ store: f.store, scheduler: f.scheduler, secret: 'fixture-secret' });
@@ -2164,6 +2167,7 @@ for (const scenario of ['retained inventory', 'missing inventory', 'retained inv
     const review = verdictReport(f);
     review.review_route.scope = 'full';
     review.rollback_original_paths = [];
+    review.verdict = { decision: 'approve' };
     f.store.publicationIntent(running, review);
     f.store.completePublication(running, review, 'success', f.scheduler.now());
     await activity('rollback-after-full');

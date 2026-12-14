@@ -109,10 +109,12 @@ result on a different head.
 On the next eligible PR update, the bot also checks already-seeded history
 against retained review workspaces. If the inventory is missing and a removed
 file cannot be ruled out, it schedules a full review instead of reusing the
-old result. It also re-reviews a carried result if backfill reveals a file
-that the carry did not check. It does not scan inactive PRs. Incomplete
-history continues to require full reviews on later heads. If no review
-starts, post `/rereview` and wait for a fresh result before merging.
+old result. It also re-reviews a legacy carry: the saved history cannot
+prove which files that carry checked. While that review is required, the App
+denies approval checks for the PR and affected queue groups. There is no
+upgrade sweep. Incomplete history continues to require full reviews on later
+heads. If no review starts, post `/rereview` and wait for a fresh passing
+result before merging.
 
 A malformed original-file citation can leave a removed file out of rollback
 history even if other evidence was enough to resolve the blocker. Cite the

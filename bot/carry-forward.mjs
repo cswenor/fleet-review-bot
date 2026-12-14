@@ -3,6 +3,8 @@ import { resolutionCitations } from './transcript.mjs';
 
 const MAX_ROLLBACK_PATHS = 100;
 
+export const requiresRollbackReview = (state) => state === 'review_required' || state === 'recheck_carried';
+
 export function originalRollbackPaths(receipt, exportedEntries, known) {
   const paths = [];
   for (const { id, status } of receipt.findings ?? []) {

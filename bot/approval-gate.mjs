@@ -274,6 +274,7 @@ export class ApprovalGate {
         if (!this.#protectsSyntheticHead(sha)) this.#stampOrigin(sha, 'unverified_synthetic');
       },
       noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement,
+      rollbackReviewRequired: this.store ? (number) => this.store.rollbackReviewRequired(number) : undefined,
       publishStatus: async (sha, state, description, diagnostic, synthetic, confirmedVeto) => {
         if (state === 'pending' || eventName === 'merge_group' || synthetic) this.#observe(sha);
         let origin;
@@ -339,6 +340,7 @@ export class ApprovalGate {
     let number;
     let head = payload.pull_request?.head?.sha;
     let blockedPull = false;
+    let rollbackBlocked = false;
     let nativeDeniedHead;
     let unapprovedPull;
     let changedHead;
@@ -381,9 +383,10 @@ export class ApprovalGate {
         if (nativeAction && pr?.number !== number) throw new Error('Mismatched approval-gate PR identity');
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
+          rollbackBlocked = this.store?.rollbackReviewRequired(number);
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
             signedVeto: dismissed || held,
-            noteBlockedPullHead: dismissed || held ? (reviewedPull) => {
+            noteBlockedPullHead: dismissed || held || rollbackBlocked ? (reviewedPull) => {
               blockedPull = true;
               unapprovedPull = reviewedPull;
             } : undefined,
@@ -428,7 +431,7 @@ export class ApprovalGate {
         let lateChangedHead;
         try {
           // A live draft/Gate veto belongs to the PR, including receipts from before a push.
-          const listed = (members) => members?.some(changedHead || nativeDenial
+          const listed = (members) => members?.some(changedHead || nativeDenial || rollbackBlocked
             ? (member) => member.number === number : listedAtHead);
           await withGitHubPriority('presentation', async () => {
             if (changedHead || unapprovedPull === undefined) {

@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
-import { originalRollbackPaths, rollbackRemovedPaths } from './carry-forward.mjs';
+import { originalRollbackPaths, requiresRollbackReview, rollbackRemovedPaths } from './carry-forward.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { RUN_ID } from './runner.mjs';
@@ -24,7 +24,8 @@ function retainedInventory(workRoot, runId) {
     const { exportedEntries } = JSON.parse(readFileSync(join(workRoot, runId, 'repo', 'review', 'inspection.json'), 'utf8')) ?? {};
     return Array.isArray(exportedEntries) ? exportedEntries : null;
   } catch (error) {
-    if (error instanceof SyntaxError || ['ENOENT', 'ENOTDIR'].includes(error.code)) return null;
+    // An unreadable retained workspace cannot prevent a new full review.
+    if (error instanceof SyntaxError || error.code) return null;
     throw error;
   }
 }
@@ -475,6 +476,12 @@ export class Store {
     return this.all(`SELECT run_id, result_json FROM reviews WHERE pr=? AND status='completed' AND id<?
       ORDER BY id DESC LIMIT ?`, latest.pr, latest.id, MAX_LEGACY_ROLLBACK_RECEIPTS);
   }
+  rollbackReviewRequired(pr) {
+    const row = this.get(`SELECT CASE WHEN json_valid(result_json)
+      THEN json_extract(result_json, '$.rollback_history_backfill') END AS backfill
+      FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1`, pr);
+    return requiresRollbackReview(row?.backfill);
+  }
   backfillSeededRollbackHistory(latest, workRoot) {
     const prior = parseRollbackReceipt(latest?.result_json);
     if (!prior?.rollback_history_seeded || prior.rollback_history_backfill) return latest;
@@ -494,9 +501,11 @@ export class Store {
       else for (const path of paths) known.add(path);
     }
     const paths = rollbackRemovedPaths({ rollback_removed_paths: [...known] });
-    const repairedCarry = prior.carried_forward_from && paths?.some((path) => !prior.rollback_removed_paths?.includes(path));
     prior.rollback_removed_paths = paths;
-    prior.rollback_history_backfill = incomplete || paths === null ? 'review_required' : repairedCarry ? 'recheck_carried' : 'complete';
+    // Publication can add paths after a carry, so the aggregate is not proof
+    // of which paths a legacy carry actually checked.
+    prior.rollback_history_backfill = incomplete || paths === null ? 'review_required'
+      : prior.carried_forward_from ? 'recheck_carried' : 'complete';
     return this.update(latest.id, { result_json: JSON.stringify(prior) });
   }
   #rollbackHistory(latest, prior, review) {
@@ -527,7 +536,8 @@ export class Store {
       review.rollback_removed_paths = this.#rollbackHistory(latest, prior, review);
       review.rollback_history_seeded = true;
       const backfill = prior?.rollback_history_backfill;
-      if (['review_required', 'recheck_carried'].includes(backfill) && review.result.pass && !review.carried_forward_from
+      if (requiresRollbackReview(backfill) && conclusion === 'success' && review.result.pass
+        && review.verdict?.decision === 'approve' && !review.verdict.reason && !review.carried_forward_from
         && review.review_route?.scope === 'full' && Array.isArray(review.rollback_original_paths)) {
         review.rollback_history_backfill = backfill === 'recheck_carried' ? 'complete' : 'reviewed_incomplete';
       } else if (backfill && (backfill !== 'complete' || !review.result.pass || review.carried_forward_from

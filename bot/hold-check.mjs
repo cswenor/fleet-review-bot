@@ -103,7 +103,7 @@ function snapshot(members) {
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
   signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, settleGroup = (resolve) => resolve(),
-  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure }) {
+  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure, rollbackReviewRequired }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -126,7 +126,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       let pass = true;
       for (const pr of pulls) {
         const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
-          onLiveReplacement,
+          onLiveReplacement, rollbackReviewRequired,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -201,8 +201,18 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     if (checkLiveBase) requireData(candidate.base.ref === expected.base, 'Live PR base changed');
     return result;
   };
+  const reviewedPulls = rollbackReviewRequired ? new Map() : null;
+  const requireRollbackReviewSettled = (number, sha) => {
+    if (!rollbackReviewRequired(number)) return;
+    if (sha === target) pullHeadBlocked = true;
+    throw new Error('Full review required after rollback history repair');
+  };
   const requireApproval = async (number, sha) => {
     if (!reviewer) return;
+    if (reviewedPulls) {
+      requireRollbackReviewSettled(number, sha);
+      reviewedPulls.set(number, sha);
+    }
     let latest;
     let complete = false;
     const seen = new Set();
@@ -393,6 +403,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     stage = 'publish';
     reason = 'evaluation_failed';
+    for (const [number, sha] of reviewedPulls ?? []) requireRollbackReviewSettled(number, sha);
     await status(target, 'success', 'Live hold, draft, and Gate checks passed');
     return true;
   } catch (error) {

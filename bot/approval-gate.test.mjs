@@ -86,6 +86,62 @@ test('App-owned exact-head authority revokes a dismissed approval independently 
   assert.equal(result(f).conclusion, 'success', 'a previously classified ordinary head can recover');
 });
 
+test('rollback repair revokes source and dependent approvals until a fresh full review passes', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const pull = pr(1), unrelated = pr(2, sha('b'));
+  pull.head.repo = { full_name: REPOSITORY };
+  const entry = { position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: sha('d') },
+    pullRequest: { number: 1, headRefOid: pull.head.sha } };
+  const queue = [entry];
+  const headRef = 'refs/heads/gh-readonly-queue/main/pr-1-fixture';
+  const f = fixture({ pulls: [pull, unrelated], queue, refs: [{ ref: headRef, object: { sha: sha('d') } }], repo: REPOSITORY });
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const scheduler = new Scheduler({ store, github: f.github, approvalGate: gate, mergeLaneEnabled: false,
+    publisher: { queued: async (row) => row }, now: f.gate.now });
+  const group = () => gate.delivery('merge_group', { action: 'checks_requested', repository: { full_name: REPOSITORY },
+    merge_group: { head_sha: sha('d'), base_sha: sha('c'), base_ref: 'refs/heads/main', head_ref: headRef } });
+  const lifecycle = (p) => gate.delivery('pull_request', { action: 'edited', repository: { full_name: REPOSITORY }, pull_request: p });
+  await lifecycle(pull);
+  await lifecycle(unrelated);
+  await group();
+  assert.equal(result(f).conclusion, 'success');
+  assert.equal(result(f, sha('d')).conclusion, 'success');
+
+  const enqueue = () => store.enqueue({ pr: 1, head_sha: pull.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 1);
+  store.update(enqueue().id, { status: 'completed', result_json: JSON.stringify({
+    rollback_history_seeded: true, rollback_removed_paths: [],
+    findings: [{ id: 'F1', status: 'resolved' }],
+    priorFindings: [{ id: 'F1', blocker_origin: { file: 'removed.mjs' } }],
+  }) });
+  queue.length = 0; // A still-green dependent may be missing from the queue read.
+  store.receiveDelivery('rollback-edit', 'pull_request', { action: 'edited',
+    repository: { full_name: REPOSITORY }, pull_request: pull }, f.gate.now());
+  await scheduler.processDelivery('rollback-edit');
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal(result(f, sha('d')).conclusion, 'failure', 'stored group membership is enough to revoke');
+  assert.equal(result(f, unrelated.head.sha).conclusion, 'success', 'unrelated head retains approval');
+
+  queue.push(entry);
+  await group();
+  assert.equal(result(f, sha('d')).conclusion, 'failure', 'the old exact-head approval cannot re-green a dependent');
+  const complete = (row, conclusion, decision) => {
+    row = store.update(row.id, { status: 'running' });
+    const report = { findings: [], result: { pass: true }, rollback_original_paths: [],
+      review_route: { scope: 'full' }, verdict: { decision } };
+    store.publicationIntent(row, report);
+    store.completePublication(row, report, conclusion, f.gate.now());
+  };
+  complete(store.active(1), 'failure', 'block');
+  await lifecycle(pull);
+  assert.equal(result(f).conclusion, 'failure', 'an unsuccessful fresh review does not release the requirement');
+  complete(enqueue(), 'success', 'approve');
+  await lifecycle(pull);
+  await group();
+  assert.equal(result(f).conclusion, 'success');
+  assert.equal(result(f, sha('d')).conclusion, 'success', 'normal approval can resume after the full review passes');
+});
+
 test('delayed events cannot authorize a new head using an older approved review', async () => {
   const f = fixture();
   const old = structuredClone(f.pulls[0]);
