@@ -1,6 +1,6 @@
 import { executeProcess } from './subprocess.mjs';
 import { createHash } from 'node:crypto';
-import { canCarryForward, fingerprintDiff, rollbackRemovedPaths } from './carry-forward.mjs';
+import { canCarryForward, fingerprintDiff, originalRollbackPaths, rollbackRemovedPaths } from './carry-forward.mjs';
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
@@ -178,13 +178,13 @@ export class Mirror {
       const signal = AbortSignal.timeout(this.timeouts.git);
       const git = async (...args) => (await this.command([`--git-dir=${this.gitDir}`, ...args], { signal })).stdout;
       let proven;
+      const removed = rollbackRemovedPaths(prior);
       try {
         proven = await canCarryForward({ mainSha, priorHead: previous.head_sha, priorBase: previous.base_sha,
           headSha: row.head_sha, git,
           patchFingerprint: (base, head) => this.patchFingerprint(base, head, signal) });
         if (proven && row.head_sha !== previous.head_sha) {
           // A normalized diff cannot tell whether main restored a file whose removal settled a blocker.
-          const removed = rollbackRemovedPaths(prior);
           if (removed === null) return null;
           if (removed.length) {
             try {
@@ -210,7 +210,8 @@ export class Mirror {
       const review = { ...prior, head_sha: row.head_sha, base_sha: baseSha, commits, diff: '',
         prior_review: { check_run_id: previous.check_run_id, head_sha: previous.head_sha },
         carried_forward_from: previous.head_sha, source_review_head: prior.source_review_head ?? previous.head_sha,
-        carry: { main_sha: mainSha, policy, patch_fingerprint: 'sha256-normalized-hunk-offsets' }, publication_state: 'pending' };
+        carry: { main_sha: mainSha, policy, patch_fingerprint: 'sha256-normalized-hunk-offsets',
+          rollback_paths: removed }, publication_state: 'pending' };
       delete review.sameHeadRereview;
       delete review.postedReviewId;
       delete review.approval;
@@ -338,8 +339,9 @@ export class Mirror {
     // The judge sees only findings admitted by the delta scope. The raw report
     // remains in the transcript.
     const reportText = scopedFindings ? JSON.stringify({ findings }) : session.finalText;
+    const rollback_original_paths = originalRollbackPaths({ findings, priorFindings: prior.findings }, inspection.exportedEntries);
     return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript,
-      prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings,
+      prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings, rollback_original_paths,
       suggestions: result.pass ? session.json.suggestions : [], exit,
       diff: await readFile(join(work, 'repo', 'review', 'diff.patch'), 'utf8') };
   }

@@ -122,9 +122,14 @@ After upgrading, post `/rereview` on open PRs whose rollback history was
 recorded before the upgrade. Wait for a fresh passing review of the current
 head before merging, even if an earlier App approval or queue check is green.
 Older rollback history can omit files removed in earlier revisions.
+On PR activity or recovered carry publication, the bot can repair legacy
+rollback history from retained inspection inventories. If it cannot prove the
+history or a recovered carry did not prove which files it checked, it requests
+a full review. This does not revoke earlier App approvals or queue checks.
 
-A file-only reference such as `review/original/F1.txt` does not record a rollback
-dependency, even when a separate citation was enough to resolve the blocker.
+A file-only reference such as `review/original/F1.txt` does not itself prove a
+rollback dependency, even when a separate citation was enough to resolve the
+blocker.
 Use `review/original/<finding-ID>.txt:line`, with no space before the colon,
 when the original artifact is available. If it is unavailable, or the original
 was referenced without a valid line citation, do not assume that rollback

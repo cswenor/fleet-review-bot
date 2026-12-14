@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Backfill legacy rollback history from retained inspection inventories. An unproven carry is not published as passing; the bot schedules a full review for that PR head (Fleet TASK-427). Existing App approvals and queue checks are not revoked.
+
 - Reserve three requests by default for receipt-only `app-approval` revocations without raising the GitHub request limit (Fleet TASK-243).
 
 - Keep settled policy downgrades advisory when a qualifying clean rebase carries a review across a stricter verdict threshold (Fleet TASK-219).

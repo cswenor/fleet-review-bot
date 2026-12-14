@@ -1,9 +1,33 @@
 import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
-import { rollbackRemovedPaths } from './carry-forward.mjs';
+import { originalRollbackPaths, rollbackRemovedPaths } from './carry-forward.mjs';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { RUN_ID } from './runner.mjs';
 
 const MAX_LEGACY_ROLLBACK_RECEIPTS = 100;
+
+function parseRollbackReceipt(text) {
+  try {
+    const report = JSON.parse(text);
+    return report && typeof report === 'object' && !Array.isArray(report) ? report : null;
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+function retainedInventory(workRoot, runId) {
+  if (!RUN_ID.test(runId)) return null;
+  try {
+    const entries = JSON.parse(readFileSync(join(workRoot, runId, 'repo', 'review', 'inspection.json'), 'utf8'))?.exportedEntries;
+    return Array.isArray(entries) && entries.every(entry => typeof entry === 'string') ? entries : null;
+  } catch (error) {
+    if (error instanceof SyntaxError || error.code) return null;
+    throw error;
+  }
+}
 
 const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals(publication_id INTEGER PRIMARY KEY,
   pr INTEGER NOT NULL,head_sha TEXT NOT NULL,review_id INTEGER NOT NULL,pull_request_id TEXT NOT NULL,
@@ -148,6 +172,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS update_attempts(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,main_sha TEXT NOT NULL,
         outcome TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(pr,head_sha,main_sha));
       CREATE TABLE IF NOT EXISTS upgrade_rereviews(id INTEGER PRIMARY KEY,pr INTEGER,head_sha TEXT,created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS rollback_repairs(pr INTEGER PRIMARY KEY, paths_json TEXT NOT NULL,
+        incomplete INTEGER NOT NULL, required_head TEXT, settled_by INTEGER);
+      CREATE TABLE IF NOT EXISTS rollback_jobs(pr INTEGER NOT NULL, head_sha TEXT NOT NULL, review_id INTEGER NOT NULL,
+        synthetic INTEGER NOT NULL, PRIMARY KEY(pr,head_sha));
       CREATE TABLE IF NOT EXISTS native_ci_failures(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,
         run_id INTEGER NOT NULL,run_attempt INTEGER NOT NULL,job_id INTEGER NOT NULL,
         reason TEXT NOT NULL,recorded_at INTEGER NOT NULL,PRIMARY KEY(pr,head_sha));
@@ -451,26 +479,72 @@ export class Store {
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }
+  rollbackRepair(pr) { return this.get('SELECT * FROM rollback_repairs WHERE pr=?', pr); }
+  inspectRollback(pr, previous, workRoot) {
+    const existing = this.rollbackRepair(pr);
+    if (existing || !previous) return existing;
+    const latest = parseRollbackReceipt(previous.result_json);
+    // New reports record the inventory-derived paths before completion. Any
+    // older history they inherited was already inspected at review start.
+    if (!latest?.rollback_history_seeded || latest.rollback_original_paths !== undefined) return null;
+    const rows = [previous, ...this.#olderRollbackReceipts(pr, previous.id)];
+    const reports = rows.map(row => parseRollbackReceipt(row.result_json));
+    let incomplete = rows.length > MAX_LEGACY_ROLLBACK_RECEIPTS;
+    const known = new Set();
+    for (const report of reports) {
+      const paths = rollbackRemovedPaths(report);
+      if (paths === null) incomplete = true;
+      else for (const path of paths) known.add(path);
+    }
+    for (const [i, report] of reports.entries()) {
+      if (!report || report.carried_forward_from || report.rollback_original_paths !== undefined
+        || originalRollbackPaths(report, null, known)) continue;
+      const paths = originalRollbackPaths(report, retainedInventory(workRoot, rows[i].run_id), known);
+      if (paths === null) incomplete = true;
+      else for (const path of paths) known.add(path);
+    }
+    const paths = rollbackRemovedPaths({ rollback_removed_paths: [...known] });
+    this.run(`INSERT INTO rollback_repairs(pr,paths_json,incomplete) VALUES(?,?,?)`,
+      pr, JSON.stringify(paths), Number(incomplete || paths === null));
+    return this.rollbackRepair(pr);
+  }
+  requireRollbackReview(pr, head) {
+    this.run(`INSERT INTO rollback_repairs(pr,paths_json,incomplete,required_head) VALUES(?,'[]',0,?)
+      ON CONFLICT(pr) DO UPDATE SET required_head=excluded.required_head, settled_by=NULL
+      WHERE required_head IS NOT excluded.required_head`, pr, head);
+    return this.rollbackRepair(pr);
+  }
+  rollbackJob(pr, head) {
+    return this.get('SELECT review_id,synthetic FROM rollback_jobs WHERE pr=? AND head_sha=?', pr, head);
+  }
+  adoptRollbackJob(row) {
+    this.run('INSERT OR IGNORE INTO rollback_jobs(pr,head_sha,review_id,synthetic) VALUES(?,?,?,0)',
+      row.pr, row.head_sha, row.id);
+  }
+  admitRollbackReview(pr, head, now) {
+    return this.transaction(() => {
+      const repair = this.rollbackRepair(pr);
+      if (repair?.required_head !== head || repair.settled_by || this.active(pr) || this.rollbackJob(pr, head)) return;
+      return this.enqueue({ pr, head_sha: head, base_ref: 'main', due: now,
+        reason: 'rollback_rereview', rollbackJob: true }, now);
+    });
+  }
+  #olderRollbackReceipts(pr, id) {
+    return this.all(`SELECT run_id,result_json FROM reviews WHERE pr=? AND status='completed' AND id<?
+      ORDER BY id DESC LIMIT ?`, pr, id, MAX_LEGACY_ROLLBACK_RECEIPTS);
+  }
   #rollbackHistory(pr, review) {
-    const latest = this.get("SELECT id, result_json FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
-    if (!latest) return rollbackRemovedPaths(review);
-    const parse = (text) => {
-      try {
-        const receipt = JSON.parse(text);
-        return receipt && typeof receipt === 'object' && !Array.isArray(receipt) ? receipt : null;
-      } catch (error) {
-        if (error instanceof SyntaxError) return null;
-        throw error;
-      }
-    };
-    const prior = parse(latest.result_json);
-    if (!prior || prior.rollback_history_seeded === true) return rollbackRemovedPaths(prior, review);
-
+    const latest = this.latest(pr);
+    const repair = this.rollbackRepair(pr);
+    const repaired = repair && { rollback_removed_paths: JSON.parse(repair.paths_json) };
+    const prior = latest && parseRollbackReceipt(latest.result_json);
+    if (!latest || !prior || prior.rollback_history_seeded === true) {
+      return rollbackRemovedPaths(...(latest ? [prior] : []), ...(repaired ? [repaired] : []), review);
+    }
     // Old receipts can contain an empty saved set even when an older receipt has rollback citations.
-    const older = this.all(`SELECT result_json FROM reviews WHERE pr=? AND status='completed' AND id<?
-      ORDER BY id DESC LIMIT ?`, pr, latest.id, MAX_LEGACY_ROLLBACK_RECEIPTS);
+    const older = this.#olderRollbackReceipts(pr, latest.id);
     if (older.length === MAX_LEGACY_ROLLBACK_RECEIPTS) return null;
-    return rollbackRemovedPaths(prior, ...older.map(({ result_json }) => parse(result_json)), review);
+    return rollbackRemovedPaths(prior, ...older.map(({ result_json }) => parseRollbackReceipt(result_json)), review);
   }
   completePublication(row, review, conclusion, now) {
     this.transaction(() => {
@@ -489,6 +563,11 @@ export class Store {
       review.rollback_removed_paths = this.#rollbackHistory(row.pr, review);
       review.rollback_history_seeded = true;
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
+      if (conclusion === 'success' && review.result.pass && review.verdict?.decision === 'approve' && !review.verdict.reason
+        && !review.carried_forward_from && review.review_route?.scope === 'full' && Array.isArray(review.rollback_original_paths)) {
+        this.run('UPDATE rollback_repairs SET settled_by=? WHERE pr=? AND required_head=? AND settled_by IS NULL',
+          row.id, row.pr, row.head_sha);
+      }
     });
   }
   active(pr) { return this.get("SELECT * FROM reviews WHERE pr=? AND status IN ('queued','running','publishing')", pr); }
@@ -745,7 +824,7 @@ export class Store {
   upgradeRereviewsSince(since) {
     return this.get('SELECT count(*) AS n FROM upgrade_rereviews WHERE created_at>?', since).n;
   }
-  enqueue({ pr, head_sha, base_ref, due, reason, allowDraft = false, attempt = 1, ambiguousRereviews = 0 }, now) {
+  enqueue({ pr, head_sha, base_ref, due, reason, allowDraft = false, attempt = 1, ambiguousRereviews = 0, rollbackJob = false }, now) {
     if (base_ref !== 'main') throw new Error('Unsupported review target');
     return this.transaction(() => {
       const result = this.run(`INSERT INTO reviews(pr,head_sha,base_ref,status,reason,attempt,allow_draft,due_at,created_at,ambiguous_rereviews,rerequest_watermark)
@@ -753,6 +832,10 @@ export class Store {
       pr, head_sha, base_ref, reason, attempt, Number(allowDraft), due, now, ambiguousRereviews);
       const id = Number(result.lastInsertRowid);
       this.run('UPDATE reviews SET publication_id=? WHERE id=?', id, id);
+      if (rollbackJob) {
+        this.run(`INSERT INTO rollback_jobs(pr,head_sha,review_id,synthetic) VALUES(?,?,?,1)
+          ON CONFLICT(pr,head_sha) DO UPDATE SET review_id=excluded.review_id,synthetic=1`, pr, head_sha, id);
+      }
       if (reason === 'upgrade_rereview') {
         this.run('INSERT INTO upgrade_rereviews(id,pr,head_sha,created_at) VALUES(?,?,?,?)', id, pr, head_sha, now);
       }

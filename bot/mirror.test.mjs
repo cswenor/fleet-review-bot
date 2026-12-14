@@ -387,6 +387,24 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal(await mirror.carry(restored, carriedRollback, pr), null, 'carrying once does not discard the deletion dependency');
   assert.equal(await mirror.carry(restored, freshPrior, pr), null, 'a clean legacy receipt cannot hide an older rollback');
 
+  const upgrade = new Store(':memory:');
+  t.after(() => upgrade.close());
+  const seeded = upgrade.enqueue({ ...rollbackHead, due: 0, reason: 'synchronize' }, 0);
+  const run_id = `${seeded.id}-${seeded.head_sha.slice(0, 12)}-abcdef12`;
+  const retained = join(mirror.workRoot, run_id, 'repo', 'review');
+  await mkdir(retained, { recursive: true });
+  await writeFile(join(retained, 'inspection.json'), JSON.stringify(deletionInspection));
+  const uncited = { ...JSON.parse(rollbackPrior.result_json), rollback_history_seeded: true, rollback_removed_paths: [] };
+  uncited.findings[0].resolution_reason = 'Fixed the related call site at feature.txt:1';
+  upgrade.update(seeded.id, { status: 'completed', base_sha: deltaPrior.base_sha, run_id, result_json: JSON.stringify(uncited) });
+  const historical = upgrade.latest(seeded.pr);
+  assert.ok(await mirror.carry(restored, historical, pr), 'the seeded legacy report misses the restored file');
+  const repair = upgrade.inspectRollback(seeded.pr, historical, mirror.workRoot);
+  const repaired = { ...historical, result_json: JSON.stringify({ ...uncited,
+    rollback_removed_paths: JSON.parse(repair.paths_json) }) };
+  assert.deepEqual((await mirror.carry(afterClean, repaired, pr)).carry.rollback_paths, ['pr-only.txt']);
+  assert.equal(await mirror.carry(restored, repaired, pr), null, 'retained inspection proof blocks carry after real rebase');
+
   git('switch', '-qc', 'auxiliary-restore', equivalentBase);
   await writeFile(join(source, 'other-removed.txt'), 'previously removed auxiliary file\n');
   const auxiliaryBase = commit('Restore only the auxiliary saved path');

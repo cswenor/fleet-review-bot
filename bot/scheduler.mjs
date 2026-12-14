@@ -18,6 +18,7 @@ import { withGitHubPriority } from './github-budget.mjs';
 import { githubRequestRejected } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
 import { findingsForPublication } from './verdict.mjs';
+import { rollbackRemovedPaths } from './carry-forward.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
 const FAST_CI_RECHECK_MS = 60000;
@@ -222,7 +223,8 @@ export class Scheduler {
   }
   deliveryOperations(event, payload, options) {
     return routeEvent(event, payload, { ...options, fastCiChecks: this.fastCiChecks }).map(operation => operation.type === 'mergeChanged'
-      ? { ...operation, pr: payload.pull_request?.number ?? payload.number } : operation);
+      ? { ...operation, pr: payload.pull_request?.number ?? payload.number,
+        rollbackHead: payload.pull_request?.draft === false ? payload.pull_request.head?.sha : null } : operation);
   }
   noteCancellation(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return null;
@@ -378,6 +380,7 @@ export class Scheduler {
       if (operation.pr === undefined) this.ciDisplay.clear();
       invalidateInformational(this.github, { pr: operation.pr, all: operation.pr === undefined });
       this.batchLane?.invalidateCandidates({ pr: operation.pr, all: operation.pr === undefined });
+      if (operation.rollbackHead) await this.#rollbackActivity(operation.pr, operation.rollbackHead);
       this.reconcileSoon(0);
       return;
     }
@@ -443,6 +446,52 @@ export class Scheduler {
       AND NOT EXISTS (SELECT 1 FROM reviews AS newer WHERE newer.pr=pending.pr AND newer.id>pending.id)
       ORDER BY id DESC LIMIT 1`, pr, head);
   }
+  async #rollbackPr(number, head) {
+    if (this.frozenCarrier(number) || this.mode === 'off' || this.admission?.state?.mode === 'off') return;
+    const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${number}`);
+    if (pr.state === 'open' && !pr.draft && pr.head?.sha === head && pr.base?.ref === 'main'
+      && pr.head.repo?.full_name === this.github.repo) return pr;
+  }
+  #rollbackReuse(row, previous, carried) {
+    const repair = this.store.inspectRollback(row.pr, previous, this.workRoot);
+    const prior = previous?.result_json && JSON.parse(previous.result_json);
+    const paths = repair && rollbackRemovedPaths(prior || {}, { rollback_removed_paths: JSON.parse(repair.paths_json) });
+    const checked = carried?.carry?.rollback_paths;
+    if (repair?.incomplete || (repair && paths === null)
+      || (repair && prior?.carried_forward_from && !Array.isArray(prior.carry?.rollback_paths))
+      || (carried && (!Array.isArray(checked) || paths?.some(path => !checked.includes(path))))) {
+      this.store.requireRollbackReview(row.pr, row.head_sha);
+      return { blocked: true };
+    }
+    const blocked = repair?.required_head === row.head_sha && !repair.settled_by;
+    return { blocked, paths };
+  }
+  async #rollbackActivity(number, head) {
+    const previous = this.store.latest(number);
+    const prior = previous?.result_json && JSON.parse(previous.result_json);
+    if (!prior?.rollback_history_seeded) return;
+    const repair = this.store.rollbackRepair(number);
+    if (repair?.required_head === head) return;
+    if ((repair || prior.rollback_original_paths !== undefined) && !repair?.incomplete
+      && !(prior.carried_forward_from && !Array.isArray(prior.carry?.rollback_paths))) return;
+    if (!await this.#rollbackPr(number, head)) return;
+    this.#rollbackReuse({ pr: number, head_sha: head }, this.store.latest(number));
+  }
+  async #admitRollback(pr) {
+    const number = pr.number;
+    const head = pr.head.sha;
+    const repair = this.store.rollbackRepair(number);
+    if (repair?.required_head !== head || repair.settled_by || this.store.active(number)
+      || this.store.rollbackJob(number, head) || this.pendingRestart(number, head)) return false;
+    if (!await this.#rollbackPr(number, head)) return false;
+    return Boolean(this.store.admitRollbackReview(number, head, this.now()));
+  }
+  #isRollbackJob(row) {
+    if (!row) return false;
+    const job = this.store.rollbackJob(row.pr, row.head_sha);
+    return job?.synthetic === 1 && job.review_id === row.id;
+  }
+
   async enqueue(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return null;
     if (operation.base_ref === undefined) {
@@ -529,10 +578,10 @@ export class Scheduler {
         .some((operation) => operation.type === 'commentRereview' && operation.pr === row.pr
           && !this.commentSeen(operation, review)));
   }
-  async cancel(pr, reason) {
+  async cancel(pr, reason, conclusion = 'cancelled') {
     if (this.frozenCarrier(pr)) return;
     const row = this.store.active(pr);
-    if (row) this.store.update(row.id, { status: 'cancelled', reason, conclusion: 'cancelled', finished_at: this.now(),
+    if (row) this.store.update(row.id, { status: 'cancelled', reason, conclusion, finished_at: this.now(),
       result_json: JSON.stringify({ ...JSON.parse(row.result_json ?? '{}'), cancellation_terminal_pending: { retry_at: 0 } }) });
     try {
       if (!row) { await this.resumeCancellationTerminals(pr); return; }
@@ -541,7 +590,9 @@ export class Scheduler {
         this.releasedRuns.delete(row.run_id);
       }
       await this.finishCancellationTerminal(this.store.review(row.id));
-    } finally { await this.disarm(pr); }
+    } finally {
+      if (reason !== 'rollback_review_required' && !(reason === 'superseded' && this.#isRollbackJob(row))) await this.disarm(pr);
+    }
   }
   async finishCancellationTerminal(row, { historical = false } = {}) {
     if (this.frozenCarrier(row.pr)) return;
@@ -569,7 +620,7 @@ export class Scheduler {
     // Store failures are not GitHub deferrals, even when they carry similar metadata.
     if (check) row = this.store.update(row.id, { check_run_id: check.id });
     if (!failure) {
-      try { await this.publisher.terminal(row, 'cancelled', row.reason); }
+      try { await this.publisher.terminal(row, row.conclusion, row.reason); }
       catch (error) {
         failure = error;
         // Only the historical sweep may skip this exact check, not an auth failure or a live cancellation.
@@ -603,6 +654,9 @@ export class Scheduler {
   async recover({ waitForPublications = true } = {}) {
     await this.resumeCancellationTerminals();
     if (this.mode === 'off') { await this.reconcileArmed(); return; }
+    if (this.store.get('SELECT 1 FROM rollback_repairs WHERE required_head IS NOT NULL AND settled_by IS NULL LIMIT 1')) {
+      this.reconcileSoon(0);
+    }
     const rows = this.store.all("SELECT * FROM reviews WHERE status IN ('running','publishing')");
     // Fast CI still owns admission. No runner dispatch or in-progress check
     // PATCH was attempted for these leases; retain their original attempt.
@@ -670,14 +724,16 @@ export class Scheduler {
         await this.publisher.terminal(row, 'neutral', 'restart');
         const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
         const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
-        if (row.attempt < 2 && retryAllowed() && !replaced()) {
-          await this.disarm(row.pr);
+        const rollbackJob = this.#isRollbackJob(row);
+        if (row.attempt < 2 && retryAllowed() && !replaced()
+          && (!rollbackJob || await this.#rollbackPr(row.pr, row.head_sha))) {
+          if (!rollbackJob) await this.disarm(row.pr);
           // The replacement and completion marker commit together. A crash after
           // the remote PATCH can repeat it, but cannot consume another attempt.
           this.store.transaction(() => {
             if (retryAllowed() && !replaced()) this.store.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref,
               due: this.now(), reason: 'restart', attempt: row.attempt + 1,
-              ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) }, this.now());
+              ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft), rollbackJob }, this.now());
             this.store.update(row.id, { reason: 'restart' });
           });
         } else this.store.update(row.id, { reason: 'restart' });
@@ -823,7 +879,13 @@ export class Scheduler {
     try {
       if (!needsFastCi && !row.allow_draft) await markStarted();
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
-      const previous = this.store.latest(row.pr);
+      let previous = this.store.latest(row.pr);
+      const rollback = this.#rollbackReuse(row, previous);
+      if (rollback.blocked) this.store.adoptRollbackJob(row);
+      if (rollback.paths && previous) {
+        const report = JSON.parse(previous.result_json);
+        previous = { ...previous, result_json: JSON.stringify({ ...report, rollback_removed_paths: rollback.paths }) };
+      }
       const settledBaseline = this.store.hasSettledBaseline(row.pr);
       const needsRerequestReview = () => this.#unsatisfiedRerequest(row, previous?.rerequest_watermark);
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
@@ -832,7 +894,8 @@ export class Scheduler {
       const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
       // Supersession can cancel publication after the origin check. Do not
       // bypass that rejection by reusing the older completed review.
-      const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
+      const reusable = previous && !rollback.blocked && !this.#isRollbackJob(row)
+        && previousReport?.carry?.kind !== 'deferral_settlement'
         && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
@@ -960,8 +1023,14 @@ export class Scheduler {
     }
     this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now() });
     await this.publisher.terminal(row, 'neutral', reason);
-    if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),
-      reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) });
+    if (retry && row.attempt < 2) {
+      const operation = { pr: row.pr, head_sha: row.head_sha, due: this.now(),
+        reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) };
+      if (!this.#isRollbackJob(row)) await this.enqueue(operation);
+      else if (await this.#rollbackPr(row.pr, row.head_sha) && !this.store.active(row.pr)) {
+        this.store.enqueue({ ...operation, base_ref: 'main', rollbackJob: true }, this.now());
+      }
+    }
   }
   poll(row) {
     if (this.frozenCarrier(row.pr)) return Promise.resolve();
@@ -1234,9 +1303,10 @@ export class Scheduler {
     if (this.frozenCarrier(row.pr)) throw new Error('publication_cancelled');
     const persisted = this.store.review(row.id);
     if (!persisted?.result_json || !this.reviewRouteMatches(JSON.parse(persisted.result_json))) throw new Error('publication_cancelled');
+    const active = this.store.active(row.pr);
     if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
       || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(persisted)
-      || persisted.status !== 'completed' || this.store.active(row.pr)
+      || persisted.status !== 'completed' || (active && (active.head_sha === row.head_sha || !this.#isRollbackJob(active)))
       || this.store.latest(row.pr)?.id !== row.id) throw new Error('publication_cancelled');
   }
   async approveCompleted(row, review) {
@@ -1316,7 +1386,8 @@ export class Scheduler {
         if (error.message !== 'publication_cancelled') this.recordPollFailure(completed, error, 'approval_reconcile_pending');
       }
       this.reconcileSoon(0);
-      if (review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews < 1) {
+      if (review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews < 1
+        && !this.#isRollbackJob(row)) {
         await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(), reason: 'ambiguous_rereview',
           attempt: 1, ambiguousRereviews: row.ambiguous_rereviews + 1, allowDraft: Boolean(row.allow_draft) });
       }
@@ -1326,6 +1397,11 @@ export class Scheduler {
   async #publishNow(row, review) {
     const guard = () => this.checkpoint(row, review);
     await guard();
+    if (review.carry?.kind !== 'deferral_settlement' && review.result.pass && review.carried_forward_from
+      && this.#rollbackReuse(row, this.store.latest(row.pr), review).blocked) {
+      this.reconcileSoon(0);
+      return this.cancel(row.pr, 'rollback_review_required', 'neutral');
+    }
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();
     if (review.carry?.kind === 'deferral_settlement') return this.fail(row, 'review_policy_changed', true);
@@ -1451,6 +1527,7 @@ export class Scheduler {
         if (this.frozenCarrier(pr.number)) continue;
         if (unresolved.has(pr.number)) continue;
         if (pr.head.repo?.full_name !== this.github.repo || pr.base?.ref !== 'main' || pr.draft) continue;
+        if (await this.#admitRollback(pr)) continue;
         const active = this.store.active(pr.number);
         if (active?.base_ref === 'main' && active.head_sha === pr.head.sha && !this.pendingCancels.has(active.id)) continue;
         // Ignore updated_at: our status comments change it without changing PR semantics.
@@ -1644,6 +1721,7 @@ export class Scheduler {
         AND (status='completed' OR (status='failed' AND attempt>=2)) ORDER BY id DESC LIMIT 1`, pr.number, pr.head.sha);
       const review = stored?.status === 'completed' && stored.result_json ? JSON.parse(stored.result_json) : null;
       if (!stored) {
+        if (this.store.rollbackJob(pr.number, pr.head.sha)) return;
         step = 'enqueue';
         await this.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: pr.base.ref, due: this.now(), reason: 'reconcile' });
       } else if (review) {

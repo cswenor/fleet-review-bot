@@ -2061,7 +2061,7 @@ test('proven main-merge carry publishes a new identity without runner or judge c
   } };
   f.scheduler.publisher.completed = async () => 'success'; f.scheduler.publisher.updateEvidence = async () => {};
   f.scheduler.mirror.carry = async () => ({ ...original, carried_forward_from: sha('a'),
-    source_review_head: sha('a'), carry: { main_sha: sha('e') } });
+    source_review_head: sha('a'), carry: { main_sha: sha('e'), rollback_paths: [] } });
   f.scheduler.mirror.prepare = () => assert.fail('Carry does not run the reviewer');
   f.scheduler.verdict.evaluate = () => assert.fail('Carry does not call the judge');
   f.scheduler.verdict.carry = async () => original.verdict;
@@ -2153,6 +2153,95 @@ test('advisory replies do not fence review; an explicit same-head command still 
   assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
   assert.equal(f.store.findings(1).find(({ id }) => id === target)?.status, 'new');
 });
+
+test('ordinary activity during a legacy carry survives recovery and schedules one full review', async t => {
+  const f = await fixture(t);
+  const pr = { ...await f.github.request(), number: 1 };
+  f.github.paginate = async () => [pr];
+  const old = f.store.enqueue({ pr: 1, head_sha: sha('a'), base_ref: 'main', due: 0, reason: 'synchronize' }, 0);
+  f.store.update(old.id, { status: 'completed', conclusion: 'success',
+    result_json: JSON.stringify({ ...verdictReport(f), rollback_history_seeded: true, rollback_removed_paths: [],
+      findings: [{ id: 'F1', status: 'resolved' }],
+      priorFindings: [{ id: 'F1', blocker_origin: { file: 'returned.mjs' } }] }) });
+  const pending = publicationRow(f);
+  f.store.publicationIntent(pending, { ...verdictReport(f), carried_forward_from: sha('a'),
+    pr_context_sha256: prContextDigest(pr), carry: { verdict_rescored: true }, verdict: { decision: 'approve' } });
+  f.scheduler.publisher.completed = () => assert.fail('an unproven carry must not publish');
+  const secret = 'fixture-rollback-secret';
+  const server = createWebhookServer({ store: f.store, scheduler: f.scheduler, secret });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const activity = async id => {
+    const body = JSON.stringify({ action: 'edited', repository: { full_name: f.github.repo }, pull_request: pr });
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+      headers: { 'x-github-event': 'pull_request', 'x-github-delivery': id,
+        'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
+    assert.equal(response.status, 202);
+    await f.scheduler.operations;
+  };
+  await activity('before-recovery');
+  await f.scheduler.recover();
+  assert.equal(f.store.review(pending.id).conclusion, 'neutral');
+  await f.scheduler.reconcile();
+  const fresh = f.store.active(1);
+  assert.equal(fresh?.reason, 'rollback_rereview');
+  await activity('duplicate-after-recovery');
+  await f.scheduler.reconcile();
+  assert.equal(f.store.active(1)?.id, fresh.id);
+
+  // The pending job uses the normal review lane. A failed full result cannot
+  // clear the obligation or cause another automatic job on this head.
+  f.scheduler.publisher.completed = async () => 'neutral';
+  const full = { ...verdictReport(f), result: { pass: false, reasons: ['review_evidence_failed'] },
+    rollback_original_paths: [], review_route: { ...verdictReport(f).review_route, scope: 'full' } };
+  const failed = f.store.update(fresh.id, { status: 'running' });
+  f.store.publicationIntent(failed, full);
+  await f.scheduler.publishNow(f.store.review(failed.id), full);
+  assert.equal(f.store.rollbackRepair(1).settled_by, null);
+  const reopened = new Store(join(f.root, 'state.sqlite'));
+  t.after(() => reopened.close());
+  const restarted = new Scheduler({ ...f.scheduler, store: reopened });
+  await restarted.recover();
+  await activity('duplicate-after-failed-full');
+  await restarted.reconcile();
+  assert.equal(reopened.active(1), undefined);
+
+  const manual = publicationRow(f);
+  const passing = { ...full, result: verdictReport(f).result, verdict: { decision: 'approve' } };
+  f.store.publicationIntent(manual, passing);
+  f.scheduler.publisher.completed = async () => 'success';
+  await f.scheduler.publishNow(f.store.review(manual.id), passing);
+  assert.equal(f.store.rollbackRepair(1).settled_by, manual.id);
+});
+
+for (const inventory of ['retained', 'unreadable', 'missing']) {
+  test(`ordinary rebase with ${inventory} legacy inventory`, async t => {
+    const f = await fixture(t);
+    const old = f.store.enqueue({ pr: 1, head_sha: sha('a'), base_ref: 'main', due: 0, reason: 'synchronize' }, 0);
+    const run_id = `${old.id}-${sha('a').slice(0, 12)}-abcdef12`;
+    const dir = join(f.root, 'work', run_id, 'repo', 'review');
+    await mkdir(dir, { recursive: true });
+    if (inventory === 'unreadable') await mkdir(join(dir, 'inspection.json'));
+    if (inventory === 'retained') await writeFile(join(dir, 'inspection.json'),
+      JSON.stringify({ exportedEntries: ['review/original/F1.txt'] }));
+    const legacy = { ...verdictReport(f), head_sha: old.head_sha, rollback_history_seeded: true, rollback_removed_paths: [],
+      findings: [{ id: 'F1', status: 'resolved' }],
+      priorFindings: [{ id: 'F1', blocker_origin: { file: 'returned.mjs' } }] };
+    f.store.update(old.id, { status: 'completed', run_id, conclusion: 'success', result_json: JSON.stringify(legacy) });
+    let checked = false;
+    f.scheduler.mirror.carry = async (_row, prior) => {
+      checked = true;
+      assert.deepEqual(JSON.parse(prior.result_json).rollback_removed_paths, ['returned.mjs']);
+      return null; // Mirror rejects carry after finding the restored file (see mirror.test.mjs).
+    };
+    const row = await f.scheduler.handle({ type: 'enqueue', pr: 1, head_sha: sha('c'),
+      base_ref: 'main', due: 0, reason: 'synchronize' });
+    await f.scheduler.start(row);
+    assert.equal(checked, inventory === 'retained');
+    assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1, 'full runner starts');
+    assert.equal(f.store.review(old.id).result_json, JSON.stringify(legacy), 'published evidence was not rewritten');
+  });
+}
 
 test('recovery cannot publish a legacy deferral settlement as a fresh review', async (t) => {
   const f = await fixture(t);
@@ -2521,6 +2610,32 @@ function completedApprovalRow(f) {
   f.store.publicationIntent(row, report);
   return { row: f.store.update(row.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(report) }), report };
 }
+
+test('delayed legacy activity and queued migration for another head do not veto live App approval', async t => {
+  const f = await fixture(t);
+  const { pr, reviews, calls } = nativeApprovalFixture(f);
+  const { row, report } = completedApprovalRow(f);
+  report.rollback_history_seeded = true;
+  report.rollback_removed_paths = [];
+  report.findings = [{ id: 'F1', status: 'resolved' }];
+  f.store.update(row.id, { result_json: JSON.stringify(report) });
+
+  f.store.receiveDelivery('late-edit', 'pull_request', minimalPayload({
+    action: 'edited', repository: { full_name: f.github.repo },
+    pull_request: { ...pr, head: { ...pr.head, sha: sha('a') } },
+  }), f.scheduler.now());
+  await f.scheduler.processDelivery('late-edit');
+  assert.equal(f.store.active(1), undefined);
+  assert.equal(calls.some(({ method }) => method !== 'GET'), false, 'stale event made no App write');
+
+  // Exercise an A job admitted before the head changed; its presence is
+  // not evidence against B's existing completed approval report.
+  f.store.requireRollbackReview(1, sha('a'));
+  const scheduled = f.store.admitRollbackReview(1, sha('a'), f.scheduler.now());
+  await f.scheduler.approveCompleted(row, report);
+  assert.equal(reviews.find(({ state }) => state === 'APPROVED')?.commit_id, pr.head.sha);
+  assert.equal(f.store.active(1)?.id, scheduled.id);
+});
 
 for (const reserved of [false, true]) test(`a changed PR queues fresh review after approval veto (reserved=${reserved})`, async (t) => {
   const f = await fixture(t);
