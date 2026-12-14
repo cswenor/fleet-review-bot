@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Keep blockers open when an unchanged-baseline claim does not match the original finding or its origin is missing. Use a full review on the next run rather than reusing that blocked result.
+- After upgrades that change approval or review-origin rules, re-review every open PR approved under the old rules before allowing it to merge (Fleet TASK-393).
 
 ## 0.2.10
 

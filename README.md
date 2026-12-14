@@ -121,6 +121,16 @@ backfill runs. For any affected PR, post `/rereview` after the recovered carry
 finishes and wait for a fresh review of the current head before merging. Do
 not rely on the carried result.
 
+**Upgrades that change approval or review-origin rules (Fleet TASK-393):**
+Before upgrading, identify open PRs with a Review App approval under the old
+rules and prevent them from merging. Old same-head approvals can still count
+after the upgrade, even if a re-review is queued or inconclusive. Once the new
+bot is healthy, Main posts `/rereview` on every affected PR. Keep the merge
+freeze in place without blocking review or App approval. Resume merging only
+after a new review passes on the PR's current head and the upgraded App
+publishes a fresh approval for that head. Do not rely on an existing green
+check or approval.
+
 Give the fast PR jobs repository-unique check names: the bot selects by exact name
 and head SHA, not by workflow or App. Do not list checks that depend on the
 review itself. The newest run by check-run ID must pass, and if runs complete
