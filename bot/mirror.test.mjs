@@ -451,6 +451,8 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     const deletedOrigin = commit('Delete the original base-side file');
     await mkdir(join(source, 'pr-only.txt'));
     await writeFile(join(source, 'pr-only.txt', 'child.txt'), 'replacement directory\n');
+    await mkdir(join(source, 'entry.js'));
+    await writeFile(join(source, 'entry.js', 'index.js'), 'replacement entry point\n');
     const directoryBase = commit('Replace the file with a directory on main');
     git('update-ref', 'refs/heads/main', directoryBase);
     await writeFile(join(source, 'feature.txt'), 'second review\n');
@@ -459,6 +461,11 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     assert.equal((await mirror.carry(directory, deltaPrior, pr))?.base_sha, directoryBase);
     assert.equal(await mirror.carry(directory, rollbackPrior, pr), null,
       'a directory can bring back the entry point even when the file is absent');
+    const nestedRollback = { ...deltaPrior, result_json: JSON.stringify({
+      ...JSON.parse(deltaPrior.result_json), rollback_removed_paths: ['entry.js', 'entry.js/old.js'],
+    }) };
+    assert.equal(await mirror.carry(directory, nestedRollback, pr), null,
+      'the nested lookup can report only index.js; that still requires fresh review');
 
     for (const originHead of [deletedOrigin, directoryBase]) {
       const run_id = `base-side-${originHead}`;

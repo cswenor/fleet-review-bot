@@ -48,18 +48,14 @@ async function inspectExportTree(gitDir, headSha, maxExportBytes, maxEntries) {
   return paths;
 }
 
-// Pathspecs can also match descendants. Return only exact entries.
-export async function lookupTreeEntries(git, sha, paths, { sizes = false } = {}) {
-  const wanted = new Set(paths);
-  const output = await git('--literal-pathspecs', 'ls-tree', '--full-tree', sizes ? '-lz' : '-z', sha, '--', ...wanted);
-  const entries = new Map();
+async function lookupOriginalFile(git, sha, file) {
+  const output = await git('--literal-pathspecs', 'ls-tree', '--full-tree', '-lz', sha, '--', file);
   for (const entry of output.toString().split('\0')) {
-    if (!entry) continue;
     const tab = entry.indexOf('\t');
-    const path = entry.slice(tab + 1);
-    if (wanted.has(path)) entries.set(path, entry.slice(0, tab).split(/ +/u));
+    if (tab < 0 || entry.slice(tab + 1) !== file) continue;
+    const fields = entry.slice(0, tab).split(/ +/u);
+    return fields[1] === 'tree' ? undefined : fields;
   }
-  return entries;
 }
 
 async function streamArchive(gitDir, headSha, repoDir, budget) {
@@ -279,14 +275,10 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     }
     let content;
     try {
-      const lookup = async (sha) => {
-        const entry = (await lookupTreeEntries(git, sha, [file], { sizes: true })).get(file);
-        return entry?.[1] === 'tree' ? undefined : entry;
-      };
-      let entry = await lookup(origin.sha);
+      let entry = await lookupOriginalFile(git, origin.sha, file);
       // A deletion finding may have cited the original review's base-side file.
       if (!entry && /^[0-9a-f]{40}$/u.test(origin.base_sha ?? '')) {
-        if (origin.base_sha !== origin.sha) entry = await lookup(origin.base_sha);
+        if (origin.base_sha !== origin.sha) entry = await lookupOriginalFile(git, origin.base_sha, file);
         if (!entry) continue; // Both pinned sides prove absence.
       }
       if (entry?.[1] === 'blob' && ['100644', '100755'].includes(entry[0])
