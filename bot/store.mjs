@@ -111,7 +111,7 @@ function originalBlocker(resultJson, id) {
     finding.id === id && finding.severity === 'blocking' && finding.status === 'new') : undefined;
 }
 
-function matchesBaselineOrigin(claim, prior, blocker) {
+function matchesBlockerOrigin(claim, prior, blocker) {
   const origin = blocker?.blocker_origin;
   return origin?.matches_current === true && prior?.blocker_origin?.matches_current === true
     && prior.first_review_id === blocker.first_review_id && prior.blocker_origin.sha === origin.sha
@@ -363,7 +363,7 @@ export class Store {
         for (const id of intent.result.baselineIds) {
           const claim = intent.findings.find((finding) => finding.id === id);
           const prior = intent.priorFindings?.find((finding) => finding.id === id);
-          if (!claim || !matchesBaselineOrigin(claim, prior, blockers.get(id))) rejected.add(id);
+          if (!claim || !matchesBlockerOrigin(claim, prior, blockers.get(id))) rejected.add(id);
         }
         // Scope must already be fenced if the head changes during judging.
         if (rejected.size) intent.baseline_origin_rejected_ids = [...rejected];
@@ -396,11 +396,14 @@ export class Store {
       const { id, severity, status } = finding;
       if (!blockers.has(id)) continue;
       if (proposed.has(id)) {
-        if (validated.has(id) && status === 'still_open' && ['P2', 'P3'].includes(severity)) accepted.push(finding);
+        if (validated.has(id) && status === 'still_open' && ['P2', 'P3'].includes(severity)
+          && matchesBlockerOrigin(finding, review.priorFindings?.find((prior) => prior.id === id), blockers.get(id))) {
+          accepted.push(finding);
+        }
       } else if (baselines.has(id)) {
         if (verdict?.validatedBaselineIds?.includes(id) && !verdict.reason && status === 'resolved'
           && !review.baseline_origin_rejected_ids?.includes(id)
-          && matchesBaselineOrigin(finding, review.priorFindings?.find((prior) => prior.id === id), blockers.get(id))) {
+          && matchesBlockerOrigin(finding, review.priorFindings?.find((prior) => prior.id === id), blockers.get(id))) {
           accepted.push(finding);
         }
       } else if (verifiesCodeFix(verdict, id)) accepted.push(finding);
@@ -417,9 +420,17 @@ export class Store {
     }
     if (!review.carried_forward_from) {
       const { accepted, unverified } = this.#priorSettlements(review, row.pr);
+      const policyIds = review.verdict?.validatedPolicyReclassifiedIds;
       const baselineIds = review.verdict?.validatedBaselineIds;
+      const settled = policyIds?.length || baselineIds?.length ? new Set(accepted.map(({ id }) => id)) : null;
+      if (policyIds?.length) {
+        const validated = policyIds.filter((id) => settled.has(id) || review.result.freshPolicyReclassifiedIds?.includes(id));
+        if (validated.length !== policyIds.length) {
+          review.verdict.validatedPolicyReclassifiedIds = validated;
+          review.verdict.decision = 'block';
+        }
+      }
       if (baselineIds?.length) {
-        const settled = new Set(accepted.map(({ id }) => id));
         const rejected = baselineIds.filter((id) => !settled.has(id));
         if (rejected.length) {
           review.verdict.validatedBaselineIds = baselineIds.filter((id) => settled.has(id));

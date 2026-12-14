@@ -246,10 +246,12 @@ test('a rejected legacy criterion claim can use a separately eligible temporary 
   const store = new Store(':memory:');
   t.after(() => store.close());
   const request = { base_ref: 'main', pr: 1, head_sha: sha, due: 0, reason: 'rerequested' };
-  const first = store.enqueue(request, 1);
-  const [blocker] = store.saveFindings(first, [{ severity: 'blocking', status: 'new', file: 'a.mjs',
-    line: 4, title: 'Retry gap', scenario: 'Supported path fails' }]);
-  store.update(first.id, { status: 'completed' });
+  const first = store.update(store.enqueue(request, 1).id, { status: 'running' });
+  const original = { result: { pass: true }, findings: [{ severity: 'blocking', status: 'new', file: 'a.mjs',
+    line: 4, title: 'Retry gap', scenario: 'Supported path fails', category: 'correctness' }] };
+  store.publicationIntent(first, original);
+  store.completePublication(first, original, 'failure', 2);
+  const [blocker] = original.findings;
   review.priorFindings = store.findings(1, true);
   review.findings = [{ ...blocker, severity: 'P2', status: 'still_open',
     resolution_reason: 'Current criterion at .github/review-policy.md:2.' }];

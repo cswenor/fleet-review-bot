@@ -1877,6 +1877,49 @@ function publicationRow(f, attempt = 1) {
   const row = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: attempt === 1 ? 'opened' : 'ambiguous_rereview', attempt }, 1);
   return f.store.update(row.id, { status: 'running', check_run_id: row.id + 10 });
 }
+for (const origin of ['matching', 'different claim', 'different ledger finding', 'missing']) {
+  test(`legacy policy downgrade publishes and settles according to ${origin} origin`, async (t) => {
+    const f = await fixture(t);
+    const first = publicationRow(f);
+    const original = verdictReport(f);
+    original.findings = [{ severity: 'blocking', status: 'new', file: 'a.mjs', line: 4,
+      title: 'Missing guard', scenario: 'Unsupported path fails', category: 'correctness' }];
+    original.verdict = { decision: 'block' };
+    f.store.publicationIntent(first, original);
+    f.store.completePublication(first, original, 'failure', 2);
+    if (origin === 'missing') f.store.update(first.id, { result_json: null });
+
+    const row = publicationRow(f);
+    const report = verdictReport(f);
+    report.priorFindings = f.store.findings(1, true);
+    const [blocker] = report.priorFindings;
+    if (origin === 'different ledger finding') {
+      f.store.saveFindings(first, [{ ...blocker, status: 'still_open', title: 'Different defect' }]);
+    }
+    report.result.policyReclassifiedIds = [blocker.id];
+    report.findings = [{ ...blocker, severity: 'P2', status: 'still_open', line: 9,
+      scenario: origin === 'different claim' ? 'Other path fails' : blocker.scenario }];
+    f.store.publicationIntent(row, report);
+    f.scheduler.verdict.evaluate = async () => ({ decision: 'approve', validatedPolicyReclassifiedIds: [blocker.id] });
+    f.scheduler.publisher = new Publisher({ github: f.github, store: f.store });
+    let check;
+    const request = f.github.request;
+    f.github.request = async (method, path, body) => {
+      if (method === 'POST' && path.endsWith('/reviews')) return { id: 901 };
+      if (method === 'PATCH' && path.endsWith(`/check-runs/${row.check_run_id}`)) check = body;
+      return request(method, path, body);
+    };
+
+    await f.scheduler.publishNow(row, report);
+    const settles = origin === 'matching';
+    assert.equal(check?.conclusion, settles ? 'success' : 'failure');
+    assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), settles ? [] : [blocker.id]);
+    assert.deepEqual(JSON.parse(f.store.review(row.id).result_json).verdict.validatedPolicyReclassifiedIds,
+      settles ? [blocker.id] : []);
+    assert.equal(f.store.active(1), undefined);
+  });
+}
+
 test('ambiguous verdict re-reviews exactly once then waits without approval', async (t) => {
   const f = await fixture(t); let judges = 0;
   f.scheduler.verdict.evaluate = async () => { judges++; return { decision: 'ambiguous', model: 'jev-1.13.0' }; };
