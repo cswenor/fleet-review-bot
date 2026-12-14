@@ -410,7 +410,7 @@ export class Store {
           && matchesBlockerOrigin(finding, review.priorFindings?.find((prior) => prior.id === id), blockers.get(id))) {
           accepted.push(finding);
         }
-      } else if (verifiesCodeFix(verdict, id)) accepted.push(finding);
+      } else if (!review.unknownOriginalSourceIds?.includes(id) && verifiesCodeFix(verdict, id)) accepted.push(finding);
       else unverified.push(id);
     }
     return { accepted, unverified };
@@ -444,6 +444,10 @@ export class Store {
       }
       if (unverified.length) review.unverifiedResolvedIds = unverified;
       else delete review.unverifiedResolvedIds;
+      // Approval consumes the durable verdict, not the failed review check.
+      if (review.verdict?.decision === 'approve' && unverified.some((id) => review.unknownOriginalSourceIds?.includes(id))) {
+        review.verdict.decision = 'block';
+      }
     }
     if (review.result.pass) {
       review.waitingForHuman = review.verdict?.decision === 'ambiguous'
@@ -866,10 +870,10 @@ export class Store {
     return originalBlocker(first?.result_json, id);
   }
   #blockerOrigin(row) {
-    const first = this.get('SELECT head_sha, result_json FROM reviews WHERE pr=? AND id=?', row.pr, row.first_review_id);
+    const first = this.get('SELECT head_sha, base_sha, result_json FROM reviews WHERE pr=? AND id=?', row.pr, row.first_review_id);
     const original = originalBlocker(first?.result_json, row.finding_id);
     if (!original) return null;
-    return { sha: first.head_sha, file: original.file,
+    return { sha: first.head_sha, base_sha: first.base_sha, file: original.file,
       matches_current: original.file === row.file && original.category === row.category
         && original.title === row.title && original.scenario === row.scenario };
   }

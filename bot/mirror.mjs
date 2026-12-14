@@ -159,6 +159,7 @@ export class Mirror {
     const prior = JSON.parse(previous.result_json);
     if (!prior.result?.pass || !['approve', 'block'].includes(prior.verdict?.decision) || prior.verdict.reason
       || prior.baseline_origin_rejected_ids?.length || prior.result.freshPolicyReclassifiedIds?.length
+      || prior.unverifiedResolvedIds?.some((id) => prior.unknownOriginalSourceIds?.includes(id))
       || prior.pr_context_sha256 !== prContextDigest(pr)
       || !matchesReviewRoute(prior, this.reviewModel, this.reviewThinking, this.reviewRound1Thinking)) return null;
     return prior;
@@ -254,6 +255,7 @@ export class Mirror {
       await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
         originalArtifactIds: exported.originalArtifactIds,
+        unknownOriginalSourceIds: exported.unknownOriginalSourceIds,
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
         policy, review_route,
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)

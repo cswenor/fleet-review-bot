@@ -152,7 +152,9 @@ export function findingsForPublication(review) {
     const reason = unsettled.has(finding.id) ? (review.result.freshPolicyReclassifiedIds?.includes(finding.id)
       ? 'the review did not receive a valid verdict' : 'the judge did not validate the proposed policy downgrade')
       : unsettledBaseline.has(finding.id) ? 'the judge did not verify the unchanged-baseline claim'
-      : unverified.includes(finding.id) ? 'the judge did not verify the cited fix' : null;
+      : !unverified.includes(finding.id) ? null
+      : review.unknownOriginalSourceIds?.includes(finding.id) ? 'the original source could not be verified'
+      : 'the judge did not verify the cited fix';
     return reason ? { ...finding, severity: 'blocking', status: 'still_open',
       resolution_reason: `The prior blocker remains open: ${reason}.` } : finding;
   });

@@ -2479,16 +2479,20 @@ function nativeApprovalFixture(f) {
   f.scheduler.publisher.updateEvidence = async () => {};
   return { pr, calls, reviews };
 }
-for (const verified of [false, true]) test(`a ${verified ? 'verified' : 'still unverified'} fix on a previously App-approved head`, async (t) => {
+for (const kind of ['verified', 'unverified', 'unknown original source']) test(`publishing a fix with ${kind} evidence`, async (t) => {
   const f = await fixture(t);
   const native = nativeApprovalFixture(f);
-  const approved = completedApprovalRow(f);
-  await f.scheduler.approveCompleted(approved.row, approved.report);
-  assert.equal(native.reviews.find(({ state }) => state === 'APPROVED')?.commit_id, native.pr.head.sha);
+  const unknown = kind === 'unknown original source';
+  const verified = kind === 'verified';
+  if (!unknown) {
+    const approved = completedApprovalRow(f);
+    await f.scheduler.approveCompleted(approved.row, approved.report);
+    assert.equal(native.reviews.find(({ state }) => state === 'APPROVED')?.commit_id, native.pr.head.sha);
+  }
 
   const { target } = sameHeadPrior(f);
   const request = f.github.request;
-  f.github.request = async (method, path, body, guard) => {
+  f.github.request = async (method, path, body, guard = async () => {}) => {
     if (method === 'PATCH' && path.includes('/check-runs/')) {
       await guard();
       native.calls.push({ method, path, body });
@@ -2500,11 +2504,12 @@ for (const verified of [false, true]) test(`a ${verified ? 'verified' : 'still u
   };
   f.scheduler.publisher = new Publisher({ github: f.github, store: f.store, now: f.scheduler.now });
   f.scheduler.verdict.evaluate = async () => ({
-    decision: verified ? 'approve' : 'ambiguous', validatedCodeFixIds: verified ? [target] : [],
+    decision: verified || unknown ? 'approve' : 'ambiguous', validatedCodeFixIds: verified || unknown ? [target] : [],
   });
   const row = publicationRow(f);
   const priorFindings = f.store.findings(1, true);
   const report = { ...verdictReport(f), priorFindings, priorFindingIds: [target], sameHeadRereview: true,
+    ...(unknown && { unknownOriginalSourceIds: [target] }),
     pr_context_sha256: prContextDigest(native.pr),
     findings: [{ ...priorFindings[0], status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }] };
   f.store.publicationIntent(row, report);
@@ -2513,6 +2518,11 @@ for (const verified of [false, true]) test(`a ${verified ? 'verified' : 'still u
   const check = native.calls.find(({ method, path }) => method === 'PATCH' && path.endsWith(`/check-runs/${row.check_run_id}`));
   assert.equal(check?.body.conclusion, verified ? 'success' : 'failure');
   assert.match(check.body.output.text, verified ? /blocking resolved/u : /blocking still_open/u);
+  if (unknown) {
+    const completed = f.store.review(row.id);
+    await f.scheduler.approveCompleted(completed, JSON.parse(completed.result_json));
+    assert.equal(native.calls.some(({ method, body }) => method === 'POST' && body.event === 'APPROVE'), false);
+  }
 });
 
 function completedApprovalRow(f) {

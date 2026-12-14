@@ -48,6 +48,16 @@ async function inspectExportTree(gitDir, headSha, maxExportBytes, maxEntries) {
   return paths;
 }
 
+async function lookupOriginalFile(git, sha, file) {
+  const output = await git('--literal-pathspecs', 'ls-tree', '--full-tree', '-lz', sha, '--', file);
+  for (const entry of output.toString().split('\0')) {
+    const tab = entry.indexOf('\t');
+    if (tab < 0 || entry.slice(tab + 1) !== file) continue;
+    const fields = entry.slice(0, tab).split(/ +/u);
+    return fields[1] === 'tree' ? undefined : fields;
+  }
+}
+
 async function streamArchive(gitDir, headSha, repoDir, budget) {
   const controller = new AbortController();
   const pipe = new Transform({ transform(chunk, encoding, callback) {
@@ -216,8 +226,9 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   const sides = [['head', headSha], ['base', baseSha]];
   if (deltaPaths) sides.push(['prior', deltaBase]);
   // An incorrectly attributed baseline finding may be outside the current diff.
-  const priorBlockerPaths = (priorFindings?.findings ?? []).filter(({ severity }) => severity === 'blocking')
-    .map(({ file }) => file);
+  const blockers = (priorFindings?.findings ?? []).filter(({ severity }) => severity === 'blocking');
+  const priorBlockerPaths = blockers.map(({ file }) => file);
+  let headEntries;
   for (const [side, sha] of sides) {
     const exportPaths = side === 'prior' ? deltaPaths.filter((path) => !allTargets[path].length)
       : new Set([...currentPaths, ...priorBlockerPaths, ...(side === 'head' ? [...strippedPaths, ...symlinkPaths] : [])]);
@@ -227,6 +238,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       const tab = entry.indexOf('\t');
       return [entry.slice(tab + 1), entry.slice(0, tab).split(' ')];
     }));
+    if (side === 'head') headEntries = blobs;
     for (const path of exportPaths) {
       const entry = blobs.get(path);
       if (!entry) continue;
@@ -251,24 +263,39 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     }
   }
   const originalArtifactIds = [];
-  for (const { id, blocker_origin: origin } of priorFindings?.findings ?? []) {
-    if (!/^F[1-9]\d*$/u.test(id) || !/^[0-9a-f]{40}$/u.test(origin?.sha ?? '')) continue;
+  const unknownOriginalSourceIds = [];
+  for (const { id, blocker_origin: origin } of blockers) {
+    const file = origin?.file;
+    if (headEntries.has(file)) continue;
+    if (!/^F[1-9]\d*$/u.test(id) || !/^[0-9a-f]{40}$/u.test(origin?.sha ?? '')
+      || typeof file !== 'string' || file.includes('\0')
+      || file.split('/').some((part) => !part || part === '.' || part === '..')) {
+      unknownOriginalSourceIds.push(id);
+      continue;
+    }
     let content;
     try {
-      if ((await git('--literal-pathspecs', 'ls-tree', '-z', headSha, '--', origin.file)).length) continue;
-      const entry = (await git('--literal-pathspecs', 'ls-tree', '-l', '-z', origin.sha, '--', origin.file)).toString();
-      const blob = /^100(?:644|755) blob ([a-f0-9]{40}) +(\d+)\t/u.exec(entry);
-      if (!blob || entry.slice(blob[0].length) !== `${origin.file}\0` || Number(blob[2]) > 1024 * 1024) continue;
-      content = await git('cat-file', 'blob', blob[1]);
+      let entry = await lookupOriginalFile(git, origin.sha, file);
+      // A deletion finding may have cited the original review's base-side file.
+      if (!entry && /^[0-9a-f]{40}$/u.test(origin.base_sha ?? '')) {
+        if (origin.base_sha !== origin.sha) entry = await lookupOriginalFile(git, origin.base_sha, file);
+        if (!entry) continue; // Both pinned sides prove absence.
+      }
+      if (entry?.[1] === 'blob' && ['100644', '100755'].includes(entry[0])
+        && Number(entry[3]) <= Math.min(1024 * 1024, budget.limit - budget.used)) {
+        content = await git('cat-file', 'blob', entry[2]);
+      }
     } catch (error) {
       if (!(error instanceof WorkspaceExportError)) throw error;
-      continue; // An unavailable original object cannot prove a deletion.
     }
-    if (content.length > budget.limit - budget.used) continue;
+    if (!content) {
+      unknownOriginalSourceIds.push(id);
+      continue;
+    }
     const path = `original/${id}.txt`;
     await put(path, content);
     originalArtifactIds.push(id);
-    if (!paths.length && !deltaPaths) (allTargets[origin.file] ??= []).push(`review/${path}`);
+    if (!paths.length && !deltaPaths) (allTargets[file] ??= []).push(`review/${path}`);
   }
   // Oversized or unsupported changed sources cannot borrow credit from a
   // checkout copy, another side, or a generated skip receipt.
@@ -302,5 +329,6 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   });
   exportedEntries.add('review/inspection.json');
   await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets, exportedEntries: [...exportedEntries].sort() }, null, 2));
-  return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries, originalArtifactIds, delta };
+  return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries,
+    originalArtifactIds, unknownOriginalSourceIds, delta };
 }
