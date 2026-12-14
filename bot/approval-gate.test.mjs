@@ -1033,6 +1033,21 @@ for (const denial of ['dismissal', 'hold', 'draft', 'Gate', 'dismissal after hea
   });
 }
 
+test('a PR edit revokes a persisted live group omitted from the queue after an approval-policy upgrade', async () => {
+  const f = queuedFixture();
+  await f.gate.reconcile();
+  const omitted = f.queue.pop().headCommit.oid;
+  const { number, head } = f.pulls[0];
+  await f.delivery('pull_request', 'edited');
+  assert.equal(result(f, omitted).conclusion, 'success', 'the edit alone does not revoke a current-policy approval');
+  const [approval] = f.reviews.get(number);
+  f.reviews.set(number, [{ ...approval, body: '<!-- codex-review approval 1 -->\nApproved' }]);
+
+  await f.delivery('pull_request', 'edited');
+  assert.equal(result(f, head.sha).conclusion, 'failure');
+  assert.equal(result(f, omitted).conclusion, 'failure');
+});
+
 for (const [action, deny] of [
   ['converted_to_draft', (pull) => { pull.draft = true; }],
   ['edited', (pull) => { pull.body = '- [ ] Gate: owner sign-off'; }],

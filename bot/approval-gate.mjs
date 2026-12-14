@@ -261,7 +261,8 @@ export class ApprovalGate {
   }
 
   async evaluate(eventName, payload, {
-    noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, onHeadVerified, onInitialListFailure,
+    noteBlockedPullHead, signedVeto, nativeBlock, noteApprovalPolicyDenied, onPullHeadChanged, onLiveReplacement,
+    onHeadVerified, onInitialListFailure,
   } = {}) {
     let failed = false;
     let groupVerified = false;
@@ -275,7 +276,7 @@ export class ApprovalGate {
       noteBuiltDenial: (sha) => {
         if (!this.#protectsSyntheticHead(sha)) this.#stampOrigin(sha, 'unverified_synthetic');
       },
-      noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement,
+      noteBlockedPullHead, signedVeto, nativeBlock, noteApprovalPolicyDenied, onPullHeadChanged, onLiveReplacement,
       publishStatus: async (sha, state, description, diagnostic, synthetic, confirmedVeto) => {
         if (state === 'pending' || eventName === 'merge_group' || synthetic) this.#observe(sha);
         let origin;
@@ -343,6 +344,10 @@ export class ApprovalGate {
     let blockedPull = false;
     let nativeDeniedHead;
     let unapprovedPull;
+    const noteUnapproved = (reviewedPull) => {
+      blockedPull = true;
+      unapprovedPull = reviewedPull;
+    };
     let changedHead;
     let receiptRevocationError;
     const noteChangedHead = (sha) => {
@@ -385,10 +390,8 @@ export class ApprovalGate {
         if (pr.state === 'open') {
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
             signedVeto: dismissed || held,
-            noteBlockedPullHead: dismissed || held ? (reviewedPull) => {
-              blockedPull = true;
-              unapprovedPull = reviewedPull;
-            } : undefined,
+            noteBlockedPullHead: dismissed || held ? noteUnapproved : undefined,
+            noteApprovalPolicyDenied: noteUnapproved,
             nativeBlock: nativeAction ? { action: payload.action, notify: (sha) => {
               nativeDeniedHead = sha;
               blockedPull = true;

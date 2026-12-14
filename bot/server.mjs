@@ -247,7 +247,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (laneConfig.mergeLaneEnabled) shepherd = new Shepherd({ github, store, secrets, log });
   }
   const scheduler = new Scheduler({ store, github, publisher, mirror, verdict, approval, approvalGate,
-    runnerUrl, mode, admission, concurrency, retentionDays, workRoot, sessionsRoot, log, shepherd, revision,
+    runnerUrl, mode, requestedMode, admission, concurrency, retentionDays, workRoot, sessionsRoot, log, shepherd, revision,
     batchAuthor, batchMirror, ...batchConfig, ...laneConfig,
     reconcileIntervalMs: Number(env.RECONCILE_INTERVAL_MS ?? 60000),
     fastCiChecks: (env.REVIEW_FAST_CI_CHECKS ?? '').split(',').map((name) => name.trim()).filter(Boolean),

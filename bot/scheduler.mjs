@@ -59,14 +59,15 @@ function safeErrorCause(error, depth = 0) {
 
 export class Scheduler {
   constructor({ store, github, publisher, mirror, verdict, approval, admission, fetchImpl = fetch, runnerUrl = 'http://runner:8081', mode = 'advisory',
-    concurrency = 2, retentionDays = 180, workRoot = '/work', sessionsRoot = '/sessions', now = Date.now, log = () => {},
+    requestedMode = mode, concurrency = 2, retentionDays = 180, workRoot = '/work', sessionsRoot = '/sessions',
+    now = Date.now, log = () => {},
     shepherd = null, approvalGate = null, revision = null, batchAuthor = null, batchMirror = null, batchMaxSize = 5,
     batchCollectSeconds = 180, batchEnabled = false, mergeLaneEnabled = true, batchReadProof, batchConfirmTree, readMergeDrain = async () => null,
     reconcileIntervalMs = 60000, fastCiChecks = [] }) {
     if (typeof mergeLaneEnabled !== 'boolean') throw new Error('Invalid mergeLaneEnabled');
     if (!Number.isInteger(reconcileIntervalMs) || reconcileIntervalMs < 60000 || reconcileIntervalMs > 300000) throw new Error('Invalid reconcile interval (60000–300000 ms)');
     Object.assign(this, { store, github, publisher, mirror, verdict, approval, admission, fetch: fetchImpl, runnerUrl, mode, concurrency,
-      retentionDays, workRoot, sessionsRoot, now, log, revision, readMergeDrain, reconcileIntervalMs, mergeLaneEnabled, approvalGate });
+      requestedMode, retentionDays, workRoot, sessionsRoot, now, log, revision, readMergeDrain, reconcileIntervalMs, mergeLaneEnabled, approvalGate });
     this.shepherd = mergeLaneEnabled ? shepherd : null;
     this.lastReconcileAt = 0;
     this.lastReconcileOkAt = null;
@@ -340,11 +341,13 @@ export class Scheduler {
       for (const operation of this.deliveryOperations(delivery.event, payload, {
         appId: this.github.appId, now: this.now(), completed,
       })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
-      if (this.mode === 'approve' && payload.repository?.full_name === this.github.repo
-        && ((delivery.event === 'pull_request' && ['edited', 'labeled', 'unlabeled'].includes(payload.action))
-          || delivery.event === 'pull_request_review')) {
-        await this.refreshApprovalOnActivity(pr?.number ?? payload.number, pr?.head?.sha);
-      }
+    }
+    // Readiness controls execution and publication, not whether we retain the
+    // triggering delivery's work while an approve deployment is degraded.
+    if (this.requestedMode === 'approve' && payload.repository?.full_name === this.github.repo
+      && ((delivery.event === 'pull_request' && ['edited', 'labeled', 'unlabeled'].includes(payload.action))
+        || (delivery.event === 'pull_request_review' && ['submitted', 'edited', 'dismissed'].includes(payload.action)))) {
+      await this.refreshApprovalOnActivity(pr?.number ?? payload.number, pr?.head?.sha);
     }
     this.store.processedDelivery(id, this.now());
   }

@@ -2225,7 +2225,8 @@ test('a late PR description edit cannot settle a judged same-head fix', async (t
   assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
 });
 
-for (const scenario of ['current', 'old', 'old-then-blocked', 'old-then-exhausted', 'old-then-current-exhausted', 'old-then-running']) {
+for (const scenario of ['current', 'old', 'old-then-blocked', 'old-then-exhausted', 'old-then-current-exhausted',
+  'old-then-running', 'old-admission-advisory', 'old-admission-off']) {
   test(`same-head PR activity handles approval policy: ${scenario}`, async (t) => {
     const stale = scenario !== 'current';
     const f = await fixture(t, { mergeLaneEnabled: false, mode: 'approve' });
@@ -2256,11 +2257,15 @@ for (const scenario of ['current', 'old', 'old-then-blocked', 'old-then-exhauste
       'the sweep does not queue a migration review');
     if (stale) assert.throws(() => f.scheduler.approvalCheckpoint(row), /publication_cancelled/u);
 
-    f.store.receiveDelivery('approval-policy-edit', 'pull_request', minimalPayload({
-      action: 'edited', repository: { full_name: f.github.repo }, pull_request: pr,
-    }), f.scheduler.now());
+    if (scenario.startsWith('old-admission-')) f.scheduler.mode = scenario.split('-').at(-1);
+    const edit = minimalPayload({ action: 'edited', repository: { full_name: f.github.repo }, pull_request: pr });
+    f.store.receiveDelivery('approval-policy-edit', 'pull_request', edit, f.scheduler.now());
     await f.scheduler.processDelivery('approval-policy-edit');
     const active = f.store.active(1);
+    f.store.receiveDelivery('approval-policy-repeated-edit', 'pull_request', edit, f.scheduler.now());
+    await f.scheduler.processDelivery('approval-policy-repeated-edit');
+    assert.equal(f.store.active(1)?.id, active?.id, 'repeat activity does not replace queued migration work');
+    f.scheduler.mode = 'approve';
     if (!stale || scenario === 'old-then-current-exhausted') {
       assert.equal(active, undefined);
       return;

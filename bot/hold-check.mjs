@@ -102,7 +102,7 @@ function snapshot(members) {
 }
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', acceptApproval, publishStatus, noteBlockedPullHead,
-  signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, settleGroup = (resolve) => resolve(),
+  signedVeto, nativeBlock, noteApprovalPolicyDenied, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, settleGroup = (resolve) => resolve(),
   rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
@@ -161,6 +161,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', acce
   let confirmedVeto = false;
   let nativeDeniedHead;
   let unapprovedPull;
+  let oldPolicyPull;
   let headChanged = false;
   const noteHeadChange = (number, sha) => {
     if (!onPullHeadChanged || number !== pull.number || !SHA.test(sha) || sha === target) return;
@@ -224,10 +225,11 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', acce
       if (data.length < 100) { complete = true; break; }
     }
     requireData(complete, 'Review pagination limit exceeded');
-    const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha
-      && (!acceptApproval || acceptApproval(latest.review));
+    const exactApproval = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha;
+    const approved = exactApproval && (!acceptApproval || acceptApproval(latest.review));
     if (!approved && sha === target) {
       unapprovedPull = number;
+      if (exactApproval) oldPolicyPull = number;
       if (signedVeto && number === pull.number
         && latest?.review.state === 'DISMISSED' && latest.review.commit_id === sha) confirmedVeto = true;
     }
@@ -416,6 +418,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', acce
         if (pullHeadBlocked || unapprovedPull !== undefined) {
           noteBlockedPullHead?.(pullHeadBlocked ? undefined : unapprovedPull);
         }
+        if (oldPolicyPull !== undefined) noteApprovalPolicyDenied?.(oldPolicyPull);
         if (nativeDeniedHead !== undefined) nativeBlock.notify(nativeDeniedHead);
         entries ??= await readQueue(github, repo, reviewApp ? 'main' : base, observeQueuePage);
         // An exact built SHA proves deny-only provenance, even if a different
