@@ -405,8 +405,8 @@ export class Scheduler {
     if (operation.type === 'markDraft') {
       await this.cancel(operation.pr, 'draft');
       try {
-        return await this.publisher.draft(operation.pr, operation.head_sha, async () => {
-          const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
+        return await this.publisher.draft(operation.pr, operation.head_sha, async (_phase, observedPull) => {
+          const pr = observedPull ?? await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
           if (pr.base?.ref !== 'main' || pr.state !== 'open' || !pr.draft || pr.head.sha !== operation.head_sha) throw new Error('publication_cancelled');
         });
       } catch (error) { if (error.message !== 'publication_cancelled') throw error; }
@@ -971,8 +971,8 @@ export class Scheduler {
     this.polling.set(row.id, work);
     return work;
   }
-  async checkpoint(row, review) {
-    if (!await this.publicationFence(row, review)) throw new Error('publication_cancelled');
+  async checkpoint(row, review, observedPull) {
+    if (!await this.publicationFence(row, review, observedPull)) throw new Error('publication_cancelled');
   }
   async executionFence(row) {
     return Boolean(await this.#executionPr(row));
@@ -996,7 +996,7 @@ export class Scheduler {
       .finally(() => { if (this.pendingCancels.get(row.id) === reason) this.pendingCancels.delete(row.id); });
     return false;
   }
-  async publicationFence(row, review) {
+  async publicationFence(row, review, observedPull) {
     if (this.frozenCarrier(row.pr)) return false;
     if (this.mode === 'off' || this.admission?.state?.mode === 'off'
       || !['queued', 'running', 'publishing'].includes(this.store.review(row.id).status)) return false;
@@ -1004,7 +1004,7 @@ export class Scheduler {
       await this.cancel(row.pr, this.pendingCancels.get(row.id));
       return false;
     }
-    const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`);
+    const pr = observedPull ?? await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`);
     if (this.mode === 'off' || this.admission?.state?.mode === 'off'
       || !['queued', 'running', 'publishing'].includes(this.store.review(row.id).status)) return false;
     if (this.pendingCancels.has(row.id)) {
@@ -1324,7 +1324,7 @@ export class Scheduler {
     });
   }
   async #publishNow(row, review) {
-    const guard = () => this.checkpoint(row, review);
+    const guard = (_phase, observedPull) => this.checkpoint(row, review, observedPull);
     await guard();
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();

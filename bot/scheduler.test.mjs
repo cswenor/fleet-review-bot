@@ -1826,8 +1826,12 @@ test('stalled mirror fetch aborts, records neutral timeout, and leaves serialize
 test('unverified fallback head completes the expected check as neutral with a stale-ref summary', async (t) => {
   const f = await fixture(t);
   const patches = [];
-  const publisher = new Publisher({ github: { ...f.github, request: async (method, path, body) => {
-    patches.push({ method, path, body });
+  const publisher = new Publisher({ github: { ...f.github, request: async (method, path, body, guard) => {
+    if (method === 'GET' && path.includes('/pulls?state=open')) {
+      return [{ number: 1, head: { sha: sha('c') } }];
+    }
+    await guard?.('before_send');
+    if (method === 'PATCH') patches.push({ method, path, body });
   } }, store: f.store });
   f.scheduler.publisher.terminal = publisher.terminal.bind(publisher);
   const mirror = new Mirror({ github: { token: async () => 'fixture-token' },

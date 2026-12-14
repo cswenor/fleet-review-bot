@@ -65,7 +65,7 @@ function headPublicationFixture() {
   app.cachedToken = { token: 'fixture-token', expiresAt: Infinity };
   f.publisher.github = app;
   const row = { id: 1, check_run_id: 10, pr: 1, head_sha: head };
-  return { ...f, row, pulls, attempts, reads, publish: () => f.publisher.completed(row, f.review, diff),
+  return { ...f, row, pulls, attempts, reads, publish: (guard) => f.publisher.completed(row, f.review, diff, guard),
     setOpen: (...numbers) => { open = numbers.map(pulls); },
     setOnPatch: (fn) => { onPatch = fn; }, setOnRead: (fn) => { onRead = fn; } };
 }
@@ -100,6 +100,14 @@ test('each PATCH retry rechecks head membership before serializing the conclusio
   await f.publisher.updateEvidence({ ...f.row, conclusion: 'failure' }, f.review);
   assert.equal(f.attempts.length, 3);
   assert.match(f.attempts[2].body.output.summary, /#1.*#2/u);
+});
+
+test('a peer arriving during the check context guard is included in the publication decision', async () => {
+  const f = headPublicationFixture();
+  assert.equal(await f.publish((phase) => {
+    if (phase === 'before_send') f.setOpen(1, 2);
+  }), 'failure');
+  assert.deepEqual(f.attempts.map(({ body }) => body.conclusion), ['failure']);
 });
 
 test('an unrelated closure cannot make a full first page prove a unique head', async () => {

@@ -1,5 +1,5 @@
 import { BUILDER_BOT, REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
-import { githubRequestNotDispatched, headPublicationBlock } from './github-app.mjs';
+import { githubRequestNotDispatched, observeHeadPublication } from './github-app.mjs';
 import { prContextDigest, requiresCurrentPrContext } from './evidence.mjs';
 
 const DISABLE = `mutation($input: DisablePullRequestAutoMergeInput!) {
@@ -43,6 +43,9 @@ export class Approval {
     await guard();
     const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`, undefined, guard);
     await guard();
+    return this.#validatePull(pr, row, review);
+  }
+  #validatePull(pr, row, review) {
     if (pr.state !== 'open') throw new Error('approval_closed');
     if (pr.draft) throw new Error('approval_draft');
     if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('approval_target_changed');
@@ -151,9 +154,13 @@ export class Approval {
         approvalBlocked = 'human_reviews_unavailable';
       }
       if (!approvalBlocked) {
-        const block = await headPublicationBlock(this.github, row.pr, row.head_sha);
-        if (!block) {
-          await mutationGuard();
+        await mutationGuard();
+        const { pull, block } = await observeHeadPublication(this.github, row.pr, row.head_sha);
+        if (pull) {
+          await guard();
+          if (this.mode !== 'approve') throw new Error('approval_admission_failed');
+          // Check the context from the same observation that proved uniqueness.
+          this.#validatePull(pull, row, review);
           sendAuthorized = true;
           return;
         }

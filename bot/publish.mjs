@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
-import { githubRequestNotDispatched, headPublicationBlock } from './github-app.mjs';
+import { githubRequestNotDispatched, observeHeadPublication } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
@@ -163,11 +163,15 @@ export class Publisher {
       await this.github.request(method, path, body, guard, options);
       return null;
     }
-    let block = null;
+    let block;
     await this.github.request(method, path, body, async (phase) => {
-      if (phase !== 'before_send') return guard(phase);
-      block = await headPublicationBlock(this.github, pr, head, options);
       await guard(phase);
+      if (phase !== 'before_send') return;
+      const observation = await observeHeadPublication(this.github, pr, head, options);
+      block = observation.block;
+      // Use the member from the final observation; a second API read would
+      // widen the interval in which the cohort can change before publication.
+      if (observation.pull) await guard(phase, observation.pull);
       // The client serializes after this guard on every transport attempt.
       body.conclusion = block ? 'failure' : conclusion;
       body.output = block ? this.#blockedOutput(output, head, block) : output;

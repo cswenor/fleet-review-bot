@@ -28,7 +28,7 @@ async function fixture(t, options = {}) {
     async request(method, path, body, fence = guard) {
       await fence('before_send'); calls.push({ method, path, body });
       if (method === 'GET' && path.includes('/pulls?')) {
-        return options.openPulls ? options.openPulls(pr) : [{ number: 2, head: { sha: HEAD } }];
+        return options.openPulls ? options.openPulls(pr) : [{ ...structuredClone(pr), number: 2 }];
       }
       if (method === 'GET') return structuredClone(pr);
       if (method === 'POST') {
@@ -80,12 +80,19 @@ test('a same-head draft peer withholds approval without consuming the PR verdict
 test('PR context changed during membership discovery is checked by the final approval fence', async (t) => {
   const f = await fixture(t, { openPulls: (pr) => {
     pr.body = 'New requirements';
-    return [{ number: 2, head: { sha: HEAD } }];
+    return [{ ...structuredClone(pr), number: 2 }];
   } });
   f.report.sameHeadRereview = true;
   f.report.pr_context_sha256 = prContextDigest(f.pr);
   assert.equal((await approve(f)).outcome, 'failed:pr_context_changed');
   assert.equal(posts(f).length, 0);
+});
+
+test('approval observes membership after its last single-PR lookup', async (t) => {
+  const f = await fixture(t);
+  await approve(f);
+  assert.match(f.calls.at(-2).path, /\/pulls\?state=open/u);
+  assert.equal(f.calls.at(-1).body.event, 'APPROVE');
 });
 
 for (const scope of [{ sameHeadRereview: true }, { carry: { kind: 'deferral_settlement' } },

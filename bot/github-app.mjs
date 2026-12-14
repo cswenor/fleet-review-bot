@@ -8,8 +8,8 @@ import { GitHubBudgetDeferred, githubPriority, withGitHubPriority } from './gith
 const ACCEPT = 'application/vnd.github+json';
 const API_VERSION = '2026-03-10';
 
-export async function headPublicationBlock(github, pr, head, { cachedTokenOnly } = {}) {
-  const unknown = 'Could not verify a unique open PR for this head SHA; retry with /rereview.';
+export async function observeHeadPublication(github, pr, head, { cachedTokenOnly } = {}) {
+  const unknown = { block: 'Could not verify a unique open PR for this head SHA; retry with /rereview.' };
   let open;
   try {
     open = await github.request('GET', `/repos/${github.repo}/pulls?state=open&per_page=100`, undefined,
@@ -19,14 +19,14 @@ export async function headPublicationBlock(github, pr, head, { cachedTokenOnly }
   }
   if (!Array.isArray(open)) return unknown;
   // Offset pagination could skip a peer when an unrelated open PR closes.
-  if (open.length >= 100) return 'Cannot verify a unique head with 100 or more open PRs; reduce the open PR count and use /rereview.';
+  if (open.length >= 100) return { block: 'Cannot verify a unique head with 100 or more open PRs; reduce the open PR count and use /rereview.' };
   const matches = [];
   for (const pull of open) {
     if (!Number.isSafeInteger(pull?.number) || typeof pull.head?.sha !== 'string') return unknown;
-    if (pull.head.sha === head) matches.push(pull.number);
+    if (pull.head.sha === head) matches.push(pull);
   }
-  if (matches.length > 1) return `Head SHA shared by PRs ${matches.map(number => `#${number}`).join(', ')}; push a distinct commit.`;
-  return matches[0] === pr && matches.length === 1 ? null : unknown;
+  if (matches.length > 1) return { block: `Head SHA shared by PRs ${matches.map(({ number }) => `#${number}`).join(', ')}; push a distinct commit.` };
+  return matches[0]?.number === pr && matches.length === 1 ? { pull: matches[0] } : unknown;
 }
 
 // Private provenance distinguishes local admission and nested auth from a target response.

@@ -34,7 +34,7 @@ async function fixture(t, initialHead = "c".repeat(40), { carry = false } = {}) 
       await guard?.("before_send");
       if (method === "GET" && path.includes("/pulls?state=open")) {
         if (membershipUnavailable) throw new Error("github_timeout");
-        return [{ number: 1, head: { sha: head } }];
+        return [{ number: 1, ...await github.request("GET", "/pulls/1") }];
       }
       if (method === "GET" && path.endsWith("/pulls/1")) {
         return {
