@@ -3369,6 +3369,35 @@ for (const draftConclusion of ['skipped', 'neutral']) {
   });
 }
 
+test('returning to a previously marked draft head corrects only its passing marker', async t => {
+  const f = await fixture(t);
+  const marker = { id: 101, app: { id: f.github.appId }, head_sha: sha('c'),
+    external_id: `draft:1:${sha('c')}`, status: 'completed', conclusion: 'skipped' };
+  const sibling = { ...marker, id: 102, external_id: `draft:2:${sha('c')}` };
+  const patches = [];
+  f.github.paginate = async () => [sibling, marker];
+  f.github.request = async (method, path, body) => {
+    if (method === 'GET') return { state: 'open', draft: true, base: { ref: 'main' }, head: { sha: sha('c') } };
+    assert.equal(method, 'PATCH');
+    assert.equal(path, `/repos/${f.github.repo}/check-runs/${marker.id}`);
+    patches.push(body);
+    Object.assign(marker, body);
+    return marker;
+  };
+  f.scheduler.publisher = new Publisher({ github: f.github, store: f.store });
+  const mark = () => f.scheduler.handle({ type: 'markDraft', pr: 1, head_sha: sha('c') });
+
+  await mark();
+  assert.equal(marker.conclusion, 'skipped');
+  seedEarlierBlocker(f);
+  await mark();
+  await mark();
+
+  assert.deepEqual(patches.map(({ status, conclusion }) => [status, conclusion]), [['completed', 'failure']]);
+  assert.equal(marker.external_id, `draft:1:${sha('c')}`);
+  assert.equal(sibling.conclusion, 'skipped');
+});
+
 function captureTerminalPatches(f) {
   const patches = [];
   const publisher = new Publisher({ store: f.store, github: { ...f.github, request: async (method, path, body) => {
