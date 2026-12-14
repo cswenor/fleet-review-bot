@@ -203,6 +203,10 @@ file, category, title and failure scenario. The line may move. Missing or
 conflicting origin evidence keeps the finding open and blocking. This check
 does not change previously completed results. P2/P3 are visible in reviews
 and checks; they never require a fix, deferral or reply.
+A qualifying clean rebase carry keeps settled policy downgrades advisory in
+the check even if trusted `priorResolvedMin` increases. The carry does not
+settle new downgrades; fresh reviews use the current trusted threshold.
+Other carry and approval requirements still apply.
 
 An unchanged-baseline claim must also match the original blocker under that
 finding ID: same file, category, title, and scenario. The cited line may move.

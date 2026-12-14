@@ -190,12 +190,15 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
   assert.equal((await service.carry(review)).decision, 'approve');
   service.mirror.thresholds = async () => ({ ...thresholds, priorResolvedMin: 1 });
   const carried = await service.carry(review);
-  assert.equal(carried.decision, 'ambiguous');
-  assert.deepEqual(carried.validatedPolicyReclassifiedIds, ['F1']);
-  assert.equal(calls, 2, 'clean rebase carry re-scores without another hosted request');
+  assert.equal(carried.decision, 'approve');
+  assert.deepEqual(carried.validatedPolicyReclassifiedIds, ['F1', 'F2']);
+  assert.equal(calls, 2, 'clean rebase carry does not ask the judge again');
+  const fresh = await service.evaluate(review);
+  assert.equal(fresh.decision, 'block');
+  assert.deepEqual(fresh.validatedPolicyReclassifiedIds, ['F1']);
   service.mirror.policyChanges = async () => { throw new Error('policy_unavailable'); };
   assert.equal((await service.evaluate(review)).reason, 'verdict_unavailable');
-  assert.equal(calls, 2, 'missing trusted policy evidence never reaches the judge');
+  assert.equal(calls, 3, 'missing trusted policy evidence never reaches the judge');
 });
 
 test('fresh advisory ratings require a valid verdict but only verified fixes settle durably', async (t) => {
@@ -257,7 +260,7 @@ test('a rejected legacy criterion claim can use a separately eligible temporary 
     resolution_reason: 'Current criterion at .github/review-policy.md:2.' }];
   review.result.policyReclassifiedIds = review.result.freshPolicyFallbackIds = [blocker.id];
   service.mirror.policyChanges = async () => ({ F1: '-Old criterion\n+New criterion' });
-  for (const confidence of [0.01, 1]) {
+  for (const confidence of [0.01, 0.99]) {
     service.judgeImpl = async ({ body }) => {
       assert.ok(body.questions.policy_reclassified_F1);
       return { model: thresholds.model, answers: { ...answers, policy_reclassified_F1: { noul: confidence } } };
@@ -269,17 +272,32 @@ test('a rejected legacy criterion claim can use a separately eligible temporary 
     assert.equal(next.verdict.decision, 'approve');
     store.recordVerdict(row, next);
     store.completePublication(row, next, 'success', 2);
-    const temporary = confidence < 1;
+    const temporary = confidence < thresholds.priorResolvedMin;
     assert.deepEqual(store.findings(1, true).map(({ id }) => id), temporary ? [blocker.id] : []);
     assert.deepEqual(JSON.parse(store.review(row.id).result_json).result.freshPolicyReclassifiedIds,
       temporary ? [blocker.id] : undefined);
     if (!temporary) {
-      next.verdict.answers = { ...answers, policy_reclassified_F1: { noul: 0.99 } };
-      next.carry = { main_sha: revision };
+      const rebasedHead = 'c'.repeat(40);
+      const carried = { ...JSON.parse(store.review(row.id).result_json),
+        carried_forward_from: sha, carry: { main_sha: revision }, head_sha: rebasedHead };
+      service.mirror.thresholds = async () => { throw new Error('Missing thresholds'); };
+      service.judgeImpl = () => assert.fail('Carry must not call the judge');
+      const unavailable = await service.carry(carried);
+      assert.equal(unavailable.decision, 'ambiguous');
+      assert.match(buildCheckOutput({ ...carried, verdict: unavailable }).summary, /\| F1 \| P2 \| still_open \|/u);
+      const rebased = store.update(store.enqueue({ ...request, head_sha: rebasedHead }, 3).id, { status: 'running' });
+      store.publicationIntent(rebased, carried);
       service.mirror.thresholds = async () => ({ ...thresholds, priorResolvedMin: 1 });
-      const carried = await service.carry(next);
-      assert.equal(carried.decision, 'ambiguous', 'stricter thresholds cannot activate temporary eligibility on a carried head');
-      assert.deepEqual(carried.validatedPolicyReclassifiedIds, []);
+      carried.verdict = await service.carry(carried);
+      store.recordVerdict(rebased, carried);
+      assert.equal(carried.verdict.decision, 'approve');
+      store.completePublication(rebased, carried, 'success', 4);
+      assert.deepEqual(store.findings(1, true), []);
+      const [settled] = store.findings(1);
+      const saved = JSON.parse(store.review(rebased.id).result_json);
+      assert.match(buildCheckOutput(saved).summary,
+        new RegExp(`\\| ${settled.id} \\| ${settled.severity} \\| ${settled.status} \\|`, 'u'));
+      assert.equal(settled.severity, 'P2');
     }
   }
 });

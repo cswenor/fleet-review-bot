@@ -92,20 +92,24 @@ export class VerdictService {
     }
   }
   async carry(review) {
+    // Carry admits completed reviews only, excluding temporary policy ratings.
+    // The source verdict's validated downgrades already settled in the ledger.
+    const settledPolicyIds = review.verdict?.validatedPolicyReclassifiedIds;
+    const settlements = settledPolicyIds?.length ? { validatedPolicyReclassifiedIds: settledPolicyIds } : {};
     try {
       const thresholds = await this.mirror.thresholds(review.carry.main_sha);
-      const { validatedPolicyReclassifiedIds, validatedCodeFixIds, validatedBaselineIds, ...verdict } = review.verdict;
-      const rescored = score(review, verdict, thresholds, settlementInputs(review),
-        { eligibleFixIds: validatedCodeFixIds ?? [], policy: validatedPolicyReclassifiedIds, carry: true });
-      // Do not change finding history by carrying a verdict under stricter thresholds.
-      if (validatedPolicyReclassifiedIds?.some((id) => !rescored.validatedPolicyReclassifiedIds?.includes(id))
-        || validatedCodeFixIds?.some((id) => !rescored.validatedCodeFixIds?.includes(id))
+      const { validatedCodeFixIds, validatedBaselineIds, ...verdict } = review.verdict;
+      const inputs = settlementInputs(review);
+      inputs.policyIds = inputs.policyIds.filter((id) => !settledPolicyIds?.includes(id));
+      const rescored = score(review, verdict, thresholds, inputs,
+        { eligibleFixIds: validatedCodeFixIds ?? [], carry: true });
+      if (validatedCodeFixIds?.some((id) => !rescored.validatedCodeFixIds?.includes(id))
         || validatedBaselineIds?.length) {
-        return { ...verdict, thresholds, ...rescored, decision: 'ambiguous' };
+        rescored.decision = 'ambiguous';
       }
-      return { ...verdict, thresholds, ...rescored };
+      return { ...verdict, thresholds, ...rescored, ...settlements };
     } catch {
-      return { decision: 'ambiguous', reason: 'verdict_unavailable', request_ids: [] };
+      return { decision: 'ambiguous', reason: 'verdict_unavailable', request_ids: [], ...settlements };
     }
   }
 }
