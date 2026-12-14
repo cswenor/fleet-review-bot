@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { canCarryForward, fingerprintDiff, rollbackRemovedPaths } from './carry-forward.mjs';
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { exportWorkspace } from './workspace.mjs';
+import { exportWorkspace, lookupTreeFiles } from './workspace.mjs';
 import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
@@ -159,6 +159,7 @@ export class Mirror {
     const prior = JSON.parse(previous.result_json);
     if (!prior.result?.pass || !['approve', 'block'].includes(prior.verdict?.decision) || prior.verdict.reason
       || prior.baseline_origin_rejected_ids?.length || prior.result.freshPolicyReclassifiedIds?.length
+      || prior.unverifiedResolvedIds?.some((id) => prior.unknownOriginalSourceIds?.includes(id))
       || prior.pr_context_sha256 !== prContextDigest(pr)
       || !matchesReviewRoute(prior, this.reviewModel, this.reviewThinking, this.reviewRound1Thinking)) return null;
     return prior;
@@ -188,7 +189,7 @@ export class Mirror {
           if (removed === null) return null;
           if (removed.length) {
             try {
-              if ((await git('--literal-pathspecs', 'ls-tree', '-z', row.head_sha, '--', ...removed)).length) return null;
+              if ((await lookupTreeFiles(git, row.head_sha, removed)).size) return null;
             } catch (error) {
               if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
               return null;
@@ -254,6 +255,7 @@ export class Mirror {
       await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
         originalArtifactIds: exported.originalArtifactIds,
+        unknownOriginalSourceIds: exported.unknownOriginalSourceIds,
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
         policy, review_route,
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
