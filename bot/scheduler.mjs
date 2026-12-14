@@ -958,8 +958,9 @@ export class Scheduler {
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
       return;
     }
-    this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now() });
-    await this.publisher.terminal(row, 'neutral', reason);
+    const conclusion = row.attempt >= 2 && this.store.findings(row.pr, true).length ? 'failure' : 'neutral';
+    this.store.update(row.id, { status: 'failed', reason, conclusion, finished_at: this.now() });
+    await this.publisher.terminal(row, conclusion, reason);
     if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),
       reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) });
   }
