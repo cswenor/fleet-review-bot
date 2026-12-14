@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep settled policy downgrades advisory when a qualifying clean rebase carries a review across a stricter verdict threshold (Fleet TASK-219).
+
 - Keep blockers open when a judge-validated policy downgrade does not match the original finding or its origin is missing (Fleet TASK-355).
 
 - Keep blockers open when an unchanged-baseline claim does not match the original finding or its origin is missing. Use a full review on the next run rather than reusing that blocked result.
