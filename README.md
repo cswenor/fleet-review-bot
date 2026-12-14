@@ -122,14 +122,22 @@ finishes and wait for a fresh review of the current head before merging. Do
 not rely on the carried result.
 
 **Upgrades that change approval or review-origin rules (Fleet TASK-393):**
-Before upgrading, identify open PRs with a Review App approval under the old
-rules and prevent them from merging. Old same-head approvals can still count
-after the upgrade, even if a re-review is queued or inconclusive. Once the new
-bot is healthy, Main posts `/rereview` on every affected PR. Keep the merge
-freeze in place without blocking review or App approval. Resume merging only
-after a new review passes on the PR's current head and the upgraded App
-publishes a fresh approval for that head. Do not rely on an existing green
-check or approval.
+1. Freeze merges in the affected repositories. Drain in-flight publications
+   and stop the old bot. Before starting the upgraded bot, verify that no
+   old approval writes remain in flight and take a final inventory of open PRs
+   with Review App approvals.
+2. Have a maintainer with GitHub review dismissal permission dismiss every
+   old App approval that could count on each affected PR. Otherwise a
+   same-head `/rereview` can pass and reuse the old approval.
+3. When the upgraded bot is healthy, Main posts `/rereview` on every PR in
+   the inventory that is still open. Keep merges frozen until a new review
+   passes on each affected PR's current head and the App posts a new GitHub
+   approval for that review and head. An existing green check, an adopted
+   approval, or an inconclusive re-review does not satisfy this step.
+
+If publication is still uncertain, dismissal is unavailable, or a fresh
+approval cannot be verified, keep merges frozen and resolve the blocker
+before resuming.
 
 Give the fast PR jobs repository-unique check names: the bot selects by exact name
 and head SHA, not by workflow or App. Do not list checks that depend on the
