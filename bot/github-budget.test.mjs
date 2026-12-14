@@ -68,6 +68,13 @@ test('only receipt revocations can use reserved charge capacity across meters an
   assert.equal(budget.snapshot().revocationReserve.used, 0);
 });
 
+test('oversized revocation reserves are rejected instead of starving ordinary work', (t) => {
+  for (const revocationReserve of [21, 4000]) {
+    assert.throws(() => fixture(t, { limits: {}, revocationReserve }), /Invalid GitHub revocation reserve/u);
+  }
+  assert.throws(() => fixture(t, { revocationReserve: 4 }), /Invalid GitHub revocation reserve/u);
+});
+
 test('wire capacity and server backoff still constrain receipt revocations', (t) => {
   const { budget, at } = fixture(t, { revocationReserve: 1 });
   for (let i = 0; i < 7; i++) budget.settle(budget.reserve('merge'), { status: 304 });

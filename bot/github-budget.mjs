@@ -5,6 +5,7 @@ const priorities = ['presentation', 'review', 'merge'];
 const context = new AsyncLocalStorage();
 const MINUTE = 60_000;
 const WINDOW = 61 * MINUTE;
+const MAX_REVOCATION_RESERVE = 20;
 const DEFAULTS = {
   presentation: { charge: 2000, wire: 4000, floor: 1500 },
   review: { charge: 3200, wire: 8000, floor: 800 },
@@ -65,7 +66,8 @@ export class GitHubBudget {
       }
     }
     const { charge, wire } = this.limits.merge;
-    if (!integer(revocationReserve) || revocationReserve > Math.min(charge, wire)) {
+    if (!integer(revocationReserve) || revocationReserve > MAX_REVOCATION_RESERVE
+      || revocationReserve > 0 && revocationReserve >= Math.min(charge, wire)) {
       throw new TypeError('Invalid GitHub revocation reserve');
     }
     this.revocationReserve = revocationReserve;
