@@ -250,7 +250,7 @@ test("a carried-result start timeout records the first publication failure witho
     head_sha: row.head_sha,
     diff: "",
     carried_forward_from: oldHead,
-    carry: { main_sha: "d".repeat(40) },
+    carry: { main_sha: "d".repeat(40), rollback_paths: [] },
     publication_state: "pending",
   });
   scheduler.verdict.carry = async () => previous.verdict;
