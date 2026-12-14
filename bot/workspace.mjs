@@ -250,25 +250,18 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       if (Object.hasOwn(allTargets, path)) allTargets[path].push(`review/${side}/${path}`);
     }
   }
-  const absentOriginalSources = {};
   for (const { id, blocker_origin: origin } of priorFindings?.findings ?? []) {
     if (!/^F[1-9]\d*$/u.test(id) || !/^[0-9a-f]{40}$/u.test(origin?.sha ?? '')) continue;
-    if ((await git('--literal-pathspecs', 'ls-tree', '-z', headSha, '--', origin.file)).length) continue;
-    // The pinned head proves absence even when the historical object cannot be exported.
-    absentOriginalSources[id] = origin.file;
     let content;
     try {
-      const lookup = (sha) => git('--literal-pathspecs', 'ls-tree', '-l', '-z', sha, '--', origin.file);
-      let entry = (await lookup(origin.sha)).toString();
-      // A finding on a deleted line can only have its source in the original base.
-      // An unreadable head is not proof of deletion there.
-      if (!entry && /^[0-9a-f]{40}$/u.test(origin.base_sha ?? '')) entry = (await lookup(origin.base_sha)).toString();
+      if ((await git('--literal-pathspecs', 'ls-tree', '-z', headSha, '--', origin.file)).length) continue;
+      const entry = (await git('--literal-pathspecs', 'ls-tree', '-l', '-z', origin.sha, '--', origin.file)).toString();
       const blob = /^100(?:644|755) blob ([a-f0-9]{40}) +(\d+)\t/u.exec(entry);
       if (!blob || entry.slice(blob[0].length) !== `${origin.file}\0` || Number(blob[2]) > 1024 * 1024) continue;
       content = await git('cat-file', 'blob', blob[1]);
     } catch (error) {
       if (!(error instanceof WorkspaceExportError)) throw error;
-      continue; // No original artifact to support closure.
+      continue; // An unavailable original object cannot prove a deletion.
     }
     if (content.length > budget.limit - budget.used) continue;
     const path = `original/${id}.txt`;
@@ -306,7 +299,6 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     if (entry.isDirectory()) exportedEntries.add(`${path}/`);
   });
   exportedEntries.add('review/inspection.json');
-  await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets,
-    exportedEntries: [...exportedEntries].sort(), absentOriginalSources }, null, 2));
+  await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets, exportedEntries: [...exportedEntries].sort() }, null, 2));
   return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries, delta };
 }

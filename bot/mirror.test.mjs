@@ -14,26 +14,6 @@ const mainSha = 'a'.repeat(40);
 const headSha = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
   approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 };
-
-async function finishReviewFixture(mirror, row, metadata, findings, paths) {
-  const report = { reviewed_sha: row.head_sha, inputs_sufficient: true, prior_findings_checked: true, suggestions: [], findings };
-  const reads = paths.flatMap((path, i) => [
-    { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: `${i}`, toolName: 'read', args: { path } } },
-    { type: 'message', message: { role: 'toolResult', toolCallId: `${i}`, toolName: 'read', isError: false } },
-  ]);
-  const entries = [
-    { type: 'model_change', model: metadata.review_route.model },
-    { type: 'thinking_level_change', thinkingLevel: metadata.review_route.thinking },
-    ...reads,
-    { type: 'message', message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-6.2-sol',
-      stopReason: 'stop', usage: { totalTokens: 10 }, content: [{ type: 'text', text: `\`\`\`json\n${JSON.stringify(report)}\n\`\`\`` }] } },
-    { type: 'custom', customType: 'session_exit', data: { kind: 'normal' } },
-  ];
-  const sessionDir = join(mirror.sessionsRoot, row.run_id);
-  await mkdir(sessionDir, { recursive: true });
-  await writeFile(join(sessionDir, 'session.jsonl'), entries.map((entry) => JSON.stringify(entry)).join('\n'));
-  return mirror.result(row, { exitCode: 0, stdoutTail: '', durationMs: 1 });
-}
 test('mirror defaults to Sol/medium and validates instance review configuration', () => {
   const defaults = new Mirror({ github: {} });
   assert.equal(defaults.reviewModel, 'openai-codex/gpt-6.2-sol');
@@ -197,12 +177,12 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   for (const side of ['base', 'head']) {
     assert.equal(await readFile(join(root, 'work', 'baseline', 'repo', 'review', side, 'baseline.txt'), 'utf8'), 'already broken\n');
   }
-  const originalBlocker = { id: null, file: 'pr-only.txt', severity: 'blocking', category: 'correctness', status: 'new', line: 1,
+  const originalBlocker = { id: null, file: 'pr-only.txt', severity: 'blocking', status: 'new', line: 1,
     title: 'Broken entry point', scenario: 'Original file fails' };
-  const seedBlocker = (ledger, head_sha = stale, base_sha = base) => {
-    const row = ledger.enqueue({ pr: 7, base_ref: 'main', head_sha, due: 0, reason: 'synchronize' }, 1);
+  const seedBlocker = (ledger) => {
+    const row = ledger.enqueue({ pr: 7, base_ref: 'main', head_sha: stale, due: 0, reason: 'synchronize' }, 1);
     const review = { result: { pass: true }, findings: [{ ...originalBlocker }] };
-    const running = ledger.update(row.id, { status: 'running', base_sha });
+    const running = ledger.update(row.id, { status: 'running' });
     ledger.publicationIntent(running, review);
     ledger.completePublication(running, review, 'failure', 2);
     return row;
@@ -369,29 +349,6 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const stillAbsent = await mirror.carry(afterClean, rollbackPrior, pr);
   assert.equal(stillAbsent.carried_forward_from, followup);
 
-  const reviewDeletion = async (run_id, blocker, resolution_reason, status = 'resolved') => {
-    const row = { ...sameHead, head_sha: followup, run_id };
-    const metadata = await mirror.prepare(row, pr, [blocker], first, null);
-    return finishReviewFixture(mirror, row, metadata,
-      [{ ...originalBlocker, id: blocker.id, status, resolution_reason }],
-      ['review/diff.patch', 'review/head/feature.txt']);
-  };
-  const historicalBlocker = deletionPriors[0];
-  const useAlternateCitation = `Removed ${originPath}; see the replacement in review/head/feature.txt:1.`;
-  const missingOriginal = { ...historicalBlocker,
-    blocker_origin: { ...historicalBlocker.blocker_origin, sha: 'f'.repeat(40) } };
-  const missingBlob = await reviewDeletion('missing-original-object', missingOriginal, useAlternateCitation);
-  assert.deepEqual(missingBlob.absentOriginalSources, { F1: 'pr-only.txt' });
-  assert.deepEqual(missingBlob.result.reasons, ['prior_findings_incomplete']);
-  assert.deepEqual(missingBlob.findings, []);
-  const keptOpen = await reviewDeletion('missing-original-kept-open', missingOriginal, '', 'still_open');
-  assert.equal(keptOpen.result.pass, true);
-  assert.equal(keptOpen.findings[0].status, 'still_open');
-  const fileOnly = await reviewDeletion('file-only-citation', historicalBlocker, `Removed ${originPath}.`);
-  assert.deepEqual(fileOnly.result.reasons, ['prior_findings_incomplete']);
-  const lineLess = await reviewDeletion('file-reference-and-citation', historicalBlocker, useAlternateCitation);
-  assert.equal(lineLess.result.pass, true);
-
   const rollbackHead = { ...sameHead, head_sha: followup };
   function completeReview(report, reason, ledger = store) {
     const row = ledger.enqueue({ ...rollbackHead, due: 0, reason }, 0);
@@ -400,25 +357,17 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     ledger.completePublication(running, report, 'success', 3);
     return ledger.latest(rollbackHead.pr);
   }
-  const structuralLedger = new Store(':memory:');
-  t.after(() => structuralLedger.close());
-  const deletedHead = (await mirror.git('-c', 'user.name=Example', '-c', 'user.email=example@example.invalid',
-    'commit-tree', `${current}^{tree}`, '-p', stale, '-m', 'Delete the blocked file')).trim();
-  seedBlocker(structuralLedger, deletedHead, stale);
-  const [baseSideBlocker] = structuralLedger.findings(7, true);
-  const baseSideFix = await reviewDeletion('base-side-source', baseSideBlocker, useAlternateCitation);
-  assert.equal(baseSideFix.result.pass, true, 'the original review base retains the source');
-  assert.equal(await readFile(join(root, 'work', 'base-side-source', 'repo', originPath), 'utf8'),
-    'original broken entry point\n');
-
-  const rejectedFix = completeReview({ ...baseSideFix, verdict: { decision: 'block' } }, 'rerequested', structuralLedger);
-  assert.deepEqual(JSON.parse(rejectedFix.result_json).rollback_removed_paths, []);
-  assert.deepEqual(structuralLedger.findings(7, true).map(({ id }) => id), ['F1']);
-  const structuralPrior = completeReview({ ...baseSideFix, verdict: { decision: 'approve', validatedCodeFixIds: ['F1'] } },
-    'rerequested', structuralLedger);
-  assert.deepEqual(structuralLedger.findings(7, true), []);
-  assert.deepEqual(JSON.parse(structuralPrior.result_json).rollback_removed_paths, ['pr-only.txt']);
-  assert.equal((await mirror.carry(afterClean, structuralPrior, pr)).carried_forward_from, followup);
+  const fileOnlyLedger = new Store(':memory:');
+  t.after(() => fileOnlyLedger.close());
+  seedBlocker(fileOnlyLedger);
+  const fileOnlyReceipt = JSON.parse(rollbackPrior.result_json);
+  fileOnlyReceipt.findings[0].resolution_reason = `Removed \`${originPath}\`; see the replacement in feature.txt:1.`;
+  const rejectedFileOnly = completeReview({ ...structuredClone(fileOnlyReceipt), verdict: { decision: 'block' } },
+    'rerequested', fileOnlyLedger);
+  assert.deepEqual(JSON.parse(rejectedFileOnly.result_json).rollback_removed_paths, []);
+  const fileOnlyPrior = completeReview(fileOnlyReceipt, 'rerequested', fileOnlyLedger);
+  assert.deepEqual(JSON.parse(fileOnlyPrior.result_json).rollback_removed_paths, ['pr-only.txt']);
+  assert.equal((await mirror.carry(afterClean, fileOnlyPrior, pr)).carried_forward_from, followup);
 
   const rollbackReceipt = { ...JSON.parse(rollbackPrior.result_json), rollback_removed_paths: ['other-removed.txt'] };
   const legacyRollback = completeReview(structuredClone(rollbackReceipt), 'synchronize');
@@ -449,7 +398,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal((await mirror.carry(restored, deltaPrior, pr)).base_sha, restoredBase,
     'the normalized patch alone still permits carry');
   assert.equal(await mirror.carry(restored, rollbackPrior, pr), null);
-  assert.equal(await mirror.carry(restored, structuralPrior, pr), null, 'the line-less reference retained the rollback dependency');
+  assert.equal(await mirror.carry(restored, fileOnlyPrior, pr), null, 'the file-only reference retains the rollback dependency');
   const carriedRollback = { ...rollbackPrior, head_sha: mergedHead, base_sha: equivalentBase,
     result_json: JSON.stringify(stillAbsent) };
   assert.equal(await mirror.carry(restored, carriedRollback, pr), null, 'carrying once does not discard the deletion dependency');
@@ -543,9 +492,24 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
       assert.doesNotMatch(data, /@scope\/pkg/u);
       reportedPriors = JSON.parse(data).priorFindings.findings;
     }
-    const findings = reportedPriors.map((prior) => ({ id: prior.id, file: prior.file, category: prior.category, title: prior.title,
-      scenario: prior.scenario, line: prior.line, severity, status, resolution_reason }));
-    return finishReviewFixture(mirror, row, metadata, findings, ['review/diff.patch', 'review/head/feature.txt', findingPath]);
+    const report = { reviewed_sha: missing, inputs_sufficient: true, prior_findings_checked: true, suggestions: [],
+      findings: reportedPriors.map((prior) => ({ id: prior.id, file: prior.file, category: prior.category, title: prior.title,
+        scenario: prior.scenario, line: prior.line, severity, status, resolution_reason })) };
+    const reads = ['review/diff.patch', 'review/head/feature.txt', findingPath].flatMap((path, i) => [
+      { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: `${i}`, toolName: 'read', args: { path } } },
+      { type: 'message', message: { role: 'toolResult', toolCallId: `${i}`, toolName: 'read', isError: false } },
+    ]);
+    const entries = [
+      { type: 'model_change', model: metadata.review_route.model },
+      { type: 'thinking_level_change', thinkingLevel: metadata.review_route.thinking },
+      ...reads,
+      { type: 'message', message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-6.2-sol',
+        stopReason: 'stop', usage: { totalTokens: 10 }, content: [{ type: 'text', text: `\`\`\`json\n${JSON.stringify(report)}\n\`\`\`` }] } },
+      { type: 'custom', customType: 'session_exit', data: { kind: 'normal' } },
+    ];
+    await mkdir(join(mirror.sessionsRoot, id), { recursive: true });
+    await writeFile(join(mirror.sessionsRoot, id, 'session.jsonl'), entries.map((entry) => JSON.stringify(entry)).join('\n'));
+    return mirror.result(row, { exitCode: 0, stdoutTail: '', durationMs: 1 });
   };
   const untrustedRating = await rerate('head-only-opt-in');
   assert.ok(untrustedRating.result.reasons.includes('prior_findings_incomplete'), 'the PR policy cannot opt in');

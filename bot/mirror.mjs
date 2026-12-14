@@ -340,7 +340,6 @@ export class Mirror {
     const reportText = scopedFindings ? JSON.stringify({ findings }) : session.finalText;
     return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript,
       prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings,
-      absentOriginalSources: inspection.absentOriginalSources,
       suggestions: result.pass ? session.json.suggestions : [], exit,
       diff: await readFile(join(work, 'repo', 'review', 'diff.patch'), 'utf8') };
   }

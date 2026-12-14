@@ -38,6 +38,21 @@ const verifiesCodeFix = (verdict, id) => {
     && Number.isFinite(minimum) && minimum >= 0 && score >= minimum;
 };
 
+// File-only references add a dependency only at settlement, never fix evidence.
+const ORIGINAL_FILE_REFERENCE = /(?:^|[\s`("'‘“])(?:\.\/)*(?:\/work\/repo\/)?review\/original\/(F[1-9]\d*)\.txt(?=$|[\s`),;'"’”]|\.(?=$|[\s`),;'"’”]))/gu;
+function settledOriginalFilePaths(priors, accepted) {
+  let paths;
+  for (const { id, status, resolution_reason } of accepted) {
+    if (status !== 'resolved' || typeof resolution_reason !== 'string') continue;
+    for (const [, citedId] of resolution_reason.matchAll(ORIGINAL_FILE_REFERENCE)) {
+      if (citedId !== id) continue;
+      (paths ??= new Set()).add(priors?.find((prior) => prior.id === id)?.blocker_origin?.file);
+      break;
+    }
+  }
+  return paths && { rollback_removed_paths: [...paths] };
+}
+
 function jsonCopy(value) {
   const visit = (item) => {
     if (item === null || typeof item === 'string' || typeof item === 'boolean') return;
@@ -486,12 +501,9 @@ export class Store {
         }
       }
       // Commit the backfill with completion so failed attempts cannot mark a PR as seeded.
-      const sources = review.absentOriginalSources;
-      const settledPaths = new Set();
-      for (const { id, status } of accepted) {
-        if (status === 'resolved' && sources && Object.hasOwn(sources, id)) settledPaths.add(sources[id]);
-      }
-      review.rollback_removed_paths = this.#rollbackHistory(row.pr, review, { rollback_removed_paths: [...settledPaths] });
+      const settledPaths = settledOriginalFilePaths(review.priorFindings, accepted);
+      review.rollback_removed_paths = settledPaths ? this.#rollbackHistory(row.pr, review, settledPaths)
+        : this.#rollbackHistory(row.pr, review);
       review.rollback_history_seeded = true;
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
     });
@@ -864,10 +876,10 @@ export class Store {
     return originalBlocker(first?.result_json, id);
   }
   #blockerOrigin(row) {
-    const first = this.get('SELECT head_sha, base_sha, result_json FROM reviews WHERE pr=? AND id=?', row.pr, row.first_review_id);
+    const first = this.get('SELECT head_sha, result_json FROM reviews WHERE pr=? AND id=?', row.pr, row.first_review_id);
     const original = originalBlocker(first?.result_json, row.finding_id);
     if (!original) return null;
-    return { sha: first.head_sha, ...(first.base_sha && { base_sha: first.base_sha }), file: original.file,
+    return { sha: first.head_sha, file: original.file,
       matches_current: original.file === row.file && original.category === row.category
         && original.title === row.title && original.scenario === row.scenario };
   }

@@ -139,8 +139,7 @@ function citesPolicyCriterion(text, directiveLine) {
   return false;
 }
 
-function completePriorFindings(report, priors, entries, inspected, absentOriginalSources,
-  reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies,
+function completePriorFindings(report, priors, entries, inspected, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies,
   policyReclassifiedIds, baselineIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds, freshPolicyFallbackIds) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
@@ -160,8 +159,6 @@ function completePriorFindings(report, priors, entries, inspected, absentOrigina
   return priors.every((prior) => {
     const { id, severity } = prior;
     const finding = byId.get(id);
-    if (finding?.status === 'resolved' && Object.hasOwn(absentOriginalSources, id)
-      && !files.has(`review/original/${id}.txt`)) return false;
     if (finding?.baseline_base_line !== undefined) {
       if (severity !== 'blocking' || !files.has(`review/base/${finding.file}`)
         || !files.has(`review/head/${finding.file}`)
@@ -198,8 +195,7 @@ function completePriorFindings(report, priors, entries, inspected, absentOrigina
 }
 
 export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = false, exitCode, signal,
-  headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], absentOriginalSources = {},
-  priorFindings = [], reviewPolicyHash,
+  headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
   reviewCriteriaHash, trustedFullReviewPolicy, policyDirectiveLine = freshDowngradeDirectiveLine(trustedFullReviewPolicy), priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true }) {
   const reasons = [];
@@ -247,7 +243,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const patch = inspectionPatch ?? (entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch');
   const policyReclassifiedIds = [], baselineIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [];
   if (session.json?.prior_findings_checked === false
-      || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries, inspected, absentOriginalSources,
+      || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries, inspected,
         reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies, policyReclassifiedIds, baselineIds,
         inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined,
         freshPolicyReclassifiedIds, freshPolicyFallbackIds))) {
