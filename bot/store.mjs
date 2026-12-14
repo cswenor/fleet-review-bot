@@ -526,7 +526,7 @@ export class Store {
       const repair = this.rollbackRepair(pr);
       if (repair?.required_head !== head || repair.settled_by || this.active(pr) || this.rollbackJob(pr, head)) return;
       return this.enqueue({ pr, head_sha: head, base_ref: 'main', due: now,
-        reason: 'rollback_rereview', rollbackJob: true }, now);
+        reason: 'rollback_rereview', rollbackJob: 1 }, now);
     });
   }
   #olderRollbackReceipts(pr, id) {
@@ -824,7 +824,7 @@ export class Store {
   upgradeRereviewsSince(since) {
     return this.get('SELECT count(*) AS n FROM upgrade_rereviews WHERE created_at>?', since).n;
   }
-  enqueue({ pr, head_sha, base_ref, due, reason, allowDraft = false, attempt = 1, ambiguousRereviews = 0, rollbackJob = false }, now) {
+  enqueue({ pr, head_sha, base_ref, due, reason, allowDraft = false, attempt = 1, ambiguousRereviews = 0, rollbackJob = null }, now) {
     if (base_ref !== 'main') throw new Error('Unsupported review target');
     return this.transaction(() => {
       const result = this.run(`INSERT INTO reviews(pr,head_sha,base_ref,status,reason,attempt,allow_draft,due_at,created_at,ambiguous_rereviews,rerequest_watermark)
@@ -832,9 +832,9 @@ export class Store {
       pr, head_sha, base_ref, reason, attempt, Number(allowDraft), due, now, ambiguousRereviews);
       const id = Number(result.lastInsertRowid);
       this.run('UPDATE reviews SET publication_id=? WHERE id=?', id, id);
-      if (rollbackJob) {
-        this.run(`INSERT INTO rollback_jobs(pr,head_sha,review_id,synthetic) VALUES(?,?,?,1)
-          ON CONFLICT(pr,head_sha) DO UPDATE SET review_id=excluded.review_id,synthetic=1`, pr, head_sha, id);
+      if (rollbackJob !== null) {
+        this.run(`INSERT INTO rollback_jobs(pr,head_sha,review_id,synthetic) VALUES(?,?,?,?)
+          ON CONFLICT(pr,head_sha) DO UPDATE SET review_id=excluded.review_id`, pr, head_sha, id, rollbackJob);
       }
       if (reason === 'upgrade_rereview') {
         this.run('INSERT INTO upgrade_rereviews(id,pr,head_sha,created_at) VALUES(?,?,?,?)', id, pr, head_sha, now);

@@ -486,11 +486,12 @@ export class Scheduler {
     if (!await this.#rollbackPr(number, head)) return false;
     return Boolean(this.store.admitRollbackReview(number, head, this.now()));
   }
-  #isRollbackJob(row) {
-    if (!row) return false;
+  #linkedRollbackJob(row) {
+    if (!row) return;
     const job = this.store.rollbackJob(row.pr, row.head_sha);
-    return job?.synthetic === 1 && job.review_id === row.id;
+    if (job?.review_id === row.id) return job;
   }
+  #isRollbackJob(row) { return this.#linkedRollbackJob(row)?.synthetic === 1; }
 
   async enqueue(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return null;
@@ -715,33 +716,36 @@ export class Scheduler {
   }
   async resumeRestartTerminals() {
     for (const row of this.store.all("SELECT * FROM reviews WHERE status='failed' AND reason='restart_terminal_pending' ORDER BY id")) {
-      if (this.frozenCarrier(row.pr)) continue;
-      if (row.allow_draft && !this.#canRerunDraft(row)) {
-        this.store.update(row.id, { reason: 'native_rerequest_origin_unverified' });
-        continue;
-      }
-      try {
-        await this.publisher.terminal(row, 'neutral', 'restart');
-        const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
-        const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
-        const rollbackJob = this.#isRollbackJob(row);
-        if (row.attempt < 2 && retryAllowed() && !replaced()
-          && (!rollbackJob || await this.#rollbackPr(row.pr, row.head_sha))) {
-          if (!rollbackJob) await this.disarm(row.pr);
-          // The replacement and completion marker commit together. A crash after
-          // the remote PATCH can repeat it, but cannot consume another attempt.
-          this.store.transaction(() => {
-            if (retryAllowed() && !replaced()) this.store.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref,
-              due: this.now(), reason: 'restart', attempt: row.attempt + 1,
-              ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft), rollbackJob }, this.now());
-            this.store.update(row.id, { reason: 'restart' });
-          });
-        } else this.store.update(row.id, { reason: 'restart' });
-      } catch (error) {
-        if (!(['github_rate_limited', 'github_budget_deferred'].includes(error.code) && Number.isSafeInteger(error.retryAt))
-          && error.message !== 'github_timeout' && !(error.github?.status >= 500 && error.github.status <= 599)) throw error;
-        this.log({ event: 'restart_terminal_deferred', review: row.id });
-      }
+      await this.#resumeRestartTerminal(row);
+    }
+  }
+  async #resumeRestartTerminal(row) {
+    if (this.frozenCarrier(row.pr)) return;
+    if (row.allow_draft && !this.#canRerunDraft(row)) {
+      this.store.update(row.id, { reason: 'native_rerequest_origin_unverified' });
+      return;
+    }
+    try {
+      await this.publisher.terminal(row, 'neutral', 'restart');
+      const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
+      const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
+      const job = this.#linkedRollbackJob(row);
+      if (row.attempt < 2 && retryAllowed() && !replaced()
+        && (!job?.synthetic || await this.#rollbackPr(row.pr, row.head_sha))) {
+        if (!job?.synthetic) await this.disarm(row.pr);
+        // The replacement and completion marker commit together. A crash after
+        // the remote PATCH can repeat it, but cannot consume another attempt.
+        this.store.transaction(() => {
+          if (retryAllowed() && !replaced()) this.store.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref,
+            due: this.now(), reason: 'restart', attempt: row.attempt + 1, rollbackJob: job?.synthetic ?? null,
+            ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) }, this.now());
+          this.store.update(row.id, { reason: 'restart' });
+        });
+      } else this.store.update(row.id, { reason: 'restart' });
+    } catch (error) {
+      if (!(['github_rate_limited', 'github_budget_deferred'].includes(error.code) && Number.isSafeInteger(error.retryAt))
+        && error.message !== 'github_timeout' && !(error.github?.status >= 500 && error.github.status <= 599)) throw error;
+      this.log({ event: 'restart_terminal_deferred', review: row.id });
     }
   }
   queuedDue(row) {
@@ -1021,16 +1025,15 @@ export class Scheduler {
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
       return;
     }
+    if (retry && row.attempt < 2 && this.#linkedRollbackJob(row)) {
+      const pending = this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending',
+        conclusion: 'neutral', finished_at: this.now() });
+      return this.#resumeRestartTerminal(pending);
+    }
     this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now() });
     await this.publisher.terminal(row, 'neutral', reason);
-    if (retry && row.attempt < 2) {
-      const operation = { pr: row.pr, head_sha: row.head_sha, due: this.now(),
-        reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) };
-      if (!this.#isRollbackJob(row)) await this.enqueue(operation);
-      else if (await this.#rollbackPr(row.pr, row.head_sha) && !this.store.active(row.pr)) {
-        this.store.enqueue({ ...operation, base_ref: 'main', rollbackJob: true }, this.now());
-      }
-    }
+    if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),
+      reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) });
   }
   poll(row) {
     if (this.frozenCarrier(row.pr)) return Promise.resolve();
@@ -1302,7 +1305,12 @@ export class Scheduler {
   approvalCheckpoint(row) {
     if (this.frozenCarrier(row.pr)) throw new Error('publication_cancelled');
     const persisted = this.store.review(row.id);
-    if (!persisted?.result_json || !this.reviewRouteMatches(JSON.parse(persisted.result_json))) throw new Error('publication_cancelled');
+    const review = persisted?.result_json && JSON.parse(persisted.result_json);
+    if (!review || !this.reviewRouteMatches(review)) throw new Error('publication_cancelled');
+    if (review.carried_forward_from) {
+      const repair = this.store.rollbackRepair(row.pr);
+      if (repair?.required_head === persisted.head_sha && !repair.settled_by) throw new Error('publication_cancelled');
+    }
     const active = this.store.active(row.pr);
     if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
       || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(persisted)
@@ -1397,10 +1405,15 @@ export class Scheduler {
   async #publishNow(row, review) {
     const guard = () => this.checkpoint(row, review);
     await guard();
-    if (review.carry?.kind !== 'deferral_settlement' && review.result.pass && review.carried_forward_from
-      && this.#rollbackReuse(row, this.store.latest(row.pr), review).blocked) {
-      this.reconcileSoon(0);
-      return this.cancel(row.pr, 'rollback_review_required', 'neutral');
+    if (review.carry?.kind !== 'deferral_settlement') {
+      const carry = review.result.pass && review.carried_forward_from ? review : null;
+      // Recovery can construct a new-format report from a pre-upgrade runner
+      // exit without running this release's start path.
+      const rollback = this.#rollbackReuse(row, this.store.latest(row.pr), carry);
+      if (carry && rollback.blocked) {
+        this.reconcileSoon(0);
+        return this.cancel(row.pr, 'rollback_review_required', 'neutral');
+      }
     }
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();

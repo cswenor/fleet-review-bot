@@ -2243,6 +2243,43 @@ for (const inventory of ['retained', 'unreadable', 'missing']) {
   });
 }
 
+test('runner-exit recovery backfills inherited inventory before committing a new-format review', async t => {
+  const f = await fixture(t);
+  const old = f.store.enqueue({ pr: 1, head_sha: sha('a'), base_ref: 'main', due: 0, reason: 'synchronize' }, 0);
+  const run_id = `${old.id}-${sha('a').slice(0, 12)}-abcdef12`;
+  const dir = join(f.root, 'work', run_id, 'repo', 'review');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, 'inspection.json'), JSON.stringify({ exportedEntries: ['review/original/F1.txt'] }));
+  f.store.update(old.id, { status: 'completed', run_id, conclusion: 'success',
+    result_json: JSON.stringify({ ...verdictReport(f), rollback_history_seeded: true, rollback_removed_paths: [],
+      findings: [{ id: 'F1', status: 'resolved' }],
+      priorFindings: [{ id: 'F1', blocker_origin: { file: 'returned.mjs' } }] }) });
+
+  const row = publicationRow(f);
+  f.store.executionExited(row, { state: 'exited', exitCode: 0 });
+  f.scheduler.mirror.result = async () => ({ ...verdictReport(f), rollback_original_paths: [],
+    review_route: { ...verdictReport(f).review_route, scope: 'full' } });
+  f.scheduler.publisher.completed = async () => 'success';
+  await f.scheduler.recover();
+  assert.deepEqual(JSON.parse(f.store.review(row.id).result_json).rollback_removed_paths, ['returned.mjs']);
+});
+
+test('a lost terminal write does not lose a linked rollback review retry on restart', async t => {
+  const f = await fixture(t);
+  f.store.requireRollbackReview(1, sha('c'));
+  const scheduled = f.store.admitRollbackReview(1, sha('c'), f.scheduler.now());
+  const running = f.store.update(scheduled.id, { status: 'running', run_id: '1-cccccccccccc-abcdef12', check_run_id: 11 });
+  f.scheduler.fetch = async () => ({ status: 404 });
+  f.scheduler.publisher.terminal = async () => { throw new Error('test interruption'); };
+  await assert.rejects(f.scheduler.poll(running), /test interruption/u);
+  f.scheduler.publisher.terminal = async () => {};
+  const restarted = new Scheduler({ ...f.scheduler, fetchImpl: f.scheduler.fetch });
+  await restarted.recover();
+  const replacement = f.store.active(1);
+  assert.equal(replacement?.attempt, 2);
+  assert.equal(f.store.rollbackJob(1, sha('c')).review_id, replacement.id);
+});
+
 test('recovery cannot publish a legacy deferral settlement as a fresh review', async (t) => {
   const f = await fixture(t);
   const row = publicationRow(f);
@@ -2610,6 +2647,22 @@ function completedApprovalRow(f) {
   f.store.publicationIntent(row, report);
   return { row: f.store.update(row.id, { status: 'completed', conclusion: 'success', result_json: JSON.stringify(report) }), report };
 }
+
+test('a failed rollback job cannot replay an older carried App approval on the affected head', async t => {
+  const f = await fixture(t);
+  const { pr, reviews } = nativeApprovalFixture(f);
+  const { row, report } = completedApprovalRow(f);
+  report.carried_forward_from = sha('a');
+  report.pr_context_sha256 = prContextDigest(pr);
+  report.rollback_history_seeded = true;
+  report.rollback_removed_paths = [];
+  f.store.update(row.id, { result_json: JSON.stringify(report) });
+  f.store.requireRollbackReview(1, pr.head.sha);
+  const scheduled = f.store.admitRollbackReview(1, pr.head.sha, f.scheduler.now());
+  f.store.update(scheduled.id, { status: 'failed', conclusion: 'neutral' });
+  await f.scheduler.reconcile();
+  assert.equal(reviews.length, 0);
+});
 
 test('delayed legacy activity and queued migration for another head do not veto live App approval', async t => {
   const f = await fixture(t);
