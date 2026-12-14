@@ -1529,7 +1529,7 @@ test('a SHA-only confirmation cannot spend the last slot needed for known drift 
   assert.equal(result(f, extra).conclusion, 'success');
 });
 
-test('a deferred historical group write preserves headroom for the next visible group', async (t) => {
+test('a historical revocation spends reserved capacity and leaves headroom for the next visible group', async (t) => {
   const f = queuedFixture();
   await f.gate.reconcile();
   const currentHead = sha('9');
@@ -1544,6 +1544,7 @@ test('a deferred historical group write preserves headroom for the next visible 
   const budget = new GitHubBudget({
     store, scope: 'approval-budget', now: f.gate.now,
     limits: { presentation: { charge: 6 }, review: { charge: 12 } },
+    revocationReserve: 1,
   });
   const meter = (operation) => (...args) => {
     const receipt = budget.reserve(githubPriority() ?? 'review');
@@ -1558,17 +1559,17 @@ test('a deferred historical group write preserves headroom for the next visible 
   });
   app.token = async () => 'fixture';
   const get = meter(request);
-  f.github.request = (method, endpoint, body) => method === 'PATCH'
-    ? app.request(method, endpoint, body)
+  f.github.request = (method, endpoint, body, guard, options) => method === 'PATCH'
+    ? app.request(method, endpoint, body, guard, options)
     : get(method, endpoint, body);
   f.github.graphql = meter(f.github.graphql);
   f.github.paginate = meter(f.github.paginate);
   f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
   f.reviews.set(2, [{ ...approved(sha('b'))[0], state: 'DISMISSED' }]);
   await f.delivery('pull_request_review', 'dismissed');
-  assert.equal(result(f, sha('d')).conclusion, 'success');
+  assert.equal(result(f, sha('d')).conclusion, 'failure');
   assert.equal(result(f, currentHead).conclusion, 'success');
-  assert.ok(f.logs.some(({ event, pr }) => event === 'app_approval_receipt_revocation_deferred' && pr === 1));
+  assert.equal(budget.snapshot().revocationReserve.used, 1);
   await f.delivery('pull_request_review', 'dismissed', f.pulls[1]);
   assert.equal(result(f, sha('b')).conclusion, 'failure');
   assert.equal(result(f, currentHead).conclusion, 'failure');

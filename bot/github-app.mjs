@@ -131,7 +131,7 @@ export class GitHubApp {
       this.log({ event: 'github_budget_accounting_failed', reason: 'settlement_failed' });
     }
   }
-  async send(method, path, body, token, guard = async () => {}, logicalRecorded = false, informational = null, onDispatch) {
+  async send(method, path, body, token, guard = async () => {}, logicalRecorded = false, informational = null, onDispatch, receiptRevocation = false) {
     if (!logicalRecorded) recordLogicalRequest({ appId: this.appId, method });
     if (!path.startsWith('/') || path.startsWith('//')) throw new Error('GitHub path must be relative');
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -146,7 +146,7 @@ export class GitHubApp {
           ...(etag ? { 'If-None-Match': etag } : {}),
           Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
         body: body === undefined ? undefined : JSON.stringify(body), signal };
-      const receipt = localAdmission(() => this.budget?.reserve(githubPriority() ?? 'review'), method, path, attempt > 0);
+      const receipt = localAdmission(() => this.budget?.reserve(githubPriority() ?? 'review', receiptRevocation), method, path, attempt > 0);
       const finish = beginRequestAttempt({ appId: this.appId, method, retry: attempt > 0 });
       let started = metricTime();
       let latencyMs = 0;
@@ -160,7 +160,9 @@ export class GitHubApp {
         if (signal.aborted) throw new Error('github_timeout'); throw error;
       }
       latencyMs += Math.max(0, metricTime() - started);
-      this.settleBudget(receipt, response);
+      // Only a conditional read earns the 304 refund. Receipt PATCHes always
+      // consume one charge and one wire attempt, including failed retries.
+      this.settleBudget(receipt, receiptRevocation && response.status === 304 ? { headers: response.headers } : response);
       if (response.ok || (response.status === 304 && informational)) {
         let outcome = 'guard_refused';
         try {
@@ -268,7 +270,10 @@ export class GitHubApp {
         ? informationalRead(this, { appId: this.appId, installationId: this.cachedToken.installationId,
           repo: this.repo, method, path, accept: ACCEPT, apiVersion: API_VERSION,
           headSha: options.headSha, pr: options.pr }) : null;
-      try { return await this.send(method, path, body, token, guard, true, informational, options.onDispatch); }
+      try {
+        return await this.send(method, path, body, token, guard, true, informational, options.onDispatch,
+          options.receiptRevocation === true && method === 'PATCH');
+      }
       finally { informational?.release(); }
     });
   }

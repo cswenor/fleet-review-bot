@@ -127,6 +127,7 @@ test(`production CLI isolates a rejected historical cancellation (truncated body
         SESSIONS_ROOT: join(root, 'sessions'), PORT: String(port), GITHUB_WEBHOOK_SECRET: 'fixture-secret',
         OMP_GATEWAY_TOKEN: 'fixture-gateway-token', GITHUB_APP_PRIVATE_KEY_B64: encodedKey,
         IMAGE_REVISION: revision,
+        GITHUB_REVOCATION_REQUEST_RESERVE: '20',
         RUNNER_URL: fixture + '/runner', GATEWAY_URL: fixture + '/gateway', FIXTURE_HTTP: fixture, FIXTURE_CLOCK: clock },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -157,6 +158,7 @@ test(`production CLI isolates a rejected historical cancellation (truncated body
     assert.equal(initialHealth.gateway, 'up');
     assert.deepEqual(initialHealth.cancellationTerminalRejections, [{ review: rejected.id, pr: 1, checkRunId: 901 }]);
     assert.equal(initialHealth.githubBudget.state, 'ok', 'actual CLI supplies durable budget to ReviewApp');
+    assert.deepEqual(initialHealth.githubBudget.revocationReserve, { limit: 20, used: 0 });
     assert.equal(initialHealth.githubBudget.total.wireAttempts, 4, 'auth and both canonical PATCHes are metered');
     dependenciesDown = true;
     const unhealthy = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) });
