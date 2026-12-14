@@ -222,7 +222,7 @@ test("a terminal review clears publication-health degradation without publishing
   );
 });
 
-test("a carried-result start timeout records the first publication failure without changing its retry outcome", async (t) => {
+test("a carried-result start timeout keeps the check red and retries the original publication", async (t) => {
   const oldHead = "a".repeat(40),
     f = await fixture(t, oldHead),
     scheduler = f.makeScheduler();
@@ -259,7 +259,7 @@ test("a carried-result start timeout records the first publication failure witho
   await scheduler.start(row);
   const failed = f.store.review(row.id);
   assert.equal(failed.reason, "github_timeout");
-  assert.equal(failed.conclusion, "neutral", "The existing timeout retry outcome is unchanged");
+  assert.equal(failed.conclusion, "failure", "A carried blocker remains open during the publication retry");
   const unhealthy = await health();
   assert.equal(unhealthy.status, 503);
   assert.equal(unhealthy.body.publicationFailures[0].review, row.id);
