@@ -199,10 +199,10 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   }
   const originalBlocker = { id: null, file: 'pr-only.txt', severity: 'blocking', category: 'correctness', status: 'new', line: 1,
     title: 'Broken entry point', scenario: 'Original file fails' };
-  const seedBlocker = (ledger) => {
-    const row = ledger.enqueue({ pr: 7, base_ref: 'main', head_sha: stale, due: 0, reason: 'synchronize' }, 1);
+  const seedBlocker = (ledger, head_sha = stale, base_sha = base) => {
+    const row = ledger.enqueue({ pr: 7, base_ref: 'main', head_sha, due: 0, reason: 'synchronize' }, 1);
     const review = { result: { pass: true }, findings: [{ ...originalBlocker }] };
-    const running = ledger.update(row.id, { status: 'running' });
+    const running = ledger.update(row.id, { status: 'running', base_sha });
     ledger.publicationIntent(running, review);
     ledger.completePublication(running, review, 'failure', 2);
     return row;
@@ -402,8 +402,19 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   }
   const structuralLedger = new Store(':memory:');
   t.after(() => structuralLedger.close());
-  seedBlocker(structuralLedger);
-  const structuralPrior = completeReview({ ...lineLess, verdict: { decision: 'approve', validatedCodeFixIds: ['F1'] } },
+  const deletedHead = (await mirror.git('-c', 'user.name=Example', '-c', 'user.email=example@example.invalid',
+    'commit-tree', `${current}^{tree}`, '-p', stale, '-m', 'Delete the blocked file')).trim();
+  seedBlocker(structuralLedger, deletedHead, stale);
+  const [baseSideBlocker] = structuralLedger.findings(7, true);
+  const baseSideFix = await reviewDeletion('base-side-source', baseSideBlocker, useAlternateCitation);
+  assert.equal(baseSideFix.result.pass, true, 'the original review base retains the source');
+  assert.equal(await readFile(join(root, 'work', 'base-side-source', 'repo', originPath), 'utf8'),
+    'original broken entry point\n');
+
+  const rejectedFix = completeReview({ ...baseSideFix, verdict: { decision: 'block' } }, 'rerequested', structuralLedger);
+  assert.deepEqual(JSON.parse(rejectedFix.result_json).rollback_removed_paths, []);
+  assert.deepEqual(structuralLedger.findings(7, true).map(({ id }) => id), ['F1']);
+  const structuralPrior = completeReview({ ...baseSideFix, verdict: { decision: 'approve', validatedCodeFixIds: ['F1'] } },
     'rerequested', structuralLedger);
   assert.deepEqual(structuralLedger.findings(7, true), []);
   assert.deepEqual(JSON.parse(structuralPrior.result_json).rollback_removed_paths, ['pr-only.txt']);

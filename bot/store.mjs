@@ -451,9 +451,9 @@ export class Store {
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }
-  #rollbackHistory(pr, review) {
+  #rollbackHistory(pr, ...current) {
     const latest = this.get("SELECT id, result_json FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
-    if (!latest) return rollbackRemovedPaths(review);
+    if (!latest) return rollbackRemovedPaths(...current);
     const parse = (text) => {
       try {
         const receipt = JSON.parse(text);
@@ -464,13 +464,13 @@ export class Store {
       }
     };
     const prior = parse(latest.result_json);
-    if (!prior || prior.rollback_history_seeded === true) return rollbackRemovedPaths(prior, review);
+    if (!prior || prior.rollback_history_seeded === true) return rollbackRemovedPaths(prior, ...current);
 
     // Old receipts can contain an empty saved set even when an older receipt has rollback citations.
     const older = this.all(`SELECT result_json FROM reviews WHERE pr=? AND status='completed' AND id<?
       ORDER BY id DESC LIMIT ?`, pr, latest.id, MAX_LEGACY_ROLLBACK_RECEIPTS);
     if (older.length === MAX_LEGACY_ROLLBACK_RECEIPTS) return null;
-    return rollbackRemovedPaths(prior, ...older.map(({ result_json }) => parse(result_json)), review);
+    return rollbackRemovedPaths(prior, ...older.map(({ result_json }) => parse(result_json)), ...current);
   }
   completePublication(row, review, conclusion, now) {
     this.transaction(() => {
@@ -486,7 +486,12 @@ export class Store {
         }
       }
       // Commit the backfill with completion so failed attempts cannot mark a PR as seeded.
-      review.rollback_removed_paths = this.#rollbackHistory(row.pr, review);
+      const sources = review.absentOriginalSources;
+      const settledPaths = new Set();
+      for (const { id, status } of accepted) {
+        if (status === 'resolved' && sources && Object.hasOwn(sources, id)) settledPaths.add(sources[id]);
+      }
+      review.rollback_removed_paths = this.#rollbackHistory(row.pr, review, { rollback_removed_paths: [...settledPaths] });
       review.rollback_history_seeded = true;
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
     });
@@ -859,10 +864,10 @@ export class Store {
     return originalBlocker(first?.result_json, id);
   }
   #blockerOrigin(row) {
-    const first = this.get('SELECT head_sha, result_json FROM reviews WHERE pr=? AND id=?', row.pr, row.first_review_id);
+    const first = this.get('SELECT head_sha, base_sha, result_json FROM reviews WHERE pr=? AND id=?', row.pr, row.first_review_id);
     const original = originalBlocker(first?.result_json, row.finding_id);
     if (!original) return null;
-    return { sha: first.head_sha, file: original.file,
+    return { sha: first.head_sha, ...(first.base_sha && { base_sha: first.base_sha }), file: original.file,
       matches_current: original.file === row.file && original.category === row.category
         && original.title === row.title && original.scenario === row.scenario };
   }

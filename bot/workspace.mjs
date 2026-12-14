@@ -258,7 +258,11 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     absentOriginalSources[id] = origin.file;
     let content;
     try {
-      const entry = (await git('--literal-pathspecs', 'ls-tree', '-l', '-z', origin.sha, '--', origin.file)).toString();
+      const lookup = (sha) => git('--literal-pathspecs', 'ls-tree', '-l', '-z', sha, '--', origin.file);
+      let entry = (await lookup(origin.sha)).toString();
+      // A finding on a deleted line can only have its source in the original base.
+      // An unreadable head is not proof of deletion there.
+      if (!entry && /^[0-9a-f]{40}$/u.test(origin.base_sha ?? '')) entry = (await lookup(origin.base_sha)).toString();
       const blob = /^100(?:644|755) blob ([a-f0-9]{40}) +(\d+)\t/u.exec(entry);
       if (!blob || entry.slice(blob[0].length) !== `${origin.file}\0` || Number(blob[2]) > 1024 * 1024) continue;
       content = await git('cat-file', 'blob', blob[1]);
