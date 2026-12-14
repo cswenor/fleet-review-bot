@@ -20,6 +20,9 @@ export function rollbackRemovedPaths(...receipts) {
     }
     for (const finding of receipt.findings ?? []) {
       if (finding.status !== 'resolved') continue;
+      const absent = receipt.absentOriginalSources;
+      if (absent && Object.hasOwn(absent, finding.id) && !add(absent[finding.id])) return null;
+      // Preserve the historical-locator guard, including for receipts without an inventory.
       const citation = `review/original/${finding.id}.txt`;
       for (const { path } of resolutionCitations(finding.resolution_reason)) {
         if (path !== citation) continue;

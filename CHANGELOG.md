@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Record absent original blocker files in new review workspaces. An unavailable original blob prevents fix closure; a valid fix records the file in rollback history even when its original-file reference has no line number (Fleet TASK-362, TASK-396).
+
 - Reserve three requests by default for receipt-only `app-approval` revocations without raising the GitHub request limit (Fleet TASK-243).
 
 - Keep settled policy downgrades advisory when a qualifying clean rebase carries a review across a stricter verdict threshold (Fleet TASK-219).
