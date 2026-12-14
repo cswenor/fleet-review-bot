@@ -1328,12 +1328,7 @@ for (const openBlocker of [false, true]) {
   test(`restart recovery retries once and publishes the terminal check (open blocker: ${openBlocker})`, async (t) => {
     const f = await fixture(t);
     const patches = captureTerminalPatches(f);
-    if (openBlocker) {
-      const earlier = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('b'), due: 0, reason: 'opened' }, 1);
-      f.store.update(earlier.id, { status: 'completed', conclusion: 'failure' });
-      f.store.saveFindings(earlier, [{ severity: 'blocking', status: 'new', file: 'a.mjs', line: 3,
-        title: 'Writes can be lost', scenario: 'A failed write is reported as successful.' }]);
-    }
+    if (openBlocker) seedEarlierBlocker(f);
     const first = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'synchronize' });
     f.store.update(first.id, { status: 'running', run_id: '1-cccccccccccc-12345678' });
     await f.scheduler.recover();
@@ -1346,8 +1341,9 @@ for (const openBlocker of [false, true]) {
     assert.equal(f.store.active(1), undefined);
     assert.equal(f.store.review(second.id).reason, 'restart');
     assert.equal(f.store.review(second.id).conclusion, conclusion);
+    assert.equal(f.store.review(first.id).conclusion, conclusion);
     assert.deepEqual(patches, [
-      [first.check_run_id, 'neutral', 'restart'],
+      [first.check_run_id, conclusion, 'restart'],
       [second.id + 10, conclusion, 'restart'],
     ]);
     assert.equal(f.store.get('SELECT COUNT(*) AS count FROM reviews WHERE pr=1 AND head_sha=?', first.head_sha).count, 2);
@@ -2173,15 +2169,18 @@ test('advisory replies do not fence review; an explicit same-head command still 
   assert.equal(f.store.findings(1).find(({ id }) => id === target)?.status, 'new');
 });
 
-test('recovery cannot publish a legacy deferral settlement as a fresh review', async (t) => {
+test('recovery fails a legacy deferral settlement with an open blocker and retries', async (t) => {
   const f = await fixture(t);
+  seedEarlierBlocker(f);
+  const patches = captureTerminalPatches(f);
   const row = publicationRow(f);
   const report = { ...verdictReport(f), carried_forward_from: row.head_sha, pr_context_sha256: prContextDigest({}),
     carry: { kind: 'deferral_settlement', verdict_rescored: true }, verdict: { decision: 'approve' } };
   f.store.publicationIntent(row, report);
   f.scheduler.publisher.completed = () => assert.fail('legacy settlement must never publish a success');
   await f.scheduler.recover();
-  assert.equal(f.store.review(row.id).conclusion, 'neutral');
+  assert.equal(f.store.review(row.id).conclusion, 'failure');
+  assert.deepEqual(patches, [[row.check_run_id, 'failure', 'review_policy_changed']]);
   assert.equal(f.store.active(1)?.reason, 'review_policy_changed');
 });
 
@@ -2201,8 +2200,10 @@ test('recovery cannot publish a legacy report that did not check a restored bloc
   f.scheduler.revision = sha('b');
   f.scheduler.verdict.evaluate = () => assert.fail('an old report must not reach the new judge');
   f.scheduler.publisher.completed = () => assert.fail('an old report must not publish success');
+  const patches = captureTerminalPatches(f);
   await f.scheduler.recover();
-  assert.equal(f.store.review(pending.id).conclusion, 'neutral');
+  assert.equal(f.store.review(pending.id).conclusion, 'failure');
+  assert.deepEqual(patches, [[pending.check_run_id, 'failure', 'review_policy_changed']]);
   assert.equal(f.store.active(1)?.reason, 'review_policy_changed');
   assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
 });
@@ -2282,7 +2283,7 @@ test('a late PR description edit cannot settle a judged same-head fix', async (t
     return 'success';
   };
   await f.scheduler.publishNow(row, report);
-  assert.equal(f.store.review(row.id).conclusion, 'neutral');
+  assert.equal(f.store.review(row.id).conclusion, 'failure');
   assert.equal(f.store.active(1)?.reason, 'pr_context_changed');
   assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
 });
@@ -2406,7 +2407,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
     await f.scheduler.poll(f.store.review(row.id));
     const completed = f.store.review(row.id);
     if (scenario === 'description-during-run') {
-      assert.equal(completed.conclusion, 'neutral');
+      assert.equal(completed.conclusion, 'failure');
       assert.equal(f.store.active(1)?.reason, 'pr_context_changed');
       return;
     }
@@ -3292,13 +3293,17 @@ for (const conclusion of ['cancelled', 'skipped', 'success']) {
   });
 }
 
-test('an exhausted retry publishes failure while an earlier blocker remains open', async (t) => {
-  const f = await fixture(t);
-  const patches = captureTerminalPatches(f);
+function seedEarlierBlocker(f) {
   const earlier = f.store.enqueue({ pr: 1, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
   f.store.update(earlier.id, { status: 'completed', conclusion: 'failure' });
   f.store.saveFindings(earlier, [{ severity: 'blocking', status: 'new', file: 'a.mjs', line: 3,
     title: 'Writes can be lost', scenario: 'A failed write is reported as successful.' }]);
+}
+
+test('first and exhausted retries publish failure while an earlier blocker remains open', async (t) => {
+  const f = await fixture(t);
+  const patches = captureTerminalPatches(f);
+  seedEarlierBlocker(f);
 
   f.scheduler.fetch = async () => ({ status: 404 });
   const first = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), due: 0, reason: 'synchronize' });
@@ -3310,10 +3315,87 @@ test('an exhausted retry publishes failure while an earlier blocker remains open
   await f.scheduler.start(retry);
   assert.equal(f.store.review(retry.id).conclusion, 'failure');
   assert.equal(f.store.active(1), undefined);
+  assert.equal(f.store.review(first.id).conclusion, 'failure');
   assert.deepEqual(patches, [
-    [first.check_run_id, 'neutral', 'runner_lost'],
+    [first.check_run_id, 'failure', 'runner_lost'],
     [retry.check_run_id, 'failure', 'mirror_timeout'],
   ]);
+});
+
+for (const reason of ['github_timeout', 'mirror_timeout']) {
+  test(`publication ${reason} fails the check with an open blocker and retains the original result`, async t => {
+    const f = await fixture(t);
+    seedEarlierBlocker(f);
+    const patches = captureTerminalPatches(f);
+    const row = publicationRow(f);
+    f.store.publicationIntent(row, verdictReport(f));
+    const { result_json } = f.store.review(row.id);
+
+    await f.scheduler.fail(row, reason);
+
+    const live = f.store.active(1);
+    assert.equal(live.id, row.id);
+    assert.equal(live.status, 'publishing');
+    assert.equal(live.result_json, result_json);
+    assert.equal(live.conclusion, 'failure');
+    assert.deepEqual(patches, [[row.check_run_id, 'failure', reason]]);
+  });
+}
+
+for (const draftConclusion of ['skipped', 'neutral']) {
+  test(`a new draft head with an earlier blocker is red instead of ${draftConclusion}`, async t => {
+    const f = await fixture(t);
+    seedEarlierBlocker(f);
+    const checks = [];
+    f.github.request = async (method, path, body) => {
+      if (method === 'GET') return { state: 'open', draft: true, base: { ref: 'main' }, head: { sha: sha('c') } };
+      assert.equal(path, `/repos/${f.github.repo}/check-runs`);
+      assert.equal(method, 'POST');
+      checks.push(body);
+      return { id: 100 + checks.length };
+    };
+    f.scheduler.publisher = new Publisher({ github: f.github, store: f.store, draftConclusion });
+
+    for (const pr of [1, 2]) {
+      await f.scheduler.handle({ type: 'markDraft', pr, head_sha: sha('c') });
+    }
+
+    assert.deepEqual(checks.map(({ name, head_sha, external_id, status, conclusion }) =>
+      [name, head_sha, external_id, status, conclusion]), [
+      ['codex-review', sha('c'), `draft:1:${sha('c')}`, 'completed', 'failure'],
+      ['codex-review', sha('c'), `draft:2:${sha('c')}`, 'completed', draftConclusion],
+    ]);
+    assert.match(checks[0].output.summary, /Open review blockers remain/u);
+  });
+}
+
+test('returning to a previously marked draft head corrects only its passing marker', async t => {
+  const f = await fixture(t);
+  const marker = { id: 101, app: { id: f.github.appId }, head_sha: sha('c'),
+    external_id: `draft:1:${sha('c')}`, status: 'completed', conclusion: 'skipped' };
+  const sibling = { ...marker, id: 102, external_id: `draft:2:${sha('c')}` };
+  const patches = [];
+  f.github.paginate = async () => [sibling, marker];
+  f.github.request = async (method, path, body) => {
+    if (method === 'GET') return { state: 'open', draft: true, base: { ref: 'main' }, head: { sha: sha('c') } };
+    assert.equal(method, 'PATCH');
+    assert.equal(path, `/repos/${f.github.repo}/check-runs/${marker.id}`);
+    patches.push(body);
+    Object.assign(marker, body);
+    return marker;
+  };
+  f.scheduler.publisher = new Publisher({ github: f.github, store: f.store });
+  const mark = () => f.scheduler.handle({ type: 'markDraft', pr: 1, head_sha: sha('c') });
+
+  await mark();
+  assert.equal(marker.conclusion, 'skipped');
+  seedEarlierBlocker(f);
+  await mark();
+  await mark();
+
+  assert.deepEqual(patches.map(({ status, conclusion }) => [status, conclusion]), [['completed', 'failure']]);
+  assert.equal(marker.external_id, `draft:1:${sha('c')}`);
+  assert.equal(sibling.conclusion, 'skipped');
 });
 
 function captureTerminalPatches(f) {
