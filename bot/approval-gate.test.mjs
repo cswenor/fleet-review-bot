@@ -86,6 +86,85 @@ test('App-owned exact-head authority revokes a dismissed approval independently 
   assert.equal(result(f).conclusion, 'success', 'a previously classified ordinary head can recover');
 });
 
+test('an exact-head blocker prevents new ordinary and group grants without repairing omitted receipts', async (t) => {
+  const head = sha('a'), groupHead = sha('d');
+  const member = pr(1, head);
+  const peer = pr(2, head);
+  const entry = { position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: groupHead },
+    pullRequest: { number: member.number, headRefOid: head } };
+  const groupRef = 'refs/heads/gh-readonly-queue/main/pr-1-fixture';
+  const queue = [entry];
+  const f = fixture({ pulls: [member, peer], queue, refs: [{ ref: groupRef, object: { sha: groupHead } }] });
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const makeGate = () => new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  await makeGate().reconcile();
+  assert.equal(result(f).conclusion, 'success');
+  assert.equal(result(f, groupHead).conclusion, 'success');
+
+  const start = (pull) => store.enqueue({ pr: pull.number, head_sha: head, base_ref: 'main', due: 0, reason: 'comment_rereview' }, 1);
+  const report = (row) => JSON.stringify({ repo: f.github.repo, pr: row.pr, head_sha: head });
+  const complete = (row, conclusion) => store.update(row.id, { status: 'completed', conclusion, result_json: report(row) });
+  const publishing = start(peer);
+  store.update(publishing.id, { status: 'publishing', result_json: report(publishing) });
+  store.saveFindings(publishing, [{ id: null, status: 'new', severity: 'blocking', file: 'bot/example.mjs',
+    line: 1, title: 'Blocker', scenario: 'Bug remains' }]);
+  assert.equal(await makeGate().evaluate('pull_request_target', { action: 'edited', pull_request: member }), false);
+  complete(publishing, 'failure');
+  complete(start(peer), 'neutral');
+  complete(start(member), 'failure');
+  queue.length = 0;
+  let gate = makeGate();
+  f.writes.length = 0;
+  await gate.reconcile();
+  assert.equal(result(f).conclusion, 'success', 'the veto does not rewrite a cached ordinary success');
+  assert.equal(result(f, groupHead).conclusion, 'success', 'omitted group success is not repaired');
+  assert.equal(f.writes.length, 0);
+  complete(start(member), 'success');
+
+  queue.push(entry);
+  const group = { action: 'checks_requested', merge_group: {
+    head_sha: groupHead, base_sha: sha('c'), base_ref: 'refs/heads/main', head_ref: groupRef,
+  } };
+  // Independently revoke both checks by dismissing the member's approval.
+  f.reviews.set(member.number, []);
+  f.advance();
+  await gate.reconcile();
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal(result(f, groupHead).conclusion, 'failure');
+  f.reviews.set(member.number, approved());
+  gate = makeGate();
+  f.writes.length = 0;
+  assert.equal(await gate.evaluate('pull_request_target', { action: 'edited', pull_request: member }), false);
+  assert.equal(await gate.evaluate('merge_group', group), false);
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal(result(f, groupHead).conclusion, 'failure');
+  assert.equal(f.writes.length, 0, 'the blocker adds no writes');
+
+  // A peer absent from the final live member list cannot block that group.
+  const request = f.github.request;
+  let listReads = 0;
+  f.github.request = async (method, path, ...args) => {
+    if (method === 'GET' && path.startsWith(`${root}/pulls?`) && ++listReads === 2) {
+      peer.head.sha = sha('e');
+    }
+    return request(method, path, ...args);
+  };
+  assert.equal(await gate.evaluate('merge_group', group), true);
+  assert.equal(result(f, groupHead).conclusion, 'success');
+  f.github.request = request;
+
+  f.reviews.set(peer.number, approved(peer.head.sha));
+  assert.equal(await gate.evaluate('pull_request_target', { action: 'edited', pull_request: peer }), true);
+  assert.equal(result(f, peer.head.sha).conclusion, 'success', 'the old blocker does not veto a replacement head');
+
+  peer.head.sha = head;
+  f.reviews.set(peer.number, approved());
+  complete(start(peer), 'success');
+  assert.equal(await gate.evaluate('pull_request_target', { action: 'edited', pull_request: member }), true);
+  assert.equal(result(f).conclusion, 'success', 'clean same-head review and live App approvals can grant again');
+});
+
 test('delayed events cannot authorize a new head using an older approved review', async () => {
   const f = fixture();
   const old = structuredClone(f.pulls[0]);

@@ -795,6 +795,20 @@ export class Store {
     this.run(`DELETE FROM approvals WHERE publication_id=? AND outcome IN ('approval_review_blocked','failed:preflight')
       AND armed=0 AND github_review_id IS NULL`, publicationId);
   }
+  hasExactHeadBlocker(repo, pr, head) {
+    // Publisher uses failure for an open blocker and neutral for an
+    // inconclusive result without one. A neutral attempt cannot clear a veto.
+    const decisive = this.get(`SELECT id,conclusion FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
+      AND status='completed' AND conclusion IN ('success','failure')
+      AND json_extract(result_json,'$.repo')=? ORDER BY id DESC LIMIT 1`, pr, head, repo);
+    if (decisive?.conclusion === 'failure') return true;
+    // Findings may be durable before the corresponding check completes.
+    return this.findings(pr, true).some(({ last_review_id: id }) => {
+      if (id <= (decisive?.id ?? 0)) return false;
+      return Boolean(this.get(`SELECT 1 FROM reviews WHERE id=? AND pr=? AND head_sha=? AND base_ref='main'
+        AND json_extract(result_json,'$.repo')=?`, id, pr, head, repo));
+    });
+  }
   needsReviewPolicyUpgrade(pr, head) {
     // A neutral retry does not replace the preceding same-head change request.
     const effective = this.get(`SELECT result_json FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'

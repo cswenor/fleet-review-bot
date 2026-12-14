@@ -103,7 +103,7 @@ function snapshot(members) {
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
   signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, settleGroup = (resolve) => resolve(),
-  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure }) {
+  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure, hasExactHeadBlocker }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -126,7 +126,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       let pass = true;
       for (const pr of pulls) {
         const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
-          onLiveReplacement,
+          onLiveReplacement, hasExactHeadBlocker,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -253,6 +253,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     return result;
   };
+  const finalPeers = hasExactHeadBlocker && group ? new Map() : null;
   const sharedHeadPulls = async (sharedHead = target) => {
     const results = [];
     const numbers = new Set();
@@ -278,7 +279,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // Check the page's hold metadata before rejecting its base or reading reviews.
       requireData(!unsupportedBase, 'Shared head includes an unsupported App base branch');
       for (let i = first; i < results.length; i++) await requireApproval(results[i].number, sharedHead);
-      if (data.length < 100) return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };
+      if (data.length < 100) {
+        finalPeers?.set(sharedHead, results);
+        return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };
+      }
     }
     throw new Error('Open PR pagination limit exceeded');
   };
@@ -382,7 +386,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       }
     }
     // Preserve the final live read and its normal failure path, even after queue drift.
-    requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
+    const freshShared = await sharedHeadPulls();
+    requireData(JSON.stringify(shared) === JSON.stringify(freshShared), 'Shared-head PR authority changed');
     // A missing built entry does not prove that the known queue ref is gone.
     // Only a group evaluation can grant success for a known synthetic head.
     if (!group && isKnownSyntheticHead(target)) return false;
@@ -390,6 +395,15 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // A drift-only denial reuses the already validated queue read.
       entries = mainEntries;
       throw new Error('PR head changed during evaluation');
+    }
+    // This is a grant veto, not a revocation trigger. Use the final live
+    // peers of the check and each verified queue member, never saved receipts.
+    if (hasExactHeadBlocker) {
+      const blocked = (peers) => peers.some(({ number, sha }) => hasExactHeadBlocker(number, sha));
+      if (finalPeers ? finalPeers.values().some(blocked) : blocked(freshShared.pulls)) {
+        core.setFailed('Exact-head review blocker remains open');
+        return false;
+      }
     }
     stage = 'publish';
     reason = 'evaluation_failed';

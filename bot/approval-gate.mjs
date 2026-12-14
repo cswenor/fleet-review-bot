@@ -275,6 +275,7 @@ export class ApprovalGate {
         if (!this.#protectsSyntheticHead(sha)) this.#stampOrigin(sha, 'unverified_synthetic');
       },
       noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement,
+      hasExactHeadBlocker: this.store && ((number, head) => this.store.hasExactHeadBlocker(this.github.repo, number, head)),
       publishStatus: async (sha, state, description, diagnostic, synthetic, confirmedVeto) => {
         if (state === 'pending' || eventName === 'merge_group' || synthetic) this.#observe(sha);
         let origin;
