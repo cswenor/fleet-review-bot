@@ -411,7 +411,7 @@ docker build --platform linux/amd64 --build-arg GIT_SHA=$(git rev-parse HEAD) -f
 
 CI runs the full existing suite and real Linux image build, without pushing or deploying. The image pins the public OMP release and checksum. Consumer OMP configuration must be compatible with that exact version.
 
-Changes require PRs, green final-head CI and an independent read-only unadvised review. Release with semver tags and CHANGELOG entries; build an immutable source-SHA image and retain its registry digest. Consumers opt into updates explicitly. Before schema-changing rollout, back up SQLite with writers stopped and document backward compatibility; do not assume an older image can read new state. Keep rollback image/config/state receipts per instance.
+Changes require PRs that meet this repository's [manual review and publication policy](.github/review-policy.md). Release with semver tags and CHANGELOG entries; build an immutable source-SHA image and retain its registry digest. Consumers opt into updates explicitly. Before schema-changing rollout, back up SQLite with writers stopped and document backward compatibility; do not assume an older image can read new state. Keep rollback image/config/state receipts per instance.
 
 ### Release procedure
 
