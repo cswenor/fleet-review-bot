@@ -250,6 +250,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       if (Object.hasOwn(allTargets, path)) allTargets[path].push(`review/${side}/${path}`);
     }
   }
+  const originalArtifactIds = [];
   for (const { id, blocker_origin: origin } of priorFindings?.findings ?? []) {
     if (!/^F[1-9]\d*$/u.test(id) || !/^[0-9a-f]{40}$/u.test(origin?.sha ?? '')) continue;
     let content;
@@ -266,6 +267,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     if (content.length > budget.limit - budget.used) continue;
     const path = `original/${id}.txt`;
     await put(path, content);
+    originalArtifactIds.push(id);
     if (!paths.length && !deltaPaths) (allTargets[origin.file] ??= []).push(`review/${path}`);
   }
   // Oversized or unsupported changed sources cannot borrow credit from a
@@ -300,5 +302,5 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   });
   exportedEntries.add('review/inspection.json');
   await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets, exportedEntries: [...exportedEntries].sort() }, null, 2));
-  return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries, delta };
+  return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries, originalArtifactIds, delta };
 }

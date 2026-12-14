@@ -123,14 +123,14 @@ recorded before the upgrade. Wait for a fresh passing review of the current
 head before merging, even if an earlier App approval or queue check is green.
 Older rollback history can omit files removed in earlier revisions.
 
-A file-only reference such as `review/original/F1.txt` does not record a rollback
-dependency, even when a separate citation was enough to resolve the blocker.
-Use `review/original/<finding-ID>.txt:line`, with no space before the colon,
-when the original artifact is available. If it is unavailable, or the original
-was referenced without a valid line citation, do not assume that rollback
-history protects against restoration. If the removed file returns, post
-`/rereview` on the PR and wait for a fresh passing review of the restored head
-before merging. Do not rely on a carried approval.
+New reviews record a rollback dependency when the bot exports the original
+artifact and accepts the code fix, even if a separate citation justified
+the fix. A file-only reference such as `review/original/F1.txt` is still not
+a valid closure citation. Older reviews did not record that dependency without
+a valid line citation to the original artifact. If the artifact was unavailable,
+or an older review lacked that citation, do not assume the history protects
+against restoration. If the removed file returns, post `/rereview` and wait for
+a fresh passing review of the restored head before merging.
 
 Before upgrading to the release containing [the rollback-history backfill](https://github.com/cswenor/fleet-review-bot/pull/75),
 wait for all in-flight carries to finish publishing. A legacy carry that was

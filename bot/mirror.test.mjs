@@ -335,8 +335,10 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal((await mirror.carry(afterClean, deltaPrior, pr)).base_sha, equivalentBase);
   assert.equal(await mirror.carry(afterClean, deltaPrior, pr, true), null, 'a clean delta receipt cannot waive a prior baseline dependency');
 
+  const legacyDelta = JSON.parse(deltaPrior.result_json);
+  delete legacyDelta.originalArtifactIds;
   const rollbackPrior = { ...deltaPrior, result_json: JSON.stringify({
-    ...JSON.parse(deltaPrior.result_json), priorFindings: deletionPriors,
+    ...legacyDelta, priorFindings: deletionPriors,
     findings: [{ ...originalBlocker, id: deletionPriors[0].id, status: 'resolved',
       resolution_reason: `Removed the original entry point at ${originPath}:1.` }],
     verdict: { decision: 'approve', validatedCodeFixIds: [deletionPriors[0].id] },
@@ -386,6 +388,70 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     result_json: JSON.stringify(stillAbsent) };
   assert.equal(await mirror.carry(restored, carriedRollback, pr), null, 'carrying once does not discard the deletion dependency');
   assert.equal(await mirror.carry(restored, freshPrior, pr), null, 'a clean legacy receipt cannot hide an older rollback');
+
+  async function prepareSettlement(row, run_id) {
+    await mirror.prepare({ ...row, run_id }, pr, deletionPriors, null, null);
+    return JSON.parse(await readFile(join(root, 'work', run_id, 'metadata.json'), 'utf8'));
+  }
+  const rollbackMetadata = await prepareSettlement(rollbackHead, 'structured-rollback');
+  const ordinaryMetadata = await prepareSettlement({ ...sameHead, head_sha: stale }, 'ordinary-fix');
+  function checkStructuredSettlement(t, {
+    metadata = rollbackMetadata, head = followup, reason, accepted = true, sourceFile, cancel = false,
+  }) {
+    const ledger = new Store(':memory:');
+    t.after(() => ledger.close());
+    const publish = (head_sha, report, conclusion = 'success') => {
+      const queued = ledger.enqueue({ ...sameHead, head_sha, due: 0, reason: 'synchronize' }, 0);
+      const running = ledger.update(queued.id, { status: 'running', base_sha: base });
+      ledger.publicationIntent(running, report);
+      if (conclusion === 'cancelled') ledger.update(running.id, { status: 'cancelled' });
+      ledger.completePublication(running, report, conclusion, 3);
+      return ledger.latest(sameHead.pr);
+    };
+    const seeded = publish(stale, { ...cleanReview, findings: [{ ...originalBlocker }] }, 'failure');
+    const priors = ledger.findings(sameHead.pr, true);
+    if (sourceFile === null) delete priors[0].blocker_origin.file;
+    else if (sourceFile !== undefined) priors[0].blocker_origin.file = sourceFile;
+    const [prior] = priors;
+    const report = { ...cleanReview, ...metadata, priorFindings: priors,
+      findings: [{ ...originalBlocker, id: prior.id, status: 'resolved', resolution_reason: reason }],
+      verdict: accepted ? { decision: 'approve', validatedCodeFixIds: [prior.id] } : { decision: 'block' } };
+    if (cancel) {
+      assert.throws(() => publish(head, report, 'cancelled'), /publication_cancelled/);
+      assert.equal(ledger.latest(sameHead.pr).id, seeded.id);
+      assert.equal(ledger.findings(sameHead.pr, true)[0].id, prior.id);
+      return;
+    }
+    const settlement = publish(head, report, accepted ? 'success' : 'failure');
+    assert.deepEqual(ledger.findings(sameHead.pr, true).map(({ id }) => id), accepted ? [] : [prior.id]);
+    return { settlement, clean: () => publish(head, { ...cleanReview, ...metadata, priorFindings: [], findings: [],
+      verdict: { decision: 'approve' } }) };
+  }
+
+  for (const mention of ['`review/original/F1.txt`', '[original file](<review/original/F1.txt>)']) {
+    await t.test(`accepted ${mention} blocks carry only after restoration`, async (t) => {
+      const { settlement, clean } = checkStructuredSettlement(t, { reason: `Removed ${mention}; see feature.txt:1.` });
+      assert.equal((await mirror.carry(afterClean, settlement, pr)).carried_forward_from, followup);
+      assert.equal(await mirror.carry(restored, settlement, pr), null);
+      assert.equal(await mirror.carry(restored, clean(), pr), null);
+    });
+  }
+  await t.test('rejected original citation and accepted ordinary fix do not seed rollback history', async (t) => {
+    const reason = `Removed the original entry point at ${originPath}:1; see feature.txt:1.`;
+    const rejected = checkStructuredSettlement(t, { reason, accepted: false });
+    assert.equal((await mirror.carry(restored, rejected.clean(), pr)).base_sha, restoredBase);
+    const ordinary = checkStructuredSettlement(t, { metadata: ordinaryMetadata, head: stale, reason: 'Fixed in feature.txt:1.' });
+    assert.deepEqual(JSON.parse(ordinary.settlement.result_json).rollback_removed_paths, []);
+  });
+  for (const sourceFile of [null, '../pr-only.txt']) {
+    await t.test(`missing or invalid structured file (${sourceFile}) prevents cross-head carry`, async (t) => {
+      const { clean } = checkStructuredSettlement(t, { reason: 'Removed the entry point; see feature.txt:1.', sourceFile });
+      assert.equal(await mirror.carry(afterClean, clean(), pr), null);
+    });
+  }
+  await t.test('superseded original-artifact proposal does not settle', (t) => {
+    checkStructuredSettlement(t, { reason: `Removed at ${originPath}:1.`, cancel: true });
+  });
 
   git('switch', '-qc', 'auxiliary-restore', equivalentBase);
   await writeFile(join(source, 'other-removed.txt'), 'previously removed auxiliary file\n');

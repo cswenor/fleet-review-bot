@@ -317,6 +317,10 @@ test('closure requires each supplied prior finding exactly once with an explicit
     'Lines 62–77 now resolve the newest main push Build image run.', 'path:62–77']) {
     assert.ok(check([{ ...finding, resolution_reason: citation }]).reasons.includes('prior_findings_incomplete'), citation);
   }
+  for (const mention of ['`review/original/F1.txt`', '[original file](<review/original/F1.txt>)']) {
+    assert.equal(check([{ ...finding, resolution_reason: `Removed ${mention}; see path:12.` }]).pass, true, mention);
+    assert.ok(check([{ ...finding, resolution_reason: `Removed ${mention}.` }]).reasons.includes('prior_findings_incomplete'), mention);
+  }
   const twoPrior = classify(parseSession(fixture({ result: { ...report, findings: [finding] } })),
     { priorFindings: [{ id: 'F1', severity: 'blocking' }, { id: 'F2', severity: 'blocking' }] });
   assert.ok(twoPrior.reasons.includes('prior_findings_incomplete'));
