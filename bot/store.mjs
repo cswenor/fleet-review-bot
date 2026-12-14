@@ -451,9 +451,9 @@ export class Store {
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }
-  #rollbackHistory(pr, review) {
+  #rollbackHistory(pr, ...current) {
     const latest = this.get("SELECT id, result_json FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
-    if (!latest) return rollbackRemovedPaths(review);
+    if (!latest) return rollbackRemovedPaths(...current);
     const parse = (text) => {
       try {
         const receipt = JSON.parse(text);
@@ -464,13 +464,13 @@ export class Store {
       }
     };
     const prior = parse(latest.result_json);
-    if (!prior || prior.rollback_history_seeded === true) return rollbackRemovedPaths(prior, review);
+    if (!prior || prior.rollback_history_seeded === true) return rollbackRemovedPaths(prior, ...current);
 
     // Old receipts can contain an empty saved set even when an older receipt has rollback citations.
     const older = this.all(`SELECT result_json FROM reviews WHERE pr=? AND status='completed' AND id<?
       ORDER BY id DESC LIMIT ?`, pr, latest.id, MAX_LEGACY_ROLLBACK_RECEIPTS);
     if (older.length === MAX_LEGACY_ROLLBACK_RECEIPTS) return null;
-    return rollbackRemovedPaths(prior, ...older.map(({ result_json }) => parse(result_json)), review);
+    return rollbackRemovedPaths(prior, ...older.map(({ result_json }) => parse(result_json)), ...current);
   }
   completePublication(row, review, conclusion, now) {
     this.transaction(() => {
@@ -478,15 +478,22 @@ export class Store {
       const { accepted } = this.#priorSettlements(review, row.pr);
       // Publication can still be superseded after the verdict checkpoint.
       // Settle blockers only with the finally guarded completion.
+      const removed = [];
       if (accepted.length) {
         this.saveFindings(current, accepted);
         const baselines = new Set(review.result.baselineIds);
-        for (const { id } of accepted) if (baselines.has(id)) {
-          this.run('UPDATE findings SET baseline_settled=1 WHERE pr=? AND finding_id=?', row.pr, id);
+        for (const { id, status } of accepted) {
+          if (baselines.has(id)) {
+            this.run('UPDATE findings SET baseline_settled=1 WHERE pr=? AND finding_id=?', row.pr, id);
+          } else if (status === 'resolved' && review.originalArtifactIds?.includes(id)) {
+            removed.push(review.priorFindings?.find((prior) => prior.id === id)?.blocker_origin?.file);
+          }
         }
       }
       // Commit the backfill with completion so failed attempts cannot mark a PR as seeded.
-      review.rollback_removed_paths = this.#rollbackHistory(row.pr, review);
+      review.rollback_removed_paths = removed.length
+        ? this.#rollbackHistory(row.pr, review, { rollback_removed_paths: removed })
+        : this.#rollbackHistory(row.pr, review);
       review.rollback_history_seeded = true;
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
     });
