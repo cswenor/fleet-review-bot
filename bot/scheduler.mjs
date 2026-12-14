@@ -667,7 +667,8 @@ export class Scheduler {
         continue;
       }
       try {
-        await this.publisher.terminal(row, 'neutral', 'restart');
+        const conclusion = this.#failureConclusion(row);
+        await this.publisher.terminal(row, conclusion, 'restart');
         const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
         const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
         if (row.attempt < 2 && retryAllowed() && !replaced()) {
@@ -678,9 +679,9 @@ export class Scheduler {
             if (retryAllowed() && !replaced()) this.store.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref,
               due: this.now(), reason: 'restart', attempt: row.attempt + 1,
               ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) }, this.now());
-            this.store.update(row.id, { reason: 'restart' });
+            this.store.update(row.id, { reason: 'restart', conclusion });
           });
-        } else this.store.update(row.id, { reason: 'restart' });
+        } else this.store.update(row.id, { reason: 'restart', conclusion });
       } catch (error) {
         if (!(['github_rate_limited', 'github_budget_deferred'].includes(error.code) && Number.isSafeInteger(error.retryAt))
           && error.message !== 'github_timeout' && !(error.github?.status >= 500 && error.github.status <= 599)) throw error;
@@ -946,6 +947,9 @@ export class Scheduler {
     }
     this.recordPollFailure(row, error, 'review_start_deferred');
   }
+  #failureConclusion(row) {
+    return row.attempt >= 2 && this.store.findings(row.pr, true).length ? 'failure' : 'neutral';
+  }
   async fail(row, reason, retry = false) {
     if (this.frozenCarrier(row.pr)) return;
     const current = this.store.review(row.id);
@@ -958,7 +962,7 @@ export class Scheduler {
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
       return;
     }
-    const conclusion = row.attempt >= 2 && this.store.findings(row.pr, true).length ? 'failure' : 'neutral';
+    const conclusion = this.#failureConclusion(row);
     this.store.update(row.id, { status: 'failed', reason, conclusion, finished_at: this.now() });
     await this.publisher.terminal(row, conclusion, reason);
     if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),

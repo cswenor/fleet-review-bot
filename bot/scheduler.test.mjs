@@ -1324,16 +1324,35 @@ test('reconcile enqueues a missed non-draft same-repo head', async (t) => {
   await f.scheduler.reconcile();
   assert.equal(f.store.active(9).reason, 'reconcile');
 });
-test('restart recovery fails old evidence and retries once', async (t) => {
-  const f = await fixture(t);
-  const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'opened' });
-  f.store.update(row.id, { status: 'running', run_id: '1-aaaaaaaaaaaa-12345678' });
-  await f.scheduler.recover();
-  assert.equal(f.store.review(row.id).reason, 'restart');
-  assert.equal(f.store.active(1).attempt, 2);
-  const second = f.store.active(1); f.store.update(second.id, { status: 'running' });
-  await f.scheduler.recover(); assert.equal(f.store.active(1), undefined);
-});
+for (const openBlocker of [false, true]) {
+  test(`restart recovery retries once and publishes the terminal check (open blocker: ${openBlocker})`, async (t) => {
+    const f = await fixture(t);
+    const patches = captureTerminalPatches(f);
+    if (openBlocker) {
+      const earlier = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('b'), due: 0, reason: 'opened' }, 1);
+      f.store.update(earlier.id, { status: 'completed', conclusion: 'failure' });
+      f.store.saveFindings(earlier, [{ severity: 'blocking', status: 'new', file: 'a.mjs', line: 3,
+        title: 'Writes can be lost', scenario: 'A failed write is reported as successful.' }]);
+    }
+    const first = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'synchronize' });
+    f.store.update(first.id, { status: 'running', run_id: '1-cccccccccccc-12345678' });
+    await f.scheduler.recover();
+    assert.equal(f.store.review(first.id).reason, 'restart');
+    const second = f.store.active(1);
+    assert.equal(second.attempt, 2);
+    f.store.update(second.id, { status: 'running', check_run_id: second.id + 10 });
+    await f.scheduler.recover();
+    const conclusion = openBlocker ? 'failure' : 'neutral';
+    assert.equal(f.store.active(1), undefined);
+    assert.equal(f.store.review(second.id).reason, 'restart');
+    assert.equal(f.store.review(second.id).conclusion, conclusion);
+    assert.deepEqual(patches, [
+      [first.check_run_id, 'neutral', 'restart'],
+      [second.id + 10, conclusion, 'restart'],
+    ]);
+    assert.equal(f.store.get('SELECT COUNT(*) AS count FROM reviews WHERE pr=1 AND head_sha=?', first.head_sha).count, 2);
+  });
+}
 test('off mode ignores enqueue and reconcile', async (t) => {
   const f = await fixture(t); f.scheduler.mode = 'off';
   await f.scheduler.handle({ type: 'enqueue', pr: 1, head_sha: sha('a'), due: 0, reason: 'opened' });
