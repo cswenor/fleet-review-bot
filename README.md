@@ -123,21 +123,24 @@ not rely on the carried result.
 
 **Upgrades that change approval or review-origin rules (Fleet TASK-393):**
 1. Freeze merges in the affected repositories. Drain in-flight publications
-   and stop the old bot. Before starting the upgraded bot, verify that no
-   old approval writes remain in flight and take a final inventory of open PRs
-   with Review App approvals.
-2. Have a maintainer with GitHub review dismissal permission dismiss every
-   old App approval that could count on each affected PR. Otherwise a
-   same-head `/rereview` can pass and reuse the old approval.
-3. When the upgraded bot is healthy, Main posts `/rereview` on every PR in
-   the inventory that is still open. Keep merges frozen until a new review
-   passes on each affected PR's current head and the App posts a new GitHub
-   approval for that review and head. An existing green check, an adopted
-   approval, or an inconclusive re-review does not satisfy this step.
+   and stop the old bot. Before starting the upgrade, verify that no old
+   approval writes remain in flight. Record the cutover: every PR governed by
+   the bot that already existed needs fresh review before merging, including
+   unapproved PRs, drafts, and PRs reopened later. A stored pass under the old
+   rules can lead to a new approval even after the upgrade.
+2. Have a maintainer with GitHub review dismissal permission dismiss all App
+   approvals based on old results before re-reviewing the affected PR.
+   Otherwise a same-head re-review can pass and adopt an approval that came
+   from an old result.
+3. Once the upgraded bot is healthy, Main posts `/rereview` on each affected
+   PR as it becomes eligible to merge. Release that PR only after a new review
+   passes on its current head and the App posts a new GitHub approval for that
+   review and head. If the run reused an approval, dismiss the old approval
+   and request another review. If the repository cannot enforce this per PR,
+   keep the repository-wide merge freeze in place.
 
 If publication is still uncertain, dismissal is unavailable, or a fresh
-approval cannot be verified, keep merges frozen and resolve the blocker
-before resuming.
+approval cannot be verified, keep the affected PR blocked.
 
 Give the fast PR jobs repository-unique check names: the bot selects by exact name
 and head SHA, not by workflow or App. Do not list checks that depend on the
