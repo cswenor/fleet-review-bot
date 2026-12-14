@@ -106,6 +106,11 @@ the previous review. If the history cannot establish which files were removed
 or exceeds the limit, the bot requires a fresh review rather than reusing a
 result on a different head.
 
+After upgrading, post `/rereview` on open PRs whose rollback history was
+recorded before the upgrade. Wait for a fresh passing review of the current
+head before merging, even if an earlier App approval or queue check is green.
+Older rollback history can omit files removed in earlier revisions.
+
 A malformed original-file citation can leave a removed file out of rollback
 history even if other evidence was enough to resolve the blocker. Cite the
 original as `review/original/<finding-ID>.txt:line`, with no space before the
