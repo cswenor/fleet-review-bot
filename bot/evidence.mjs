@@ -76,7 +76,9 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
   const suffix = `\n${envelope.length <= 64_980 ? envelope : '<!-- dlq-findings unavailable -->'}`;
   return {
     title: sanitize(`codex-review ${review.outcome} · ${(evidence.servedModel ?? 'unavailable').split('/').at(-1)} ${evidence.thinkingLevel ?? 'unknown'} · ${review.head_sha.slice(0, 12)}`, { secrets, limit: 256 }),
-    summary: sanitize(fields.map(([key, value]) => `${key}: ${clean(value)}`).join('\n')
+    summary: sanitize((review.shared_head_prs
+      ? `Head SHA shared by PRs ${review.shared_head_prs.map(number => `#${number}`).join(', ')}; push a distinct commit.\n\n`
+      : '') + fields.map(([key, value]) => `${key}: ${clean(value)}`).join('\n')
       + (review.carried_forward_from ? `\ncarried_forward_from ${review.carried_forward_from}` : '')
       + (review.waitingForHuman ? `\nverdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})` : '')
       + (findings.some(({ severity }) => severity === 'P2' || severity === 'P3')

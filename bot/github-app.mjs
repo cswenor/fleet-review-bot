@@ -5,6 +5,13 @@ import { beginRequestAttempt, recordLogicalRequest, withRequestPhase } from './r
 import { informationalRead } from './informational-cache.mjs';
 import { GitHubBudgetDeferred, githubPriority, withGitHubPriority } from './github-budget.mjs';
 
+export async function openPullsAtHead(github, head, guard) {
+  const open = await github.paginate(`/repos/${github.repo}/pulls?state=open`, null, guard);
+  const numbers = [];
+  for (const pull of open) if (pull.head?.sha === head) numbers.push(pull.number);
+  return numbers;
+}
+
 const ACCEPT = 'application/vnd.github+json';
 const API_VERSION = '2026-03-10';
 

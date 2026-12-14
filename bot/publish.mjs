@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { sanitize, buildCheckOutput, prContextDigest, requiresCurrentPrContext } from './evidence.mjs';
+import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
-import { githubRequestNotDispatched } from './github-app.mjs';
+import { githubRequestNotDispatched, openPullsAtHead } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
@@ -155,13 +155,6 @@ export class Publisher {
   async terminal(row, conclusion, summary, guard, options) {
     if (!row.check_run_id) return;
     if (guard) guard();
-    if (conclusion === 'neutral' && row.pr != null) {
-      const shared = await this.#sharedHead(row.pr, row.head_sha, conclusion, guard);
-      if (shared) {
-        conclusion = shared.conclusion;
-        await this.#updateSharedChecks(row, shared, guard);
-      }
-    }
     // An uncertain terminal PATCH must not leave an older output receipt reusable.
     this.#forgetOutput(row);
     if (summary === 'head_ref_stale') {
@@ -174,15 +167,11 @@ export class Publisher {
   async draft(pr, head_sha, guard = async () => {}) {
     const identity = { check_external_id: `draft:${pr}:${head_sha}`, head_sha };
     if (await this.findCheck(identity, guard)) return;
-    const shared = await this.#sharedHead(pr, head_sha, 'skipped', guard);
-    if (shared) await this.#updateSharedChecks(identity, shared, guard);
     try {
       await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/check-runs`, {
-        name: 'codex-review', head_sha, external_id: identity.check_external_id, status: 'completed',
-        conclusion: shared?.conclusion ?? this.draftConclusion,
+        name: 'codex-review', head_sha, external_id: identity.check_external_id, status: 'completed', conclusion: this.draftConclusion,
         completed_at: new Date(this.now()).toISOString(), output: {
-          title: `codex-review ${shared ? 'failure' : 'skipped'} · draft · ${head_sha.slice(0, 12)}`,
-          summary: 'Re-run this check to review the draft.' } }, guard));
+          title: `codex-review skipped · draft · ${head_sha.slice(0, 12)}`, summary: 'Re-run this check to review the draft.' } }, guard));
     } catch (error) {
       if (githubRequestNotDispatched(error, 'POST', `/repos/${this.github.repo}/check-runs`)) throw error;
       if (error.message === 'publication_cancelled' || !await this.findCheck(identity, guard)) throw error;
@@ -245,75 +234,6 @@ export class Publisher {
       }
     }
   }
-  #storedConclusion(pull) {
-    const latest = this.store.get(`SELECT status, conclusion, base_ref, allow_draft, result_json FROM reviews
-      WHERE pr=? AND head_sha=? ORDER BY id DESC LIMIT 1`, pull.number, pull.head.sha);
-    if (latest?.status !== 'completed' || latest.base_ref !== pull.base?.ref
-      || (pull.draft && !latest.allow_draft) || !latest.result_json) return;
-    const review = JSON.parse(latest.result_json);
-    if (requiresCurrentPrContext(review) && prContextDigest(pull) !== review.pr_context_sha256) return;
-    return latest.conclusion;
-  }
-  async #visibleChecks(head, guard) {
-    const appId = Number(this.github.appId ?? REVIEW_APP_ID);
-    const checks = await this.github.paginate(
-      `/repos/${this.github.repo}/commits/${head}/check-runs?check_name=codex-review&app_id=${appId}&filter=latest`,
-      'check_runs', guard);
-    return checks.filter(check => check.app?.id === appId && check.name === 'codex-review' && check.head_sha === head);
-  }
-  #trackSharedHead(head) {
-    this.store.run('INSERT OR IGNORE INTO shared_review_heads(app_id,repo,head_sha) VALUES(?,?,?)',
-      Number(this.github.appId ?? REVIEW_APP_ID), this.github.repo, head);
-  }
-  async #sharedHead(pr, head, localConclusion, guard) {
-    const open = await this.github.paginate(`/repos/${this.github.repo}/pulls?state=open`, null, guard);
-    const cohort = open.filter(pull => pull.head?.sha === head);
-    // A terminal write can concern a PR that has already left this head.
-    if (cohort.length < 2 || !cohort.some(pull => pull.number === pr)) return null;
-    const allPass = localConclusion === 'success'
-      && cohort.every(pull => pull.number === pr || this.#storedConclusion(pull) === 'success');
-    const checks = await this.#visibleChecks(head, guard);
-    // A later sweep (including after restart) must repair the visible check
-    // when the head becomes single-PR again, even if a write loses its reply.
-    this.#trackSharedHead(head);
-    return { conclusion: allPass ? 'success' : 'failure', checks };
-  }
-  async reconcileSharedChecks(open, eligible) {
-    const scope = [Number(this.github.appId ?? REVIEW_APP_ID), this.github.repo];
-    const tracked = new Set(this.store.all('SELECT head_sha FROM shared_review_heads WHERE app_id=? AND repo=?', ...scope)
-      .map(row => row.head_sha));
-    const heads = new Map();
-    for (const pull of open) {
-      const head = pull.head?.sha;
-      if (!head) continue;
-      const cohort = heads.get(head);
-      if (cohort) cohort.push(pull);
-      else heads.set(head, [pull]);
-    }
-    for (const [head, cohort] of heads) {
-      const shared = cohort.length > 1;
-      if ((!shared && !tracked.has(head)) || !eligible(head)) continue;
-      const conclusion = shared
-        ? (cohort.every(pull => this.#storedConclusion(pull) === 'success') ? 'success' : 'failure')
-        : this.#storedConclusion(cohort[0]);
-      if (!conclusion) continue;
-      const checks = await this.#visibleChecks(head);
-      if (shared && checks.length) this.#trackSharedHead(head);
-      await this.#updateSharedChecks({}, { conclusion, checks });
-      if (!shared && checks.length && checks.every(check => check.status === 'completed')) {
-        this.store.run('DELETE FROM shared_review_heads WHERE app_id=? AND repo=? AND head_sha=?', ...scope, head);
-      }
-    }
-  }
-  async #updateSharedChecks(row, shared, guard) {
-    for (const check of shared.checks) {
-      if (check.id === row.check_run_id || check.status !== 'completed' || check.conclusion === shared.conclusion) continue;
-      // The newest run can belong to a sibling and remain the visible check
-      // even when an older run finishes. Leave pending runs and PR evidence alone.
-      await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${check.id}`,
-        { conclusion: shared.conclusion }, guard);
-    }
-  }
   async completed(row, review, diff, guard = async () => {}) {
     const decision = review.result.pass ? review.verdict?.decision : undefined;
     // The check is a merge signal, not the verdict used for re-review retries.
@@ -323,17 +243,23 @@ export class Publisher {
       // A discarded or incomplete snapshot cannot clear an open PR blocker.
       // Keep explicit dispositions (including verified fixes and policy re-ratings).
       || this.store.findings(review.pr, true).some(({ id }) => !findings.some((finding) => finding.id === id));
-    const conclusion = blocked ? 'failure' : decision === 'approve' ? 'success' : 'neutral';
+    let conclusion = blocked ? 'failure' : decision === 'approve' ? 'success' : 'neutral';
     review.outcome = conclusion;
-    const output = this.#checkOutput(review);
+    delete review.shared_head_prs;
+    let output = this.#checkOutput(review);
     await this.guarded(guard, () => this.postReview(review, diff, row, guard, output));
-    const shared = await this.#sharedHead(review.pr, review.head_sha, conclusion, guard);
-    if (shared?.conclusion === 'failure') await this.#updateSharedChecks(row, shared, guard);
+    // GitHub treats neutral as passing for required checks, too.
+    if (!blocked) {
+      const pulls = await openPullsAtHead(this.github, review.head_sha, guard);
+      if (pulls.length > 1) {
+        review.shared_head_prs = pulls.sort((a, b) => a - b);
+        review.outcome = conclusion = 'failure';
+        output = this.#checkOutput(review);
+      }
+    }
     this.#forgetOutput(row);
     await this.guarded(guard, () => this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
-      status: 'completed', conclusion: shared?.conclusion ?? conclusion,
-      completed_at: new Date(this.now()).toISOString(), output }, guard));
-    if (shared?.conclusion === 'success') await this.#updateSharedChecks(row, shared, guard);
+      status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(), output }, guard));
     this.#recordOutput(this.#outputReceipt(row, review, output));
     review.publication_state = 'check_posted';
     if (row.id !== undefined) this.store.update(row.id, { result_json: JSON.stringify(review) });

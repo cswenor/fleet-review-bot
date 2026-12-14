@@ -1,5 +1,5 @@
 import { BUILDER_BOT, REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
-import { githubRequestNotDispatched } from './github-app.mjs';
+import { githubRequestNotDispatched, openPullsAtHead } from './github-app.mjs';
 import { prContextDigest, requiresCurrentPrContext } from './evidence.mjs';
 
 const DISABLE = `mutation($input: DisablePullRequestAutoMergeInput!) {
@@ -12,7 +12,7 @@ export const builderUser = (user) => user?.id === BUILDER_BOT.id && user?.login 
 const AUTHORIZATION_ERRORS = new Set([
   'publication_cancelled', 'approval_admission_failed', 'approval_closed', 'approval_draft',
   'approval_target_changed', 'approval_head_changed', 'approval_conflicts', 'approval_identity_missing',
-  'pr_context_changed',
+  'pr_context_changed', 'approval_shared_head',
 ]);
 
 export function effectiveHumanReviews(reviews) {
@@ -96,7 +96,8 @@ export class Approval {
   }
   async run(row, review, guard = async () => {}) {
     if (!this.mergeLaneEnabled && this.store.sealedCarrier(row.pr)) return null;
-    if (row.base_ref !== 'main' || this.mode !== 'approve' || !review.result.pass || review.verdict?.decision !== 'approve' || !await this.admit()) return null;
+    if (row.base_ref !== 'main' || this.mode !== 'approve' || !review.result.pass
+      || review.verdict?.decision !== 'approve' || review.shared_head_prs || !await this.admit()) return null;
     const mutationGuard = async () => {
       await guard();
       if (this.mode !== 'approve' || !await this.admit()) throw new Error('approval_admission_failed');
@@ -152,8 +153,15 @@ export class Approval {
       }
       if (!approvalBlocked) {
         await this.live(row, guard, review);
-        sendAuthorized = true;
-        return;
+        if ((await openPullsAtHead(this.github, row.head_sha, guard)).length > 1) {
+          // A transport retry can reach this fence after an uncertain send.
+          // Keep the reservation so the handler can look for the exact receipt.
+          if (sendAuthorized) throw new Error('approval_shared_head');
+          approvalBlocked = 'approval_shared_head';
+        } else {
+          sendAuthorized = true;
+          return;
+        }
       }
       // Persist the proof before throwing: transport has not sent the APPROVE request.
       this.store.updateApproval(row.publication_id, { outcome: 'approval_review_blocked' }, this.now());

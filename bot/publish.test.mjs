@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sanitize, buildCheckOutput, prContextDigest } from './evidence.mjs';
+import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { Publisher, rightSideLines } from './publish.mjs';
 import { generateKeyPairSync } from 'node:crypto';
 import { GitHubApp } from './github-app.mjs';
@@ -23,90 +23,33 @@ function fixture() {
   review.verdict = { decision: 'approve', model: 'jev-1.13.0', request_ids: ['fixture-verdict'] };
   return { publisher, bodies, updates, review };
 }
-test('the latest shared check follows both stored PR decisions even when the older run finishes last', async (t) => {
+test('Shared heads fail only would-be passing review publications; a later single-PR review can pass', async () => {
   const f = fixture();
-  const store = new Store(':memory:');
-  t.after(() => store.close());
-  f.publisher.store = store;
   f.review.findings = [];
-  const pulls = [1, 2].map(number => ({ number, head: { sha: head }, base: { ref: 'main' } }));
-  const app = { id: 1001 };
-  f.publisher.github.appId = app.id;
-  const newer = { id: 20, app, name: 'codex-review', head_sha: head, status: 'completed', conclusion: 'success' };
-  const sharedRuns = [newer];
-  f.publisher.github.paginate = async path => path.includes('/pulls?') ? pulls : sharedRuns;
-  f.publisher.github.request = async (method, path, body) => {
-    f.bodies.push({ method, path, body });
-    if (path.endsWith('/20')) Object.assign(newer, body);
-  };
-  const sibling = store.enqueue({ pr: 2, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 0);
-  store.update(sibling.id, { status: 'completed', check_run_id: newer.id, conclusion: 'success',
-    result_json: JSON.stringify({ sameHeadRereview: true, pr_context_sha256: prContextDigest(pulls[1]) }) });
-  const publish = () => f.publisher.completed({ pr: 1, check_run_id: 10, head_sha: head }, f.review, diff);
-  const ownCheck = () => f.bodies.findLast(({ path }) => path.endsWith('/10')).body.conclusion;
+  const pulls = [{ number: 2, head: { sha: head } }, { number: 1, head: { sha: head } },
+    { number: 3, head: { sha: 'b'.repeat(40) } }];
+  f.publisher.github.paginate = async path => path.includes('/pulls?') ? pulls : [];
+  const row = { pr: 1, check_run_id: 10, head_sha: head };
+  const publish = () => f.publisher.completed(row, f.review, diff);
 
+  assert.equal(await publish(), 'failure');
+  assert.match(f.bodies.at(-1).body.output.summary, /Head SHA shared by PRs #1, #2; push a distinct commit/u);
+  assert.equal(f.review.verdict.decision, 'approve', 'the actual reviewer verdict is preserved');
+
+  f.review.verdict.decision = 'ambiguous';
+  assert.equal(await publish(), 'failure', 'GitHub treats a neutral review check as passing');
   f.review.verdict.decision = 'block';
   assert.equal(await publish(), 'failure');
-  assert.equal(ownCheck(), 'failure');
-  assert.equal(newer.conclusion, 'failure');
+  assert.doesNotMatch(f.bodies.at(-1).body.output.summary, /Head SHA shared/u);
 
-  store.update(sibling.id, { conclusion: 'failure' });
-  f.review.verdict.decision = 'approve';
-  assert.equal(await publish(), 'success', 'the PR-local result must not inherit its sibling’s blocker');
-  assert.equal(ownCheck(), 'failure');
-  assert.equal(newer.conclusion, 'failure');
-
-  store.update(sibling.id, { conclusion: 'success' });
-  pulls[1].body = 'Updated after the review';
-  assert.equal(await publish(), 'success');
-  assert.equal(newer.conclusion, 'failure', 'a success from an older PR context must not turn the check green');
-  delete pulls[1].body;
-  store.saveFindings(sibling, [{ ...finding, severity: 'blocking' }]);
-  assert.equal(await publish(), 'success', 'the effective stored conclusion, not the historical ledger, governs the check');
-  assert.equal(ownCheck(), 'success');
-  assert.equal(newer.conclusion, 'success');
-
-  store.enqueue({ pr: 2, head_sha: head, base_ref: 'main', due: 1, reason: 'comment_rereview' }, 1);
-  assert.equal(await publish(), 'success');
-  assert.equal(newer.conclusion, 'failure', 'an older passing verdict cannot stand in for the pending review');
-
-  pulls.pop();
-  f.review.verdict.decision = 'ambiguous';
-  assert.equal(await publish(), 'neutral');
-  assert.equal(ownCheck(), 'neutral');
-});
-
-test('reconciliation follows membership changes and repairs a formerly shared check after restart', async (t) => {
-  const f = fixture();
-  const store = new Store(':memory:');
-  t.after(() => store.close());
-  f.publisher.store = store;
-  const pulls = [1, 2].map(number => ({ number, head: { sha: head }, base: { ref: 'main' } }));
-  for (const { number } of pulls) {
-    const row = store.enqueue({ pr: number, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 0);
-    store.update(row.id, { status: 'completed', conclusion: 'success', result_json: '{}' });
-  }
-  const check = { id: 20, app: { id: 1001 }, name: 'codex-review', head_sha: head,
-    status: 'completed', conclusion: 'success' };
-  const github = { appId: check.app.id, repo: f.review.repo, paginate: async () => [check],
-    request: async (_method, _path, body) => Object.assign(check, body) };
-  const eligible = () => true;
-  pulls.push({ number: 3, head: { sha: head }, base: { ref: 'release' } });
-  await new Publisher({ github, store }).reconcileSharedChecks(pulls, eligible);
-  assert.equal(check.conclusion, 'failure', 'a new unreviewed PR changes the shared check without a review run');
-  await new Publisher({ github, store }).reconcileSharedChecks(pulls.slice(0, 1), eligible);
-  assert.equal(check.conclusion, 'success', 'the sole remaining PR repairs the latest check even if it belongs to a closed PR');
-});
-
-test('a skipped draft or an unavailable review cannot mask a shared-head failure', async () => {
-  const f = fixture();
-  const app = { id: 1001 };
-  f.publisher.github.appId = app.id;
-  const pulls = [1, 2].map(number => ({ number, head: { sha: head }, draft: number === 1 }));
-  f.publisher.github.paginate = async path => path.includes('/pulls?') ? pulls : [];
   await f.publisher.draft(1, head);
-  await f.publisher.terminal({ pr: 1, check_run_id: 10, head_sha: head }, 'neutral', 'review unavailable');
-  assert.deepEqual(f.bodies.map(({ body }) => body.conclusion), ['failure', 'failure']);
+  await f.publisher.terminal(row, 'neutral', 'review unavailable');
+  assert.deepEqual(f.bodies.slice(-2).map(({ body }) => body.conclusion), ['skipped', 'neutral']);
+
+  pulls.shift();
+  f.review.verdict.decision = 'approve';
+  assert.equal(await publish(), 'success');
+  assert.doesNotMatch(f.bodies.at(-1).body.output.summary, /Head SHA shared/u);
 });
 
 test('sanitizer breaks all mentions, redacts gateway bearer and credential forms and bounds output', () => {

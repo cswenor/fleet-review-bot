@@ -20,7 +20,7 @@ async function fixture(t, options = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'approval-test-'));
   const store = new Store(join(dir, 'state.sqlite'));
   t.after(async () => { store.db.close(); await rm(dir, { recursive: true, force: true }); });
-  const calls = [], reviews = [];
+  const calls = [], reviews = [], open = [{ number: 2, head: { sha: HEAD } }];
   const pr = { node_id: 'PR_node', state: 'open', draft: false,
     head: { sha: HEAD, repo: { full_name: 'example-org/example-project' } },
     base: { ref: 'main', repo: { full_name: 'example-org/example-project' } }, auto_merge: null };
@@ -42,7 +42,10 @@ async function fixture(t, options = {}) {
       }
       throw new Error('Unexpected mutation');
     },
-    async paginate(_path, _key, fence = guard) { await fence(); return structuredClone(reviews); },
+    async paginate(path, _key, fence = guard) {
+      await fence();
+      return structuredClone(path.includes('/pulls?') ? open : reviews);
+    },
     async graphql(query, variables) {
       calls.push({ method: 'GRAPHQL', query, variables });
       assert.match(query, /disablePullRequestAutoMerge\(input:/u, 'approval never enables auto-merge');
@@ -53,7 +56,7 @@ async function fixture(t, options = {}) {
     admit: options.admit ?? (async () => true), now: () => 123, log: options.log });
   const row = { id: 1, publication_id: 101, pr: 2, head_sha: HEAD, base_ref: 'main' };
   const report = { result: { pass: true }, verdict: { decision: 'approve' }, findings: [] };
-  return { store, github, approval, row, report, calls, reviews, pr };
+  return { store, github, approval, row, report, calls, reviews, pr, open };
 }
 const posts = (f) => f.calls.filter((call) => call.method === 'POST');
 const merges = (f) => f.calls.filter((call) => call.method === 'PUT');
@@ -66,6 +69,28 @@ const budgetRefusal = () => Object.assign(new Error('fixture budget exhausted'),
 const restartApproval = (f) => {
   f.approval = new Approval({ store: f.store, github: f.github, mode: 'approve', admit: async () => true, now: () => 124 });
 };
+
+test('a same-head PR opened before APPROVE dispatch prevents the new App approval', async (t) => {
+  const f = await fixture(t);
+  const request = f.github.request;
+  f.github.request = (method, ...args) => {
+    if (method === 'POST') f.open.push({ number: 3, head: { sha: HEAD } });
+    return request(method, ...args);
+  };
+  assert.equal(await approve(f), null);
+  assert.equal(posts(f).length, 0);
+  assert.equal(f.store.approval(101), undefined, 'an unsent approval can be retried after the peer closes');
+  f.github.request = request;
+  f.open.pop();
+  assert.equal((await approve(f)).outcome, 'approved');
+});
+
+test('a publication blocked by a shared head cannot post an approval after its peer closes', async (t) => {
+  const f = await fixture(t);
+  f.report.shared_head_prs = [2, 3];
+  assert.equal(await approve(f), null);
+  assert.equal(posts(f).length, 0);
+});
 
 for (const scope of [{ sameHeadRereview: true }, { carry: { kind: 'deferral_settlement' } },
   { carried_forward_from: 'a'.repeat(40) }, { review_route: { scope: 'delta' } }]) {

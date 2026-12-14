@@ -245,6 +245,13 @@ A review that uses this opt-in cannot be carried forward or become the baseline
 for a partial review.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
+**Shared PR heads.** GitHub checks are commit-scoped. If the bot sees multiple
+open PRs at the same head when publishing a passing `codex-review`, it fails that
+check instead. It also withholds new App approvals on a shared head. Push a
+distinct commit to each PR, or close the duplicates and use `/rereview` on the
+remaining PR. Already published checks and approvals are not retroactively
+invalidated.
+
 **Known limitations of fix citations.** The reviewer reports fix citations as
 prose `path:line` references.
 
@@ -252,12 +259,6 @@ prose `path:line` references.
   re-review inconclusive instead of reporting the prior finding as still open.
   If the PR's findings ledger still has an open blocker, `codex-review` fails
   even when the structured findings are unavailable.
-  GitHub checks are commit-scoped. When publishing `codex-review` for a head
-  shared by open PRs, the bot passes the check only if every PR at that head has
-  a current passing review. Missing, pending, inconclusive, and blocking reviews
-  keep the shared check red. The bot also refreshes this result when PRs join
-  or leave the shared head, without starting a review. The check details still
-  show the individual PR's review; PR review and approval records are unchanged.
 - **TASK-206:** The prose parser does not reliably recognize paths containing
   spaces. Confirm the exact file and change before treating the finding as fixed.
 - **TASK-215:** A citation can pass validation by naming an exported reviewer
