@@ -20,6 +20,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
+      - run: npm ci --prefix bot --ignore-scripts --no-audit --no-fund
       # test.env is fixture authority, not this fork's production identity.
       - run: env -u GITHUB_REPOSITORY node --env-file=bot/test.env --test --test-concurrency=4 bot/*.test.mjs
 

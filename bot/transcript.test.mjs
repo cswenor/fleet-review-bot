@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseSession, classifyRun } from './transcript.mjs';
+import { rollbackRemovedPaths } from './carry-forward.mjs';
 
 // Sanitized fixtures follow the real JSONL paths documented in transcript.mjs.
 const sha = 'a'.repeat(40);
@@ -288,7 +289,7 @@ test('closure requires each supplied prior finding exactly once with an explicit
     result: { ...report, findings, prior_findings_checked: checked },
   })), { priorFindings: [{ id: 'F1', severity: 'blocking' }], exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries,
     'path', 'apps/worker/src/runners/infra-alert.ts', 'apps/worker/src/lib/infra-review.ts', 'empty-dir', 'empty-dir/',
-    'review/head/CLAUDE.md', 'review/base/removed.mjs'] });
+    'review/head/CLAUDE.md', 'review/base/removed.mjs', 'app/(group)/file.mjs'] });
   for (const findings of [[], [finding, finding], [{ ...finding, status: 'new' }],
     [{ ...finding, id: 'F2' }], [{ ...finding, resolution_reason: '' }],
     [{ ...finding, resolution_reason: 'Fixed.' }], [{ ...finding, resolution_reason: 'src/example.mjs:0' }],
@@ -307,6 +308,9 @@ test('closure requires each supplied prior finding exactly once with an explicit
     'review/head/path:12', 'review/base/path:12', 'Fixed (path:12).',
     'see (review/head/src/example.mjs:12-30,40); done', '(src/example.mjs:12)',
     'Head assigns it (review/head/src/example.mjs:76-78,103-107); disabled policy returns early (review/base/removed.mjs:1).',
+    '(src/example.mjs:14):', '**Fixed (src/example.mjs:14)**!',
+    '**Fixed at src/example.mjs:14**!', '**Fixed (app/(group)/file.mjs:14)**!',
+    'Fixed in ``src/example.mjs:14,20-30``.',
     'path:62-77 now resolves the newest main push Build image run.']) {
     assert.equal(check([{ ...finding, resolution_reason: citation }]).pass, true, citation);
   }
@@ -314,7 +318,10 @@ test('closure requires each supplied prior finding exactly once with an explicit
     '12.5:30', 'example.com:443', 'nonexistent.mjs:12', 'src:12', 'empty-dir:12', 'path:30-12',
     'CLAUDE.md:12', 'removed.mjs:1', 'review/head/nonexistent.mjs:12', 'review/base/nonexistent.mjs:1',
     '(nonexistent.mjs:12)', '((https://x:443))',
-    'Lines 62–77 now resolve the newest main push Build image run.', 'path:62–77']) {
+    'Lines 62–77 now resolve the newest main push Build image run.', 'path:62–77',
+    'path:14,0', 'path:14,20..30', 'path:14,,20', 'path:14,,', 'path:14..', 'path:14)more',
+    'path:14;20', 'path:14,30-20', 'path:14,9007199254740993-9007199254740992',
+    '**Fixed (path:14,20..30)**!', '`path:14,0`', '[explanation](path:14)']) {
     assert.ok(check([{ ...finding, resolution_reason: citation }]).reasons.includes('prior_findings_incomplete'), citation);
   }
   const twoPrior = classify(parseSession(fixture({ result: { ...report, findings: [finding] } })),
@@ -323,6 +330,32 @@ test('closure requires each supplied prior finding exactly once with an explicit
   assert.ok(check([finding, { ...finding, id: 'F2' }]).reasons.includes('json_invalid'), 'extra unknown ID');
   assert.ok(classify(parseSession(fixture({ result: { ...report, findings: [finding] } }))).reasons.includes('json_invalid'),
     'full review with no known ID cannot attribute a finding to an existing one');
+});
+
+test('a malformed own original-file citation cannot settle a blocker but still records a rollback dependency', () => {
+  const prior = { id: 'F1', severity: 'blocking', blocker_origin: { file: 'removed.mjs' } };
+  const original = 'review/original/F1.txt';
+  const check = (resolution_reason) => classify(parseSession(rewriteFixture((entries) => {
+    entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args.path = original;
+  }, { result: { ...report, findings: [{ id: 'F1', severity: 'blocking', category: 'correctness',
+    file: prior.blocker_origin.file, line: 1, title: 'guard', scenario: 'missing guard', status: 'resolved',
+    resolution_reason }] } })), {
+    priorFindings: [prior], inspectionTargets: { 'removed.mjs': [original] },
+    exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries, original],
+  });
+  const malformed = `**Rolled back (/work/repo/${original}:14,0)**!`;
+  assert.ok(check(malformed).reasons.includes('prior_findings_incomplete'));
+  for (const [reference, paths] of [[malformed, ['removed.mjs']],
+    [`\`${original}:bad:locator\``, ['removed.mjs']],
+    [`[earlier rollback](${original}:14)`, ['removed.mjs']],
+    [`**${original}:bad**`, ['removed.mjs']],
+    ['(review/original/F2.txt:0),', []], [`review/prior/${original}:0`, []],
+    [`https://example.invalid/${original}:0`, []]]) {
+    const result = check(`Fixed in src/example.mjs:14. Also considered ${reference}`);
+    assert.equal(result.pass, true, reference);
+    assert.deepEqual(rollbackRemovedPaths({ findings: result.evidence.json.findings, priorFindings: [prior] }), paths,
+      reference);
+  }
 });
 
 test('a rollback cites its own inspected original blocker, not another historical file', () => {

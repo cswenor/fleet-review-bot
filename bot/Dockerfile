@@ -24,6 +24,8 @@ RUN --network=none omp --version | grep -qx 'omp/18.22.2' \
     && test -s "/opt/omp-natives/$OMP_VERSION/pi_natives.linux-x64-baseline.node" \
     && chmod -R a-w,a+rX /opt/omp-natives \
     && rm -rf /tmp/omp-native-build
+COPY bot/package.json bot/package-lock.json /opt/pr-review-bot/bot/
+RUN npm ci --prefix /opt/pr-review-bot/bot --omit=dev --ignore-scripts --no-audit --no-fund
 COPY bot/*.mjs /opt/pr-review-bot/bot/
 COPY bot/config/ /opt/pr-review-bot/config/
 COPY bot/bin/ /opt/pr-review-bot/bin/

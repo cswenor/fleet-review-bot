@@ -1,6 +1,8 @@
 **
 !bot/
 !bot/*.mjs
+!bot/package.json
+!bot/package-lock.json
 !bot/config/
 !bot/config/*.yml
 !bot/bin/

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Accept valid fix citations in parentheses or Markdown emphasis without accepting a valid prefix of a malformed line locator. A reference to the finding's own original file still records a rollback dependency if another valid citation settles the finding (Fleet TASK-397).
+
 - Reserve three requests by default for receipt-only `app-approval` revocations without raising the GitHub request limit (Fleet TASK-243).
 
 - Keep settled policy downgrades advisory when a qualifying clean rebase carries a review across a stricter verdict threshold (Fleet TASK-219).

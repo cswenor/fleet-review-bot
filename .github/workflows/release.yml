@@ -32,6 +32,7 @@ jobs:
           test "$(git cat-file -t "$TAG")" = tag
           test "$(git rev-parse "$TAG^{commit}")" = "$GITHUB_SHA"
           node --input-type=module -e 'import {readFileSync} from "node:fs"; const version = process.env.TAG.slice(1); if (!readFileSync("CHANGELOG.md", "utf8").split("\n").includes(`## ${version}`)) throw new Error("Missing versioned changelog entry");'
+      - run: npm ci --prefix bot --ignore-scripts --no-audit --no-fund
       - run: env -u GITHUB_REPOSITORY node --env-file=bot/test.env --test --test-concurrency=4 bot/*.test.mjs
       - run: docker build --platform linux/amd64 --build-arg "GIT_SHA=$GITHUB_SHA" -f bot/Dockerfile .
 

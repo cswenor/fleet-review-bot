@@ -277,8 +277,11 @@ does not show that the bot passed this PR. Push a distinct commit, or close the
 other PR and use `/rereview` on the remaining PR before relying on its check.
 PR review and approval requirements still apply.
 
-**Known limitations of fix citations.** The reviewer reports fix citations as
-prose `path:line` references.
+**Fix citations.** Use `path:line` in prose or inline code. Parentheses and
+Markdown emphasis around a citation are allowed. Use positive line numbers,
+ascending ASCII-hyphen ranges, or comma-separated lists without spaces, as in
+`src/example.mjs:14,20-30`. A malformed list or range does not count, even if it
+starts with a valid line number.
 
 - **TASK-214:** A missing or unrecognized citation can make the entire
   re-review inconclusive instead of reporting the prior finding as still open.
@@ -289,10 +292,6 @@ prose `path:line` references.
 - **TASK-215:** A citation can pass validation by naming an exported reviewer
   input rather than the changed artifact. Confirm the citation against the
   actual change, not merely a file in the review workspace.
-- **TASK-216:** A bare line list with an invalid member can be read as only
-  its valid prefix: `src/example.mjs:14,0` can count as `src/example.mjs:14`.
-  Use separate `path:line` citations for valid lines and verify each against
-  the changed artifact before relying on the reported fix.
 
 When a citation is ambiguous, verify the fix independently before relying on
 the bot's review.
@@ -457,6 +456,7 @@ GitHub webhooks/checks are asynchronous. For an emergency hold after auto-merge 
 Requires Node 24, Git, Python 3 and Docker. The fixture identity is synthetic and intentionally independent of the triggering repository:
 
 ```sh
+npm ci --prefix bot --ignore-scripts --no-audit --no-fund
 env -u GITHUB_REPOSITORY node --env-file=bot/test.env --test --test-concurrency=4 bot/*.test.mjs
 docker build --platform linux/amd64 --build-arg GIT_SHA=$(git rev-parse HEAD) -f bot/Dockerfile .
 ```

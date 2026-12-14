@@ -1,3 +1,4 @@
+import { resolutionCitations } from './citations.mjs';
 import { validJob } from './runner.mjs';
 import { freshDowngradeDirectiveLine, freshDowngradeSeverities } from './review-policy.mjs';
 
@@ -115,16 +116,6 @@ function isReadSelector(suffix) {
   if (parts.length === 1) return ['raw', 'img', 'conflicts'].includes(parts[0]) || isRange(parts[0]);
   return parts.length === 2 && ((parts[0] === 'raw' && isRange(parts[1]))
     || (isRange(parts[0]) && parts[1] === 'raw'));
-}
-
-export function* resolutionCitations(text) {
-  if (typeof text !== 'string') return;
-  for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
-    const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
-    if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${match[2]}`)) {
-      yield { path, lines: match[2] };
-    }
-  }
 }
 
 const policyCitation = new Set(['.github/review-policy.md']);

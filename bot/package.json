@@ -1,0 +1,7 @@
+{
+  "name": "fleet-review-bot",
+  "private": true,
+  "dependencies": {
+    "markdown-it": "15.0.3"
+  }
+}
