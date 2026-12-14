@@ -309,6 +309,7 @@ test('closure requires each supplied prior finding exactly once with an explicit
     'see (review/head/src/example.mjs:12-30,40); done', '(src/example.mjs:12)',
     'Head assigns it (review/head/src/example.mjs:76-78,103-107); disabled policy returns early (review/base/removed.mjs:1).',
     '(src/example.mjs:14):', '**Fixed (src/example.mjs:14)**!',
+    'Fixed (src/example.mjs:14)—the guard now rejects it', 'Fixed (src/example.mjs:14):the guard now rejects it',
     '**Fixed at src/example.mjs:14**!', '**Fixed (app/(group)/file.mjs:14)**!',
     'Fixed in ``src/example.mjs:14,20-30``.',
     'path:62-77 now resolves the newest main push Build image run.']) {
@@ -321,7 +322,7 @@ test('closure requires each supplied prior finding exactly once with an explicit
     'Lines 62–77 now resolve the newest main push Build image run.', 'path:62–77',
     'path:14,0', 'path:14,20..30', 'path:14,,20', 'path:14,,', 'path:14..', 'path:14)more',
     'path:14;20', 'path:14,30-20', 'path:14,9007199254740993-9007199254740992',
-    '**Fixed (path:14,20..30)**!', '`path:14,0`', '[explanation](path:14)']) {
+    '**Fixed (path:14,20..30)**!', '**path:14**,0', '`path:14`,0', '`path:14,0`', '[explanation](path:14)']) {
     assert.ok(check([{ ...finding, resolution_reason: citation }]).reasons.includes('prior_findings_incomplete'), citation);
   }
   const twoPrior = classify(parseSession(fixture({ result: { ...report, findings: [finding] } })),
@@ -347,6 +348,7 @@ test('a malformed own original-file citation cannot settle a blocker but still r
   assert.ok(check(malformed).reasons.includes('prior_findings_incomplete'));
   for (const [reference, paths] of [[malformed, ['removed.mjs']],
     [`\`${original}:bad:locator\``, ['removed.mjs']],
+    [`(\`${original}\`:14,0);`, ['removed.mjs']],
     [`[earlier rollback](${original}:14)`, ['removed.mjs']],
     [`**${original}:bad**`, ['removed.mjs']],
     ['(review/original/F2.txt:0),', []], [`review/prior/${original}:0`, []],
