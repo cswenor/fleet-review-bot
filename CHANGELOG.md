@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Repair seeded rollback history from retained review inventories on PR activity. If the history is incomplete, require a full review rather than reusing it (Fleet TASK-359).
+
 - Keep blockers open when a judge-validated policy downgrade does not match the original finding or its origin is missing (Fleet TASK-355).
 
 - Keep blockers open when an unchanged-baseline claim does not match the original finding or its origin is missing. Use a full review on the next run rather than reusing that blocked result.

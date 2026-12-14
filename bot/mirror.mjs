@@ -1,6 +1,6 @@
 import { executeProcess } from './subprocess.mjs';
 import { createHash } from 'node:crypto';
-import { canCarryForward, fingerprintDiff, rollbackRemovedPaths } from './carry-forward.mjs';
+import { canCarryForward, fingerprintDiff, originalRollbackPaths, rollbackRemovedPaths } from './carry-forward.mjs';
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
@@ -338,8 +338,9 @@ export class Mirror {
     // The judge sees only findings admitted by the delta scope. The raw report
     // remains in the transcript.
     const reportText = scopedFindings ? JSON.stringify({ findings }) : session.finalText;
+    const rollback_original_paths = originalRollbackPaths({ findings, priorFindings: prior.findings }, inspection.exportedEntries);
     return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript,
-      prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings,
+      prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings, rollback_original_paths,
       suggestions: result.pass ? session.json.suggestions : [], exit,
       diff: await readFile(join(work, 'repo', 'review', 'diff.patch'), 'utf8') };
   }

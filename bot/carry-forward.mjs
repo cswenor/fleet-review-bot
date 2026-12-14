@@ -3,6 +3,19 @@ import { resolutionCitations } from './transcript.mjs';
 
 const MAX_ROLLBACK_PATHS = 100;
 
+export function originalRollbackPaths(receipt, exportedEntries, known) {
+  const paths = [];
+  for (const { id, status } of receipt.findings ?? []) {
+    if (status !== 'resolved') continue;
+    const source = receipt.priorFindings?.find((finding) => finding.id === id)?.blocker_origin?.file;
+    if (known?.has(source)) continue;
+    if (exportedEntries && !exportedEntries.includes(`review/original/${id}.txt`)) continue;
+    if (!exportedEntries || !source) return null;
+    paths.push(source);
+  }
+  return paths;
+}
+
 // null is sticky: unknown evidence or overflow must never become an empty set.
 export function rollbackRemovedPaths(...receipts) {
   const paths = new Set();
@@ -14,9 +27,8 @@ export function rollbackRemovedPaths(...receipts) {
   };
   for (const receipt of receipts) {
     if (receipt === null) return null;
-    const saved = receipt.rollback_removed_paths;
-    if (saved !== undefined) {
-      if (!Array.isArray(saved) || saved.length > MAX_ROLLBACK_PATHS || !saved.every(add)) return null;
+    for (const saved of [receipt.rollback_removed_paths, receipt.rollback_original_paths]) {
+      if (saved !== undefined && (!Array.isArray(saved) || saved.length > MAX_ROLLBACK_PATHS || !saved.every(add))) return null;
     }
     for (const finding of receipt.findings ?? []) {
       if (finding.status !== 'resolved') continue;

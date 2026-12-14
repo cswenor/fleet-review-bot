@@ -2103,6 +2103,82 @@ for (const scenario of ['normal', 'explicit', 'pending', 'arrives-during-export'
   });
 }
 
+for (const scenario of ['retained inventory', 'missing inventory', 'retained inventory after carry']) {
+  test(`seeded rollback history on PR activity: ${scenario}`, async (t) => {
+    const retained = scenario !== 'missing inventory';
+    const carried = scenario === 'retained inventory after carry';
+    const f = await fixture(t);
+    const pr = { ...await f.github.request('GET'), number: 1 };
+    const older = f.store.enqueue({ pr: 1, head_sha: sha('a'), base_ref: 'main', due: 0, reason: 'synchronize' }, 1);
+    const run_id = `${older.id}-${older.head_sha.slice(0, 12)}-abcdef01`;
+    f.store.update(older.id, { status: 'completed', run_id, result_json: JSON.stringify({
+      findings: [{ id: 'F1', status: 'resolved', resolution_reason: 'Removed: review/original/F1.txt :1' }],
+      priorFindings: [{ id: 'F1', blocker_origin: { file: 'removed.mjs' } }],
+    }) });
+    const seed = (number) => {
+      const row = f.store.enqueue({ pr: number, head_sha: pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 1);
+      return f.store.update(row.id, { status: 'completed', result_json: JSON.stringify({
+        ...verdictReport(f), rollback_history_seeded: true, rollback_removed_paths: ['known.mjs'],
+        ...(carried && { carried_forward_from: older.head_sha }),
+      }) });
+    };
+    const latest = seed(1), unrelated = seed(2);
+    if (retained) {
+      const reviewDir = join(f.root, 'work', run_id, 'repo', 'review');
+      await mkdir(reviewDir, { recursive: true });
+      await writeFile(join(reviewDir, 'inspection.json'), JSON.stringify({ exportedEntries: ['review/original/F1.txt'] }));
+    }
+
+    const server = createWebhookServer({ store: f.store, scheduler: f.scheduler, secret: 'fixture-secret' });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    const activity = async (id) => {
+      const body = JSON.stringify({ action: 'edited', repository: { full_name: f.github.repo }, pull_request: pr });
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+        headers: { 'x-github-event': 'pull_request', 'x-github-delivery': id,
+          'x-hub-signature-256': 'sha256=' + createHmac('sha256', 'fixture-secret').update(body).digest('hex') } });
+      assert.equal(response.status, 202);
+      await f.scheduler.operations;
+    };
+    await activity('rollback-first');
+    assert.equal(f.store.review(unrelated.id).result_json, unrelated.result_json, 'activity does not migrate other PRs');
+    assert.deepEqual(JSON.parse(f.store.review(latest.id).result_json).rollback_removed_paths,
+      retained ? ['known.mjs', 'removed.mjs'] : ['known.mjs']);
+    if (retained && !carried) {
+      assert.equal(f.store.active(1), undefined, 'proven backfill does not enqueue a review');
+      return;
+    }
+
+    const queued = f.store.active(1);
+    assert.ok(queued, 'unknown history or an unchecked carry queues a same-head review');
+    await activity('rollback-repeat');
+    assert.equal(f.store.active(1).id, queued.id, 'activity deduplicates against active work');
+    f.scheduler.mirror.prepare = async (_row, _pr, _findings, _previous, _since, proof, allowDelta) => {
+      assert.equal(proof, null);
+      assert.equal(allowDelta, false);
+      return { base_sha: sha('d'), review_route: { scope: 'full' } };
+    };
+    await f.scheduler.start(queued);
+    const running = f.store.review(queued.id);
+    assert.equal(running.status, 'running');
+    const review = verdictReport(f);
+    review.review_route.scope = 'full';
+    review.rollback_original_paths = [];
+    f.store.publicationIntent(running, review);
+    f.store.completePublication(running, review, 'success', f.scheduler.now());
+    await activity('rollback-after-full');
+    assert.equal(f.store.active(1), undefined, 'a completed full review clears the same-head request');
+    if (!retained) {
+      f.scheduler.mirror.carry = () => assert.fail('incomplete historical dependencies cannot carry to the next head');
+      pr.head = { ...pr.head, sha: sha('b') };
+      f.github.request = async () => pr;
+      const next = await f.scheduler.enqueue({ pr: 1, head_sha: pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' });
+      await f.scheduler.start(next);
+      assert.equal(f.store.review(next.id).status, 'running', 'the next head starts a full review');
+    }
+  });
+}
+
 const reviewFinding = (severity, title = severity) => ({
   id: null, status: 'new', severity, file: 'a.mjs', line: 7, title, scenario: `Scenario for ${title}`,
 });
