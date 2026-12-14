@@ -252,7 +252,11 @@ prose `path:line` references.
   re-review inconclusive instead of reporting the prior finding as still open.
   If the PR's findings ledger still has an open blocker, `codex-review` fails
   even when the structured findings are unavailable.
-  Where `codex-review` is required, that failure can also block other PRs sharing the same commit, because GitHub checks are commit-scoped.
+  GitHub checks are commit-scoped. When publishing `codex-review` for a head
+  shared by open PRs, the bot passes the check only if every PR at that head has
+  a current passing review. Missing, pending, inconclusive, and blocking reviews
+  keep the shared check red. The check details still show the individual PR's
+  review; PR review and approval records are unchanged.
 - **TASK-206:** The prose parser does not reliably recognize paths containing
   spaces. Confirm the exact file and change before treating the finding as fixed.
 - **TASK-215:** A citation can pass validation by naming an exported reviewer

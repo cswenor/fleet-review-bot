@@ -1579,6 +1579,9 @@ for (const exactCarrier of [false, true]) {
           return Response.json({ state: 'open', draft: false, head: { sha: sha('c'),
             repo: { full_name: f.github.repo } }, base: { ref: 'main' } });
         }
+        if (options.method === 'GET' && path.endsWith('/pulls')) {
+          return Response.json([{ number: 1, head: { sha: sha('c') } }]);
+        }
         if (options.method === 'GET' && path.endsWith('/reviews')) return Response.json([]);
         if (options.method === 'POST' && path.endsWith('/reviews')) return Response.json({ id: 901 });
         if (options.method === 'PATCH' && path.endsWith('/check-runs/10')) return Response.json({});
@@ -4434,6 +4437,7 @@ test('terminal HTTP 5xx without shared backoff fences automatic same-head admiss
     fetchImpl: async (url, options) => {
       if (url.endsWith('/installation')) return Response.json({ id: 1 });
       if (url.endsWith('/access_tokens')) return Response.json({ token: 'fixture-token', expires_at: new Date(4600000).toISOString() });
+      if (options.method === 'GET' && new URL(url).pathname.endsWith('/pulls')) return Response.json([f.prs.get(1)]);
       if (options.method === 'PATCH') {
         patches++;
         return unavailable ? new Response('unavailable', { status: 503 }) : Response.json({ id: 91 });

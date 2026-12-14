@@ -23,6 +23,64 @@ function fixture() {
   review.verdict = { decision: 'approve', model: 'jev-1.13.0', request_ids: ['fixture-verdict'] };
   return { publisher, bodies, updates, review };
 }
+test('the latest shared check follows both stored PR decisions even when the older run finishes last', async (t) => {
+  const f = fixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  f.publisher.store = store;
+  f.review.findings = [];
+  const pulls = [1, 2].map(number => ({ number, head: { sha: head }, base: { ref: 'main' } }));
+  const app = { id: 1001 };
+  f.publisher.github.appId = app.id;
+  const newer = { id: 20, app, name: 'codex-review', head_sha: head, status: 'completed', conclusion: 'success' };
+  const sharedRuns = [newer];
+  f.publisher.github.paginate = async path => path.includes('/pulls?') ? pulls : sharedRuns;
+  f.publisher.github.request = async (method, path, body) => {
+    f.bodies.push({ method, path, body });
+    if (path.endsWith('/20')) Object.assign(newer, body);
+  };
+  const sibling = store.enqueue({ pr: 2, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 0);
+  store.update(sibling.id, { status: 'completed', check_run_id: newer.id, conclusion: 'success' });
+  const publish = () => f.publisher.completed({ pr: 1, check_run_id: 10, head_sha: head }, f.review, diff);
+  const ownCheck = () => f.bodies.findLast(({ path }) => path.endsWith('/10')).body.conclusion;
+
+  f.review.verdict.decision = 'block';
+  assert.equal(await publish(), 'failure');
+  assert.equal(ownCheck(), 'failure');
+  assert.equal(newer.conclusion, 'failure');
+
+  store.update(sibling.id, { conclusion: 'failure' });
+  f.review.verdict.decision = 'approve';
+  assert.equal(await publish(), 'success', 'the PR-local result must not inherit its sibling’s blocker');
+  assert.equal(ownCheck(), 'failure');
+  assert.equal(newer.conclusion, 'failure');
+
+  store.update(sibling.id, { conclusion: 'success' });
+  assert.equal(await publish(), 'success');
+  assert.equal(ownCheck(), 'success');
+  assert.equal(newer.conclusion, 'success');
+
+  store.enqueue({ pr: 2, head_sha: head, base_ref: 'main', due: 1, reason: 'comment_rereview' }, 1);
+  assert.equal(await publish(), 'success');
+  assert.equal(newer.conclusion, 'failure', 'an older passing verdict cannot stand in for the pending review');
+
+  pulls.pop();
+  f.review.verdict.decision = 'ambiguous';
+  assert.equal(await publish(), 'neutral');
+  assert.equal(ownCheck(), 'neutral');
+});
+
+test('a skipped draft or an unavailable review cannot mask a shared-head failure', async () => {
+  const f = fixture();
+  const app = { id: 1001 };
+  f.publisher.github.appId = app.id;
+  const pulls = [1, 2].map(number => ({ number, head: { sha: head }, draft: number === 1 }));
+  f.publisher.github.paginate = async path => path.includes('/pulls?') ? pulls : [];
+  await f.publisher.draft(1, head);
+  await f.publisher.terminal({ pr: 1, check_run_id: 10, head_sha: head }, 'neutral', 'review unavailable');
+  assert.deepEqual(f.bodies.map(({ body }) => body.conclusion), ['failure', 'failure']);
+});
+
 test('sanitizer breaks all mentions, redacts gateway bearer and credential forms and bounds output', () => {
   const output = sanitize('@bors r+ @person fixture-gateway-token sk-' + 'x'.repeat(25), { secrets: ['fixture-gateway-token'] });
   assert.equal(output.includes('@bors'), false); assert.equal(output.includes('@person'), false);
@@ -138,13 +196,13 @@ test('neutralizing quoted marker syntax preserves the existing findings body bud
   assert.equal(post.body.body, expected.body.body);
 });
 
-test('a clean divergent review adds no PR comment, receipt lookup or check output', async (t) => {
+test('a clean divergent review publishes only its ordinary check, without PR comments', async (t) => {
   const f = churnFixture(t);
   for (const sha of ['first', 'second', 'third']) f.save(sha);
   const { conclusion, post } = await f.publish();
   assert.equal(conclusion, 'success');
   assert.equal(post, undefined);
-  assert.deepEqual(f.reads, []);
+  assert.ok(f.reads.every(path => !path.endsWith('/reviews')));
   assert.deepEqual(f.bodies.map(({ method }) => method), ['PATCH']);
 });
 test('clean, closure, non-pass, out-of-hunk and draft paths never submit approval or change requests', async () => {

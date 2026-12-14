@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Publish a passing `codex-review` check for a shared commit only when every open PR at that commit has a passing current review. Reuse stored review decisions rather than starting new reviews (Fleet TASK-274).
 - Keep blockers open when an unchanged-baseline claim does not match the original finding or its origin is missing. Use a full review on the next run rather than reusing that blocked result.
 - After upgrades that change approval or review-origin rules, require a fresh review and App approval before merging any bot-governed PR that already existed at cutover (Fleet TASK-393).
 

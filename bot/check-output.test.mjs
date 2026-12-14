@@ -21,6 +21,7 @@ async function fixture(t) {
     verdict: { decision: 'approve', model: 'jev-1.13.0', request_ids: ['fixture'] } };
   const sent = [];
   const github = { appId: REVIEW_APP_ID, repo: review.repo,
+    paginate: async () => [],
     request: async (method, path, body) => { sent.push({ method, path, body }); return { id: 10 }; } };
   const publisher = () => new Publisher({ github, store, now: () => 0 });
   return { row, review, github, sent, publisher, get store() { return store; },
