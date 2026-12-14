@@ -2,14 +2,20 @@
 
 ## Unreleased
 
-- Reserve three requests by default for receipt-only `app-approval` revocations without raising the GitHub request limit (Fleet TASK-243).
+## 0.2.11
 
-- Keep settled policy downgrades advisory when a qualifying clean rebase carries a review across a stricter verdict threshold (Fleet TASK-219).
-
-- Keep blockers open when a judge-validated policy downgrade does not match the original finding or its origin is missing (Fleet TASK-355).
-
-- Keep blockers open when an unchanged-baseline claim does not match the original finding or its origin is missing. Use a full review on the next run rather than reusing that blocked result.
-- After upgrades that change approval or review-origin rules, require a fresh review and App approval before merging any bot-governed PR that already existed at cutover (Fleet TASK-393).
+- **Before upgrading, freeze merges and drain old approval writes.** Every bot-governed PR that existed at cutover, including drafts, unapproved PRs, and PRs reopened later, needs a fresh passing review and a new App approval for its current head before merging. Dismiss old App approvals before posting `/rereview`; do not rely on a reused approval (Fleet TASK-393, #93).
+- If `codex-review` stays `in_progress` after the runner is lost and the terminal check update times out, post `/rereview` to request a new check on the same head under the usual review gates. The old check may remain in progress in GitHub history (Fleet TASK-469).
+- For open PRs with pre-upgrade rollback history, use `/rereview` and wait for a fresh passing result on the current head even if earlier App or queue checks are green. If a previously removed file returns and old history lacked the original artifact or a valid line citation, do not rely on a carried approval (#88, #97, #100).
+- With a blocker still open, `codex-review` reports `failure`, not neutral or success, for failed attempts (including the first attempt and exhausted retries), restart recovery of failed attempts, draft markers, publication timeouts, and legacy publication recovery. Retry rules and verdicts from completed reviews are unchanged: an opted-in advisory downgrade for one review can still pass without closing the blocker (#108, #109, #110).
+- Record rollback paths for accepted code fixes that remove the original artifact, even if a different citation proves the fix. If a file or directory later occupies a recorded path, require a fresh review. Check the original review’s pinned base when its head lacked the file, and keep the blocker open if the original source for a proposed fix cannot be verified. File-only references still do not prove a fix (#106, #107).
+- Reserve three requests by default for receipt-only `app-approval` revocations without raising the GitHub request limit. Set `GITHUB_REVOCATION_REQUEST_RESERVE` to 0–20 requests; `0` disables the reserve (Fleet TASK-243, #99).
+- Keep settled policy downgrades advisory when a qualifying clean rebase carries a review across a stricter verdict threshold (Fleet TASK-219, #98).
+- Keep blockers open when a judge-validated policy downgrade does not match the original finding or its origin is missing (Fleet TASK-355, #96).
+- Keep blockers open when an unchanged-baseline claim does not match the original finding or its origin is missing. Use a full review on the next run rather than reusing that blocked result. For old results with a reused finding ID, verify the original defect before merging (#86, #89).
+- Use a distinct head commit for each open PR. Two PRs sharing a SHA can supersede each other’s `codex-review` checks, so a green check alone does not identify which PR passed (#95).
+- Repository contributions use Fleet’s shared independent review policy and the bot repository’s own manual publication rules (#91).
+- A bare citation list with an invalid line number can be read as only its valid prefix. Use separate `path:line` citations and verify each against the changed artifact (#84).
 
 ## 0.2.10
 
