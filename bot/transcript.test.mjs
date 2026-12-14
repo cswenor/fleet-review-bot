@@ -331,15 +331,15 @@ test('a rollback cites its own inspected original blocker, not another historica
     title: 'Broken entry point', scenario: 'Original file fails', status: 'resolved' };
   const check = (citation, read) => classify(parseSession(rewriteFixture((entries) => {
     entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args.path = read;
-  }, { result: { ...report, findings: [{ ...finding, resolution_reason: `Removed at ${citation}.` }] } })), {
+  }, { result: { ...report, findings: [{ ...finding, resolution_reason: `Removed at ${citation}:1.` }] } })), {
     priorFindings: [{ id: 'F1', severity: 'blocking' }],
     inspectionTargets: { 'removed.mjs': [target] },
     exportedEntries: ['review/diff.patch', target, 'review/original/F2.txt', 'review/prior/removed.mjs'],
   });
-  assert.equal(check(`${target}:1`, target).pass, true);
-  assert.ok(check(`${target}:1`, 'review/original/F2.txt').reasons.includes('prior_findings_incomplete'));
-  for (const citation of [target, 'review/original/F2.txt:1', 'review/prior/removed.mjs:1']) {
-    assert.ok(check(citation, target).reasons.includes('prior_findings_incomplete'), citation);
+  assert.equal(check(target, target).pass, true);
+  assert.ok(check(target, 'review/original/F2.txt').reasons.includes('prior_findings_incomplete'));
+  for (const citation of ['review/original/F2.txt', 'review/prior/removed.mjs']) {
+    assert.ok(check(citation, target).reasons.includes('prior_findings_incomplete'));
   }
 });
 

@@ -177,19 +177,15 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   for (const side of ['base', 'head']) {
     assert.equal(await readFile(join(root, 'work', 'baseline', 'repo', 'review', side, 'baseline.txt'), 'utf8'), 'already broken\n');
   }
-  const originalBlocker = { id: null, file: 'pr-only.txt', severity: 'blocking', status: 'new', line: 1,
-    title: 'Broken entry point', scenario: 'Original file fails' };
-  const seedBlocker = (ledger) => {
-    const row = ledger.enqueue({ pr: 7, base_ref: 'main', head_sha: stale, due: 0, reason: 'synchronize' }, 1);
-    const review = { result: { pass: true }, findings: [{ ...originalBlocker }] };
-    const running = ledger.update(row.id, { status: 'running' });
-    ledger.publicationIntent(running, review);
-    ledger.completePublication(running, review, 'failure', 2);
-    return row;
-  };
   const store = new Store(':memory:');
   t.after(() => store.close());
-  const first = seedBlocker(store);
+  const first = store.enqueue({ pr: 7, base_ref: 'main', head_sha: stale, due: 0, reason: 'synchronize' }, 1);
+  const originalBlocker = { id: null, file: 'pr-only.txt', severity: 'blocking', status: 'new', line: 1,
+    title: 'Broken entry point', scenario: 'Original file fails' };
+  const firstReview = { result: { pass: true }, findings: [originalBlocker] };
+  const running = store.update(first.id, { status: 'running' });
+  store.publicationIntent(running, firstReview);
+  store.completePublication(running, firstReview, 'failure', 2);
   const deletionPriors = store.findings(7, true);
   await mirror.prepare({ pr: 7, base_ref: 'main', head_sha: base, run_id: 'rolled-back' },
     pr, deletionPriors, first, null);
@@ -350,25 +346,13 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal(stillAbsent.carried_forward_from, followup);
 
   const rollbackHead = { ...sameHead, head_sha: followup };
-  function completeReview(report, reason, ledger = store) {
-    const row = ledger.enqueue({ ...rollbackHead, due: 0, reason }, 0);
-    const running = ledger.update(row.id, { status: 'running', base_sha: base });
-    ledger.publicationIntent(running, report);
-    ledger.completePublication(running, report, 'success', 3);
-    return ledger.latest(rollbackHead.pr);
+  function completeReview(report, reason) {
+    const row = store.enqueue({ ...rollbackHead, due: 0, reason }, 0);
+    const running = store.update(row.id, { status: 'running', base_sha: base });
+    store.publicationIntent(running, report);
+    store.completePublication(running, report, 'success', 3);
+    return store.latest(rollbackHead.pr);
   }
-  const fileOnlyLedger = new Store(':memory:');
-  t.after(() => fileOnlyLedger.close());
-  seedBlocker(fileOnlyLedger);
-  const fileOnlyReceipt = JSON.parse(rollbackPrior.result_json);
-  fileOnlyReceipt.findings[0].resolution_reason = `Removed \`${originPath}\`; see the replacement in feature.txt:1.`;
-  const rejectedFileOnly = completeReview({ ...structuredClone(fileOnlyReceipt), verdict: { decision: 'block' } },
-    'rerequested', fileOnlyLedger);
-  assert.deepEqual(JSON.parse(rejectedFileOnly.result_json).rollback_removed_paths, []);
-  const fileOnlyPrior = completeReview(fileOnlyReceipt, 'rerequested', fileOnlyLedger);
-  assert.deepEqual(JSON.parse(fileOnlyPrior.result_json).rollback_removed_paths, ['pr-only.txt']);
-  assert.equal((await mirror.carry(afterClean, fileOnlyPrior, pr)).carried_forward_from, followup);
-
   const rollbackReceipt = { ...JSON.parse(rollbackPrior.result_json), rollback_removed_paths: ['other-removed.txt'] };
   const legacyRollback = completeReview(structuredClone(rollbackReceipt), 'synchronize');
   // Simulate receipts written before this migration: the rollback was already superseded.
@@ -398,7 +382,6 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal((await mirror.carry(restored, deltaPrior, pr)).base_sha, restoredBase,
     'the normalized patch alone still permits carry');
   assert.equal(await mirror.carry(restored, rollbackPrior, pr), null);
-  assert.equal(await mirror.carry(restored, fileOnlyPrior, pr), null, 'the file-only reference retains the rollback dependency');
   const carriedRollback = { ...rollbackPrior, head_sha: mergedHead, base_sha: equivalentBase,
     result_json: JSON.stringify(stillAbsent) };
   assert.equal(await mirror.carry(restored, carriedRollback, pr), null, 'carrying once does not discard the deletion dependency');

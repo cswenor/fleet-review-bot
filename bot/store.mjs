@@ -38,21 +38,6 @@ const verifiesCodeFix = (verdict, id) => {
     && Number.isFinite(minimum) && minimum >= 0 && score >= minimum;
 };
 
-// File-only references add a dependency only at settlement, never fix evidence.
-const ORIGINAL_FILE_REFERENCE = /(?:^|[\s`("'‘“])(?:\.\/)*(?:\/work\/repo\/)?review\/original\/(F[1-9]\d*)\.txt(?=$|[\s`),;'"’”]|\.(?=$|[\s`),;'"’”]))/gu;
-function settledOriginalFilePaths(priors, accepted) {
-  let paths;
-  for (const { id, status, resolution_reason } of accepted) {
-    if (status !== 'resolved' || typeof resolution_reason !== 'string') continue;
-    for (const [, citedId] of resolution_reason.matchAll(ORIGINAL_FILE_REFERENCE)) {
-      if (citedId !== id) continue;
-      (paths ??= new Set()).add(priors?.find((prior) => prior.id === id)?.blocker_origin?.file);
-      break;
-    }
-  }
-  return paths && { rollback_removed_paths: [...paths] };
-}
-
 function jsonCopy(value) {
   const visit = (item) => {
     if (item === null || typeof item === 'string' || typeof item === 'boolean') return;
@@ -466,9 +451,9 @@ export class Store {
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }
-  #rollbackHistory(pr, ...current) {
+  #rollbackHistory(pr, review) {
     const latest = this.get("SELECT id, result_json FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
-    if (!latest) return rollbackRemovedPaths(...current);
+    if (!latest) return rollbackRemovedPaths(review);
     const parse = (text) => {
       try {
         const receipt = JSON.parse(text);
@@ -479,13 +464,13 @@ export class Store {
       }
     };
     const prior = parse(latest.result_json);
-    if (!prior || prior.rollback_history_seeded === true) return rollbackRemovedPaths(prior, ...current);
+    if (!prior || prior.rollback_history_seeded === true) return rollbackRemovedPaths(prior, review);
 
     // Old receipts can contain an empty saved set even when an older receipt has rollback citations.
     const older = this.all(`SELECT result_json FROM reviews WHERE pr=? AND status='completed' AND id<?
       ORDER BY id DESC LIMIT ?`, pr, latest.id, MAX_LEGACY_ROLLBACK_RECEIPTS);
     if (older.length === MAX_LEGACY_ROLLBACK_RECEIPTS) return null;
-    return rollbackRemovedPaths(prior, ...older.map(({ result_json }) => parse(result_json)), ...current);
+    return rollbackRemovedPaths(prior, ...older.map(({ result_json }) => parse(result_json)), review);
   }
   completePublication(row, review, conclusion, now) {
     this.transaction(() => {
@@ -501,9 +486,7 @@ export class Store {
         }
       }
       // Commit the backfill with completion so failed attempts cannot mark a PR as seeded.
-      const settledPaths = settledOriginalFilePaths(review.priorFindings, accepted);
-      review.rollback_removed_paths = settledPaths ? this.#rollbackHistory(row.pr, review, settledPaths)
-        : this.#rollbackHistory(row.pr, review);
+      review.rollback_removed_paths = this.#rollbackHistory(row.pr, review);
       review.rollback_history_seeded = true;
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
     });
