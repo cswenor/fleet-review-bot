@@ -2453,7 +2453,7 @@ function nativeApprovalFixture(f) {
   const calls = [], reviews = [];
   const pr = { number: 1, node_id: 'PR_fixture', state: 'open', draft: false, auto_merge: null,
     head: { sha: sha('c'), ref: 'feature', repo: { full_name: f.github.repo } },
-    base: { ref: 'main', repo: { full_name: f.github.repo } } };
+    base: { ref: 'main', sha: sha('d'), repo: { full_name: f.github.repo } } };
   f.github.request = async (method, path, body, guard = async () => {}) => {
     await guard('before_send'); calls.push({ method, path, body });
     if (method === 'GET' && path.includes('/pulls?state=open')) return f.github.paginate(path);

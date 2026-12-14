@@ -166,7 +166,7 @@ async function fixture(t) {
       user: { id: 1, login: 'author', type: 'User' }, labels: priority === undefined ? [] : [{ name: `merge-priority:${priority}` }],
       created_at: new Date(age * 1000).toISOString(), body: '',
       head: { sha: sha(number), ref: `feature-${number}`, repo: { full_name: REPOSITORY } },
-      base: { ref: 'main', repo: { full_name: REPOSITORY } } };
+      base: { ref: 'main', sha: f.main, repo: { full_name: REPOSITORY } } };
     if (pull) Object.assign(pr, structuredClone(pull),
       { state: 'open', merged: false, merged_at: null, merged_by: null, draft: false, mergeable: true });
     f.prs.set(number, pr); f.behind.set(number, behind); f.reviews.set(number, []);

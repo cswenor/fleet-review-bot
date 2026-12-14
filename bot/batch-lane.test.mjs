@@ -67,6 +67,17 @@ async function fixture(t, { carrierRef = 'integration/carrier', collectSeconds =
           return structuredClone(check);
         }
       }
+      if (method === 'GET' && url.includes('/pulls?state=open')) {
+        return [...f.prs.values()].filter((pull) => pull.state === 'open').map((pull) => structuredClone(pull));
+      }
+      if (method === 'POST' && url.endsWith('/reviews')) {
+        await guard('before_send');
+        assert.equal(body.event, 'APPROVE');
+        const reviews = f.reviews.get(number);
+        const receipt = { id: 10000 + reviews.length, user: { ...REVIEW_BOT, type: 'Bot' }, state: 'APPROVED', ...body };
+        reviews.push(receipt);
+        return structuredClone(receipt);
+      }
       if (method === 'GET' && /\/pulls\/\d+$/u.test(url)) return structuredClone(pr);
       if (method === 'GET' && url.endsWith('/git/ref/heads/main')) return { object: { sha: f.main } };
       if (method === 'GET' && url.includes('/compare/main...')) {
@@ -208,7 +219,7 @@ async function fixture(t, { carrierRef = 'integration/carrier', collectSeconds =
       state: 'open', merged: false, merged_at: null, merged_by: null, draft: false, mergeable: true,
       labels: [], body: '', created_at: new Date(number * 1000).toISOString(),
       user: { id: 5, login: 'author', type: 'User' }, head: { sha: head, ref: `source-${number}`, repo: { full_name: REPOSITORY } },
-      base: { ref: 'main', repo: { full_name: REPOSITORY } } };
+      base: { ref: 'main', sha: f.main, repo: { full_name: REPOSITORY } } };
     f.prs.set(number, pr); f.behind.set(number, 0); f.approve(number);
     return pr;
   };
@@ -1909,9 +1920,12 @@ async function approvedLaneFixture(t, { select = true } = {}) {
 }
 
 test('a fresh approval merges its selected head before an unavailable informational evidence update', async (t) => {
-  const f = await approvedLaneFixture(t);
+  const f = await approvedLaneFixture(t, { select: false });
   f.store.run('DELETE FROM approvals WHERE publication_id=?', f.row.id);
+  f.reviews.set(1, []);
   await assert.rejects(f.scheduler.approveCompleted(f.row, f.report), /informational update unavailable/u);
+  assert.deepEqual(f.reviews.get(1).map(({ state, commit_id }) => [state, commit_id]),
+    [['APPROVED', f.row.head_sha]]);
   assert.deepEqual(f.merges, [1]);
 });
 

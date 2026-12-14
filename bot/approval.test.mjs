@@ -23,7 +23,7 @@ async function fixture(t, options = {}) {
   const calls = [], reviews = [];
   const pr = { node_id: 'PR_node', state: 'open', draft: false,
     head: { sha: HEAD, repo: { full_name: 'example-org/example-project' } },
-    base: { ref: 'main', repo: { full_name: 'example-org/example-project' } }, auto_merge: null };
+    base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'example-org/example-project' } }, auto_merge: null };
   const github = { appId: 1001, repo: 'example-org/example-project',
     async request(method, path, body, fence = guard) {
       await fence('before_send'); calls.push({ method, path, body });
@@ -85,6 +85,19 @@ test('PR context changed during membership discovery is checked by the final app
   f.report.sameHeadRereview = true;
   f.report.pr_context_sha256 = prContextDigest(f.pr);
   assert.equal((await approve(f)).outcome, 'failed:pr_context_changed');
+  assert.equal(posts(f).length, 0);
+});
+
+for (const [label, detailSha, listSha] of [
+  ['moves', 'b'.repeat(40), 'c'.repeat(40)],
+  ['is missing from the list', 'b'.repeat(40), undefined],
+  ['is missing from both responses', undefined, undefined],
+]) test(`approval withholds when the base tip ${label}`, async (t) => {
+  const f = await fixture(t, { openPulls: (pr) => [{
+    ...structuredClone(pr), number: 2, base: { ...pr.base, sha: listSha },
+  }] });
+  f.pr.base.sha = detailSha;
+  assert.equal(await approve(f), null);
   assert.equal(posts(f).length, 0);
 });
 

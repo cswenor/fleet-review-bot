@@ -16,7 +16,7 @@ async function fixture(t, mergeLaneEnabled = false) {
   t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
   const requests = [], checks = [], reviews = [];
   const pr = { number: 1, node_id: 'PR_1', state: 'open', draft: false, mergeable: true,
-    head: { sha, repo: { full_name: REPOSITORY } }, base: { ref: 'main', repo: { full_name: REPOSITORY } },
+    head: { sha, repo: { full_name: REPOSITORY } }, base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: REPOSITORY } },
     labels: [{ name: 'hold' }], body: '- [ ] Gate: operator hold', user: { id: 1, login: 'author' } };
   const github = { repo: REPOSITORY, appId: REVIEW_APP_ID,
     async request(method, path, body, guard) {

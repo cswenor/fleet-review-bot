@@ -104,7 +104,7 @@ export class Approval {
       await guard();
       if (this.mode !== 'approve' || !await this.admit()) throw new Error('approval_admission_failed');
       await guard();
-      await this.live(row, guard, review);
+      return this.live(row, guard, review);
     };
     const marker = `<!-- codex-review approval ${row.publication_id} -->`;
     let existing = this.store.approval(row.publication_id);
@@ -154,17 +154,23 @@ export class Approval {
         approvalBlocked = 'human_reviews_unavailable';
       }
       if (!approvalBlocked) {
-        await mutationGuard();
+        const baseTip = (await mutationGuard()).base.sha;
         const { pull, block } = await observeHeadPublication(this.github, row.pr, row.head_sha);
         if (pull) {
           await guard();
           if (this.mode !== 'approve') throw new Error('approval_admission_failed');
           // Check the context from the same observation that proved uniqueness.
           this.#validatePull(pull, row, review);
-          sendAuthorized = true;
-          return;
+          // The list lacks mergeable; keep the detail read's conflict veto
+          // only if both observations refer to the same base commit.
+          if (typeof baseTip === 'string' && baseTip && pull.base.sha === baseTip) {
+            sendAuthorized = true;
+            return;
+          }
+          approvalBlocked = 'approval_base_changed_or_unknown';
+        } else {
+          approvalBlocked = block;
         }
-        approvalBlocked = block;
       }
       // Persist the proof before throwing: transport has not sent the APPROVE request.
       this.store.updateApproval(row.publication_id, { outcome: 'approval_review_blocked' }, this.now());
