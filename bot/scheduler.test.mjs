@@ -2175,15 +2175,17 @@ test('a newer seeded receipt cannot hide unseeded history when publishing a fres
   assert.equal(f.store.fullReviewRequired(1, latest.head_sha), false);
 });
 
-test('a recovered carry without rollback proof fails its own check and waits for a full review', async (t) => {
+for (const editPr of ['before first check', 'after timeout']) test(`a recovered carry rejects unproven history after a same-head description edit ${editPr}`, async (t) => {
   const f = await fixture(t);
   const row = publicationRow(f);
-  const carry = { ...verdictReport(f), carried_forward_from: sha('a'), pr_context_sha256: prContextDigest({}),
+  const pr = await f.github.request('GET');
+  const carry = { ...verdictReport(f), carried_forward_from: sha('a'), pr_context_sha256: prContextDigest(pr),
     carry: { verdict_rescored: true }, verdict: { decision: 'approve' } };
   f.store.publicationIntent(row, carry);
   const checks = [];
-  const request = f.github.request;
-  f.github.request = async (method, path, body, guard) => {
+  const request = async () => pr;
+  if (editPr === 'before first check') pr.body = 'New requirements, unchanged head';
+  f.github.request = async (method, path, body, guard = async () => {}) => {
     if (method === 'GET') return request(method, path, body, guard);
     assert.equal(method, 'PATCH');
     assert.equal(path, `/repos/${f.github.repo}/check-runs/${row.check_run_id}`);
@@ -2202,6 +2204,7 @@ test('a recovered carry without rollback proof fails its own check and waits for
   t.after(() => store.close());
   const scheduler = new Scheduler({ ...f.scheduler, store, fetchImpl: f.scheduler.fetch,
     publisher: new Publisher({ github: f.github, store, now: f.scheduler.now }) });
+  if (editPr === 'after timeout') pr.body = 'New requirements, unchanged head';
   await scheduler.recover();
   assert.deepEqual(checks, ['failure', 'failure']);
   assert.equal(store.review(row.id).conclusion, 'failure');
@@ -2224,6 +2227,25 @@ test('a recovered carry without rollback proof fails its own check and waits for
   };
   await scheduler.start(rereview);
   assert.equal(store.review(rereview.id).status, 'running');
+});
+
+test('returning to a marked head as a draft cannot replace the rollback failure with skipped', async (t) => {
+  const f = await fixture(t);
+  const row = publicationRow(f);
+  f.store.publicationIntent(row, { ...verdictReport(f), carried_forward_from: sha('b'), carry: {} });
+  f.store.requireFullReview(row);
+  f.store.update(row.id, { status: 'failed', conclusion: 'failure' });
+  const pr = await f.github.request('GET');
+  pr.draft = true;
+  const posts = [];
+  f.github.request = async (method, _path, body) => method === 'GET' ? pr : posts.push(body);
+  f.scheduler.publisher = new Publisher({ github: f.github, store: f.store, now: f.scheduler.now });
+  await f.scheduler.handle({ type: 'markDraft', pr: row.pr, head_sha: row.head_sha });
+  assert.deepEqual(posts, [], 'the existing failure remains the latest check');
+  assert.equal(f.store.fullReviewRequired(row.pr, row.head_sha), true);
+  pr.head.sha = sha('e');
+  await f.scheduler.handle({ type: 'markDraft', pr: row.pr, head_sha: pr.head.sha });
+  assert.deepEqual(posts.map(({ conclusion }) => conclusion), ['skipped'], 'other heads keep ordinary draft behavior');
 });
 
 test('obsolete carry recovery does not mark a newer live head', async (t) => {

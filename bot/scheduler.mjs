@@ -1332,10 +1332,11 @@ export class Scheduler {
     });
   }
   async #publishNow(row, review) {
-    const guard = () => this.checkpoint(row, review);
-    await guard();
     const rejectCarry = review.carried_forward_from && review.carry?.kind !== 'deferral_settlement'
       && (review.carry?.rollback_history_checked !== true || this.store.fullReviewRequired(row.pr, row.head_sha));
+    // Rejecting an unsafe carry does not reuse its verdict or its PR description.
+    const guard = () => this.checkpoint(row, rejectCarry ? undefined : review);
+    await guard();
     if (rejectCarry) this.store.requireFullReview(row);
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();

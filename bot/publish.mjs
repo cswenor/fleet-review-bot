@@ -165,6 +165,8 @@ export class Publisher {
       output: { title: `codex-review ${conclusion} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } }, guard, options);
   }
   async draft(pr, head_sha, guard = async () => {}) {
+    // A newer skipped draft check must not mask this exact head's failure.
+    if (this.store.fullReviewRequired(pr, head_sha)) return;
     const identity = { check_external_id: `draft:${pr}:${head_sha}`, head_sha };
     if (await this.findCheck(identity, guard)) return;
     try {
