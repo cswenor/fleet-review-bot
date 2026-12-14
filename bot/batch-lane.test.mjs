@@ -1916,6 +1916,28 @@ test('a fresh approval merges its selected head before an unavailable informatio
   assert.deepEqual(f.merges, [1]);
 });
 
+test('a sealed singleton with an old-policy approval releases the lane without merging', async (t) => {
+  const f = await approvedLaneFixture(t);
+  const batch = f.store.activeMergeBatch();
+  f.store.update(f.row.id, { approval_policy_version: null });
+  f.scheduler.publishStatus = async () => {};
+  await f.scheduler.advanceMergeLane([]);
+  assert.equal(f.store.mergeBatch(batch.id, batch.generation).state, 'invalidated');
+  assert.equal(f.store.activeMergeBatch(), null);
+  assert.deepEqual(f.merges, []);
+});
+
+test('an old-policy singleton preserves its outstanding native merge intent', async (t) => {
+  const f = await approvedLaneFixture(t);
+  const batch = f.store.activeMergeBatch();
+  const { mutation } = f.store.beginBatchMutation(batch.id, batch.generation,
+    { id: 'prior-merge-intent', kind: 'merge', head_sha: batch.head_sha, main_sha: batch.base_sha, marker: null }, f.clock);
+  f.store.update(f.row.id, { approval_policy_version: null });
+  await f.scheduler.advanceMergeLane([]);
+  assert.deepEqual(f.store.activeMergeBatch().mutation, mutation);
+  assert.deepEqual(f.merges, []);
+});
+
 for (const select of [false, true]) {
   test(`current approved-head CI completion merges without a full sweep (selected=${select})`, async (t) => {
     const f = await approvedLaneFixture(t, { select });

@@ -343,22 +343,21 @@ export class Scheduler {
       if (this.mode === 'approve' && payload.repository?.full_name === this.github.repo
         && ((delivery.event === 'pull_request' && ['edited', 'labeled', 'unlabeled'].includes(payload.action))
           || delivery.event === 'pull_request_review')) {
-        await this.refreshApprovalOnActivity(pr?.number ?? payload.number);
+        await this.refreshApprovalOnActivity(pr?.number ?? payload.number, pr?.head?.sha);
       }
     }
     this.store.processedDelivery(id, this.now());
   }
-  async refreshApprovalOnActivity(number) {
-    if (!number || this.frozenCarrier(number) || this.store.active(number)) return;
-    const latest = this.store.latest(number);
-    if (!latest || latest.base_ref !== 'main' || latest.approval_policy_version === APPROVAL_POLICY_VERSION
-      || latest.conclusion !== 'success' || !latest.result_json
-      || JSON.parse(latest.result_json).verdict?.decision !== 'approve') return;
+  async refreshApprovalOnActivity(number, head) {
+    if (!number || !head || this.frozenCarrier(number)) return;
+    const active = this.store.active(number);
+    if (active && (active.head_sha !== head || active.status === 'queued'
+      || active.approval_policy_version === APPROVAL_POLICY_VERSION)) return;
+    if (!this.store.needsApprovalPolicyRefresh(number, head)) return;
     const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${number}`);
-    if (pr.state !== 'open' || pr.draft || pr.head?.sha !== latest.head_sha
+    if (pr.state !== 'open' || pr.draft || pr.head?.sha !== head
       || pr.head.repo?.full_name !== this.github.repo || pr.base?.ref !== 'main') return;
-    if (this.store.exhaustedFailure(number, pr.head.sha)?.id > latest.id) return;
-    await this.enqueue({ pr: number, head_sha: pr.head.sha, base_ref: 'main', due: this.now(), reason: 'approval_policy_changed' });
+    await this.enqueue({ pr: number, head_sha: head, base_ref: 'main', due: this.now(), reason: 'approval_policy_changed' });
   }
   async retryReceivedNow() {
     if (this.mode === 'off') return;
@@ -476,6 +475,8 @@ export class Scheduler {
     const active = this.store.active(operation.pr);
     if (active && active.base_ref === 'main' && active.head_sha === operation.head_sha
       && operation.reason !== 'rerequested' && operation.reason !== 'rerequest_recovered'
+      && !(operation.reason === 'approval_policy_changed' && active.status !== 'queued'
+        && active.approval_policy_version !== APPROVAL_POLICY_VERSION)
       && !(operation.reason === 'comment_rereview' && ['running', 'publishing'].includes(active.status))) {
       if (active.status === 'queued') this.store.update(active.id, { due_at: operation.due });
       return active;
@@ -1725,6 +1726,9 @@ export class Scheduler {
     const failed = this.store.exhaustedFailure(pr.number, pr.head.sha);
     if (failed && (!row || failed.id > row.id)) return { state: 'blocked' };
     if (!row || row.status !== 'completed' || !row.result_json) return { state: 'wait', reason: 'review_pending' };
+    // This review can never regain authority. A sealed legacy selection must
+    // retire rather than wait; outstanding native writes reconcile first.
+    if (row.approval_policy_version !== APPROVAL_POLICY_VERSION) return { state: 'blocked', reason: 'approval_policy_changed' };
     const review = JSON.parse(row.result_json);
     if (!review.result?.pass || review.verdict?.reason || review.verdict?.decision !== 'approve') return { state: 'blocked' };
     if (requiresCurrentPrContext(review) && prContextDigest(pr) !== review.pr_context_sha256) {

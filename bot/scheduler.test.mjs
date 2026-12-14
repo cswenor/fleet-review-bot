@@ -2225,8 +2225,9 @@ test('a late PR description edit cannot settle a judged same-head fix', async (t
   assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
 });
 
-for (const stale of [true, false]) {
-  test(`same-head PR activity ${stale ? 'queues a full review for old approval policy' : 'retains a current approval'}`, async (t) => {
+for (const scenario of ['current', 'old', 'old-then-blocked', 'old-then-exhausted', 'old-then-current-exhausted', 'old-then-running']) {
+  test(`same-head PR activity handles approval policy: ${scenario}`, async (t) => {
+    const stale = scenario !== 'current';
     const f = await fixture(t, { mergeLaneEnabled: false, mode: 'approve' });
     const row = publicationRow(f);
     const review = { ...verdictReport(f), verdict: { decision: 'approve' }, publication_id: row.id };
@@ -2234,13 +2235,25 @@ for (const stale of [true, false]) {
       ...(stale && { approval_policy_version: null }) });
     f.store.reserveApproval({ ...row, publication_id: row.id }, 'PR_1', 1);
     f.store.updateApproval(row.id, { outcome: 'approved', github_review_id: 17 }, 2);
+    if (scenario.startsWith('old-then')) {
+      const newer = publicationRow(f, 2);
+      const oldPolicy = !scenario.includes('current');
+      if (scenario.endsWith('blocked')) {
+        f.store.update(newer.id, { status: 'completed', conclusion: 'failure', approval_policy_version: null,
+          result_json: JSON.stringify({ ...review, verdict: { decision: 'block' }, publication_id: newer.id }) });
+      } else {
+        f.store.update(newer.id, { status: scenario.endsWith('running') ? 'running' : 'failed',
+          ...(oldPolicy && { approval_policy_version: null }) });
+      }
+    }
 
     const pr = { ...await f.github.request('GET'), number: 1 };
     const reused = [];
     f.scheduler.approval = { run: async (completed) => { reused.push(completed.id); return null; } };
     await f.scheduler.reconcileReview(pr);
     assert.deepEqual(reused, stale ? [] : [row.id]);
-    assert.equal(f.store.active(1), undefined, 'the sweep does not queue a migration review');
+    assert.equal(f.store.active(1)?.status, scenario.endsWith('running') ? 'running' : undefined,
+      'the sweep does not queue a migration review');
     if (stale) assert.throws(() => f.scheduler.approvalCheckpoint(row), /publication_cancelled/u);
 
     f.store.receiveDelivery('approval-policy-edit', 'pull_request', minimalPayload({
@@ -2248,12 +2261,13 @@ for (const stale of [true, false]) {
     }), f.scheduler.now());
     await f.scheduler.processDelivery('approval-policy-edit');
     const active = f.store.active(1);
-    if (!stale) {
+    if (!stale || scenario === 'old-then-current-exhausted') {
       assert.equal(active, undefined);
       return;
     }
 
     assert.equal(active.head_sha, row.head_sha);
+    assert.equal(active.status, 'queued');
     f.scheduler.mirror.carry = async () => assert.fail('must not reuse an old-policy review');
     const scopes = [];
     f.scheduler.mirror.prepare = async (_row, _pr, _findings, _previous, _since, sameHeadProof, allowDelta) => {

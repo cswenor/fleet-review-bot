@@ -729,6 +729,16 @@ export class Store {
   approvalForReview(reviewId) {
     return this.get('SELECT * FROM approvals WHERE review_id=? ORDER BY publication_id DESC LIMIT 1', reviewId);
   }
+  needsApprovalPolicyRefresh(pr, head) {
+    // A later old-policy block or exhausted retry does not remove a GitHub
+    // approval. A current-policy terminal attempt already handled the upgrade.
+    const latest = this.get(`SELECT approval_policy_version FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
+      AND (status='completed' OR (status='failed' AND attempt>=2)) ORDER BY id DESC LIMIT 1`, pr, head);
+    return Boolean(latest && latest.approval_policy_version !== APPROVAL_POLICY_VERSION
+      && this.get(`SELECT 1 FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
+        AND status='completed' AND conclusion='success' AND approval_policy_version IS NOT ?
+        AND json_extract(result_json,'$.verdict.decision')='approve' LIMIT 1`, pr, head, APPROVAL_POLICY_VERSION));
+  }
   upgradeRereviewsSince(since) {
     return this.get('SELECT count(*) AS n FROM upgrade_rereviews WHERE created_at>?', since).n;
   }
