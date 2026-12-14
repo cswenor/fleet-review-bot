@@ -48,18 +48,18 @@ async function inspectExportTree(gitDir, headSha, maxExportBytes, maxEntries) {
   return paths;
 }
 
-// Pathspecs can also match descendants. Only an exact non-tree entry is a file.
-export async function lookupTreeFiles(git, sha, paths, { sizes = false } = {}) {
+// Pathspecs can also match descendants. Return only exact entries.
+export async function lookupTreeEntries(git, sha, paths, { sizes = false } = {}) {
   const wanted = new Set(paths);
   const output = await git('--literal-pathspecs', 'ls-tree', '--full-tree', sizes ? '-lz' : '-z', sha, '--', ...wanted);
-  const files = new Map();
+  const entries = new Map();
   for (const entry of output.toString().split('\0')) {
-    if (!entry || entry.startsWith('040000 tree ')) continue;
+    if (!entry) continue;
     const tab = entry.indexOf('\t');
     const path = entry.slice(tab + 1);
-    if (wanted.has(path)) files.set(path, entry.slice(0, tab).split(/ +/u));
+    if (wanted.has(path)) entries.set(path, entry.slice(0, tab).split(/ +/u));
   }
-  return files;
+  return entries;
 }
 
 async function streamArchive(gitDir, headSha, repoDir, budget) {
@@ -279,7 +279,10 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     }
     let content;
     try {
-      const lookup = async (sha) => (await lookupTreeFiles(git, sha, [file], { sizes: true })).get(file);
+      const lookup = async (sha) => {
+        const entry = (await lookupTreeEntries(git, sha, [file], { sizes: true })).get(file);
+        return entry?.[1] === 'tree' ? undefined : entry;
+      };
       let entry = await lookup(origin.sha);
       // A deletion finding may have cited the original review's base-side file.
       if (!entry && /^[0-9a-f]{40}$/u.test(origin.base_sha ?? '')) {

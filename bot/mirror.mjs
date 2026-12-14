@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { canCarryForward, fingerprintDiff, rollbackRemovedPaths } from './carry-forward.mjs';
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { exportWorkspace, lookupTreeFiles } from './workspace.mjs';
+import { exportWorkspace, lookupTreeEntries } from './workspace.mjs';
 import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
@@ -189,7 +189,8 @@ export class Mirror {
           if (removed === null) return null;
           if (removed.length) {
             try {
-              if ((await lookupTreeFiles(git, row.head_sha, removed)).size) return null;
+              // A directory can restore an entry point without restoring the file.
+              if ((await lookupTreeEntries(git, row.head_sha, removed)).size) return null;
             } catch (error) {
               if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
               return null;

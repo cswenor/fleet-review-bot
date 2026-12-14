@@ -444,6 +444,10 @@ export class Store {
       }
       if (unverified.length) review.unverifiedResolvedIds = unverified;
       else delete review.unverifiedResolvedIds;
+      // Approval consumes the durable verdict, not the failed review check.
+      if (review.verdict?.decision === 'approve' && unverified.some((id) => review.unknownOriginalSourceIds?.includes(id))) {
+        review.verdict.decision = 'block';
+      }
     }
     if (review.result.pass) {
       review.waitingForHuman = review.verdict?.decision === 'ambiguous'

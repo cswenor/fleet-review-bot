@@ -445,7 +445,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     const ordinary = await checkStructuredSettlement(t, { metadata: ordinaryMetadata, head: stale, reason: 'Fixed in feature.txt:1.' });
     assert.deepEqual(JSON.parse(ordinary.settlement.result_json).rollback_removed_paths, []);
   });
-  await t.test('a directory does not hide original base-side evidence or count as a restoration', async (t) => {
+  await t.test('a directory does not hide original base-side evidence but still forces fresh review', async (t) => {
     git('switch', '-qc', 'directory-instead-of-file', restoredBase);
     await rm(join(source, 'pr-only.txt'));
     const deletedOrigin = commit('Delete the original base-side file');
@@ -456,8 +456,9 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     await writeFile(join(source, 'feature.txt'), 'second review\n');
     const head = commit('Rebase the unchanged PR patch over the directory');
     const directory = { ...sameHead, head_sha: head };
-    assert.equal((await mirror.carry(directory, rollbackPrior, pr))?.base_sha, directoryBase,
-      'the legacy path remains removed when only a directory returns');
+    assert.equal((await mirror.carry(directory, deltaPrior, pr))?.base_sha, directoryBase);
+    assert.equal(await mirror.carry(directory, rollbackPrior, pr), null,
+      'a directory can bring back the entry point even when the file is absent');
 
     for (const originHead of [deletedOrigin, directoryBase]) {
       const run_id = `base-side-${originHead}`;

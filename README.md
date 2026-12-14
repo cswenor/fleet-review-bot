@@ -124,14 +124,16 @@ head before merging, even if an earlier App approval or queue check is green.
 Older rollback history can omit files removed in earlier revisions.
 
 New reviews record a rollback dependency when the bot exports the original
-file and accepts the fix, even if a separate citation justified it. A directory
-at the original file path does not count as restoring the file. The bot checks
-the original review's base if the file was absent from its head, and leaves
-the blocker open if it cannot verify the original source. Post `/rereview`
-after making the source available. A file-only reference such as
-`review/original/F1.txt` is still not a valid closure citation. If an older
-review lacked the artifact or citation and the removed file returns, post
-`/rereview` and wait for a fresh passing review before merging.
+file and accepts the fix, even if a separate citation justified it. Replacing
+the file with a directory counts as removing the file, but the bot requires
+a fresh review if either a file or a directory occupies a saved path on a
+later head. The bot checks the original review's base if the file was absent
+from its head and blocks approval if it cannot verify the original source
+for a proposed fix. Post `/rereview` after making the source available.
+A file-only reference such as `review/original/F1.txt` is still not a valid
+closure citation. If an older review lacked the artifact or citation and the
+removed file returns, post `/rereview` and wait for a fresh passing review
+before merging.
 
 Before upgrading to the release containing [the rollback-history backfill](https://github.com/cswenor/fleet-review-bot/pull/75),
 wait for all in-flight carries to finish publishing. A legacy carry that was
