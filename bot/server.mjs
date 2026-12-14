@@ -219,13 +219,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const token = env.OMP_GATEWAY_TOKEN;
   if (!token || /\s/u.test(token)) throw new Error('Invalid OMP_GATEWAY_TOKEN');
   const judgeToken = env.TYPESAFE_API_KEY;
+  const reserve = env.GITHUB_REVOCATION_REQUEST_RESERVE ?? '3';
+  if (!/^\d+$/u.test(reserve)) throw new Error('Invalid GITHUB_REVOCATION_REQUEST_RESERVE');
+  const budget = new GitHubBudget({ store, scope: `${REVIEW_APP_ID}:${REPOSITORY}`, log,
+    revocationReserve: Number(reserve) });
   const admission = createAdmission({ mode: requestedMode, gatewayUrl, token, judgeToken, reviewModel: env.REVIEW_MODEL });
   await admission.refresh();
   const mode = admission.state.mode;
   if (admission.state.modeDegraded) log({ event: 'mode_degraded', mode_degraded: admission.state.modeDegraded });
   const encodedKey = env.GITHUB_APP_PRIVATE_KEY_B64;
   if (!encodedKey || !/^[A-Za-z0-9+/]+={0,2}$/u.test(encodedKey)) throw new Error('Invalid GITHUB_APP_PRIVATE_KEY_B64');
-  const budget = new GitHubBudget({ store, scope: `${REVIEW_APP_ID}:${REPOSITORY}`, log });
   const github = new GitHubApp({ appId: REVIEW_APP_ID, privateKey: Buffer.from(encodedKey, 'base64').toString('utf8'), repo: REPOSITORY, log, budget });
   const approvalGate = laneConfig.mergeLaneEnabled || requestedMode === 'off' ? null : new ApprovalGate({ github, store, log });
   const approval = new Approval({ store, github, mode: requestedMode, ...laneConfig, log,

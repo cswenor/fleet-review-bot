@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reserve three requests by default for receipt-only `app-approval` revocations without raising the GitHub request limit (Fleet TASK-243).
+
 - Keep settled policy downgrades advisory when a qualifying clean rebase carries a review across a stricter verdict threshold (Fleet TASK-219).
 
 - Keep blockers open when a judge-validated policy downgrade does not match the original finding or its origin is missing (Fleet TASK-355).

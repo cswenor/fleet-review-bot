@@ -37,7 +37,7 @@ Fleet's planned `fleet review-bot` commands will drive this contract; those comm
 | Reviewer route | `REVIEW_MODEL` defaults to `openai-codex/gpt-6.2-sol`; also supports `anthropic/claude-opus-5-5`. `REVIEW_THINKING=low\|medium\|high` sets delta-review effort (default medium). `REVIEW_ROUND1_THINKING` sets full-review effort (default high when `REVIEW_THINKING` is medium, otherwise inherits it). The runner and transcript classifier validate the dispatched route |
 | Runner policy | Mount per-instance `reviewer-models.yml` and `reviewer-overlay.yml` read-only at `/opt/pr-review-bot/config`; stock policy disables fallback, advisors and saved-reset spending. When upgrading to v0.1.2, also update the mounted `reviewer-models.yml`: its explicit Sol 6.2 metadata lets isolated runners resolve the model without provider credentials |
 | Builder CLI | `scripts/builder/builder.mjs gh ...` uses `REVIEW_BOT_BUILDER_REAL_GH` for the installed real gh executable; mark builder checkouts with `git config review-bot.builder true` to require Builder App credentials and refuse `gh auth`. Unmarked checkouts retain ordinary gh identity |
-| Limits | `REVIEW_CONCURRENCY=2`, `RETENTION_DAYS=180`, `RECONCILE_INTERVAL_MS=60000`; deployment owner selects capacity and budgets |
+| Limits | `REVIEW_CONCURRENCY=2`, `RETENTION_DAYS=180`, `RECONCILE_INTERVAL_MS=60000`; `GITHUB_REVOCATION_REQUEST_RESERVE=3` (whole requests, 0–4000) |
 | Fast CI | `REVIEW_FAST_CI_CHECKS` is an optional comma-separated list of exact check-run names. The latest run of each name must succeed on the current head before the bot starts the reviewer. Leave empty to disable |
 | Native mode | Explicitly set `MERGE_LANE_ENABLED=false`, `MERGE_BATCH_ENABLED=false`; configure GitHub rulesets, not a second custom merger |
 | Legacy opt-in | Builder client/key environment, `MERGE_BATCH_MAX_SIZE` (1–5), `MERGE_BATCH_COLLECT_SECONDS` (0–900); not needed by supported native mode |
@@ -52,6 +52,17 @@ until they settle. The bot waits at least one minute before retrying that check.
 The bot can cancel a leftover queued check from a terminal review attempt even
 when listing open PRs fails. Cleanup only touches matching checks from this App
 and defers when cached authentication or the request budget is unavailable.
+
+Only receipt-only `app-approval` revocation PATCHes can spend the GitHub request
+reserve. They first try their ordinary priority; reads, authentication and new
+check creation always use ordinary capacity. The default of three leaves room
+for several historical check updates or retries while taking less than 0.1%
+of the existing 4,000 primary charges. The rolling totals (4,000 charges and
+10,000 wire attempts), GitHub backoff and core-rate-limit floors are unchanged.
+The reserve is shared across deliveries and restarts. It does not guarantee a
+revocation if the required reads or authentication cannot run, or if all three
+slots are spent. Set it to `0` to disable the reservation. `/health` reports
+the configured limit and attempts spent from the reserve.
 
 When a prior blocker stays open or is reported fixed, the check and review
 comment describe the original blocker. If that description is unavailable,

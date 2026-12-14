@@ -40,7 +40,7 @@ function numericHeader(headers, name) {
 // All durable data is accounting only. Each synchronous operation takes the same
 // SQLite write lock used by Store; no network operation occurs inside that lock.
 export class GitHubBudget {
-  constructor({ store, scope, now = Date.now, log = () => {}, limits = {} }) {
+  constructor({ store, scope, now = Date.now, log = () => {}, limits = {}, revocationReserve = 0 }) {
     if (!store || typeof store.transaction !== 'function' || typeof scope !== 'string'
       || !/^[A-Za-z0-9_.:/-]{1,256}$/.test(scope) || scope.includes('://')) {
       throw new TypeError('Invalid GitHub budget scope or store');
@@ -64,6 +64,11 @@ export class GitHubBudget {
         throw new TypeError('Invalid GitHub budget limit ordering');
       }
     }
+    const { charge, wire } = this.limits.merge;
+    if (!integer(revocationReserve) || revocationReserve > Math.min(charge, wire)) {
+      throw new TypeError('Invalid GitHub revocation reserve');
+    }
+    this.revocationReserve = revocationReserve;
     this.maxPending = limits.pending ?? 10000;
     if (!integer(this.maxPending) || !this.maxPending || this.maxPending > 10000) throw new TypeError('Invalid pending limit');
     this.store = store; this.scope = scope; this.now = now; this.log = log;
@@ -134,24 +139,47 @@ export class GitHubBudget {
     }
     return { classes, total };
   }
-  reserve(priority = 'review') {
+  reservedAttempts(s) {
+    // These are a subset of the main ledger's charges and wire attempts.
+    // Keep the main record format readable by older binaries on rollback.
+    return new Map(this.store.all(
+      'SELECT minute,attempts FROM github_revocation_budget WHERE scope=? AND minute>=?',
+      this.scope, Math.floor(s.lastNow / MINUTE) - 60,
+    ).map(({ minute, attempts }) => [minute, attempts]));
+  }
+  ordinaryCeiling(priority, key) {
+    return Math.min(this.limits[priority][key], this.limits.merge[key] - this.revocationReserve);
+  }
+  reserve(priority = 'review', receiptRevocation = false) {
     validPriority(priority);
     try {
       return this.store.transaction(() => {
         const s = this.load(), now = this.prune(s), limit = this.limits[priority];
         const { total } = this.counts(s);
+        const reserved = this.reservedAttempts(s);
+        let used = 0;
+        for (const attempts of reserved.values()) used += attempts;
+        const metrics = ['charge', 'wire'];
+        const pool = (counts, revocations) => {
+          if (!metrics.every((k) => counts[k] < this.limits.merge[k])) return null;
+          if (metrics.every((k) => counts[k] - revocations < this.ordinaryCeiling(priority, k))) return 'ordinary';
+          return receiptRevocation && revocations < this.revocationReserve ? 'revocation' : null;
+        };
+        const admitted = pool(total, used);
         const constraints = [];
         if (s.blockedUntil > now) constraints.push([s.blockedUntil, 'github_server_backoff']);
         if (s.core && s.core.reset > now && s.core.remaining <= limit.floor) {
           constraints.push([s.core.reset, 'github_core_reserve']);
         }
-        for (const k of ['charge', 'wire']) if (total[k] >= limit[k]) {
-          let remaining = total[k];
+        if (!admitted) {
           let expiry = now + WINDOW;
           for (const b of s.buckets) {
-            remaining -= priorities.reduce((sum, p) => sum + b.counts[p][k], 0);
-            expiry = (b.minute + 61) * MINUTE;
-            if (remaining < limit[k]) break;
+            for (const p of priorities) for (const k of metrics) total[k] -= b.counts[p][k];
+            used -= reserved.get(b.minute) ?? 0;
+            if (pool(total, used)) {
+              expiry = (b.minute + 61) * MINUTE;
+              break;
+            }
           }
           constraints.push([expiry, 'github_hourly_budget']);
         }
@@ -173,6 +201,11 @@ export class GitHubBudget {
         s.pending.push(reservation);
         if (s.core && s.core.reset > now) s.core.remaining = Math.max(0, s.core.remaining - 1);
         this.save(s);
+        if (admitted === 'revocation') {
+          this.store.run('DELETE FROM github_revocation_budget WHERE scope=? AND minute<?', this.scope, minute - 60);
+          this.store.run(`INSERT INTO github_revocation_budget(scope,minute,attempts) VALUES(?,?,1)
+            ON CONFLICT(scope,minute) DO UPDATE SET attempts=attempts+1`, this.scope, minute);
+        }
         return Object.freeze({ scope: this.scope, id: reservation.id });
       });
     } catch (error) {
@@ -232,7 +265,13 @@ export class GitHubBudget {
     return {
       state: 'ok', total: counters(total),
       byClass: Object.fromEntries(priorities.map((p) => [p, counters(classes[p])])),
-      admissionCeilings: Object.fromEntries(priorities.map((p) => [p, counters(this.limits[p])])),
+      admissionCeilings: Object.fromEntries(priorities.map((p) => [p, counters({
+        charge: this.ordinaryCeiling(p, 'charge'), wire: this.ordinaryCeiling(p, 'wire'),
+      })])),
+      revocationReserve: {
+        limit: this.revocationReserve,
+        used: [...this.reservedAttempts(s).values()].reduce((sum, attempts) => sum + attempts, 0),
+      },
       pendingReservations: s.pending.length,
       serverCore: s.core && s.core.reset > now ? { remaining: s.core.remaining, reset: s.core.reset } : null,
     };

@@ -114,7 +114,7 @@ export class ApprovalGate {
 
   // The origin records evaluation provenance, not current approval. Ordinary
   // writes and origin-less revocations cannot clear known group context.
-  async publish(sha, state, description, diagnostic, origin = 'ordinary') {
+  async publish(sha, state, description, diagnostic, origin = 'ordinary', receiptOnly = false) {
     if (diagnostic) {
       const { stage, reason, group_head, member_head } = diagnostic;
       this.log({ event: 'app_approval_group_failed', stage, reason, group_head, ...(member_head ? { member_head } : {}) });
@@ -153,7 +153,7 @@ export class ApprovalGate {
     // head needs an in-progress check; a temporary failure ejects healthy queues.
     if (pending && existing) return;
     this.#stampOrigin(sha, origin);
-    return this.#writeCheck(sha, existing, state, description);
+    return this.#writeCheck(sha, existing, state, description, receiptOnly);
   }
 
   async #findCheck(sha) {
@@ -181,7 +181,7 @@ export class ApprovalGate {
     }
   }
 
-  async #writeCheck(sha, existing, state, description) {
+  async #writeCheck(sha, existing, state, description, receiptOnly = false) {
     const pending = state === 'pending';
     const conclusion = state === 'success' ? 'success' : 'failure';
     if (!pending && existing?.status === 'completed' && existing.conclusion === conclusion) return;
@@ -203,7 +203,8 @@ export class ApprovalGate {
       // A restart must read GitHub, never trust the previous local conclusion.
       this.store?.run('UPDATE approval_gate_heads SET check_run_id=NULL,conclusion=NULL WHERE app_id=? AND repo=? AND head_sha=?',
         this.github.appId, this.github.repo, sha);
-      const receipt = await this.github.request(method, path, body);
+      const receipt = await this.github.request(method, path, body, undefined,
+        receiptOnly && method === 'PATCH' ? { receiptRevocation: true } : undefined);
       if (!Number.isSafeInteger(receipt?.id) || receipt.head_sha !== sha
         || receipt.app?.id !== Number(this.github.appId) || receipt.name !== APPROVAL_GATE
         || receipt.status !== body.status || (!pending && receipt.conclusion !== conclusion)) {
@@ -486,7 +487,7 @@ export class ApprovalGate {
       if (!matches(members)) continue;
       try {
         if (await this.publish(sha, 'failure', 'Queue approval or hold authority blocked; re-evaluation required',
-          undefined, 'unverified_synthetic') === false) {
+          undefined, 'unverified_synthetic', true) === false) {
           this.log({ event: 'app_approval_receipt_revocation_deferred', pr: number, head });
           deferred = true;
           break;

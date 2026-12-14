@@ -130,6 +130,10 @@ export class Store {
         attempts INTEGER NOT NULL DEFAULT 0,next_attempt_at INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS rerequest_head ON rerequests(head_sha,id);
       CREATE TABLE IF NOT EXISTS github_budget(scope TEXT PRIMARY KEY,record_json TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS github_revocation_budget(
+        scope TEXT NOT NULL, minute INTEGER NOT NULL, attempts INTEGER NOT NULL,
+        PRIMARY KEY(scope,minute)
+      );
       CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY,pr INTEGER,head_sha TEXT,base_sha TEXT,
         status TEXT CHECK(status IN ('queued','running','publishing','completed','cancelled','failed')),reason TEXT,attempt INTEGER,
         allow_draft INTEGER,due_at INTEGER,check_run_id INTEGER,run_id TEXT,conclusion TEXT,result_json TEXT,verdict_json TEXT,

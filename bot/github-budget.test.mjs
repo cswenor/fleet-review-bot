@@ -51,6 +51,36 @@ test('shared total admission leaves carrier reserve and never grants own-class q
   assert.deepEqual(budget.snapshot().admissionCeilings.review, { primaryCharges: 3, wireAttempts: 6 });
 });
 
+test('only receipt revocations can use reserved charge capacity across meters and windows', (t) => {
+  const { budget, store, at } = fixture(t, { revocationReserve: 1 });
+  budget.settle(budget.reserve('presentation', true), { status: 200 });
+  assert.equal(budget.snapshot().revocationReserve.used, 0, 'use ordinary capacity first');
+  budget.reserve('merge');
+  budget.reserve('merge');
+  const other = new GitHubBudget({ store, scope: SCOPE, now: () => 60_000, limits, revocationReserve: 1 });
+  deferred(() => other.reserve('merge'), 'github_hourly_budget');
+  other.reserve('presentation', true);
+  assert.deepEqual(budget.snapshot().total, { primaryCharges: 4, wireAttempts: 4 });
+  assert.equal(budget.snapshot().revocationReserve.used, 1);
+  assert.equal(deferred(() => budget.reserve('presentation', true), 'github_hourly_budget').retryAt, 62 * 60_000);
+  at(62 * 60_000);
+  budget.reserve('presentation', true);
+  assert.equal(budget.snapshot().revocationReserve.used, 0);
+});
+
+test('wire capacity and server backoff still constrain receipt revocations', (t) => {
+  const { budget, at } = fixture(t, { revocationReserve: 1 });
+  for (let i = 0; i < 7; i++) budget.settle(budget.reserve('merge'), { status: 304 });
+  deferred(() => budget.reserve('merge'), 'github_hourly_budget');
+  budget.settle(budget.reserve('presentation', true), { status: 429, headers: new Headers({ 'retry-after': '120' }) });
+  assert.deepEqual(budget.snapshot().total, { primaryCharges: 1, wireAttempts: 8 });
+  at(62 * 60_000 - 1);
+  deferred(() => budget.reserve('presentation', true), 'github_hourly_budget');
+  at(62 * 60_000);
+  budget.settle(budget.reserve('merge'), { status: 429, headers: new Headers({ 'retry-after': '120' }) });
+  deferred(() => budget.reserve('presentation', true), 'github_server_backoff');
+});
+
 test('SQLite restart and two independently constructed meters conserve crash-pending attempts', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'github-budget-'));
   const path = join(root, 'state.sqlite');
