@@ -3273,8 +3273,44 @@ for (const conclusion of ['cancelled', 'skipped', 'success']) {
   });
 }
 
+test('an exhausted retry publishes failure while an earlier blocker remains open', async (t) => {
+  const f = await fixture(t);
+  const patches = captureTerminalPatches(f);
+  const earlier = f.store.enqueue({ pr: 1, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+  f.store.update(earlier.id, { status: 'completed', conclusion: 'failure' });
+  f.store.saveFindings(earlier, [{ severity: 'blocking', status: 'new', file: 'a.mjs', line: 3,
+    title: 'Writes can be lost', scenario: 'A failed write is reported as successful.' }]);
+
+  f.scheduler.fetch = async () => ({ status: 404 });
+  const first = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), due: 0, reason: 'synchronize' });
+  await f.scheduler.poll(f.store.update(first.id, { status: 'running', run_id: '1-cccccccccccc-12345678' }));
+  const retry = f.store.active(1);
+  assert.equal(retry.attempt, 2);
+
+  f.scheduler.mirror.prepare = async () => { throw new Error('mirror_timeout'); };
+  await f.scheduler.start(retry);
+  assert.equal(f.store.review(retry.id).conclusion, 'failure');
+  assert.equal(f.store.active(1), undefined);
+  assert.deepEqual(patches, [
+    [first.check_run_id, 'neutral', 'runner_lost'],
+    [retry.check_run_id, 'failure', 'mirror_timeout'],
+  ]);
+});
+
+function captureTerminalPatches(f) {
+  const patches = [];
+  const publisher = new Publisher({ store: f.store, github: { ...f.github, request: async (method, path, body) => {
+    assert.equal(method, 'PATCH');
+    assert.equal(body.status, 'completed');
+    patches.push([Number(path.split('/').at(-1)), body.conclusion, body.output.summary]);
+  } } });
+  f.scheduler.publisher.terminal = publisher.terminal.bind(publisher);
+  return patches;
+}
+
 test('two runner losses exhaust head retries; reconciles stay neutral until an explicit re-request', async (t) => {
   const f = await fixture(t); nativeApprovalFixture(f);
+  const patches = captureTerminalPatches(f);
   f.scheduler.fetch = async () => ({ status: 404 });
   const first = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });
   await f.scheduler.poll(f.store.update(first.id, { status: 'running', run_id: '1-cccccccccccc-12345678' }));
@@ -3284,6 +3320,10 @@ test('two runner losses exhaust head retries; reconciles stay neutral until an e
   assert.equal(f.store.review(retry.id).status, 'failed');
   assert.equal(f.store.review(retry.id).conclusion, 'neutral');
   assert.equal(f.store.active(1), undefined);
+  assert.deepEqual(patches, [
+    [first.check_run_id, 'neutral', 'runner_lost'],
+    [retry.check_run_id, 'neutral', 'runner_lost'],
+  ]);
   for (let sweep = 1; sweep <= 3; sweep++) {
     f.setNow(1000000 + sweep * 600000);
     await f.scheduler.reconcile();
