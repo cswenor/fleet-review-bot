@@ -505,7 +505,7 @@ test('blocker policy history survives older downgrades and settles only judge-va
     return review.findings;
   };
   const [blocker] = complete(begin(oldHash, [{ id: null, severity: 'blocking', status: 'new',
-    file: 'src/file.mjs', line: 1, title: 'Bug', scenario: 'Broken' }]), { decision: 'block' }, 'failure');
+    file: 'src/file.mjs', line: 1, title: 'Bug', scenario: 'Broken', category: 'correctness' }]), { decision: 'block' }, 'failure');
   const open = { ...blocker, status: 'still_open' };
   complete(begin(newHash, [open]), { decision: 'block' }, 'failure');
   const advisory = { ...open, severity: 'P2' };

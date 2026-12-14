@@ -192,8 +192,12 @@ Changing whether the same defect counts as blocking is instead a downgrade,
 which normally requires a trusted policy citation and separate judge validation against
 the trusted diff. The source reviewer and judge distinguish fixes from downgrades;
 the bot does not verify the cited artifact's line contents. A PR's own policy
-edits are not trusted evidence for a downgrade. P2/P3 are visible in reviews and
-checks; they never require a fix, deferral or reply.
+edits are not trusted evidence for a downgrade. A judge-validated downgrade
+settles a blocker only if the claim and current finding match the original
+file, category, title and failure scenario. The line may move. Missing or
+conflicting origin evidence keeps the finding open and blocking. This check
+does not change previously completed results. P2/P3 are visible in reviews
+and checks; they never require a fix, deferral or reply.
 
 An unchanged-baseline claim must also match the original blocker under that
 finding ID: same file, category, title, and scenario. The cited line may move.
@@ -221,8 +225,7 @@ The full review must cover the exact current head, account for every prior block
 read the finding's current file under `review/head/`, and report the same finding as
 `still_open` with a severity listed in the opt-in. The finding's ID, file, category,
 title and failure scenario must match both the current blocker and its first
-recorded blocking report; its line number may change. Missing or conflicting
-history leaves the ordinary downgrade path available. The policy on protected
+recorded blocking report; its line number may change. The policy on protected
 `main` pinned at dispatch governs the entire
 review, not a finding's citation or text in the PR checkout. Policy changes apply
 from the next review: after withdrawing the opt-in, a maintainer can re-request
