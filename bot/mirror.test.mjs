@@ -194,6 +194,21 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const deletionInspection = JSON.parse(await readFile(join(deletionDir, 'review/inspection.json'), 'utf8'));
   assert.deepEqual(deletionInspection.inspectionTargets, { 'pr-only.txt': [originPath] });
   assert.equal(await readFile(join(deletionDir, originPath), 'utf8'), 'original broken entry point\n');
+  await t.test('carry validates historical rollback evidence against exact Git trees', async () => {
+    const carry = { rollback_history_seeded: true, rollback_removed_paths: [] };
+    const resolution = { rollback_history_seeded: true,
+      findings: [{ id: 'F1', status: 'resolved', resolution_reason: 'Updated feature.txt:1' }],
+      priorFindings: [{ id: 'F1', severity: 'blocking', blocker_origin: { file: 'pr-only.txt' } }] };
+    const history = (head_sha, report) => [{ head_sha, result_json: JSON.stringify(report) }];
+    const check = (head_sha, records) => mirror.carryRollbackSafe({ head_sha }, carry, records);
+    assert.equal(await check(current, history(stale, resolution)), true, 'the original path was present at resolution');
+    assert.equal(await check(current, history(base, resolution)), false, 'missing original export is unknown');
+    assert.equal(await check(current, history(base, { ...resolution, rollback_history_seeded: undefined })), false);
+    resolution.findings[0].resolution_reason = 'Removed the file; review/original/F1.txt:1';
+    assert.equal(await check(current, history(base, resolution)), true, 'the recorded original is still absent');
+    assert.equal(await check(stale, history(base, resolution)), false, 'the recorded original returned');
+    assert.equal(await check('f'.repeat(40), history(base, resolution)), false, 'unavailable head cannot prove absence');
+  });
   const job = async (id) => JSON.parse(await readFile(join(root, 'work', id, 'job.json'), 'utf8'));
   assert.equal((await job('rebased')).thinking, 'high');
   const original = {
@@ -611,7 +626,8 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
       // An intent saved before upgrading has no publication-only description snapshot.
       delete review.priorBlockerDescriptions;
       const start = writes.length;
-      await rewritePublisher.completed({ check_run_id: 500, check_external_id: review.transcript.sha256 }, review, review.diff);
+      await rewritePublisher.completed({ pr: review.pr, head_sha: review.head_sha,
+        check_run_id: 500, check_external_id: review.transcript.sha256 }, review, review.diff);
       const check = writes.at(-1).body;
       const comment = writes.slice(start).find(({ path }) => path.endsWith('/reviews')).body.body;
       for (const text of [check.output.summary, check.output.text, comment]) {

@@ -139,6 +139,12 @@ backfill runs. For any affected PR, post `/rereview` after the recovered carry
 finishes and wait for a fresh review of the current head before merging. Do
 not rely on the carried result.
 
+When the bot refuses to reuse a review because rollback history could not be
+verified, `codex-review` fails for that head. Post `/rereview` and wait for a
+passing full review of that exact head. An inconclusive or delta review does
+not clear the requirement. This does not revoke earlier App approvals or
+change native merge-queue checks; keep following the upgrade precautions above.
+
 **Upgrades that change approval or review-origin rules (Fleet TASK-393):**
 1. Freeze merges in the affected repositories. Drain in-flight publications
    and stop the old bot. Before starting the upgrade, verify that no old

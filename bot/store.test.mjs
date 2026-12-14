@@ -34,6 +34,35 @@ test('rollback receipt backfill fails closed when legacy history is missing or e
   assert.equal(complete(3), null, 'a missing older receipt cannot prove an empty history');
 });
 
+test('only an exact-head successful full runner review clears the rollback obligation', (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const head = 'a'.repeat(40), other = 'b'.repeat(40);
+  const enqueue = (head_sha) => {
+    const row = store.enqueue({ base_ref: 'main', pr: 1, head_sha, due: 0, reason: 'comment_rereview' }, 1);
+    return store.update(row.id, { status: 'running', run_id: `run-${row.id}` });
+  };
+  const carry = enqueue(head);
+  store.publicationIntent(carry, { carried_forward_from: other, result: { pass: true }, findings: [] });
+  store.requireFullReview(carry);
+  store.update(carry.id, { status: 'failed' });
+  const finish = ({ sha = head, scope = 'full', exit = true, conclusion = 'success', decision = 'approve', reportHead = sha } = {}) => {
+    let row = enqueue(sha);
+    if (exit) row = store.executionExited(row, { state: 'exited' });
+    const report = { pr: 1, head_sha: reportHead, review_route: { scope }, result: { pass: true },
+      verdict: { decision }, findings: [] };
+    store.publicationIntent(row, report);
+    store.completePublication(row, report, conclusion, 2);
+  };
+  for (const evidence of [{ sha: other }, { scope: 'delta' }, { exit: false }, { conclusion: 'neutral' },
+    { decision: 'ambiguous' }, { reportHead: other }, { conclusion: 'failure' }]) {
+    finish(evidence);
+    assert.equal(store.fullReviewRequired(1, head), true, JSON.stringify(evidence));
+  }
+  finish();
+  assert.equal(store.fullReviewRequired(1, head), false);
+});
+
 test('native CI failure quarantine migrates additively and latches the first receipt across reopen', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'native-ci-failure-')), path = join(root, 'state.sqlite');
   let store = new Store(path);

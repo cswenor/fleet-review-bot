@@ -16,7 +16,7 @@ function fixture() {
     paginate: async () => [{ id: 30, body: '<!-- codex-review finding F1 -->' }] };
   const updates = [];
   const store = { update: (id, values) => ({ id, ...values }), run: (...args) => updates.push(args),
-    get: () => ({ previous: 0 }), findings: () => [], blockerDescription: () => undefined };
+    get: () => ({ previous: 0 }), findings: () => [], blockerDescription: () => undefined, fullReviewRequired: () => false };
   const publisher = new Publisher({ github, store, secrets: ['fixture-gateway-token'], now: () => 0 });
   const review = { repo: github.repo, pr: 1, head_sha: head, base_sha: 'b'.repeat(40), policy: { source: 'main@' + head },
     priorFindingIds: [], findings: [finding], suggestions: [], result: { pass: true, reasons: [], evidence: { servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium' } } };
@@ -68,6 +68,25 @@ function churnFixture(t) {
   };
   return f;
 }
+
+test('an inconclusive full review cannot replace the marked head’s failure with a neutral check', async (t) => {
+  const f = churnFixture(t), store = f.publisher.store;
+  const row = store.enqueue({ pr: 1, base_ref: 'main', head_sha: head, due: 0, reason: 'synchronize' }, 1);
+  const running = store.update(row.id, { status: 'running', check_run_id: 10 });
+  store.publicationIntent(running, { ...f.review, carried_forward_from: 'b'.repeat(40) });
+  store.requireFullReview(running);
+  store.update(row.id, { status: 'failed' });
+  f.review.result.pass = false;
+  f.review.review_route = { scope: 'full' };
+  const rereview = store.enqueue({ pr: 1, base_ref: 'main', head_sha: head, due: 0, reason: 'comment_rereview' }, 2);
+  const started = store.update(rereview.id, { status: 'running', check_run_id: 11 });
+  const publishing = store.executionExited(started, { state: 'exited' });
+  store.publicationIntent(publishing, f.review);
+  const conclusion = await f.publisher.completed(publishing, f.review, diff);
+  store.completePublication(publishing, f.review, conclusion, 3);
+  assert.equal(f.bodies.find(({ path }) => path.endsWith('/check-runs/11'))?.body.conclusion, 'failure');
+  assert.equal(store.fullReviewRequired(1, head), true);
+});
 
 test('only four distinct source-reviewed PR heads trigger the round advisory', async (t) => {
   const f = churnFixture(t);

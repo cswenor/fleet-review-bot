@@ -154,7 +154,7 @@ export class Publisher {
   }
   async terminal(row, conclusion, summary, guard, options) {
     if (!row.check_run_id) return;
-    if (guard) guard();
+    if (guard) await guard();
     // An uncertain terminal PATCH must not leave an older output receipt reusable.
     this.#forgetOutput(row);
     if (summary === 'head_ref_stale') {
@@ -243,7 +243,9 @@ export class Publisher {
       // A discarded or incomplete snapshot cannot clear an open PR blocker.
       // Keep explicit dispositions (including verified fixes and policy re-ratings).
       || this.store.findings(review.pr, true).some(({ id }) => !findings.some((finding) => finding.id === id));
-    const conclusion = blocked ? 'failure' : decision === 'approve' ? 'success' : 'neutral';
+    const awaitingFullReview = this.store.fullReviewRequired(row.pr, row.head_sha)
+      && !this.store.satisfiesFullReview(row, review);
+    const conclusion = blocked || awaitingFullReview ? 'failure' : decision === 'approve' ? 'success' : 'neutral';
     review.outcome = conclusion;
     const output = this.#checkOutput(review);
     await this.guarded(guard, () => this.postReview(review, diff, row, guard, output));

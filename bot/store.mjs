@@ -148,6 +148,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS update_attempts(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,main_sha TEXT NOT NULL,
         outcome TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(pr,head_sha,main_sha));
       CREATE TABLE IF NOT EXISTS upgrade_rereviews(id INTEGER PRIMARY KEY,pr INTEGER,head_sha TEXT,created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS full_review_required(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,carry_review_id INTEGER NOT NULL,
+        PRIMARY KEY(pr,head_sha));
       CREATE TABLE IF NOT EXISTS native_ci_failures(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,
         run_id INTEGER NOT NULL,run_attempt INTEGER NOT NULL,job_id INTEGER NOT NULL,
         reason TEXT NOT NULL,recorded_at INTEGER NOT NULL,PRIMARY KEY(pr,head_sha));
@@ -472,6 +474,29 @@ export class Store {
     if (older.length === MAX_LEGACY_ROLLBACK_RECEIPTS) return null;
     return rollbackRemovedPaths(prior, ...older.map(({ result_json }) => parse(result_json)), review);
   }
+  carryRollbackHistory(pr) {
+    // Look past a newer seeded receipt: legacy holes are not erased by backfill.
+    const history = this.all(`SELECT head_sha,result_json FROM reviews WHERE pr=? AND status='completed'
+      AND CASE WHEN NOT coalesce(json_valid(result_json),0) THEN 1
+        WHEN json_extract(result_json,'$.rollback_history_seeded') IS NOT 1 THEN 1
+        WHEN json_extract(result_json,'$.carried_forward_from') IS NOT NULL THEN 0
+        ELSE EXISTS (SELECT 1 FROM json_each(result_json,'$.findings') WHERE json_extract(value,'$.status')='resolved')
+      END LIMIT ?`, pr, MAX_LEGACY_ROLLBACK_RECEIPTS);
+    return history.length < MAX_LEGACY_ROLLBACK_RECEIPTS ? history : null;
+  }
+  fullReviewRequired(pr, head) {
+    return Boolean(this.get('SELECT 1 FROM full_review_required WHERE pr=? AND head_sha=?', pr, head));
+  }
+  requireFullReview(row) {
+    const current = this.#publishingReview(row);
+    this.run('INSERT OR IGNORE INTO full_review_required VALUES(?,?,?)', current.pr, current.head_sha, current.id);
+  }
+  satisfiesFullReview(row, review) {
+    return review.pr === row.pr && review.head_sha === row.head_sha
+      && !review.carried_forward_from && review.review_route?.scope === 'full'
+      && review.result?.pass === true && !review.verdict?.reason && review.verdict?.decision === 'approve'
+      && Boolean(row.execution_exit_json);
+  }
   completePublication(row, review, conclusion, now) {
     this.transaction(() => {
       const current = this.#publishingReview(row);
@@ -489,6 +514,9 @@ export class Store {
       review.rollback_removed_paths = this.#rollbackHistory(row.pr, review);
       review.rollback_history_seeded = true;
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
+      if (conclusion === 'success' && this.satisfiesFullReview(current, review)) {
+        this.run('DELETE FROM full_review_required WHERE pr=? AND head_sha=?', current.pr, current.head_sha);
+      }
     });
   }
   active(pr) { return this.get("SELECT * FROM reviews WHERE pr=? AND status IN ('queued','running','publishing')", pr); }

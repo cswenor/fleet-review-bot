@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { Store } from "./store.mjs";
 import { Scheduler } from "./scheduler.mjs";
 import { Publisher } from "./publish.mjs";
+import { Mirror } from "./mirror.mjs";
 import { createWebhookServer } from "./server.mjs";
 import { prContextDigest } from "./evidence.mjs";
 
@@ -232,6 +233,8 @@ test("a carried-result start timeout records the first publication failure witho
     reportText: "A blocking consumer contract remains open",
     publication_state: "completed",
     pr_context_sha256: prContextDigest(await scheduler.github.request("GET", "/pulls/1")),
+    rollback_history_seeded: true,
+    rollback_removed_paths: [],
   };
   f.store.update(f.row.id, {
     status: "completed",
@@ -245,6 +248,7 @@ test("a carried-result start timeout records the first publication failure witho
     1000000,
   );
   row = f.store.update(row.id, { check_run_id: 11 });
+  scheduler.mirror.carryRollbackSafe = Mirror.prototype.carryRollbackSafe;
   scheduler.mirror.carry = async () => ({
     ...previous,
     head_sha: row.head_sha,

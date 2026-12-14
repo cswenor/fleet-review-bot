@@ -4,7 +4,7 @@ import { canCarryForward, fingerprintDiff, rollbackRemovedPaths } from './carry-
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
-import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
+import { parseSession, classifyRun, matchesReviewRoute, resolutionCitations } from './transcript.mjs';
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
 import { validJob } from './runner.mjs';
@@ -219,6 +219,55 @@ export class Mirror {
     });
     this.chain = work.catch(() => {});
     return work;
+  }
+  async carryRollbackSafe(row, carry, history) {
+    if (!history || carry.rollback_history_seeded !== true || !Array.isArray(carry.rollback_removed_paths)) return false;
+    const saved = rollbackRemovedPaths(carry);
+    if (!saved) return false;
+    const removed = new Set(saved);
+    let signal;
+    const pathsAt = async (head, paths, blobsOnly = false) => {
+      signal ??= AbortSignal.timeout(this.timeouts.git);
+      const result = await this.command([`--git-dir=${this.gitDir}`, '--literal-pathspecs', 'ls-tree', '-z',
+        '--format=%(objecttype) %(path)', head, '--', ...paths], { signal });
+      const entries = result.stdout.split('\0').slice(0, -1);
+      return new Set((blobsOnly ? entries.filter((entry) => entry.startsWith('blob ')) : entries)
+        .map((entry) => entry.slice(entry.indexOf(' ') + 1)));
+    };
+    try {
+      for (const { head_sha, result_json } of history) {
+        const receipt = JSON.parse(result_json);
+        if (receipt?.rollback_history_seeded !== true) return false;
+        const present = new Set();
+        for (const finding of receipt.findings ?? []) {
+          if (finding.status !== 'resolved') continue;
+          const prior = receipt.priorFindings?.find(({ id }) => id === finding.id);
+          // No recorded prior disposition cannot prove this was only an advisory.
+          if (!prior) return false;
+          if (prior.severity !== 'blocking') continue;
+          const path = prior.blocker_origin?.file;
+          if (!rollbackRemovedPaths({ rollback_removed_paths: [path] })) return false;
+          if ([...resolutionCitations(finding.resolution_reason)].some(({ path }) => path === `review/original/${finding.id}.txt`)) {
+            removed.add(path);
+          } else {
+            // No original export is not proof the file was present. Only its
+            // exact resolution tree can establish that no original was needed.
+            present.add(path);
+          }
+        }
+        if (present.size) {
+          const files = await pathsAt(head_sha, present, true);
+          if ([...present].some((path) => !files.has(path))) return false;
+        }
+      }
+      if (!rollbackRemovedPaths({ rollback_removed_paths: [...removed] })) return false;
+      if (!removed.size) return true;
+      const files = await pathsAt(row.head_sha, removed);
+      return ![...removed].some((path) => files.has(path));
+    } catch (error) {
+      if (error instanceof SyntaxError || ['Mirror git command failed', 'mirror_timeout'].includes(error.message)) return false;
+      throw error;
+    }
   }
   prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.

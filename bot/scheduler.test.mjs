@@ -2053,6 +2053,9 @@ test('proven main-merge carry publishes a new identity without runner or judge c
   const f = await fixture(t); f.scheduler.mode = 'approve';
   const original = verdictReport(f); original.verdict = { decision: 'approve', model: 'jev-1.13.0' };
   original.pr_context_sha256 = prContextDigest(await f.github.request('GET'));
+  original.rollback_history_seeded = true;
+  original.rollback_removed_paths = [];
+  f.scheduler.mirror.carryRollbackSafe = Mirror.prototype.carryRollbackSafe;
   const prior = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'opened' }, 1);
   f.store.update(prior.id, { status: 'completed', base_sha: sha('d'), result_json: JSON.stringify(original), check_run_id: 10 });
   const native = [];
@@ -2152,6 +2155,90 @@ test('advisory replies do not fence review; an explicit same-head command still 
   assert.equal(f.store.review(row.id).status, 'running');
   assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
   assert.equal(f.store.findings(1).find(({ id }) => id === target)?.status, 'new');
+});
+
+test('a newer seeded receipt cannot hide unseeded history when publishing a fresh carry', async (t) => {
+  const f = await fixture(t);
+  const old = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('b'), due: 0, reason: 'opened' }, 1);
+  f.store.update(old.id, { status: 'completed', result_json: '{"findings":[]}' });
+  const latest = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'synchronize' }, 2);
+  const original = { ...verdictReport(f), head_sha: latest.head_sha, rollback_history_seeded: true,
+    rollback_removed_paths: [], pr_context_sha256: prContextDigest({}), verdict: { decision: 'approve' } };
+  f.store.update(latest.id, { status: 'completed', result_json: JSON.stringify(original) });
+  f.scheduler.mirror.carry = async row => ({ ...original, head_sha: row.head_sha, carried_forward_from: latest.head_sha, carry: {} });
+  f.scheduler.mirror.carryRollbackSafe = Mirror.prototype.carryRollbackSafe;
+  f.scheduler.publisher.completed = () => assert.fail('an unproven carry cannot publish a passing check');
+  const row = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'synchronize' });
+  await f.scheduler.start(row);
+  assert.equal(f.store.review(row.id).conclusion, 'failure');
+  assert.equal(f.store.fullReviewRequired(1, row.head_sha), true);
+  assert.equal(f.store.fullReviewRequired(1, latest.head_sha), false);
+});
+
+test('a recovered carry without rollback proof fails its own check and waits for a full review', async (t) => {
+  const f = await fixture(t);
+  const row = publicationRow(f);
+  const carry = { ...verdictReport(f), carried_forward_from: sha('a'), pr_context_sha256: prContextDigest({}),
+    carry: { verdict_rescored: true }, verdict: { decision: 'approve' } };
+  f.store.publicationIntent(row, carry);
+  const checks = [];
+  const request = f.github.request;
+  f.github.request = async (method, path, body, guard) => {
+    if (method === 'GET') return request(method, path, body, guard);
+    assert.equal(method, 'PATCH');
+    assert.equal(path, `/repos/${f.github.repo}/check-runs/${row.check_run_id}`);
+    await guard();
+    checks.push(body.conclusion);
+    if (checks.length === 1) throw new Error('github_timeout');
+    return {};
+  };
+  f.scheduler.publisher = new Publisher({ github: f.github, store: f.store, now: f.scheduler.now });
+  await f.scheduler.recover();
+  assert.deepEqual(checks, ['failure']);
+  assert.equal(f.store.review(row.id).status, 'publishing');
+
+  // Restart from the same SQLite file, with no in-memory publication state.
+  const store = new Store(join(f.root, 'state.sqlite'));
+  t.after(() => store.close());
+  const scheduler = new Scheduler({ ...f.scheduler, store, fetchImpl: f.scheduler.fetch,
+    publisher: new Publisher({ github: f.github, store, now: f.scheduler.now }) });
+  await scheduler.recover();
+  assert.deepEqual(checks, ['failure', 'failure']);
+  assert.equal(store.review(row.id).conclusion, 'failure');
+  assert.equal(store.active(row.pr), undefined, 'no automatic review is queued');
+  assert.equal(store.fullReviewRequired(row.pr, row.head_sha), true);
+  assert.equal(store.fullReviewRequired(row.pr, sha('b')), false);
+  await scheduler.reconcileReview({ ...(await request('GET')), number: row.pr });
+  assert.equal(store.active(row.pr), undefined, 'discovery does not schedule a repair');
+
+  const rereview = store.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: 'main',
+    due: 0, reason: 'comment_rereview' }, 1000000);
+  store.update(rereview.id, { check_run_id: rereview.id + 10 });
+  f.github.request = async (method, path, body) => method === 'PATCH' && body.status === 'in_progress'
+    ? {} : request(method, path, body);
+  scheduler.mirror.carry = () => assert.fail('marked head cannot take a same-head reuse shortcut');
+  scheduler.mirror.prepare = async (_row, _pr, _findings, _previous, _since, proof, allowDelta) => {
+    assert.equal(proof, null);
+    assert.equal(allowDelta, false);
+    return { base_sha: sha('d'), review_route: { scope: 'full' } };
+  };
+  await scheduler.start(rereview);
+  assert.equal(store.review(rereview.id).status, 'running');
+});
+
+test('obsolete carry recovery does not mark a newer live head', async (t) => {
+  const f = await fixture(t);
+  const row = publicationRow(f);
+  f.store.publicationIntent(row, { ...verdictReport(f), carried_forward_from: sha('a'),
+    carry: { verdict_rescored: true }, verdict: { decision: 'approve' } });
+  const pr = await f.github.request('GET');
+  pr.head.sha = sha('b');
+  f.github.request = async () => pr;
+  await f.scheduler.recover();
+  await f.scheduler.operations;
+  assert.equal(f.store.review(row.id).status, 'cancelled');
+  assert.equal(f.store.fullReviewRequired(row.pr, row.head_sha), false);
+  assert.equal(f.store.fullReviewRequired(row.pr, pr.head.sha), false);
 });
 
 test('recovery cannot publish a legacy deferral settlement as a fresh review', async (t) => {

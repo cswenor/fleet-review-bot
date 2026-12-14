@@ -639,7 +639,8 @@ export class Scheduler {
         await this.fail(row, 'review_evidence_failed');
         continue;
       }
-      this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion: 'neutral', finished_at: this.now() });
+      const conclusion = this.store.fullReviewRequired(row.pr, row.head_sha) ? 'failure' : 'neutral';
+      this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending', conclusion, finished_at: this.now() });
       if (row.run_id) { try { await this.runner('DELETE', row.run_id); } catch { /* Runner may also have restarted. */ } }
     }
     await this.resumeRestartTerminals();
@@ -667,7 +668,7 @@ export class Scheduler {
         continue;
       }
       try {
-        await this.publisher.terminal(row, 'neutral', 'restart');
+        await this.publisher.terminal(row, row.conclusion, 'restart');
         const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
         const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
         if (row.attempt < 2 && retryAllowed() && !replaced()) {
@@ -829,10 +830,11 @@ export class Scheduler {
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
       const branchUpdate = CARRY_REASONS.includes(row.reason) && previous?.head_sha !== row.head_sha;
       const explicitCheckRerequest = ['rerequested', 'rerequest_recovered'].includes(row.reason);
+      const fullReviewRequired = this.store.fullReviewRequired(row.pr, row.head_sha);
       const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
       // Supersession can cancel publication after the origin check. Do not
       // bypass that rejection by reusing the older completed review.
-      const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
+      const reusable = !fullReviewRequired && previous && previousReport?.carry?.kind !== 'deferral_settlement'
         && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
@@ -854,6 +856,9 @@ export class Scheduler {
         if (!pr || preparation.revoked || this.pendingCommentRereview(row)) return;
         if (!needsRerequestReview()
           && prContextDigest(pr) === carried.pr_context_sha256) {
+          carried.carry.rollback_history_checked = await this.mirror.carryRollbackSafe(row, carried,
+            this.store.carryRollbackHistory(row.pr));
+          if (!await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
           row = this.store.update(row.id, { base_sha: carried.base_sha });
           if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
           this.store.publicationIntent(row, carried);
@@ -951,15 +956,18 @@ export class Scheduler {
     const current = this.store.review(row.id);
     if (!['queued', 'running', 'publishing'].includes(current.status)) return;
     if (this.pendingCancels.has(row.id)) return this.cancel(row.pr, this.pendingCancels.get(row.id));
+    const fullReviewRequired = this.store.fullReviewRequired(row.pr, row.head_sha);
+    const conclusion = fullReviewRequired ? 'failure' : 'neutral';
     if ((current.result_json || current.execution_exit_json) && ['github_timeout', 'mirror_timeout'].includes(reason)) {
       // An unavailable publisher does not erase its durable identity or rerun the reviewer.
-      this.store.update(row.id, { reason, conclusion: 'neutral' });
-      try { await this.publisher.terminal(row, 'neutral', reason); }
+      this.store.update(row.id, { reason, conclusion });
+      if (fullReviewRequired) return; // Resume the guarded publication using the same check.
+      try { await this.publisher.terminal(row, conclusion, reason); }
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
       return;
     }
-    this.store.update(row.id, { status: 'failed', reason, conclusion: 'neutral', finished_at: this.now() });
-    await this.publisher.terminal(row, 'neutral', reason);
+    this.store.update(row.id, { status: 'failed', reason, conclusion, finished_at: this.now() });
+    await this.publisher.terminal(row, conclusion, reason);
     if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),
       reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) });
   }
@@ -1326,8 +1334,18 @@ export class Scheduler {
   async #publishNow(row, review) {
     const guard = () => this.checkpoint(row, review);
     await guard();
+    const rejectCarry = review.carried_forward_from && review.carry?.kind !== 'deferral_settlement'
+      && (review.carry?.rollback_history_checked !== true || this.store.fullReviewRequired(row.pr, row.head_sha));
+    if (rejectCarry) this.store.requireFullReview(row);
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();
+    if (rejectCarry) {
+      await this.publisher.terminal(row, 'failure', 'Rollback history could not be verified. Post /rereview and wait for a passing full review.', guard);
+      await guard();
+      this.store.update(row.id, { status: 'failed', reason: 'full_review_required', conclusion: 'failure', finished_at: this.now() });
+      this.releasedRuns.delete(row.run_id);
+      return;
+    }
     if (review.carry?.kind === 'deferral_settlement') return this.fail(row, 'review_policy_changed', true);
     if (review.result.pass && this.revision !== null && row.bot_revision !== this.revision) {
       // Old pending results may omit or relabel restored blockers without a policy proposal.
@@ -1644,6 +1662,7 @@ export class Scheduler {
         AND (status='completed' OR (status='failed' AND attempt>=2)) ORDER BY id DESC LIMIT 1`, pr.number, pr.head.sha);
       const review = stored?.status === 'completed' && stored.result_json ? JSON.parse(stored.result_json) : null;
       if (!stored) {
+        if (this.store.fullReviewRequired(pr.number, pr.head.sha)) return;
         step = 'enqueue';
         await this.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: pr.base.ref, due: this.now(), reason: 'reconcile' });
       } else if (review) {
