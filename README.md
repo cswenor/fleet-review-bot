@@ -106,15 +106,10 @@ the previous review. If the history cannot establish which files were removed
 or exceeds the limit, the bot requires a fresh review rather than reusing a
 result on a different head.
 
-On the next eligible PR update, the bot also checks already-seeded history
-against retained review workspaces. If the inventory is missing and a removed
-file cannot be ruled out, it schedules a full review instead of reusing the
-old result. It also re-reviews a legacy carry: the saved history cannot
-prove which files that carry checked. There is no upgrade sweep. Incomplete
-history continues to require full reviews on later heads. After upgrading,
-post `/rereview` on open PRs with legacy rollback history and wait for a
-fresh passing result before merging. Existing GitHub approvals and green
-queue checks do not prove that the fresh review ran.
+After upgrading, post `/rereview` on open PRs whose rollback history was
+recorded before the upgrade. Wait for a fresh passing review of the current
+head before merging, even if an earlier App approval or queue check is green.
+Older rollback history can omit files removed in earlier revisions.
 
 A malformed original-file citation can leave a removed file out of rollback
 history even if other evidence was enough to resolve the blocker. Cite the

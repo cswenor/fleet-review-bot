@@ -18,7 +18,6 @@ import { withGitHubPriority } from './github-budget.mjs';
 import { githubRequestRejected } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
 import { findingsForPublication } from './verdict.mjs';
-import { requiresRollbackReview } from './carry-forward.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
 const FAST_CI_RECHECK_MS = 60000;
@@ -223,8 +222,7 @@ export class Scheduler {
   }
   deliveryOperations(event, payload, options) {
     return routeEvent(event, payload, { ...options, fastCiChecks: this.fastCiChecks }).map(operation => operation.type === 'mergeChanged'
-      ? { ...operation, pr: payload.pull_request?.number ?? payload.number,
-        rollbackActivityHead: payload.pull_request?.draft === false ? payload.pull_request.head.sha : null } : operation);
+      ? { ...operation, pr: payload.pull_request?.number ?? payload.number } : operation);
   }
   noteCancellation(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return null;
@@ -380,7 +378,6 @@ export class Scheduler {
       if (operation.pr === undefined) this.ciDisplay.clear();
       invalidateInformational(this.github, { pr: operation.pr, all: operation.pr === undefined });
       this.batchLane?.invalidateCandidates({ pr: operation.pr, all: operation.pr === undefined });
-      if (operation.rollbackActivityHead) await this.#rollbackActivity(operation.pr, operation.rollbackActivityHead);
       this.reconcileSoon(0);
       return;
     }
@@ -434,23 +431,6 @@ export class Scheduler {
     }
     if (operation.type === 'reuseVerdict') return this.enqueue({ ...operation, due: this.now(), reason: 'reuse_verdict' });
   }
-  async #rollbackActivity(number, head) {
-    if (this.store.active(number)) return;
-    const latest = this.store.latest(number);
-    if (!latest) return;
-    const repaired = this.store.backfillSeededRollbackHistory(latest, this.workRoot);
-    const result = JSON.parse(repaired.result_json ?? 'null');
-    if (!requiresRollbackReview(result?.rollback_history_backfill)) return;
-    const onHead = latest.head_sha === head ? latest : this.store.latest(number, head);
-    if (onHead?.reason === 'rollback_rereview'
-      || this.store.exhaustedFailure(number, head)?.id > (onHead?.id ?? 0)) return;
-    const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${number}`);
-    if (pr.state === 'open' && !pr.draft && pr.base?.ref === 'main'
-      && pr.head?.sha === head && pr.head.repo?.full_name === this.github.repo
-      && this.store.latest(number)?.id === latest.id) {
-      await this.enqueue({ pr: number, head_sha: head, base_ref: 'main', due: this.now(), reason: 'rollback_rereview' });
-    }
-  }
   disarm(pr) {
     if (!this.mergeLaneEnabled || !this.approval) return;
     if (!this.disarmSweep) return this.approval.disable(pr);
@@ -470,7 +450,7 @@ export class Scheduler {
       operation = { ...operation, base_ref: pr.base?.ref };
     }
     if (operation.base_ref !== 'main') { await this.cancel(operation.pr, 'target_changed'); return null; }
-    const pendingAutomaticRetry = () => ['reconcile', 'upgrade_rereview', 'reuse_verdict', 'synchronize', 'ambiguous_rereview', 'rollback_rereview'].includes(operation.reason)
+    const pendingAutomaticRetry = () => ['reconcile', 'upgrade_rereview', 'reuse_verdict', 'synchronize', 'ambiguous_rereview'].includes(operation.reason)
       && this.pendingRestart(operation.pr, operation.head_sha);
     if (pendingAutomaticRetry()) return null;
     const active = this.store.active(operation.pr);
@@ -843,7 +823,7 @@ export class Scheduler {
     try {
       if (!needsFastCi && !row.allow_draft) await markStarted();
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
-      const previous = this.store.backfillSeededRollbackHistory(this.store.latest(row.pr), this.workRoot);
+      const previous = this.store.latest(row.pr);
       const settledBaseline = this.store.hasSettledBaseline(row.pr);
       const needsRerequestReview = () => this.#unsatisfiedRerequest(row, previous?.rerequest_watermark);
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
@@ -852,9 +832,7 @@ export class Scheduler {
       const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
       // Supersession can cancel publication after the origin check. Do not
       // bypass that rejection by reusing the older completed review.
-      const history = previousReport?.rollback_history_backfill;
-      const reusable = previous && (!history || history === 'complete')
-        && previousReport?.carry?.kind !== 'deferral_settlement'
+      const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
         && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
@@ -1255,9 +1233,7 @@ export class Scheduler {
   approvalCheckpoint(row) {
     if (this.frozenCarrier(row.pr)) throw new Error('publication_cancelled');
     const persisted = this.store.review(row.id);
-    const review = persisted?.result_json ? JSON.parse(persisted.result_json) : null;
-    if (!review || requiresRollbackReview(review.rollback_history_backfill)
-      || !this.reviewRouteMatches(review)) throw new Error('publication_cancelled');
+    if (!persisted?.result_json || !this.reviewRouteMatches(JSON.parse(persisted.result_json))) throw new Error('publication_cancelled');
     if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
       || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(persisted)
       || persisted.status !== 'completed' || this.store.active(row.pr)

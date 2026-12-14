@@ -1,34 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
-import { originalRollbackPaths, requiresRollbackReview, rollbackRemovedPaths } from './carry-forward.mjs';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { RUN_ID } from './runner.mjs';
+import { rollbackRemovedPaths } from './carry-forward.mjs';
 
 const MAX_LEGACY_ROLLBACK_RECEIPTS = 100;
-
-function parseRollbackReceipt(text) {
-  try {
-    const receipt = JSON.parse(text);
-    return receipt && typeof receipt === 'object' && !Array.isArray(receipt) ? receipt : null;
-  } catch (error) {
-    if (error instanceof SyntaxError) return null;
-    throw error;
-  }
-}
-
-function retainedInventory(workRoot, runId) {
-  if (!RUN_ID.test(runId)) return null;
-  try {
-    const { exportedEntries } = JSON.parse(readFileSync(join(workRoot, runId, 'repo', 'review', 'inspection.json'), 'utf8')) ?? {};
-    return Array.isArray(exportedEntries) ? exportedEntries : null;
-  } catch (error) {
-    // An unreadable retained workspace cannot prevent a new full review.
-    if (error instanceof SyntaxError || error.code) return null;
-    throw error;
-  }
-}
 
 const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals(publication_id INTEGER PRIMARY KEY,
   pr INTEGER NOT NULL,head_sha TEXT NOT NULL,review_id INTEGER NOT NULL,pull_request_id TEXT NOT NULL,
@@ -472,44 +447,26 @@ export class Store {
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }
-  #olderRollbackReceipts(latest) {
-    return this.all(`SELECT run_id, result_json FROM reviews WHERE pr=? AND status='completed' AND id<?
-      ORDER BY id DESC LIMIT ?`, latest.pr, latest.id, MAX_LEGACY_ROLLBACK_RECEIPTS);
-  }
-  backfillSeededRollbackHistory(latest, workRoot) {
-    const prior = parseRollbackReceipt(latest?.result_json);
-    if (!prior?.rollback_history_seeded || prior.rollback_history_backfill) return latest;
-
-    // A legacy seed can hide omissions anywhere in the bounded history, not
-    // just in the latest report. Carried receipts have no independent export.
-    const older = this.#olderRollbackReceipts(latest);
-    const rows = [latest, ...older];
-    const receipts = [prior, ...older.map(({ result_json }) => parseRollbackReceipt(result_json))];
-    const saved = rollbackRemovedPaths(...receipts);
-    let incomplete = saved === null || older.length === MAX_LEGACY_ROLLBACK_RECEIPTS;
-    const known = new Set(saved ?? (Array.isArray(prior.rollback_removed_paths) ? prior.rollback_removed_paths : []));
-    for (const [index, receipt] of receipts.entries()) {
-      if (!receipt || receipt.carried_forward_from || originalRollbackPaths(receipt, null, known)) continue;
-      const paths = originalRollbackPaths(receipt, retainedInventory(workRoot, rows[index].run_id), known);
-      if (paths === null) incomplete = true;
-      else for (const path of paths) known.add(path);
-    }
-    const paths = rollbackRemovedPaths({ rollback_removed_paths: [...known] });
-    prior.rollback_removed_paths = paths;
-    // Publication can add paths after a carry, so the aggregate is not proof
-    // of which paths a legacy carry actually checked.
-    prior.rollback_history_backfill = incomplete || paths === null ? 'review_required'
-      : receipts.some((receipt) => receipt?.carried_forward_from) ? 'recheck_carried' : 'complete';
-    return this.update(latest.id, { result_json: JSON.stringify(prior) });
-  }
-  #rollbackHistory(latest, prior, review) {
+  #rollbackHistory(pr, review) {
+    const latest = this.get("SELECT id, result_json FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
     if (!latest) return rollbackRemovedPaths(review);
+    const parse = (text) => {
+      try {
+        const receipt = JSON.parse(text);
+        return receipt && typeof receipt === 'object' && !Array.isArray(receipt) ? receipt : null;
+      } catch (error) {
+        if (error instanceof SyntaxError) return null;
+        throw error;
+      }
+    };
+    const prior = parse(latest.result_json);
     if (!prior || prior.rollback_history_seeded === true) return rollbackRemovedPaths(prior, review);
 
     // Old receipts can contain an empty saved set even when an older receipt has rollback citations.
-    const older = this.#olderRollbackReceipts(latest);
+    const older = this.all(`SELECT result_json FROM reviews WHERE pr=? AND status='completed' AND id<?
+      ORDER BY id DESC LIMIT ?`, pr, latest.id, MAX_LEGACY_ROLLBACK_RECEIPTS);
     if (older.length === MAX_LEGACY_ROLLBACK_RECEIPTS) return null;
-    return rollbackRemovedPaths(prior, ...older.map(({ result_json }) => parseRollbackReceipt(result_json)), review);
+    return rollbackRemovedPaths(prior, ...older.map(({ result_json }) => parse(result_json)), review);
   }
   completePublication(row, review, conclusion, now) {
     this.transaction(() => {
@@ -524,24 +481,9 @@ export class Store {
           this.run('UPDATE findings SET baseline_settled=1 WHERE pr=? AND finding_id=?', row.pr, id);
         }
       }
-      // Commit the new dependencies and any full-review settlement with completion.
-      const latest = this.latest(row.pr);
-      const prior = parseRollbackReceipt(latest?.result_json);
-      review.rollback_removed_paths = this.#rollbackHistory(latest, prior, review);
+      // Commit the backfill with completion so failed attempts cannot mark a PR as seeded.
+      review.rollback_removed_paths = this.#rollbackHistory(row.pr, review);
       review.rollback_history_seeded = true;
-      const backfill = prior?.rollback_history_backfill;
-      if (requiresRollbackReview(backfill) && conclusion === 'success' && review.result.pass
-        && review.verdict?.decision === 'approve' && !review.verdict.reason && !review.carried_forward_from
-        && review.review_route?.scope === 'full' && Array.isArray(review.rollback_original_paths)) {
-        review.rollback_history_backfill = backfill === 'recheck_carried' ? 'complete' : 'reviewed_incomplete';
-      } else if (backfill && (backfill !== 'complete' || !review.result.pass || review.carried_forward_from
-        || Array.isArray(review.rollback_original_paths))) {
-        review.rollback_history_backfill = backfill;
-      } else if (!latest && Array.isArray(review.rollback_original_paths)) {
-        review.rollback_history_backfill = 'complete';
-      } else {
-        delete review.rollback_history_backfill;
-      }
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
     });
   }
