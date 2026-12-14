@@ -1,5 +1,5 @@
 import { BUILDER_BOT, REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
-import { githubRequestNotDispatched } from './github-app.mjs';
+import { githubRequestNotDispatched, headPublicationBlock } from './github-app.mjs';
 import { prContextDigest, requiresCurrentPrContext } from './evidence.mjs';
 
 const DISABLE = `mutation($input: DisablePullRequestAutoMergeInput!) {
@@ -151,9 +151,13 @@ export class Approval {
         approvalBlocked = 'human_reviews_unavailable';
       }
       if (!approvalBlocked) {
-        await this.live(row, guard, review);
-        sendAuthorized = true;
-        return;
+        const block = await headPublicationBlock(this.github, row.pr, row.head_sha);
+        if (!block) {
+          await mutationGuard();
+          sendAuthorized = true;
+          return;
+        }
+        approvalBlocked = block;
       }
       // Persist the proof before throwing: transport has not sent the APPROVE request.
       this.store.updateApproval(row.publication_id, { outcome: 'approval_review_blocked' }, this.now());

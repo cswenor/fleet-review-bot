@@ -271,11 +271,15 @@ for a partial review.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
 **Use a distinct head commit for each open PR.** GitHub's `codex-review` check
-belongs to the commit, not the PR. If two open PRs share a head SHA, a newer
-check from either PR can supersede the other PR's result. A green check alone
-does not show that the bot passed this PR. Push a distinct commit, or close the
-other PR and use `/rereview` on the remaining PR before relying on its check.
-PR review and approval requirements still apply.
+belongs to the commit, not the PR. Before publishing a passing check (including
+neutral or skipped) or posting an approval, the bot requires the subject PR to
+be the only open PR at that head SHA. Drafts count. Shared or unverified heads
+do not get a passing write or approval; the bot cannot verify uniqueness if
+GitHub's list is unavailable or has 100 or more open PRs.
+The bot does not retroactively revoke a green check when another PR later
+shares the head. Push a distinct commit, or close the other PR and use
+`/rereview` on the remaining PR before relying on its check. Per-PR verdicts
+and approval requirements are unchanged.
 
 **Known limitations of fix citations.** The reviewer reports fix citations as
 prose `path:line` references.

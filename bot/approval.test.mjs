@@ -27,6 +27,9 @@ async function fixture(t, options = {}) {
   const github = { appId: 1001, repo: 'example-org/example-project',
     async request(method, path, body, fence = guard) {
       await fence('before_send'); calls.push({ method, path, body });
+      if (method === 'GET' && path.includes('/pulls?')) {
+        return options.openPulls ? options.openPulls(pr) : [{ number: 2, head: { sha: HEAD } }];
+      }
       if (method === 'GET') return structuredClone(pr);
       if (method === 'POST') {
         const receipt = { id: reviews.length + 1, user: BOT, state: 'APPROVED', ...body };
@@ -66,6 +69,24 @@ const budgetRefusal = () => Object.assign(new Error('fixture budget exhausted'),
 const restartApproval = (f) => {
   f.approval = new Approval({ store: f.store, github: f.github, mode: 'approve', admit: async () => true, now: () => 124 });
 };
+
+test('a same-head draft peer withholds approval without consuming the PR verdict', async (t) => {
+  const f = await fixture(t, { openPulls: () => [2, 3].map(number => ({ number, draft: number === 3, head: { sha: HEAD } })) });
+  assert.equal(await approve(f), null);
+  assert.equal(posts(f).length, 0);
+  assert.equal(f.report.verdict.decision, 'approve');
+});
+
+test('PR context changed during membership discovery is checked by the final approval fence', async (t) => {
+  const f = await fixture(t, { openPulls: (pr) => {
+    pr.body = 'New requirements';
+    return [{ number: 2, head: { sha: HEAD } }];
+  } });
+  f.report.sameHeadRereview = true;
+  f.report.pr_context_sha256 = prContextDigest(f.pr);
+  assert.equal((await approve(f)).outcome, 'failed:pr_context_changed');
+  assert.equal(posts(f).length, 0);
+});
 
 for (const scope of [{ sameHeadRereview: true }, { carry: { kind: 'deferral_settlement' } },
   { carried_forward_from: 'a'.repeat(40) }, { review_route: { scope: 'delta' } }]) {

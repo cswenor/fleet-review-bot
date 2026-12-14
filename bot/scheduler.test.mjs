@@ -2452,6 +2452,7 @@ function nativeApprovalFixture(f) {
     base: { ref: 'main', repo: { full_name: f.github.repo } } };
   f.github.request = async (method, path, body, guard = async () => {}) => {
     await guard('before_send'); calls.push({ method, path, body });
+    if (method === 'GET' && path.includes('/pulls?state=open')) return f.github.paginate(path);
     if (method === 'GET') return structuredClone(pr);
     if (method === 'POST') {
       const review = { id: reviews.length + 1, user: botUser, state: 'APPROVED', ...body };
@@ -2490,7 +2491,7 @@ for (const verified of [false, true]) test(`a ${verified ? 'verified' : 'still u
   const request = f.github.request;
   f.github.request = async (method, path, body, guard) => {
     if (method === 'PATCH' && path.includes('/check-runs/')) {
-      await guard();
+      await guard?.('before_send');
       native.calls.push({ method, path, body });
       return {};
     }

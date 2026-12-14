@@ -2,12 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
-import { githubRequestNotDispatched } from './github-app.mjs';
+import { githubRequestNotDispatched, headPublicationBlock } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
 const CHECK_CLEANUP_SCANS = 3;
 const CHECK_CLEANUP_INTERVAL_MS = 300000;
+const PASSING_CHECK = new Set(['success', 'neutral', 'skipped']);
 
 export function rightSideLines(diff) {
   const lines = new Map();
@@ -152,6 +153,27 @@ export class Publisher {
     await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'in_progress', started_at: new Date(this.now()).toISOString() }, guard);
   }
+  #blockedOutput(output, head, reason) {
+    return { ...output, title: `codex-review withheld · ${head.slice(0, 12)}`,
+      summary: `${reason}\n\n${output.summary}`.slice(0, 65_000) };
+  }
+  async #completeCheck(pr, head, method, path, body, guard = async () => {}, options) {
+    const { conclusion, output } = body;
+    if (!PASSING_CHECK.has(conclusion)) {
+      await this.github.request(method, path, body, guard, options);
+      return null;
+    }
+    let block = null;
+    await this.github.request(method, path, body, async (phase) => {
+      if (phase !== 'before_send') return guard(phase);
+      block = await headPublicationBlock(this.github, pr, head, options);
+      await guard(phase);
+      // The client serializes after this guard on every transport attempt.
+      body.conclusion = block ? 'failure' : conclusion;
+      body.output = block ? this.#blockedOutput(output, head, block) : output;
+    }, options);
+    return block;
+  }
   async terminal(row, conclusion, summary, guard, options) {
     if (!row.check_run_id) return;
     if (guard) guard();
@@ -160,7 +182,7 @@ export class Publisher {
     if (summary === 'head_ref_stale') {
       summary = 'head_ref_stale: GitHub’s pull-request ref was missing or did not match the expected head, and the bot could not verify that commit by fetching its SHA. Re-run the check on the current head.';
     }
-    await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
+    await this.#completeCheck(row.pr, row.head_sha, 'PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(),
       output: { title: `codex-review ${conclusion} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } }, guard, options);
   }
@@ -168,7 +190,7 @@ export class Publisher {
     const identity = { check_external_id: `draft:${pr}:${head_sha}`, head_sha };
     if (await this.findCheck(identity, guard)) return;
     try {
-      await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/check-runs`, {
+      await this.guarded(guard, () => this.#completeCheck(pr, head_sha, 'POST', `/repos/${this.github.repo}/check-runs`, {
         name: 'codex-review', head_sha, external_id: identity.check_external_id, status: 'completed', conclusion: this.draftConclusion,
         completed_at: new Date(this.now()).toISOString(), output: {
           title: `codex-review skipped · draft · ${head_sha.slice(0, 12)}`, summary: 'Re-run this check to review the draft.' } }, guard));
@@ -248,12 +270,16 @@ export class Publisher {
     const output = this.#checkOutput(review);
     await this.guarded(guard, () => this.postReview(review, diff, row, guard, output));
     this.#forgetOutput(row);
-    await this.guarded(guard, () => this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
-      status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(), output }, guard));
-    this.#recordOutput(this.#outputReceipt(row, review, output));
+    const body = { status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(), output };
+    const block = await this.guarded(guard, () => this.#completeCheck(review.pr, review.head_sha,
+      'PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, body, guard));
+    this.#recordOutput(this.#outputReceipt(row, review, body.output));
+    review.outcome = body.conclusion;
+    if (block) review.head_publication_block = block;
+    else delete review.head_publication_block;
     review.publication_state = 'check_posted';
     if (row.id !== undefined) this.store.update(row.id, { result_json: JSON.stringify(review) });
-    return conclusion;
+    return body.conclusion;
   }
   #outputReceipt(row, review, output) {
     return [Number(this.github.appId ?? REVIEW_APP_ID), this.github.repo, row.check_run_id,
@@ -271,7 +297,9 @@ export class Publisher {
   }
   async updateEvidence(row, review) {
     review.outcome = row.conclusion;
-    const output = this.#checkOutput(review);
+    const report = this.#checkOutput(review);
+    const output = review.head_publication_block
+      ? this.#blockedOutput(report, review.head_sha, review.head_publication_block) : report;
     const receipt = this.#outputReceipt(row, review, output);
     // Scheduler serializes publication. This is only an accepted display-output
     // receipt, never review/approval/admission authority or a completion shortcut.

@@ -9,7 +9,7 @@ import { Publisher } from "./publish.mjs";
 import { createWebhookServer } from "./server.mjs";
 import { prContextDigest } from "./evidence.mjs";
 
-async function fixture(t, initialHead = "c".repeat(40)) {
+async function fixture(t, initialHead = "c".repeat(40), { carry = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "publication-health-"));
   let store = new Store(join(root, "state.sqlite"));
   t.after(async () => {
@@ -20,6 +20,8 @@ async function fixture(t, initialHead = "c".repeat(40)) {
     rejectPublication = true,
     reviewPosts = 0,
     checkPosts = 0;
+  let membershipUnavailable = false;
+  const conclusions = [];
   const secret = "fixture-private-publication-value";
   const events = [];
   const head = "c".repeat(40);
@@ -28,7 +30,12 @@ async function fixture(t, initialHead = "c".repeat(40)) {
     repo: "example-org/example-project",
     appId: 1001,
     paginate: async () => [],
-    request: async (method, path, body) => {
+    request: async (method, path, body, guard) => {
+      await guard?.("before_send");
+      if (method === "GET" && path.includes("/pulls?state=open")) {
+        if (membershipUnavailable) throw new Error("github_timeout");
+        return [{ number: 1, head: { sha: head } }];
+      }
       if (method === "GET" && path.endsWith("/pulls/1")) {
         return {
           state: "open",
@@ -52,6 +59,7 @@ async function fixture(t, initialHead = "c".repeat(40)) {
           error.code = "EFIXTURE";
           throw error;
         }
+        conclusions.push(body.conclusion);
         return {};
       }
       assert.fail(`Unexpected fixture GitHub request: ${method} ${path}`);
@@ -99,7 +107,7 @@ async function fixture(t, initialHead = "c".repeat(40)) {
     base_sha: "d".repeat(40),
     policy: {},
     priorFindingIds: [],
-    findings: [
+    findings: carry ? [] : [
       {
         id: null,
         severity: "blocking",
@@ -113,7 +121,12 @@ async function fixture(t, initialHead = "c".repeat(40)) {
     suggestions: [],
     diff: "diff --git a/src/file.mjs b/src/file.mjs\n--- a/src/file.mjs\n+++ b/src/file.mjs\n@@ -1 +1 @@\n-old\n+new\n",
     result: { pass: true, reasons: [], evidence: {} },
-    verdict: { decision: "block", model: "fixture", request_ids: ["fixture-verdict"] },
+    verdict: { decision: carry ? "approve" : "block", model: "fixture", request_ids: ["fixture-verdict"] },
+    ...(carry && {
+      carried_forward_from: "a".repeat(40),
+      carry: { verdict_rescored: true },
+      pr_context_sha256: prContextDigest(await github.request("GET", "/pulls/1")),
+    }),
   });
   return {
     get store() {
@@ -137,6 +150,10 @@ async function fixture(t, initialHead = "c".repeat(40)) {
     timeoutPublication: () => {
       rejectionMessage = "github_timeout";
     },
+    timeoutMembership: () => {
+      membershipUnavailable = true;
+    },
+    conclusions,
     calls: () => ({ reviewPosts, checkPosts }),
     result: () => JSON.parse(store.review(row.id).result_json),
   };
@@ -220,6 +237,19 @@ test("a terminal review clears publication-health degradation without publishing
     1,
     "The terminal receipt retains its diagnostic history",
   );
+});
+
+test("a carry without available head membership keeps its verdict but publishes no neutral check", async (t) => {
+  const f = await fixture(t, undefined, { carry: true });
+  const scheduler = f.makeScheduler();
+  f.allowPublication();
+  f.timeoutMembership();
+  await scheduler.poll(f.store.review(f.row.id));
+  const settled = f.store.review(f.row.id);
+  assert.equal(settled.status, "completed");
+  assert.equal(settled.conclusion, "failure");
+  assert.equal(JSON.parse(settled.result_json).verdict.decision, "approve");
+  assert.deepEqual(f.conclusions, ["failure"]);
 });
 
 test("a carried-result start timeout records the first publication failure without changing its retry outcome", async (t) => {

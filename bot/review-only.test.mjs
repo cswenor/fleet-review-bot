@@ -21,6 +21,7 @@ async function fixture(t, mergeLaneEnabled = false) {
   const github = { repo: REPOSITORY, appId: REVIEW_APP_ID,
     async request(method, path, body, guard) {
       requests.push([method, path, body]);
+      if (method === 'GET' && path.includes('/pulls?state=open')) return [structuredClone(pr)];
       if (method === 'GET' && path.endsWith('/pulls/1')) return structuredClone(pr);
       if (method === 'POST' && path.endsWith('/pulls/1/reviews')) {
         await guard?.('before_send');

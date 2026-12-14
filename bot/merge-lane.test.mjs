@@ -32,6 +32,9 @@ async function fixture(t) {
     async request(method, url, body, guard) {
       const number = Number(/\/pulls\/(\d+)/u.exec(url)?.[1]);
       const pr = f.prs.get(number);
+      if (method === 'GET' && url.includes('/pulls?state=open')) {
+        return [...f.prs.values()].filter((p) => p.state === 'open').map((p) => structuredClone(p));
+      }
       const runId = /\/actions\/runs\/(\d+)$/u.exec(url);
       if (method === 'GET' && runId) {
         const run = ciRuns().find((candidate) => candidate.id === Number(runId[1]));

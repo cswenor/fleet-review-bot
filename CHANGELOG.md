@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Withhold passing `codex-review` checks and App approvals when the bot cannot verify that exactly one open PR uses the head SHA (Fleet TASK-422).
+
 - Reserve three requests by default for receipt-only `app-approval` revocations without raising the GitHub request limit (Fleet TASK-243).
 
 - Keep settled policy downgrades advisory when a qualifying clean rebase carries a review across a stricter verdict threshold (Fleet TASK-219).

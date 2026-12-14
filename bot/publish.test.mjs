@@ -42,6 +42,96 @@ test('new advisory hunk findings are sanitized exact-head RIGHT-side COMMENT rev
   assert.ok(f.updates.some((args) => args.includes(30)));
 });
 
+function headPublicationFixture() {
+  const f = fixture();
+  f.review.findings = [];
+  const pulls = (number) => ({ number, head: { sha: head } });
+  let open = [pulls(1)];
+  let onPatch = () => Response.json({});
+  let onRead = () => Response.json(open);
+  const attempts = [];
+  const reads = [];
+  const app = new GitHubApp({ appId: 1001, repo: f.publisher.github.repo, privateKey, sleep: async () => {},
+    fetchImpl: async (url, { method, body }) => {
+      const parsed = new URL(url);
+      if (method === 'GET') {
+        reads.push(parsed.pathname + parsed.search);
+        if (parsed.pathname.endsWith('/pulls')) return onRead(parsed);
+        if (parsed.pathname.includes('/check-runs')) return Response.json({ check_runs: [] });
+      }
+      attempts.push({ method, body: JSON.parse(body) });
+      return method === 'PATCH' ? onPatch() : Response.json({ id: 20 });
+    } });
+  app.cachedToken = { token: 'fixture-token', expiresAt: Infinity };
+  f.publisher.github = app;
+  const row = { id: 1, check_run_id: 10, pr: 1, head_sha: head };
+  return { ...f, row, pulls, attempts, reads, publish: () => f.publisher.completed(row, f.review, diff),
+    setOpen: (...numbers) => { open = numbers.map(pulls); },
+    setOnPatch: (fn) => { onPatch = fn; }, setOnRead: (fn) => { onRead = fn; } };
+}
+
+test('the newer check does not stay green when two same-head PRs finish out of order', async () => {
+  const f = headPublicationFixture();
+  f.setOpen(1, 2);
+  assert.equal(await f.publisher.completed({ ...f.row, id: 2, pr: 2, check_run_id: 11 },
+    { ...f.review, pr: 2 }, diff), 'failure');
+  f.review.verdict.decision = 'block';
+  assert.equal(await f.publish(), 'failure');
+  assert.deepEqual(f.attempts.map(({ body }) => body.conclusion), ['failure', 'failure']);
+  assert.match(f.attempts[0].body.output.summary, /#1.*#2/u);
+  f.setOpen(2);
+  assert.equal(await f.publisher.completed({ ...f.row, id: 3, pr: 2, check_run_id: 12 },
+    { ...f.review, pr: 2, verdict: { decision: 'approve' } }, diff), 'success');
+});
+
+test('each PATCH retry rechecks head membership before serializing the conclusion', async () => {
+  const f = headPublicationFixture();
+  f.setOnPatch(() => {
+    if (f.attempts.length === 1) {
+      f.setOpen(1, 2);
+      return Response.json({}, { status: 503 });
+    }
+    return Response.json({});
+  });
+  assert.equal(await f.publish(), 'failure');
+  assert.deepEqual(f.attempts.map(({ body }) => body.conclusion), ['success', 'failure']);
+  assert.equal(f.review.verdict.decision, 'approve');
+  f.publisher.store.get = () => undefined;
+  await f.publisher.updateEvidence({ ...f.row, conclusion: 'failure' }, f.review);
+  assert.equal(f.attempts.length, 3);
+  assert.match(f.attempts[2].body.output.summary, /#1.*#2/u);
+});
+
+test('an unrelated closure cannot make a full first page prove a unique head', async () => {
+  const f = headPublicationFixture();
+  const first = [f.pulls(1), ...Array.from({ length: 99 }, (_, index) => ({
+    number: index + 3, head: { sha: 'b'.repeat(40) },
+  }))];
+  // An unrelated row disappears before an offset page would be read; the peer
+  // formerly on page two would now be on page one.
+  f.setOnRead((url) => Response.json(url.searchParams.get('page') === '2' ? [] : first));
+  assert.equal(await f.publish(), 'failure');
+  assert.equal(f.reads.length, 1);
+  assert.match(f.attempts[0].body.output.summary, /100/u);
+});
+
+test('membership timeouts on a carry cannot publish a neutral check', async () => {
+  const f = headPublicationFixture();
+  f.review.carried_forward_from = 'c'.repeat(40);
+  f.setOnRead(() => { throw new Error('github_timeout'); });
+  assert.equal(await f.publish(), 'failure');
+  assert.deepEqual(f.attempts.map(({ body }) => body.conclusion), ['failure']);
+  assert.equal(f.review.verdict.decision, 'approve');
+});
+
+test('draft skips and neutral terminal checks cannot leave a green shared head', async () => {
+  const f = headPublicationFixture();
+  f.setOpen(1, 2);
+  await f.publisher.draft(1, head);
+  await f.publisher.terminal(f.row, 'neutral', 'restart');
+  assert.deepEqual(f.attempts.map(({ body }) => body.conclusion), ['failure', 'failure']);
+});
+
 function churnFixture(t) {
   const f = fixture();
   const store = new Store(':memory:');
@@ -435,7 +525,11 @@ for (const operation of ['queued', 'draft', 'review']) test(`known-unsent ${oper
   let refuse = true, reads = 0, calls = 0;
   const app = new GitHubApp({ appId: 1001, repo: f.publisher.github.repo, privateKey,
     budget: { reserve() { if (refuse) throw error; }, settle() {} },
-    fetchImpl: async () => { calls++; return new Response('{"id":90}'); } });
+    fetchImpl: async (url) => {
+      if (new URL(url).pathname.endsWith('/pulls')) return Response.json([{ number: 1, head: { sha: head } }]);
+      calls++;
+      return Response.json({ id: 90 });
+    } });
   app.cachedToken = { token: 'fixture-token', expiresAt: Infinity };
   f.publisher.github.request = app.request.bind(app);
   f.publisher.github.paginate = async path => {
