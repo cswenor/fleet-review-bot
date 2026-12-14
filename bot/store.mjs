@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { rollbackRemovedPaths } from './carry-forward.mjs';
+import { APPROVAL_POLICY_VERSION } from './approval.mjs';
 
 const MAX_LEGACY_ROLLBACK_RECEIPTS = 100;
 
@@ -218,6 +219,7 @@ export class Store {
       this.db.exec('ALTER TABLE reviews ADD COLUMN bot_revision TEXT');
     }
     const reviewColumns = new Set(this.all('PRAGMA table_info(reviews)').map(({ name }) => name));
+    if (!reviewColumns.has('approval_policy_version')) this.db.exec('ALTER TABLE reviews ADD COLUMN approval_policy_version INTEGER');
     if (!reviewColumns.has('fast_ci_admission')) this.db.exec('ALTER TABLE reviews ADD COLUMN fast_ci_admission TEXT');
     if (!reviewColumns.has('check_external_id')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_external_id TEXT');
     if (!reviewColumns.has('check_cleanup_scans')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_cleanup_scans INTEGER');
@@ -733,9 +735,9 @@ export class Store {
   enqueue({ pr, head_sha, base_ref, due, reason, allowDraft = false, attempt = 1, ambiguousRereviews = 0 }, now) {
     if (base_ref !== 'main') throw new Error('Unsupported review target');
     return this.transaction(() => {
-      const result = this.run(`INSERT INTO reviews(pr,head_sha,base_ref,status,reason,attempt,allow_draft,due_at,created_at,ambiguous_rereviews,rerequest_watermark)
-        VALUES(?,?,?,'queued',?,?,?,?,?,?,(SELECT COALESCE(MAX(id),0) FROM rerequests))`,
-      pr, head_sha, base_ref, reason, attempt, Number(allowDraft), due, now, ambiguousRereviews);
+      const result = this.run(`INSERT INTO reviews(pr,head_sha,base_ref,status,reason,attempt,allow_draft,due_at,created_at,ambiguous_rereviews,approval_policy_version,rerequest_watermark)
+        VALUES(?,?,?,'queued',?,?,?,?,?,?,?,(SELECT COALESCE(MAX(id),0) FROM rerequests))`,
+      pr, head_sha, base_ref, reason, attempt, Number(allowDraft), due, now, ambiguousRereviews, APPROVAL_POLICY_VERSION);
       const id = Number(result.lastInsertRowid);
       this.run('UPDATE reviews SET publication_id=? WHERE id=?', id, id);
       if (reason === 'upgrade_rereview') {
@@ -745,7 +747,7 @@ export class Store {
     });
   }
   update(id, values) {
-    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','fast_ci_admission','check_external_id','check_cleanup_scans','check_cleanup_at']);
+    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','approval_policy_version','fast_ci_admission','check_external_id','check_cleanup_scans','check_cleanup_at']);
     const keys = Object.keys(values);
     if (!keys.length || keys.some((key) => !allowed.has(key))) throw new Error('Invalid review update');
     return this.transaction(() => {

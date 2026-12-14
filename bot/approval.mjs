@@ -6,6 +6,10 @@ const DISABLE = `mutation($input: DisablePullRequestAutoMergeInput!) {
   disablePullRequestAutoMerge(input: $input) { pullRequest { id } }
 }`;
 const APPROVE_BODY = 'Automated review verdict: approve. This approval is for the exact commit_id; required CI checks govern merging.';
+// Bump only when existing approvals no longer satisfy the approval rules.
+export const APPROVAL_POLICY_VERSION = 1;
+const approvalPolicyLine = `<!-- codex-review approval-policy ${APPROVAL_POLICY_VERSION} -->`;
+export const hasCurrentApprovalPolicy = (review) => review.body?.split('\n', 2)[1] === approvalPolicyLine;
 export const ownUser = (user) => user?.id === REVIEW_BOT.id && user.login === REVIEW_BOT.login;
 // Orca/OMP workers push and comment as the builder App's bot user.
 export const builderUser = (user) => user?.id === BUILDER_BOT.id && user?.login === BUILDER_BOT.login;
@@ -58,7 +62,7 @@ export class Approval {
   async find(row, marker = null, guard = async () => {}) {
     return (await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard))
       .find((review) => ownUser(review.user) && review.commit_id === row.head_sha && review.state === 'APPROVED'
-        && (marker === null || review.body?.split('\n', 1)[0] === marker));
+        && hasCurrentApprovalPolicy(review) && (marker === null || review.body.split('\n', 1)[0] === marker));
   }
   async humanChangesRequested(row, guard) {
     const reviews = await this.github.paginate(`/repos/${this.github.repo}/pulls/${row.pr}/reviews`, null, guard);
@@ -187,7 +191,7 @@ export class Approval {
         try {
           postStarted = true;
           approved = await this.github.request('POST', reviewPath, {
-            commit_id: row.head_sha, event: 'APPROVE', body: `${marker}\n${APPROVE_BODY}`,
+            commit_id: row.head_sha, event: 'APPROVE', body: `${marker}\n${approvalPolicyLine}\n${APPROVE_BODY}`,
           }, approvalGuard);
         } catch (error) {
           if (approvalBlocked) throw error;

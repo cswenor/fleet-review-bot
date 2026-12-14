@@ -21,7 +21,8 @@ const bot = { ...REVIEW_BOT, type: 'Bot', html_url: `https://github.com/apps/${R
 const pr = (number, head = sha('a')) => ({ number, state: 'open', draft: false, body: '', labels: [],
   head: { sha: head }, base: { ref: 'main' } });
 const approved = (head = sha('a')) => [{ id: 1, user: bot, state: 'APPROVED', commit_id: head,
-  submitted_at: '2026-11-12T12:00:00Z' }];
+  submitted_at: '2026-11-12T12:00:00Z',
+  body: '<!-- codex-review approval 1 -->\n<!-- codex-review approval-policy 1 -->\nApproved' }];
 
 function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository } = {}) {
   const root = `/repos/${repo}`;
@@ -84,6 +85,22 @@ test('App-owned exact-head authority revokes a dismissed approval independently 
   f.reviews.set(1, approved());
   await f.delivery('pull_request_review', 'submitted');
   assert.equal(result(f).conclusion, 'success', 'a previously classified ordinary head can recover');
+});
+
+test('the App gate rejects an old-policy same-head approval on sweep and accepts a fresh one', async () => {
+  const f = fixture();
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'success');
+  const [current] = approved();
+  f.reviews.set(1, [{ ...current, body: '<!-- codex-review approval 1 -->\nApproved' }]);
+  await f.gate.reconcile();
+  assert.equal(result(f).conclusion, 'failure');
+  f.reviews.set(1, [{ ...current, body: current.body.replace('approval-policy 1', 'approval-policy 0') }]);
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'failure');
+  f.reviews.get(1).push({ ...current, id: 2 });
+  await f.delivery('pull_request_review', 'submitted');
+  assert.equal(result(f).conclusion, 'success');
 });
 
 test('delayed events cannot authorize a new head using an older approved review', async () => {

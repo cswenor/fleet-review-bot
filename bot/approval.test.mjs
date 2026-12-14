@@ -118,7 +118,7 @@ for (const nativeApproved of [false, true]) test(`a known-unsent preflight read 
   assert.equal(posts(f).length, 0);
   f.github.request = request;
   if (nativeApproved) f.reviews.push({ id: 901, user: BOT, state: 'APPROVED', commit_id: HEAD,
-    body: '<!-- codex-review approval 99 -->\nAn existing exact-head approval.' });
+    body: '<!-- codex-review approval 99 -->\n<!-- codex-review approval-policy 1 -->\nAn existing exact-head approval.' });
   restartApproval(f);
   const recovered = await approve(f);
   assert.equal(recovered.outcome, 'approved');
@@ -221,13 +221,22 @@ for (const fence of ['head', 'human', 'publication']) test(`unsent budget retry 
   assert.equal(posts(f).length, 0);
 });
 
+test('fresh approval does not adopt an unversioned exact-head GitHub review', async (t) => {
+  const f = await fixture(t);
+  f.reviews.push({ id: 901, user: BOT, state: 'APPROVED', commit_id: HEAD,
+    body: '<!-- codex-review approval 99 -->\nAn old approval.' });
+  const receipt = await approve(f);
+  assert.equal(receipt.github_review_id, f.reviews[1].id);
+  assert.equal(posts(f).length, 1);
+});
+
 test('run posts exactly one exact-head approval and never arms or merges', async (t) => {
   const f = await fixture(t);
   const receipt = await approve(f);
   assert.equal(receipt.outcome, 'approved'); assert.equal(receipt.armed, 0);
   assert.equal(receipt.github_review_id, f.reviews[0].id);
   assert.equal(posts(f)[0].body.event, 'APPROVE'); assert.equal(posts(f)[0].body.commit_id, HEAD);
-  assert.match(posts(f)[0].body.body, /^<!-- codex-review approval 101 -->\n/u);
+  assert.match(posts(f)[0].body.body, /^<!-- codex-review approval 101 -->\n<!-- codex-review approval-policy 1 -->\n/u);
   const count = f.calls.length;
   assert.deepEqual(await approve(f), receipt);
   assert.equal(f.calls.length, count);
@@ -240,7 +249,7 @@ for (const match of ['exact', 'absent', 'wrong-marker', 'wrong-head', 'wrong-bot
     f.store.reserveApproval(f.row, f.pr.node_id, 123);
     if (match !== 'absent') f.reviews.push({ id: 9, user: match === 'wrong-bot' ? HUMAN : BOT, state: 'APPROVED',
       commit_id: match === 'wrong-head' ? 'b'.repeat(40) : HEAD,
-      body: `<!-- codex-review approval ${match === 'wrong-marker' ? 102 : 101} -->\nApproved` });
+      body: `<!-- codex-review approval ${match === 'wrong-marker' ? 102 : 101} -->\n<!-- codex-review approval-policy 1 -->\nApproved` });
     const receipt = await approve(f);
     assert.equal(receipt.outcome, match === 'exact' ? 'approved' : 'failed:approval_interrupted');
     assert.equal(receipt.github_review_id, match === 'exact' ? 9 : null);

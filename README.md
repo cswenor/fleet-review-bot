@@ -180,11 +180,12 @@ If the origin is missing or does not match, the bot keeps the blocker open and
 requires a full review the next time it reviews the PR; it does not carry the
 blocked result forward or use it to narrow review scope.
 
-**Results published before this change (Fleet TASK-337):** A reused finding ID
-may already have let an unchanged-baseline claim clear a different blocker.
-Before merging on such a result, compare the claim with the first report for
-the ID. If the defect changed, keep the PR on hold until a full review checks
-whether the original defect is fixed or qualifies as unchanged baseline.
+**Upgrading with open approvals (Fleet TASK-393):** The bot no longer reuses
+approvals from before the current approval policy. It requests a full review
+on the same head when the PR is next edited, labeled or reviewed, not during
+the upgrade itself. To request it directly, comment `/rereview`. GitHub retains
+earlier reviews and check results until reevaluation. Keep affected PRs on
+hold until the new full review passes and the App publishes a fresh approval.
 
 To let a fresh full review re-rate a prior blocker as advisory without a separate
 per-finding judge question, put this exact bullet on the first nonblank line of

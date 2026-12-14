@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Require a fresh full review before replacing an older-policy App approval on the same head. Review on PR activity rather than rerunning open PRs at upgrade; the App approval check rejects older-policy reviews on reevaluation (Fleet TASK-393).
+
 - Keep blockers open when an unchanged-baseline claim does not match the original finding or its origin is missing. Use a full review on the next run rather than reusing that blocked result.
 
 ## 0.2.10

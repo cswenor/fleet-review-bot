@@ -101,7 +101,7 @@ function snapshot(members) {
   return JSON.stringify(members, (key, value) => key === 'state' ? undefined : value);
 }
 
-export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
+export async function runHoldCheck({ github, context, core, reviewApp = '', acceptApproval, publishStatus, noteBlockedPullHead,
   signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, settleGroup = (resolve) => resolve(),
   rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure }) {
   if (context.eventName === 'approval_reconcile') {
@@ -125,7 +125,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       requireData(complete, 'Review-signal PR pagination limit exceeded');
       let pass = true;
       for (const pr of pulls) {
-        const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
+        const result = await runHoldCheck({ github, core, reviewApp, acceptApproval, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
           onLiveReplacement,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
@@ -224,7 +224,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       if (data.length < 100) { complete = true; break; }
     }
     requireData(complete, 'Review pagination limit exceeded');
-    const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha;
+    const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha
+      && (!acceptApproval || acceptApproval(latest.review));
     if (!approved && sha === target) {
       unapprovedPull = number;
       if (signedVeto && number === pull.number

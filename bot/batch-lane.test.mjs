@@ -221,7 +221,8 @@ async function fixture(t, { carrierRef = 'integration/carrier', collectSeconds =
       verdict: { decision: 'approve' } }) });
     f.store.reserveApproval({ ...row, publication_id: row.id }, pr.node_id, ++f.clock);
     f.store.updateApproval(row.id, { github_review_id: row.id * 100, outcome: 'approved' }, ++f.clock);
-    f.reviews.set(number, [{ id: row.id * 100, user: { ...REVIEW_BOT, type: 'Bot' }, state: 'APPROVED', commit_id: pr.head.sha }]);
+    f.reviews.set(number, [{ id: row.id * 100, user: { ...REVIEW_BOT, type: 'Bot' }, state: 'APPROVED', commit_id: pr.head.sha,
+      body: `<!-- codex-review approval ${row.id} -->\n<!-- codex-review approval-policy 1 -->\nApproved` }]);
     f.ci.set(pr.head.sha, { id: row.id * 10, run_attempt: 1, status: 'completed', conclusion: 'success' });
     return row;
   };

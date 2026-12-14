@@ -3,7 +3,7 @@ import { readdir, lstat, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { resolvePullRequests, routeEvent } from './webhook.mjs';
 import { RUN_ID } from './runner.mjs';
-import { builderUser, effectiveHumanReviews } from './approval.mjs';
+import { APPROVAL_POLICY_VERSION, builderUser, effectiveHumanReviews } from './approval.mjs';
 import { botMayUpdateBranch, HUMAN_APPROVERS, renovatePr, statusBody } from './shepherd.mjs';
 import { mergeGate } from './merge-gate.mjs';
 import { prContextDigest, requiresCurrentPrContext, sanitize } from './evidence.mjs';
@@ -336,10 +336,29 @@ export class Scheduler {
     if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined) === false) return;
     const pr = payload.pull_request;
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
-    if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
-      appId: this.github.appId, now: this.now(), completed,
-    })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+    if (this.mode !== 'off') {
+      for (const operation of this.deliveryOperations(delivery.event, payload, {
+        appId: this.github.appId, now: this.now(), completed,
+      })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+      if (this.mode === 'approve' && payload.repository?.full_name === this.github.repo
+        && ((delivery.event === 'pull_request' && ['edited', 'labeled', 'unlabeled'].includes(payload.action))
+          || delivery.event === 'pull_request_review')) {
+        await this.refreshApprovalOnActivity(pr?.number ?? payload.number);
+      }
+    }
     this.store.processedDelivery(id, this.now());
+  }
+  async refreshApprovalOnActivity(number) {
+    if (!number || this.frozenCarrier(number) || this.store.active(number)) return;
+    const latest = this.store.latest(number);
+    if (!latest || latest.base_ref !== 'main' || latest.approval_policy_version === APPROVAL_POLICY_VERSION
+      || latest.conclusion !== 'success' || !latest.result_json
+      || JSON.parse(latest.result_json).verdict?.decision !== 'approve') return;
+    const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${number}`);
+    if (pr.state !== 'open' || pr.draft || pr.head?.sha !== latest.head_sha
+      || pr.head.repo?.full_name !== this.github.repo || pr.base?.ref !== 'main') return;
+    if (this.store.exhaustedFailure(number, pr.head.sha)?.id > latest.id) return;
+    await this.enqueue({ pr: number, head_sha: pr.head.sha, base_ref: 'main', due: this.now(), reason: 'approval_policy_changed' });
   }
   async retryReceivedNow() {
     if (this.mode === 'off') return;
@@ -450,7 +469,8 @@ export class Scheduler {
       operation = { ...operation, base_ref: pr.base?.ref };
     }
     if (operation.base_ref !== 'main') { await this.cancel(operation.pr, 'target_changed'); return null; }
-    const pendingAutomaticRetry = () => ['reconcile', 'upgrade_rereview', 'reuse_verdict', 'synchronize', 'ambiguous_rereview'].includes(operation.reason)
+    const pendingAutomaticRetry = () => ['reconcile', 'upgrade_rereview', 'reuse_verdict', 'synchronize', 'ambiguous_rereview',
+      'approval_policy_changed'].includes(operation.reason)
       && this.pendingRestart(operation.pr, operation.head_sha);
     if (pendingAutomaticRetry()) return null;
     const active = this.store.active(operation.pr);
@@ -805,7 +825,8 @@ export class Scheduler {
     const run_id = `${row.id}-${row.head_sha.slice(0, 12)}-${randomBytes(4).toString('hex')}`;
     const needsFastCi = this.#requiresFastCi(row);
     row = this.store.update(row.id, { status: 'running', run_id, started_at: this.now(),
-      bot_revision: this.revision, fast_ci_admission: needsFastCi ? 'preparing' : null });
+      bot_revision: this.revision, approval_policy_version: APPROVAL_POLICY_VERSION,
+      fast_ci_admission: needsFastCi ? 'preparing' : null });
     const preparation = { run_id, head_sha: row.head_sha, revoked: false, fastCiInvalidated: false };
     this.preparing.set(row.id, preparation);
     let runnerRequested = false;
@@ -832,7 +853,8 @@ export class Scheduler {
       const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
       // Supersession can cancel publication after the origin check. Do not
       // bypass that rejection by reusing the older completed review.
-      const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
+      const reusable = previous?.approval_policy_version === APPROVAL_POLICY_VERSION
+        && previousReport?.carry?.kind !== 'deferral_settlement'
         && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
@@ -1233,14 +1255,16 @@ export class Scheduler {
   approvalCheckpoint(row) {
     if (this.frozenCarrier(row.pr)) throw new Error('publication_cancelled');
     const persisted = this.store.review(row.id);
-    if (!persisted?.result_json || !this.reviewRouteMatches(JSON.parse(persisted.result_json))) throw new Error('publication_cancelled');
+    if (!persisted?.result_json || persisted.approval_policy_version !== APPROVAL_POLICY_VERSION
+      || !this.reviewRouteMatches(JSON.parse(persisted.result_json))) throw new Error('publication_cancelled');
     if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
       || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(persisted)
       || persisted.status !== 'completed' || this.store.active(row.pr)
       || this.store.latest(row.pr)?.id !== row.id) throw new Error('publication_cancelled');
   }
   async approveCompleted(row, review) {
-    if (this.mode !== 'approve' || review.verdict?.decision !== 'approve') return;
+    if (this.mode !== 'approve' || review.verdict?.decision !== 'approve'
+      || row.approval_policy_version !== APPROVAL_POLICY_VERSION) return;
     if (this.frozenCarrier(row.pr)) return;
     // Older evidence could claim approval while silently downgrading an open
     // blocker. Don't create fresh approval authority from it during migration.

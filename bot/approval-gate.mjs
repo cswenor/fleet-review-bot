@@ -1,4 +1,5 @@
 import { REVIEW_BOT } from './identity.mjs';
+import { hasCurrentApprovalPolicy } from './approval.mjs';
 import { githubPriority, withGitHubPriority } from './github-budget.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
 import { inspectPull, isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
@@ -269,6 +270,7 @@ export class ApprovalGate {
     const pass = await runHoldCheck({ github: this.adapter, onInitialListFailure,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
+      acceptApproval: hasCurrentApprovalPolicy,
       isKnownSyntheticHead: (sha) => this.#protectsSyntheticHead(sha),
       noteBuiltDenial: (sha) => {
         if (!this.#protectsSyntheticHead(sha)) this.#stampOrigin(sha, 'unverified_synthetic');
