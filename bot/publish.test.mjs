@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sanitize, buildCheckOutput } from './evidence.mjs';
+import { sanitize, buildCheckOutput, prContextDigest } from './evidence.mjs';
 import { Publisher, rightSideLines } from './publish.mjs';
 import { generateKeyPairSync } from 'node:crypto';
 import { GitHubApp } from './github-app.mjs';
@@ -40,7 +40,8 @@ test('the latest shared check follows both stored PR decisions even when the old
     if (path.endsWith('/20')) Object.assign(newer, body);
   };
   const sibling = store.enqueue({ pr: 2, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 0);
-  store.update(sibling.id, { status: 'completed', check_run_id: newer.id, conclusion: 'success' });
+  store.update(sibling.id, { status: 'completed', check_run_id: newer.id, conclusion: 'success',
+    result_json: JSON.stringify({ sameHeadRereview: true, pr_context_sha256: prContextDigest(pulls[1]) }) });
   const publish = () => f.publisher.completed({ pr: 1, check_run_id: 10, head_sha: head }, f.review, diff);
   const ownCheck = () => f.bodies.findLast(({ path }) => path.endsWith('/10')).body.conclusion;
 
@@ -56,7 +57,12 @@ test('the latest shared check follows both stored PR decisions even when the old
   assert.equal(newer.conclusion, 'failure');
 
   store.update(sibling.id, { conclusion: 'success' });
+  pulls[1].body = 'Updated after the review';
   assert.equal(await publish(), 'success');
+  assert.equal(newer.conclusion, 'failure', 'a success from an older PR context must not turn the check green');
+  delete pulls[1].body;
+  store.saveFindings(sibling, [{ ...finding, severity: 'blocking' }]);
+  assert.equal(await publish(), 'success', 'the effective stored conclusion, not the historical ledger, governs the check');
   assert.equal(ownCheck(), 'success');
   assert.equal(newer.conclusion, 'success');
 
@@ -68,6 +74,28 @@ test('the latest shared check follows both stored PR decisions even when the old
   f.review.verdict.decision = 'ambiguous';
   assert.equal(await publish(), 'neutral');
   assert.equal(ownCheck(), 'neutral');
+});
+
+test('reconciliation follows membership changes and repairs a formerly shared check after restart', async (t) => {
+  const f = fixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  f.publisher.store = store;
+  const pulls = [1, 2].map(number => ({ number, head: { sha: head }, base: { ref: 'main' } }));
+  for (const { number } of pulls) {
+    const row = store.enqueue({ pr: number, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 0);
+    store.update(row.id, { status: 'completed', conclusion: 'success', result_json: '{}' });
+  }
+  const check = { id: 20, app: { id: 1001 }, name: 'codex-review', head_sha: head,
+    status: 'completed', conclusion: 'success' };
+  const github = { appId: check.app.id, repo: f.review.repo, paginate: async () => [check],
+    request: async (_method, _path, body) => Object.assign(check, body) };
+  const eligible = () => true;
+  pulls.push({ number: 3, head: { sha: head }, base: { ref: 'release' } });
+  await new Publisher({ github, store }).reconcileSharedChecks(pulls, eligible);
+  assert.equal(check.conclusion, 'failure', 'a new unreviewed PR changes the shared check without a review run');
+  await new Publisher({ github, store }).reconcileSharedChecks(pulls.slice(0, 1), eligible);
+  assert.equal(check.conclusion, 'success', 'the sole remaining PR repairs the latest check even if it belongs to a closed PR');
 });
 
 test('a skipped draft or an unavailable review cannot mask a shared-head failure', async () => {

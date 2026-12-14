@@ -216,6 +216,9 @@ export class Scheduler {
     const headSha = payload.workflow_run?.head_sha ?? payload.check_run?.head_sha ?? payload.check_suite?.head_sha
       ?? payload.pull_request?.head?.sha ?? (event === 'status' ? payload.sha : undefined);
     const pr = payload.pull_request?.number ?? payload.issue?.number ?? (payload.pull_request ? payload.number : undefined);
+    // Membership and review context can change even on PRs that never run the reviewer.
+    if (event === 'pull_request' && ['opened', 'reopened', 'closed', 'synchronize', 'edited',
+      'converted_to_draft', 'ready_for_review'].includes(payload.action)) this.reconcileSoon(0);
     if (event === 'push' && payload.ref === 'refs/heads/main') this.dirtySweep({ all: true });
     else if (['pull_request', 'pull_request_review', 'check_run', 'check_suite', 'status'].includes(event)
       || (event === 'workflow_run' && payload.workflow_run?.name === 'CI')) this.dirtySweep({ pr, headSha });
@@ -1445,6 +1448,16 @@ export class Scheduler {
     const openNumbers = new Set(open.map((pr) => pr.number));
     for (const number of this.sweepSeen.keys()) if (!openNumbers.has(number)) this.sweepSeen.delete(number);
     this.lastReconcileOkAt = this.now();
+    try {
+      await withRequestPhase('sharedReviewChecks', null, () => withGitHubPriority('review', () =>
+        this.publisher.reconcileSharedChecks?.(open, head => !this.frozenCarrier(undefined, head))));
+    } catch (error) {
+      if (!this.deferBudget(error, null, 'sharedReviewChecks')) {
+        this.reconcileCounts.failed++;
+        this.log({ event: 'shared_review_checks_failed',
+          cause: sanitize(error.message, { secrets: this.publisher.secrets, limit: 1000 }) });
+      }
+    }
     const candidates = [];
     for (const pr of open) {
       try {

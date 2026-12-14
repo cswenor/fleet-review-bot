@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { sanitize, buildCheckOutput } from './evidence.mjs';
+import { sanitize, buildCheckOutput, prContextDigest, requiresCurrentPrContext } from './evidence.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
@@ -245,24 +245,65 @@ export class Publisher {
       }
     }
   }
-  async #sharedHead(pr, head, localConclusion, guard) {
-    const open = await this.github.paginate(`/repos/${this.github.repo}/pulls?state=open`, null, guard);
-    const peers = open.filter(pull => pull.number !== pr && pull.head?.sha === head);
-    // A terminal write can concern a PR that has already left this head.
-    if (!peers.length || !open.some(pull => pull.number === pr && pull.head?.sha === head)) return null;
-    const allPass = localConclusion === 'success' && peers.every(pull => {
-      const latest = this.store.get(`SELECT status, conclusion, base_ref, allow_draft FROM reviews
-        WHERE pr=? AND head_sha=? ORDER BY id DESC LIMIT 1`, pull.number, head);
-      return latest?.status === 'completed' && latest.conclusion === 'success'
-        && latest.base_ref === pull.base?.ref && (!pull.draft || latest.allow_draft)
-        && this.store.findings(pull.number, true).length === 0;
-    });
+  #storedConclusion(pull) {
+    const latest = this.store.get(`SELECT status, conclusion, base_ref, allow_draft, result_json FROM reviews
+      WHERE pr=? AND head_sha=? ORDER BY id DESC LIMIT 1`, pull.number, pull.head.sha);
+    if (latest?.status !== 'completed' || latest.base_ref !== pull.base?.ref
+      || (pull.draft && !latest.allow_draft) || !latest.result_json) return;
+    const review = JSON.parse(latest.result_json);
+    if (requiresCurrentPrContext(review) && prContextDigest(pull) !== review.pr_context_sha256) return;
+    return latest.conclusion;
+  }
+  async #visibleChecks(head, guard) {
     const appId = Number(this.github.appId ?? REVIEW_APP_ID);
     const checks = await this.github.paginate(
       `/repos/${this.github.repo}/commits/${head}/check-runs?check_name=codex-review&app_id=${appId}&filter=latest`,
       'check_runs', guard);
-    return { conclusion: allPass ? 'success' : 'failure', checks: checks.filter(check =>
-      check.app?.id === appId && check.name === 'codex-review' && check.head_sha === head) };
+    return checks.filter(check => check.app?.id === appId && check.name === 'codex-review' && check.head_sha === head);
+  }
+  #trackSharedHead(head) {
+    this.store.run('INSERT OR IGNORE INTO shared_review_heads(app_id,repo,head_sha) VALUES(?,?,?)',
+      Number(this.github.appId ?? REVIEW_APP_ID), this.github.repo, head);
+  }
+  async #sharedHead(pr, head, localConclusion, guard) {
+    const open = await this.github.paginate(`/repos/${this.github.repo}/pulls?state=open`, null, guard);
+    const cohort = open.filter(pull => pull.head?.sha === head);
+    // A terminal write can concern a PR that has already left this head.
+    if (cohort.length < 2 || !cohort.some(pull => pull.number === pr)) return null;
+    const allPass = localConclusion === 'success'
+      && cohort.every(pull => pull.number === pr || this.#storedConclusion(pull) === 'success');
+    const checks = await this.#visibleChecks(head, guard);
+    // A later sweep (including after restart) must repair the visible check
+    // when the head becomes single-PR again, even if a write loses its reply.
+    this.#trackSharedHead(head);
+    return { conclusion: allPass ? 'success' : 'failure', checks };
+  }
+  async reconcileSharedChecks(open, eligible) {
+    const scope = [Number(this.github.appId ?? REVIEW_APP_ID), this.github.repo];
+    const tracked = new Set(this.store.all('SELECT head_sha FROM shared_review_heads WHERE app_id=? AND repo=?', ...scope)
+      .map(row => row.head_sha));
+    const heads = new Map();
+    for (const pull of open) {
+      const head = pull.head?.sha;
+      if (!head) continue;
+      const cohort = heads.get(head);
+      if (cohort) cohort.push(pull);
+      else heads.set(head, [pull]);
+    }
+    for (const [head, cohort] of heads) {
+      const shared = cohort.length > 1;
+      if ((!shared && !tracked.has(head)) || !eligible(head)) continue;
+      const conclusion = shared
+        ? (cohort.every(pull => this.#storedConclusion(pull) === 'success') ? 'success' : 'failure')
+        : this.#storedConclusion(cohort[0]);
+      if (!conclusion) continue;
+      const checks = await this.#visibleChecks(head);
+      if (shared && checks.length) this.#trackSharedHead(head);
+      await this.#updateSharedChecks({}, { conclusion, checks });
+      if (!shared && checks.length && checks.every(check => check.status === 'completed')) {
+        this.store.run('DELETE FROM shared_review_heads WHERE app_id=? AND repo=? AND head_sha=?', ...scope, head);
+      }
+    }
   }
   async #updateSharedChecks(row, shared, guard) {
     for (const check of shared.checks) {
