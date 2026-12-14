@@ -335,20 +335,12 @@ export class Scheduler {
     }
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
     this.dirtyDelivery(delivery.event, payload);
+    if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined) === false) return;
     const pr = payload.pull_request;
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
-    const operations = this.mode === 'off' ? [] : this.deliveryOperations(delivery.event, payload, {
+    if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
       appId: this.github.appId, now: this.now(), completed,
-    });
-    for (const operation of operations) {
-      const head = operation.rollbackActivityHead ?? (['enqueue', 'reuseVerdict'].includes(operation.type) ? operation.head_sha : null);
-      if (pr && head && !this.frozenCarrier(operation.pr, head)) {
-        // Persist the veto before the same delivery can evaluate native approval.
-        this.store.backfillSeededRollbackHistory(this.store.latest(operation.pr), this.workRoot);
-      }
-    }
-    if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined) === false) return;
-    for (const operation of operations) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+    })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
     this.store.processedDelivery(id, this.now());
   }
   async retryReceivedNow() {
@@ -445,9 +437,13 @@ export class Scheduler {
   async #rollbackActivity(number, head) {
     if (this.store.active(number)) return;
     const latest = this.store.latest(number);
-    if (latest?.head_sha !== head) return;
-    if (!this.store.rollbackReviewRequired(number)
-      || latest.reason === 'rollback_rereview' || this.store.exhaustedFailure(number, head)?.id > latest.id) return;
+    if (!latest) return;
+    const repaired = this.store.backfillSeededRollbackHistory(latest, this.workRoot);
+    const result = JSON.parse(repaired.result_json ?? 'null');
+    if (!requiresRollbackReview(result?.rollback_history_backfill)) return;
+    const onHead = latest.head_sha === head ? latest : this.store.latest(number, head);
+    if (onHead?.reason === 'rollback_rereview'
+      || this.store.exhaustedFailure(number, head)?.id > (onHead?.id ?? 0)) return;
     const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${number}`);
     if (pr.state === 'open' && !pr.draft && pr.base?.ref === 'main'
       && pr.head?.sha === head && pr.head.repo?.full_name === this.github.repo
@@ -848,12 +844,6 @@ export class Scheduler {
       if (!needsFastCi && !row.allow_draft) await markStarted();
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const previous = this.store.backfillSeededRollbackHistory(this.store.latest(row.pr), this.workRoot);
-      if (this.store.rollbackReviewRequired(row.pr)) {
-        // Explicit reruns need not have arrived with a PR lifecycle delivery.
-        await this.approvalGate?.delivery('pull_request', { action: 'edited',
-          repository: { full_name: this.github.repo }, pull_request: pr });
-        if (preparation.revoked || this.pendingCommentRereview(row)) return;
-      }
       const settledBaseline = this.store.hasSettledBaseline(row.pr);
       const needsRerequestReview = () => this.#unsatisfiedRerequest(row, previous?.rerequest_watermark);
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;

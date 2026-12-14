@@ -2103,9 +2103,11 @@ for (const scenario of ['normal', 'explicit', 'pending', 'arrives-during-export'
   });
 }
 
-for (const scenario of ['retained inventory', 'missing inventory', 'unreadable inventory', 'legacy carry with a seeded path']) {
+for (const scenario of ['retained inventory', 'missing inventory', 'unreadable inventory',
+  'legacy carry with a seeded path', 'legacy carry followed by an inconclusive rerun on another head']) {
   test(`seeded rollback history on PR activity: ${scenario}`, async (t) => {
-    const carried = scenario === 'legacy carry with a seeded path';
+    const returnedHead = scenario === 'legacy carry followed by an inconclusive rerun on another head';
+    const carried = returnedHead || scenario === 'legacy carry with a seeded path';
     const retained = carried || scenario === 'retained inventory';
     const f = await fixture(t);
     const pr = { ...await f.github.request('GET'), number: 1 };
@@ -2123,7 +2125,15 @@ for (const scenario of ['retained inventory', 'missing inventory', 'unreadable i
         ...(carried && { carried_forward_from: older.head_sha }),
       }) });
     };
-    const latest = seed(1), unrelated = seed(2);
+    let latest = seed(1);
+    const unrelated = seed(2);
+    if (returnedHead) {
+      const rerun = f.store.enqueue({ pr: 1, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'synchronize' }, 2);
+      latest = f.store.update(rerun.id, { status: 'completed', result_json: JSON.stringify({
+        ...verdictReport(f), verdict: { decision: 'ambiguous', reason: 'inconclusive' },
+        rollback_history_seeded: true, rollback_removed_paths: ['known.mjs', 'removed.mjs'],
+      }) });
+    }
     const inspection = join(f.root, 'work', run_id, 'repo', 'review', 'inspection.json');
     if (retained) {
       await mkdir(join(inspection, '..'), { recursive: true });
@@ -2153,7 +2163,8 @@ for (const scenario of ['retained inventory', 'missing inventory', 'unreadable i
     }
 
     const queued = f.store.active(1);
-    assert.ok(queued, 'unknown history or an unchecked carry queues a same-head review');
+    assert.ok(queued, 'unknown history or an unchecked carry queues a review');
+    assert.equal(queued.head_sha, pr.head.sha, 'the review targets the validated live head');
     await activity('rollback-repeat');
     assert.equal(f.store.active(1).id, queued.id, 'activity deduplicates against active work');
     f.scheduler.mirror.prepare = async (_row, _pr, _findings, _previous, _since, proof, allowDelta) => {

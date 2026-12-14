@@ -476,12 +476,6 @@ export class Store {
     return this.all(`SELECT run_id, result_json FROM reviews WHERE pr=? AND status='completed' AND id<?
       ORDER BY id DESC LIMIT ?`, latest.pr, latest.id, MAX_LEGACY_ROLLBACK_RECEIPTS);
   }
-  rollbackReviewRequired(pr) {
-    const row = this.get(`SELECT CASE WHEN json_valid(result_json)
-      THEN json_extract(result_json, '$.rollback_history_backfill') END AS backfill
-      FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1`, pr);
-    return requiresRollbackReview(row?.backfill);
-  }
   backfillSeededRollbackHistory(latest, workRoot) {
     const prior = parseRollbackReceipt(latest?.result_json);
     if (!prior?.rollback_history_seeded || prior.rollback_history_backfill) return latest;
@@ -505,7 +499,7 @@ export class Store {
     // Publication can add paths after a carry, so the aggregate is not proof
     // of which paths a legacy carry actually checked.
     prior.rollback_history_backfill = incomplete || paths === null ? 'review_required'
-      : prior.carried_forward_from ? 'recheck_carried' : 'complete';
+      : receipts.some((receipt) => receipt?.carried_forward_from) ? 'recheck_carried' : 'complete';
     return this.update(latest.id, { result_json: JSON.stringify(prior) });
   }
   #rollbackHistory(latest, prior, review) {
