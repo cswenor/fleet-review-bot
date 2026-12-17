@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
-import { githubRequestNotDispatched } from './github-app.mjs';
+import { githubRequestRetryable, githubRequestNotDispatched } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
@@ -160,9 +160,19 @@ export class Publisher {
     if (summary === 'head_ref_stale') {
       summary = 'head_ref_stale: GitHub’s pull-request ref was missing or did not match the expected head, and the bot could not verify that commit by fetching its SHA. Re-run the check on the current head.';
     }
-    await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
-      status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(),
-      output: { title: `codex-review ${conclusion} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } }, guard, options);
+    const title = summary === 'runner_lost' ? 'runner lost' : conclusion;
+    const body = { status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(),
+      output: { title: `codex-review ${title} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } };
+    const deferRequestFailure = options?.deferRequestFailure;
+    const path = `/repos/${this.github.repo}/check-runs/${row.check_run_id}`;
+    try {
+      // The durable drain owns retries. A second wire attempt could obscure a
+      // confirmed rejection if the client's budget becomes unavailable after it.
+      await this.github.request('PATCH', path, body, guard, deferRequestFailure ? { ...options, retryServerErrors: false } : options);
+    } catch (error) {
+      if (!deferRequestFailure || !githubRequestRetryable(error, 'PATCH', path)) throw error;
+      return { requestFailure: error };
+    }
   }
   async draft(pr, head_sha, guard = async () => {}) {
     const identity = { check_external_id: `draft:${pr}:${head_sha}`, head_sha };

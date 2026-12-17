@@ -20,6 +20,28 @@ export function githubRequestRejected(error, method, path, status) {
   return request?.method === method && request.path === path && request.status === status;
 }
 
+function remoteFailure(request) {
+  return request?.transportFailure === true || request?.status >= 400;
+}
+
+export function githubRequestRetryable(error, method, path) {
+  const request = requestDispatch.get(error);
+  // A token refresh may be shared across priorities. Neither its HTTP
+  // response nor its quota deadline belongs to the target request.
+  if (request?.method !== method || request.path !== path || request.authFailure
+    || error.reason === 'github_budget_accounting_unavailable') return false;
+  // A client-wide rate window can come from auth or any other request. It
+  // already gates dispatch; don't copy it into a target's durable deadline.
+  return remoteFailure(request) || (request.notDispatched && !request.localBackoff
+    && error.code === 'github_budget_deferred' && Number.isSafeInteger(error.retryAt));
+}
+
+function transportFailure(error, method, path, signal, status) {
+  const cause = signal.aborted ? new Error('github_timeout') : error;
+  if (cause && typeof cause === 'object') requestDispatch.set(cause, { method, path, status, transportFailure: true });
+  return cause;
+}
+
 function localAdmission(callback, method, path, attempted = false) {
   try { return callback(); }
   catch (error) {
@@ -131,7 +153,8 @@ export class GitHubApp {
       this.log({ event: 'github_budget_accounting_failed', reason: 'settlement_failed' });
     }
   }
-  async send(method, path, body, token, guard = async () => {}, logicalRecorded = false, informational = null, onDispatch, receiptRevocation = false) {
+  async send(method, path, body, token, guard = async () => {}, logicalRecorded = false, informational = null, onDispatch,
+    receiptRevocation = false, retryServerErrors = true) {
     if (!logicalRecorded) recordLogicalRequest({ appId: this.appId, method });
     if (!path.startsWith('/') || path.startsWith('//')) throw new Error('GitHub path must be relative');
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -150,14 +173,17 @@ export class GitHubApp {
       const finish = beginRequestAttempt({ appId: this.appId, method, retry: attempt > 0 });
       let started = metricTime();
       let latencyMs = 0;
+      let dispatched = false;
       try {
         if (attempt === 0) onDispatch?.();
+        dispatched = true;
         response = await this.fetch(`https://api.github.com${path}`, options);
       } catch (error) {
         if (error && typeof error === 'object') requestDispatch.delete(error);
         this.settleBudget(receipt);
         finish({ latencyMs: Math.max(0, metricTime() - started), outcome: signal.aborted ? 'timeout' : 'transport_error' });
-        if (signal.aborted) throw new Error('github_timeout'); throw error;
+        if (dispatched) throw transportFailure(error, method, path, signal);
+        throw error;
       }
       latencyMs += Math.max(0, metricTime() - started);
       // Only a conditional read earns the 304 refund. Receipt PATCHes always
@@ -174,7 +200,10 @@ export class GitHubApp {
             if (response.status === 304) {
               if (!etag) throw new Error('github_informational_304_without_representation');
               result = informational.representation();
-            } else result = response.status === 204 ? null : await response.json();
+            } else {
+              try { result = response.status === 204 ? null : await response.json(); }
+              catch (error) { throw transportFailure(error, method, path, signal); }
+            }
           }
           finally { latencyMs += Math.max(0, metricTime() - started); }
           finish({ status: response.status, latencyMs, outcome: 'success' });
@@ -185,7 +214,8 @@ export class GitHubApp {
           return result;
         } catch (error) {
           finish({ status: response.status, latencyMs, outcome: signal.aborted ? 'timeout' : outcome });
-          if (signal.aborted) throw new Error('github_timeout'); throw error;
+          if (signal.aborted && !remoteFailure(requestDispatch.get(error))) throw new Error('github_timeout');
+          throw error;
         }
       }
       let detail;
@@ -196,13 +226,9 @@ export class GitHubApp {
           outcome: signal.aborted ? 'timeout' : 'body_error' });
         if (!['GET', 'PATCH'].includes(method) && response.status >= 400 && response.status < 500) detail = '';
         else {
-          const cause = signal.aborted ? new Error('github_timeout') : error;
-          // The received PATCH rejection is independent of its diagnostic body.
-          // Preserve the original error contract for callers that don't opt in.
-          if (method === 'PATCH' && response.status === 422 && cause && typeof cause === 'object') {
-            requestDispatch.set(cause, { method, path, status: 422 });
-          }
-          throw cause;
+          // A received PATCH 422 is proven even without its diagnostic body.
+          const status = method === 'PATCH' && response.status === 422 ? 422 : undefined;
+          throw transportFailure(error, method, path, signal, status);
         }
       }
       latencyMs += Math.max(0, metricTime() - started);
@@ -214,7 +240,7 @@ export class GitHubApp {
       }
       await requestGuard(guard, undefined, method, path);
       // Rate windows never sleep on the serialized publication/lane queue.
-      if (failure.retryAt || !['GET', 'PATCH'].includes(method) || response.status < 500 || attempt === 2) throw failure;
+      if (!retryServerErrors || failure.retryAt || !['GET', 'PATCH'].includes(method) || response.status < 500 || attempt === 2) throw failure;
       await this.sleep(attempt === 0 ? 1000 : 3000);
       await requestGuard(guard, undefined, method, path);
     }
@@ -261,7 +287,7 @@ export class GitHubApp {
         deferred.cause = error;
         deferred.serverBackoff = localBackoff;
         if (error.serverBackoffUntil !== undefined) deferred.serverBackoffUntil = error.serverBackoffUntil;
-        requestDispatch.set(deferred, { method, path, notDispatched: true });
+        requestDispatch.set(deferred, { method, path, notDispatched: true, authFailure: true });
         throw deferred;
       }
       await requestGuard(guard, undefined, method, path);
@@ -272,7 +298,7 @@ export class GitHubApp {
           headSha: options.headSha, pr: options.pr }) : null;
       try {
         return await this.send(method, path, body, token, guard, true, informational, options.onDispatch,
-          options.receiptRevocation === true && method === 'PATCH');
+          options.receiptRevocation === true && method === 'PATCH', options.retryServerErrors !== false);
       }
       finally { informational?.release(); }
     });

@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from './store.mjs';
-import { GitHubBudget, GitHubBudgetDeferred, githubPriority, withGitHubPriority } from './github-budget.mjs';
+import { GitHubBudget, GitHubBudgetDeferred, githubPriority, withGitHubPriority, withGitHubReplayBudget } from './github-budget.mjs';
 
 const SCOPE = '123:owner/repository';
 const limits = {
@@ -49,6 +49,24 @@ test('shared total admission leaves carrier reserve and never grants own-class q
     merge: { primaryCharges: 1, wireAttempts: 1 },
   });
   assert.deepEqual(budget.snapshot().admissionCeilings.review, { primaryCharges: 3, wireAttempts: 6 });
+});
+
+test('historical terminal replay leaves room for live presentation, even under a higher caller priority', t => {
+  const { budget } = fixture(t);
+  const replay = () => withGitHubReplayBudget(() => budget.reserve('merge'));
+  budget.settle(replay(), { status: 422 });
+  deferred(replay, 'github_hourly_budget');
+  budget.settle(budget.reserve('presentation'), { status: 200 });
+  deferred(() => budget.reserve('presentation'), 'github_hourly_budget');
+});
+
+test('historical terminal replay does not spend the core reserve left for live presentation', t => {
+  const { budget } = fixture(t, { limits: {
+    ...limits, presentation: { charge: 4, wire: 4, floor: 0 }, review: { charge: 4, wire: 6, floor: 0 },
+  } });
+  budget.settle(budget.reserve('review'), { status: 200, headers: core(32, 500) });
+  deferred(() => withGitHubReplayBudget(() => budget.reserve('merge')), 'github_core_reserve');
+  budget.settle(budget.reserve('presentation'), { status: 200 });
 });
 
 test('only receipt revocations can use reserved charge capacity across meters and windows', (t) => {

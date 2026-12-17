@@ -1355,13 +1355,14 @@ test('off mode ignores enqueue and reconcile', async (t) => {
   await f.scheduler.reconcile(); await f.scheduler.tick(); assert.equal(f.store.counts().queued, 0);
 });
 
-test('lost runner is neutral and re-enqueued only once', async (t) => {
+test('lost runner fails the original check and is re-enqueued only once', async (t) => {
   const f = await fixture(t);
   const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'opened' });
   const running = f.store.update(row.id, { status: 'running', run_id: '1-aaaaaaaaaaaa-12345678' });
   f.scheduler.fetch = async () => ({ status: 404 });
   await f.scheduler.poll(running);
-  assert.equal(f.store.review(row.id).reason, 'runner_lost');
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual([f.store.review(row.id).reason, f.store.review(row.id).conclusion], ['runner_lost', 'failure']);
   assert.equal(f.store.active(1).attempt, 2);
 });
 
@@ -1615,6 +1616,43 @@ for (const exactCarrier of [false, true]) {
       && r.body.conclusion === 'failure'), 'the final native review check publishes through fresh fences');
   });
 }
+
+test('runner loss on a sealed carrier cannot spend its merge reserve on an ordinary due check', async t => {
+  const f = await fixture(t);
+  const ordinary = f.store.enqueue({ pr: 2, head_sha: sha('a'), base_ref: 'main', due: 0, reason: 'runner_lost', attempt: 2 }, 1);
+  f.store.update(ordinary.id, { status: 'failed', conclusion: 'neutral', check_run_id: 90, reason: 'runner_lost_terminal_pending' });
+  const carrier = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened', attempt: 2 }, 2);
+  f.store.update(carrier.id, { status: 'running', check_run_id: 91, run_id: 'lost' });
+  f.store.selectMergeBatch({ id: 'terminal-carrier', generation: 1, kind: 'batch', state: 'testing',
+    selected_at: 1, updated_at: 1, base_sha: sha('d'), head_sha: carrier.head_sha, tree_sha: sha('e'),
+    target_pr: carrier.pr, carrier_branch: 'integration/terminal', sealed: true, manifest_digest: 'a'.repeat(64),
+    members: [3, 4].map(pr => ({ pr, head_sha: sha('a'), review_id: null, publication_id: null,
+      github_review_id: null, pull_request_id: null, ci_run_id: null, ci_attempt: null, priority: null, created_at: null })) });
+  const budget = new GitHubBudget({ store: f.store, scope: 'terminal-carrier', now: f.scheduler.now,
+    limits: { presentation: { charge: 2, wire: 2, floor: 0 },
+      review: { charge: 3, wire: 3, floor: 0 }, merge: { charge: 100, wire: 100, floor: 0 } } });
+  for (let i = 0; i < 3; i++) budget.settle(budget.reserve('review'), { status: 200 });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const patches = [];
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, budget, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method }) => {
+      if (method === 'PATCH') patches.push(Number(new URL(url).pathname.split('/').at(-1)));
+      return Response.json({});
+    } });
+  github.cachedToken = { token: 'fixture-token', expiresAt: f.scheduler.now() + 3600000 };
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store }),
+    fetch: async () => ({ status: 404 }) });
+  await f.scheduler.poll(f.store.review(carrier.id));
+  await f.scheduler.runnerLossDrain;
+  f.scheduler.lastReconcileAt = f.scheduler.now();
+  await f.scheduler.tickNow();
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(patches, [91]);
+  assert.equal(f.store.review(carrier.id).reason, 'runner_lost');
+  assert.equal(f.store.review(ordinary.id).reason, 'runner_lost_terminal_pending');
+  assert.ok(f.store.review(ordinary.id).due_at > f.scheduler.now());
+});
 
 test('a queued sealed carrier starts through real ticks while ordinary discovery is already deferred', async (t) => {
   const f = await fixture(t), requests = [];
@@ -2839,6 +2877,281 @@ test('armed reconcile disarms a missed draft transition and retries failed revoc
   assert.equal(native.pr.auto_merge, null);
   await f.scheduler.reconcile(); assert.equal(attempts, 2);
 });
+test('a live lost check takes the last available core slot before legacy disarm without blocking retry fencing', { timeout: 5000 }, async t => {
+  const deferred = Promise.withResolvers();
+  const f = await fixture(t, { log: event => {
+    if (event.event === 'runner_loss_retry_disarm_failed') deferred.resolve(event);
+  } });
+  const native = nativeApprovalFixture(f);
+  armReceipt(f, native);
+  const first = f.store.enqueue({ pr: 1, head_sha: native.pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 2);
+  const lost = f.store.update(first.id, { status: 'running', check_run_id: 91, run_id: 'lost' });
+  const reset = f.scheduler.now() + 3600000;
+  const budget = new GitHubBudget({ store: f.store, scope: 'lost-check-before-disarm', now: f.scheduler.now });
+  budget.settle(budget.reserve(), { status: 200, headers: new Headers({
+    'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '801', 'x-ratelimit-reset': String(reset / 1000),
+  }) });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const calls = [], reply = Promise.withResolvers();
+  t.after(() => reply.resolve());
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, budget, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      calls.push([method, new URL(url).pathname, body ? JSON.parse(body).conclusion : null]);
+      if (method === 'PATCH') {
+        await reply.promise;
+        return Response.json({ id: 91 });
+      }
+      return Response.json(native.pr);
+    } });
+  github.cachedToken = { token: 'fixture-only-token', expiresAt: reset };
+  Object.assign(f.scheduler, { github, approval: new Approval({ github, store: f.store }),
+    publisher: new Publisher({ github, store: f.store, now: f.scheduler.now }) });
+  f.scheduler.fetch = async () => ({ status: 404 });
+
+  await f.scheduler.poll(lost);
+  assert.equal((await deferred.promise).cause.code, 'github_budget_deferred');
+  assert.equal(f.store.active(1).due_at, reset);
+  assert.deepEqual(calls, [['PATCH', `/repos/${github.repo}/check-runs/91`, 'failure']]);
+  assert.ok(f.store.armedApproval(1));
+  assert.deepEqual([f.store.active(1).attempt, f.store.active(1).check_run_id], [2, null]);
+  assert.equal(f.store.review(first.id).reason, 'runner_lost_terminal_pending');
+  reply.resolve();
+  await f.scheduler.runnerLossDrain;
+  assert.equal(f.store.review(first.id).reason, 'runner_lost');
+});
+
+test('busy lost-check worker fences revocation from consuming the next loss admission', { timeout: 5000 }, async t => {
+  const deferred = Promise.withResolvers();
+  const f = await fixture(t, { log: event => {
+    if (event.event === 'runner_loss_retry_disarm_failed') deferred.resolve(event);
+  } });
+  const native = nativeApprovalFixture(f);
+  armReceipt(f, native);
+  const reset = f.scheduler.now() + 3600000;
+  const budget = new GitHubBudget({ store: f.store, scope: 'queued-loss-before-disarm', now: f.scheduler.now });
+  budget.settle(budget.reserve(), { status: 200, headers: new Headers({
+    'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '802', 'x-ratelimit-reset': String(reset / 1000),
+  }) });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const held = [Promise.withResolvers(), Promise.withResolvers()];
+  const started = [Promise.withResolvers(), Promise.withResolvers()];
+  t.after(() => held.forEach(({ resolve }) => resolve()));
+  const calls = [];
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, budget, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      const path = new URL(url).pathname;
+      calls.push([method, path, body ? JSON.parse(body).conclusion : null]);
+      if (method !== 'PATCH') return Response.json(native.pr);
+      const id = Number(path.split('/').at(-1));
+      started[id - 91].resolve();
+      await held[id - 91].promise;
+      return Response.json({ id });
+    } });
+  github.cachedToken = { token: 'fixture-only-token', expiresAt: reset };
+  Object.assign(f.scheduler, { github, approval: new Approval({ github, store: f.store }),
+    publisher: new Publisher({ github, store: f.store, now: f.scheduler.now }) });
+  f.scheduler.fetch = async () => ({ status: 404 });
+  const running = (pr, attempt, check) => {
+    const row = f.store.enqueue({ pr, head_sha: native.pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize', attempt }, 2);
+    return f.store.update(row.id, { status: 'running', check_run_id: check, run_id: `lost-${check}` });
+  };
+
+  await f.scheduler.poll(running(2, 2, 91));
+  await started[0].promise;
+  const lost = running(1, 1, 92);
+  await f.scheduler.poll(lost);
+  const retry = f.store.active(1);
+  assert.deepEqual([...await f.scheduler.reconcileArmed()], [1]);
+  await f.scheduler.start(retry);
+  const exact = id => ['PATCH', `/repos/${github.repo}/check-runs/${id}`, 'failure'];
+  assert.deepEqual(calls, [exact(91)]);
+  assert.equal(f.store.review(retry.id).check_run_id, null);
+
+  held[0].resolve();
+  await started[1].promise;
+  // Revocation no longer waits for the response, but cannot take the reserved slot.
+  assert.deepEqual([...await f.scheduler.reconcileArmed()], [1]);
+  assert.equal((await deferred.promise).cause.code, 'github_budget_deferred');
+  assert.equal(f.store.review(retry.id).due_at, reset);
+  assert.deepEqual(calls, [exact(91), exact(92)]);
+  assert.ok(f.store.armedApproval(1));
+  assert.equal(f.store.review(retry.id).check_run_id, null);
+  held[1].resolve();
+  await f.scheduler.runnerLossDrain;
+  assert.equal(f.store.review(lost.id).reason, 'runner_lost');
+});
+
+test('runner loss survives an exit before legacy disarm; recovery fences the retry until revocation', { timeout: 5000 }, async t => {
+  const interruptedLive = Promise.withResolvers(), interruptedRecovery = Promise.withResolvers();
+  const f = await fixture(t, { log: event => {
+    if (event.event === 'runner_loss_retry_disarm_failed') interruptedLive.resolve();
+  } });
+  const native = nativeApprovalFixture(f);
+  armReceipt(f, native);
+  const first = f.store.enqueue({ pr: 1, head_sha: native.pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 2);
+  f.store.update(first.id, { status: 'running', check_run_id: 91, run_id: 'lost' });
+  const reader = new Store(join(f.root, 'state.sqlite'));
+  t.after(() => reader.close());
+  const interrupted = new Error('legacy disarm interrupted');
+  const graphql = f.github.graphql;
+  let atDisarm, afterRestart = false, restored = false;
+  f.github.graphql = async (...args) => {
+    if (args[0].includes('disablePullRequestAutoMerge(input:')) {
+      if (!afterRestart) {
+        const original = reader.review(first.id);
+        const retry = reader.active(1);
+        atDisarm = [original.reason, original.check_run_id, retry?.status, retry?.attempt, retry?.head_sha];
+      }
+      if (!restored) throw interrupted;
+    }
+    return graphql(...args);
+  };
+  f.scheduler.publisher.terminal = async () => { throw new Error('github_cached_token_unavailable'); };
+  f.scheduler.fetch = async () => ({ status: 404 });
+  await f.scheduler.poll(f.store.review(first.id));
+  await interruptedLive.promise;
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(atDisarm, ['runner_lost_terminal_pending', 91, 'queued', 2, first.head_sha]);
+  assert.ok(reader.armedApproval(1));
+
+  afterRestart = true;
+  const terminals = [], starts = [];
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const checkGitHub = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      terminals.push([method, new URL(url).pathname, JSON.parse(body).conclusion, Boolean(reader.armedApproval(1))]);
+      return restored ? Response.json({ id: 91 }) : new Response('check unavailable', { status: 503 });
+    } });
+  checkGitHub.cachedToken = { token: 'fixture-token', expiresAt: f.scheduler.now() + 3600000 };
+  const publisher = new Publisher({ github: checkGitHub, store: reader, now: f.scheduler.now });
+  const startedAt = f.scheduler.now();
+  const restarted = new Scheduler({ store: reader, github: f.github, now: f.scheduler.now, mirror: f.scheduler.mirror,
+    workRoot: join(f.root, 'work'), sessionsRoot: join(f.root, 'sessions'), approval: new Approval({ github: f.github, store: reader }),
+    log: event => { if (event.event === 'runner_loss_retry_disarm_failed') interruptedRecovery.resolve(); },
+    publisher: { ...f.scheduler.publisher, queued: async row => reader.update(row.id, { check_run_id: 92 }),
+      terminal: publisher.terminal.bind(publisher) },
+    fetchImpl: async (url, { method }) => { if (method === 'POST') starts.push(url); return { status: 202 }; } });
+  f.setNow(startedAt + 60000);
+  await restarted.recover();
+  await interruptedRecovery.promise;
+  await restarted.runnerLossDrain;
+  const retry = reader.active(1);
+  const exactPath = `/repos/${f.github.repo}/check-runs/91`;
+  assert.deepEqual(terminals, [['PATCH', exactPath, 'failure', true]]);
+  assert.equal(reader.review(first.id).reason, 'runner_lost_terminal_pending');
+  assert.deepEqual(starts, []);
+  assert.equal(retry.status, 'queued');
+  assert.equal(retry.check_run_id, null);
+  assert.ok(reader.armedApproval(1));
+  restored = true;
+  await restarted.executionPump();
+  assert.deepEqual(starts, [], 'revocation failure backs off the queued retry');
+  f.setNow(f.scheduler.now() + 60000);
+  await restarted.executionPump();
+  await restarted.disarm(1);
+  await restarted.executionPump();
+  assert.equal(reader.armedApproval(1), undefined);
+  assert.equal(reader.active(1).id, retry.id);
+  assert.equal(reader.review(retry.id).check_run_id, 92);
+  assert.equal(starts.length, 1);
+  f.setNow(startedAt + 360000);
+  await restarted.tickNow();
+  await restarted.runnerLossDrain;
+  assert.deepEqual(terminals, [['PATCH', exactPath, 'failure', true], ['PATCH', exactPath, 'failure', false]]);
+  assert.equal(reader.review(first.id).reason, 'runner_lost');
+});
+
+test('a comment absorbed by the same queued runner-loss retry cannot bypass armed revocation', async t => {
+  const f = await fixture(t);
+  const native = nativeApprovalFixture(f);
+  armReceipt(f, native);
+  native.pr.user = { id: 123 };
+  const first = f.store.enqueue({ pr: 1, head_sha: native.pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 2);
+  const lost = f.store.update(first.id, { status: 'running', check_run_id: 91, run_id: 'lost' });
+  f.github.graphql = async () => { throw new Error('revocation unavailable'); };
+  f.scheduler.fetch = async () => ({ status: 404 });
+  await f.scheduler.poll(lost);
+  const retry = f.store.active(1);
+  await f.scheduler.commentRereview({ pr: 1, due: f.scheduler.now(), commenter: native.pr.user });
+  assert.equal(f.store.active(1).id, retry.id);
+  assert.equal(f.store.review(retry.id).reason, 'comment_rereview');
+  await f.scheduler.executionPump();
+  assert.ok(f.store.armedApproval(1));
+  assert.equal(f.store.review(retry.id).check_run_id, null);
+  assert.equal(f.store.review(retry.id).status, 'queued');
+  assert.equal(f.calls.some(([method]) => method === 'POST'), false);
+});
+
+test('a pending runner-loss retry revocation does not reserve the only runner slot', { timeout: 5000 }, async t => {
+  const f = await fixture(t, { concurrency: 1 });
+  const native = nativeApprovalFixture(f);
+  armReceipt(f, native);
+  const first = f.store.enqueue({ pr: 1, head_sha: native.pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 2);
+  const lost = f.store.update(first.id, { status: 'running', check_run_id: 91, run_id: 'lost' });
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const graphql = f.github.graphql;
+  let revocations = 0;
+  f.github.graphql = async (...args) => {
+    if (args[0].includes('disablePullRequestAutoMerge(input:')) {
+      revocations++;
+      entered.resolve();
+      await release.promise;
+    }
+    return graphql(...args);
+  };
+  f.github.paginate = async () => [
+    { ...native.pr, number: 1, labels: [{ name: 'merge-priority:0' }] },
+    { ...native.pr, number: 2, labels: [] },
+  ];
+  const fetch = f.scheduler.fetch;
+  f.scheduler.fetch = async (url, options) => options.method === 'GET' ? { status: 404 } : fetch(url, options);
+  const handling = f.scheduler.poll(lost);
+  await entered.promise;
+  const retry = f.store.active(1);
+  const other = f.store.enqueue({ pr: 2, head_sha: retry.head_sha, base_ref: 'main', due: 0, reason: 'synchronize' }, f.scheduler.now() + 1);
+  const starts = await f.scheduler.refill();
+  try {
+    assert.equal(f.scheduler.starting.has(retry.id), false, 'the armed retry must not reserve the runner slot');
+    await Promise.all(starts);
+    assert.deepEqual([...await f.scheduler.reconcileArmed()], [1]);
+    assert.equal(f.store.review(retry.id).check_run_id, null);
+    assert.equal(f.store.review(other.id).status, 'running');
+    assert.ok(f.store.armedApproval(1));
+    assert.equal(revocations, 1);
+  } finally {
+    release.resolve();
+    await Promise.all([handling, ...starts]);
+  }
+  await f.scheduler.disarm(1);
+  assert.equal(f.store.armedApproval(1), undefined);
+});
+
+test('off-mode startup revokes a legacy arm without releasing the pending lost check or future retry', async t => {
+  const f = await fixture(t);
+  const native = nativeApprovalFixture(f);
+  armReceipt(f, native);
+  f.scheduler.mode = 'off';
+  const review = { pr: 1, head_sha: native.pr.head.sha, base_ref: 'main', reason: 'runner_lost' };
+  const now = f.scheduler.now();
+  const original = f.store.enqueue({ ...review, due: now }, now);
+  f.store.update(original.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
+    check_run_id: 91, conclusion: 'failure', finished_at: now });
+  const retry = f.store.enqueue({ ...review, attempt: 2, due: now + 60000 }, now);
+  const pending = f.store.review(original.id);
+
+  await f.scheduler.recover();
+
+  assert.equal(native.pr.auto_merge, null);
+  assert.equal(f.store.armedApproval(1), undefined);
+  assert.deepEqual(f.store.review(original.id), pending);
+  assert.deepEqual(f.store.active(1), retry);
+  assert.deepEqual(f.calls, []);
+});
+
 test('armed reconcile retains a receipt until revocation is observed, not just acknowledged', async (t) => {
   const f = await fixture(t), native = nativeApprovalFixture(f);
   const { row } = armReceipt(f, native); native.pr.draft = true;
@@ -3293,11 +3606,372 @@ for (const conclusion of ['cancelled', 'skipped', 'success']) {
   });
 }
 
-function seedEarlierBlocker(f) {
-  const earlier = f.store.enqueue({ pr: 1, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+function seedEarlierBlocker(f, head_sha = sha('b')) {
+  const earlier = f.store.enqueue({ pr: 1, head_sha, base_ref: 'main', due: 0, reason: 'opened' }, 1);
   f.store.update(earlier.id, { status: 'completed', conclusion: 'failure' });
   f.store.saveFindings(earlier, [{ severity: 'blocking', status: 'new', file: 'a.mjs', line: 3,
     title: 'Writes can be lost', scenario: 'A failed write is reported as successful.' }]);
+  return earlier;
+}
+
+for (const interrupted of ['not-applied', 'applied', 'body-lost', 'reset', 404, 422]) {
+  test(`runner loss keeps a single same-head retry across an interrupted terminal PATCH (${interrupted})`, async t => {
+    const f = await fixture(t, { mergeLaneEnabled: false });
+    const head = sha('c');
+    const earlier = seedEarlierBlocker(f, head);
+    f.store.update(earlier.id, { check_run_id: 90 });
+    const first = f.store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'comment_rereview' }, 2);
+    f.store.update(first.id, { status: 'running', run_id: 'lost', check_run_id: 91 });
+    const livePr = { number: 1, state: 'open', draft: false, head: { sha: head, repo: { full_name: f.github.repo } },
+      base: { ref: 'main' } };
+    const checks = new Map([[90, { status: 'completed', conclusion: 'failure' }], [91, { status: 'in_progress' }],
+      [93, { status: 'in_progress' }]]);
+    const terminals = [];
+    const unrelated = f.store.enqueue({ pr: 2, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'restart', attempt: 2 }, 3);
+    f.store.update(unrelated.id, { status: 'failed', reason: 'restart_terminal_pending', check_run_id: 93 });
+    const store = new Store(join(f.root, 'state.sqlite'));
+    t.after(() => store.close());
+    let blocked = true;
+    const rejected = Number.isInteger(interrupted);
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const createGithub = () => new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
+      privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      fetchImpl: async (url, { method, body: json }) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/installation')) return Response.json({ id: 1 });
+        if (path.endsWith('/access_tokens')) return Response.json({ token: 'fixture-token', expires_at: new Date(4600000).toISOString() });
+        if (path.endsWith('/pulls/1')) return Response.json(livePr);
+        if (path.endsWith('/pulls')) return Response.json([livePr]);
+        if (path.includes('/commits/') && path.endsWith('/check-runs')) return Response.json({ check_runs: [] });
+        const body = JSON.parse(json);
+        if (method === 'POST') {
+          assert.equal(path, `/repos/${f.github.repo}/check-runs`);
+          assert.equal(body.head_sha, head);
+          assert.match(body.external_id, /^review:1:/u);
+          assert.equal(checks.has(92), false, 'retry creates just one check');
+          checks.set(92, body);
+          return Response.json({ id: 92 });
+        }
+        assert.equal(method, 'PATCH');
+        const id = Number(path.split('/').at(-1));
+        if (body.status === 'completed' && id !== 93) {
+          if (!terminals.length) {
+            const intent = store.review(first.id);
+            const replacement = store.active(1);
+            // Defer this assertion until after poll so a transport error handler
+            // cannot accidentally swallow the assertion from inside fetch.
+            atFirstPatch = [intent.status, intent.reason, intent.check_run_id,
+              replacement?.pr, replacement?.head_sha, replacement?.attempt];
+          }
+          terminals.push([id, body.conclusion]);
+          if (blocked) {
+            if (rejected) return new Response('check unavailable', { status: interrupted });
+            if (interrupted === 'applied' || interrupted === 'body-lost') Object.assign(checks.get(id), body);
+            if (interrupted === 'body-lost') return new Response('{"id":', { status: 200 });
+            if (interrupted === 'reset') throw reset;
+            throw new Error('github_timeout');
+          }
+        }
+        Object.assign(checks.get(id), body);
+        return Response.json({ id });
+      } });
+    const reset = new TypeError('fetch failed', { cause: Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }) });
+    let atFirstPatch;
+    const github = createGithub();
+    await github.request('GET', `/repos/${github.repo}/pulls/1`);
+    Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store, now: f.scheduler.now }) });
+    f.scheduler.fetch = async () => ({ status: 404 });
+    await f.scheduler.poll(f.store.review(first.id));
+    await f.scheduler.runnerLossDrain;
+    assert.deepEqual(atFirstPatch, ['failed', 'runner_lost_terminal_pending', 91, 1, head, 2]);
+    assert.deepEqual(terminals, [[91, 'failure']]);
+    assert.equal(checks.get(91).status, ['applied', 'body-lost'].includes(interrupted) ? 'completed' : 'in_progress');
+
+    const posts = [];
+    const restartedGitHub = createGithub();
+    const restarted = new Scheduler({ store, github: restartedGitHub, mergeLaneEnabled: false, mirror: f.scheduler.mirror,
+      workRoot: join(f.root, 'work'), sessionsRoot: join(f.root, 'sessions'), now: f.scheduler.now,
+      publisher: new Publisher({ github: restartedGitHub, store, now: f.scheduler.now }),
+      fetchImpl: async (url, { method }) => {
+        if (method !== 'POST') return { status: 404 };
+        posts.push(url);
+        return { status: 202 };
+      } });
+    const retry = store.active(1);
+    assert.deepEqual([retry?.pr, retry?.head_sha, retry?.attempt], [1, head, 2]);
+    assert.notEqual(retry.id, earlier.id);
+    f.setNow(restarted.now() + 60000);
+    await restarted.recover();
+    assert.equal(checks.get(93).status, 'completed', 'the rejected runner-loss write cannot starve the next row');
+    assert.equal(store.active(1).id, retry.id);
+    assert.equal(store.review(retry.id).check_run_id, 92);
+    assert.equal(checks.get(92).status, 'in_progress');
+    assert.equal(posts.length, 1);
+
+    await restarted.runnerLossDrain;
+    restarted.lastReconcileAt = restarted.now();
+    await restarted.tickNow();
+    await restarted.runnerLossDrain;
+    assert.equal(terminals.length, 2, 'the failed replay backs off without aborting maintenance');
+    assert.equal(store.review(first.id).reason, 'runner_lost_terminal_pending');
+    blocked = false;
+    f.setNow(restarted.now() + 60000);
+    restarted.lastReconcileAt = restarted.now();
+    await restarted.tickNow();
+    await restarted.runnerLossDrain;
+    assert.equal(terminals.length, 2, 'a repeated rejection backs off for longer');
+    f.setNow(store.review(first.id).due_at);
+    restarted.lastReconcileAt = restarted.now();
+    await restarted.tickNow();
+    await restarted.runnerLossDrain;
+    assert.deepEqual(terminals, [[91, 'failure'], [91, 'failure'], [91, 'failure']]);
+    assert.equal(checks.get(91).status, 'completed');
+    assert.equal(checks.get(92).status, 'in_progress', 'historical replay cannot complete the retry');
+    assert.deepEqual(checks.get(90), { status: 'completed', conclusion: 'failure' });
+    await restarted.poll(store.review(retry.id));
+    await restarted.tickNow();
+    await restarted.runnerLossDrain;
+    await restarted.reconcileReview(livePr);
+    assert.equal(store.active(1), undefined);
+    assert.deepEqual(terminals, [[91, 'failure'], [91, 'failure'], [91, 'failure'], [92, 'failure']]);
+    assert.equal(store.all('SELECT id FROM reviews WHERE pr=1').length, 3, 'earlier review and exactly two attempts');
+  });
+}
+
+test('a stalled runner-loss PATCH does not hold up admission, cold recovery or delivery maintenance', { timeout: 5000 }, async t => {
+  const logs = [];
+  const f = await fixture(t, { mergeLaneEnabled: false, log: event => logs.push(event) });
+  const first = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+  const pending = f.store.update(first.id, { status: 'failed', reason: 'runner_lost_terminal_pending', check_run_id: 91,
+    conclusion: 'neutral', due_at: f.scheduler.now() });
+  const retry = f.store.enqueue({ pr: 1, head_sha: first.head_sha, base_ref: 'main', due: 0, reason: 'runner_lost', attempt: 2 }, 2);
+  const patches = [];
+  const dispatched = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  t.after(() => reply.resolve({ id: 91 }));
+  const secret = 'fixture-runner-loss';
+  const server = createWebhookServer({ store: f.store, scheduler: f.scheduler, secret });
+  t.after(() => server.listening && new Promise(resolve => server.close(resolve)));
+  const livePr = { number: 2, state: 'open', draft: false, head: { sha: sha('b'), repo: { full_name: f.github.repo } },
+    base: { ref: 'main' } };
+  const realPublisher = new Publisher({ github: f.github, store: f.store, now: f.scheduler.now });
+  f.scheduler.publisher.terminal = realPublisher.terminal.bind(realPublisher);
+  f.github.request = async (method, path) => {
+    if (method === 'PATCH') {
+      patches.push(path);
+      dispatched.resolve();
+      return reply.promise;
+    }
+    if (path.endsWith('/pulls/2')) return livePr;
+    return { ...livePr, number: 1, head: { ...livePr.head, sha: first.head_sha } };
+  };
+  const recovery = f.scheduler.recover({ waitForPublications: false });
+  await dispatched.promise;
+  // Recovery has no network wait left in this fixture once the drain detaches.
+  const recovered = await Promise.race([recovery.then(() => true), new Promise(resolve => setImmediate(() => resolve(false)))]);
+  if (!recovered) {
+    reply.resolve({ id: 91 });
+    await recovery;
+  }
+  assert.ok(recovered, 'startup returned before the stalled PATCH responded');
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const body = JSON.stringify({ action: 'opened', number: 2, pull_request: livePr, repository: { full_name: f.github.repo } });
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+    headers: { 'x-github-event': 'pull_request', 'x-github-delivery': 'unrelated-delivery',
+      'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
+  assert.equal(response.status, 202);
+  f.scheduler.lastReconcileAt = f.scheduler.now();
+  await f.scheduler.tick();
+  await f.scheduler.tick();
+  assert.equal(f.store.active(2)?.head_sha, sha('b'));
+  assert.equal(f.store.active(1)?.id, retry.id);
+  assert.equal(f.store.review(retry.id).status, 'running');
+  assert.equal(f.store.review(first.id).reason, pending.reason);
+  const exactPath = `/repos/${f.github.repo}/check-runs/91`;
+  assert.deepEqual(patches, [exactPath]);
+  reply.resolve({ id: 91 });
+  await f.scheduler.runnerLossDrain;
+  assert.equal(f.store.review(first.id).reason, 'runner_lost');
+  assert.deepEqual(patches, [exactPath]);
+  assert.deepEqual(logs.filter(event => event.event === 'runner_lost_terminal_local_failure'), []);
+});
+
+for (const status of [422, 503]) {
+  test(`in-flight runner-loss HTTP ${status} is deferred despite another request's budget settlement fault`, async t => {
+    const f = await fixture(t, { mergeLaneEnabled: false });
+    const first = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    f.store.update(first.id, { status: 'failed', reason: 'runner_lost_terminal_pending', check_run_id: 91,
+      conclusion: 'neutral', due_at: f.scheduler.now() });
+    const budget = new GitHubBudget({ store: f.store, scope: 'terminal-overlap', now: f.scheduler.now });
+    const dispatched = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const paths = [];
+    const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, budget, now: f.scheduler.now,
+      privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      fetchImpl: async (url, { method }) => {
+        paths.push(new URL(url).pathname);
+        if (method !== 'PATCH') return Response.json({});
+        dispatched.resolve();
+        return reply.promise;
+      } });
+    github.cachedToken = { token: 'fixture-token', expiresAt: f.scheduler.now() + 3600000 };
+    Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store }) });
+    const recovery = f.scheduler.recover();
+    await dispatched.promise;
+    const settle = budget.settle.bind(budget);
+    try {
+      budget.settle = () => { throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' }); };
+      await github.request('GET', '/user');
+      assert.equal(github.budgetFailure, true);
+    } finally {
+      budget.settle = settle;
+      reply.resolve(new Response('check unavailable', { status }));
+      await recovery;
+      await f.scheduler.runnerLossDrain;
+    }
+    const row = f.store.review(first.id);
+    assert.deepEqual([row.reason, row.check_run_id, row.due_at],
+      ['runner_lost_terminal_pending', 91, f.scheduler.now() + 300000]);
+    assert.deepEqual(paths, [`/repos/${f.github.repo}/check-runs/91`, '/user']);
+  });
+}
+
+test('a cold terminal sweep never joins a live token refresh that exceeds its budget', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const carrier = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 7, reason: 'runner_lost', attempt: 2 }, 1);
+  const ordinary = f.store.enqueue({ pr: 2, head_sha: sha('a'), base_ref: 'main', due: 8, reason: 'runner_lost', attempt: 2 }, 2);
+  for (const [row, check_run_id] of [[carrier, 91], [ordinary, 92]]) {
+    f.store.update(row.id, { status: 'failed', conclusion: 'neutral', check_run_id, reason: 'runner_lost_terminal_pending' });
+  }
+  f.store.selectMergeBatch({ id: 'auth-carrier', generation: 1, kind: 'batch', state: 'testing',
+    selected_at: 1, updated_at: 1, base_sha: sha('d'), head_sha: carrier.head_sha, tree_sha: sha('e'),
+    target_pr: carrier.pr, carrier_branch: 'integration/auth', sealed: true, manifest_digest: 'a'.repeat(64),
+    members: [3, 4].map(pr => ({ pr, head_sha: sha('a'), review_id: null, publication_id: null,
+      github_review_id: null, pull_request_id: null, ci_run_id: null, ci_attempt: null, priority: null, created_at: null })) });
+  const budget = new GitHubBudget({ store: f.store, scope: 'terminal-auth', now: f.scheduler.now,
+    limits: { presentation: { charge: 2, wire: 2, floor: 0 },
+      review: { charge: 3, wire: 3, floor: 0 }, merge: { charge: 100, wire: 100, floor: 0 } } });
+  for (let i = 0; i < 2; i++) budget.settle(budget.reserve('review'), { status: 200 });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const installation = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  const paths = [];
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, budget, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async url => {
+      const path = new URL(url).pathname;
+      paths.push(path);
+      if (path.endsWith('/installation')) {
+        installation.resolve();
+        return reply.promise;
+      }
+      assert.fail(`unexpected wire request: ${path}`);
+    } });
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store }) });
+  const ordinaryRequest = assert.rejects(github.request('GET', '/user'), { code: 'github_budget_deferred' });
+  await installation.promise;
+  await f.scheduler.recover({ waitForPublications: false });
+  reply.resolve(Response.json({ id: 42 }));
+  await ordinaryRequest;
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(paths, [`/repos/${f.github.repo}/installation`]);
+  assert.deepEqual([f.store.review(carrier.id).due_at, f.store.review(ordinary.id).due_at], [7, 8]);
+});
+
+test('two due runner-loss terminal rows do not inherit cold auth HTTP 429 as a PATCH deadline', async t => {
+  const f = await fixture(t);
+  const paths = [];
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async url => {
+      const path = new URL(url).pathname;
+      paths.push(path);
+      if (path.endsWith('/installation')) return Response.json({ id: 42 });
+      if (path.endsWith('/access_tokens')) return f.scheduler.now() < 1120000
+        ? Response.json({ message: 'rate limited' }, { status: 429, headers: { 'Retry-After': '120' } })
+        : Response.json({ token: 'fixture-installation-token', expires_at: new Date(5000000).toISOString() });
+      if (path.endsWith('/pulls')) return Response.json([]);
+      if (path.includes('/check-runs/')) return Response.json({});
+      assert.fail(`unexpected wire request: ${path}`);
+    } });
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store }) });
+  const rows = [1, 2].map(pr => {
+    const row = f.store.enqueue({ pr, head_sha: sha('c'), base_ref: 'main', due: pr, reason: 'synchronize' }, pr);
+    return f.store.update(row.id, { status: 'failed', conclusion: 'neutral', check_run_id: 90 + pr,
+      reason: 'runner_lost_terminal_pending' });
+  });
+  await f.scheduler.recover();
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(paths, [], 'startup does not authenticate for the terminal backlog');
+  await f.scheduler.reconcile();
+  assert.deepEqual(paths, [`/repos/${f.github.repo}/installation`, '/app/installations/42/access_tokens']);
+  assert.equal(github.retryAt, f.scheduler.now() + 120000);
+  assert.deepEqual(rows.map(row => {
+    const { reason, due_at } = f.store.review(row.id);
+    return [reason, due_at];
+  }), [['runner_lost_terminal_pending', 1], ['runner_lost_terminal_pending', 2]]);
+  f.setNow(github.retryAt);
+  await f.scheduler.reconcile();
+  await f.scheduler.tickNow();
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(paths.filter(path => path.includes('/check-runs/')),
+    [91, 92].map(id => `/repos/${f.github.repo}/check-runs/${id}`));
+  assert.deepEqual(rows.map(row => f.store.review(row.id).reason), ['runner_lost', 'runner_lost']);
+});
+
+for (const failing of ['receipt', 'budget reservation']) {
+  test(`runner loss surfaces a local ${failing} SQLite failure without deferring the remote write`, async t => {
+    const logs = [];
+    const f = await fixture(t, { mergeLaneEnabled: false, log: event => logs.push(event) });
+    const first = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    const pending = f.store.update(first.id, { status: 'failed', reason: 'runner_lost_terminal_pending', check_run_id: 91,
+      conclusion: 'neutral', due_at: f.scheduler.now() });
+    const sqliteBusy = Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const budgetStore = new Store(join(f.root, 'state.sqlite'));
+    t.after(() => budgetStore.close());
+    const budget = new GitHubBudget({ store: budgetStore, scope: 'runner-loss', now: f.scheduler.now });
+    const wire = [];
+    const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now, budget,
+      privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      fetchImpl: async (url, { method }) => {
+        wire.push(method);
+        if (url.endsWith('/installation')) return Response.json({ id: 42 });
+        if (url.endsWith('/access_tokens')) return Response.json({ token: 'fixture', expires_at: '2099-01-01T00:00:00Z' });
+        return Response.json({ id: 91 });
+      } });
+    const original = {
+      run: f.store.run.bind(f.store),
+      transaction: budgetStore.transaction.bind(budgetStore),
+    };
+    if (failing === 'receipt') {
+      f.store.run = (sql, ...args) => {
+        if (sql.startsWith('DELETE FROM check_output_receipts')) throw sqliteBusy;
+        return original.run(sql, ...args);
+      };
+    } else {
+      budgetStore.transaction = () => { throw sqliteBusy; };
+    }
+    github.cachedToken = { token: 'fixture-only-token', expiresAt: 5000000 };
+    f.scheduler.publisher = new Publisher({ github, store: f.store });
+    await f.scheduler.recover();
+    await f.scheduler.runnerLossDrain;
+    assert.deepEqual(wire, []);
+    assert.deepEqual([f.store.review(first.id).reason, f.store.review(first.id).due_at], [pending.reason, pending.due_at]);
+    const [fault] = logs.filter(event => event.event === 'runner_lost_terminal_local_failure');
+    assert.equal(fault?.review, first.id);
+    assert.equal(fault.cause.code, failing === 'receipt' ? 'SQLITE_BUSY' : 'github_budget_deferred');
+    if (failing === 'budget reservation') assert.equal(fault.reason, 'github_budget_accounting_unavailable');
+    f.store.run = original.run;
+    budgetStore.transaction = original.transaction;
+    f.scheduler.lastReconcileAt = f.scheduler.now();
+    await f.scheduler.tickNow();
+    await f.scheduler.runnerLossDrain;
+    assert.equal(f.store.review(first.id).reason, 'runner_lost', 'repairing SQLite allows the next tick to write immediately');
+    assert.deepEqual(wire, ['PATCH']);
+  });
 }
 
 test('first and exhausted retries publish failure while an earlier blocker remains open', async (t) => {
@@ -3308,6 +3982,7 @@ test('first and exhausted retries publish failure while an earlier blocker remai
   f.scheduler.fetch = async () => ({ status: 404 });
   const first = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), due: 0, reason: 'synchronize' });
   await f.scheduler.poll(f.store.update(first.id, { status: 'running', run_id: '1-cccccccccccc-12345678' }));
+  await f.scheduler.runnerLossDrain;
   const retry = f.store.active(1);
   assert.equal(retry.attempt, 2);
 
@@ -3409,21 +4084,23 @@ function captureTerminalPatches(f) {
   return patches;
 }
 
-test('two runner losses exhaust head retries; reconciles stay neutral until an explicit re-request', async (t) => {
+test('two runner losses fail both exact checks and exhaust head retries until an explicit re-request', async (t) => {
   const f = await fixture(t); nativeApprovalFixture(f);
   const patches = captureTerminalPatches(f);
   f.scheduler.fetch = async () => ({ status: 404 });
   const first = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });
   await f.scheduler.poll(f.store.update(first.id, { status: 'running', run_id: '1-cccccccccccc-12345678' }));
+  await f.scheduler.runnerLossDrain;
   const retry = f.store.active(1);
   assert.equal(retry.attempt, 2);
   await f.scheduler.poll(f.store.update(retry.id, { status: 'running', run_id: '2-cccccccccccc-12345678' }));
+  await f.scheduler.runnerLossDrain;
   assert.equal(f.store.review(retry.id).status, 'failed');
-  assert.equal(f.store.review(retry.id).conclusion, 'neutral');
+  assert.equal(f.store.review(retry.id).conclusion, 'failure');
   assert.equal(f.store.active(1), undefined);
   assert.deepEqual(patches, [
-    [first.check_run_id, 'neutral', 'runner_lost'],
-    [retry.check_run_id, 'neutral', 'runner_lost'],
+    [first.check_run_id, 'failure', 'runner_lost'],
+    [retry.check_run_id, 'failure', 'runner_lost'],
   ]);
   for (let sweep = 1; sweep <= 3; sweep++) {
     f.setNow(1000000 + sweep * 600000);
@@ -3732,6 +4409,177 @@ for (const newerFailure of [true, false]) {
     }
   });
 }
+
+test('ordinary PR status and conflict labels still update while the exhausted exact check remains pending or settles', async t => {
+  const f = await shepherdFixture(t);
+  const old = f.add(1);
+  f.store.update(old.id, { bot_revision: f.scheduler.revision });
+  const pr = f.prs[0];
+  const request = f.github.request;
+  f.github.request = async (method, path, body, guard) => {
+    await guard?.('before_send');
+    const receipt = await request(method, path, body);
+    if (path.includes('/compare/main...') && pr.head.ref?.startsWith('renovate/')) return { ...receipt, behind_by: 2 };
+    return method === 'PATCH' && path.includes('/issues/comments/') ? { id: Number(path.split('/').at(-1)) } : receipt;
+  };
+  pr.mergeable = false;
+  await f.scheduler.reconcile();
+  const labels = `/repos/${f.github.repo}/issues/1/labels`;
+  assert.deepEqual(f.api.find(call => call.method === 'POST' && call.path === labels)?.body, { labels: ['needs-update'] });
+  const created = f.api.find(call => call.method === 'POST' && call.path.endsWith('/issues/1/comments'));
+  assert.match(created?.body.body ?? '', /Conflicts with `main`/u);
+  const commentPath = `/repos/${f.github.repo}/issues/comments/${f.store.shepherdState(1).comment_id}`;
+
+  const exhausted = f.store.enqueue({ pr: 1, head_sha: old.head_sha, base_ref: 'main', due: 0,
+    reason: 'runner_lost', attempt: 2 }, f.scheduler.now());
+  f.store.update(exhausted.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
+    check_run_id: 91, conclusion: 'neutral' });
+  pr.labels = [{ name: 'needs-update' }, { name: 'hold' }];
+  pr.mergeable = true;
+  await f.scheduler.reconcile();
+  assert.ok(f.api.some(call => call.method === 'DELETE' && call.path === `${labels}/needs-update`));
+  const statusUpdates = () => f.api.filter(call => call.method === 'PATCH' && call.path === commentPath).map(call => call.body.body);
+  const [held] = statusUpdates();
+  assert.match(held ?? '', /`hold` label/u);
+  assert.doesNotMatch(held, /Conflicts with|runner_lost|Waiting for codex-review|Waiting for the bot's approval/u);
+  assert.equal(f.store.review(exhausted.id).reason, 'runner_lost_terminal_pending');
+
+  f.store.update(exhausted.id, { reason: 'runner_lost' });
+  pr.labels = [];
+  pr.head.ref = 'renovate/example';
+  pr.user = { login: 'renovate[bot]', type: 'Bot' };
+  await f.scheduler.reconcile();
+  assert.equal(statusUpdates().length, 2);
+  const [, behind] = statusUpdates();
+  assert.match(behind, /Behind `main`.*Renovate owns branch updates/u);
+  assert.doesNotMatch(behind, /`hold` label|runner_lost|Waiting for codex-review|Waiting for the bot's approval|approved, green source|may join/u);
+  assert.equal(f.store.active(1), undefined);
+});
+
+test('a cold terminal backlog does not spend auth requests during repeated live token 503s', async t => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const calls = [];
+  let healthy = false;
+  const budget = new GitHubBudget({ store: f.store, scope: 'cold-terminal-backlog', now: f.scheduler.now });
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, budget, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method }) => {
+      const path = new URL(url).pathname;
+      calls.push([method, path]);
+      if (path.endsWith('/installation')) return Response.json({ id: 42 });
+      if (path.endsWith('/access_tokens')) return healthy
+        ? Response.json({ token: 'fixture-only-token', expires_at: new Date(5000000).toISOString() })
+        : new Response(null, { status: 503 });
+      if (path.endsWith('/pulls')) return Response.json([]);
+      return Response.json({ id: Number(path.split('/').at(-1)) });
+    } });
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store }) });
+  const initialDue = f.scheduler.now();
+  for (let pr = 1; pr <= 9; pr++) {
+    const row = f.store.enqueue({ pr, head_sha: sha('c'), base_ref: 'main', reason: 'runner_lost', due: initialDue }, 1);
+    f.store.update(row.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
+      check_run_id: 90 + pr, conclusion: 'neutral', finished_at: initialDue });
+  }
+  await f.scheduler.recover();
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(calls, [], 'cold recovery alone makes no auth request');
+  for (let tick = 0; tick < 3; tick++) {
+    f.setNow(f.scheduler.now() + 5000);
+    f.scheduler.reconcileSoon(0);
+    await f.scheduler.tickNow();
+    await f.scheduler.runnerLossDrain;
+  }
+  const lookup = ['GET', `/repos/${github.repo}/installation`], token = ['POST', '/app/installations/42/access_tokens'];
+  assert.deepEqual(calls, [lookup, token, lookup, token, lookup, token], 'only live discovery attempted auth');
+  assert.equal(f.store.get("SELECT count(*) AS n FROM reviews WHERE reason='runner_lost_terminal_pending' AND due_at=?", initialDue).n, 9);
+  healthy = true;
+  f.setNow(f.scheduler.now() + 5000);
+  await f.scheduler.reconcile();
+  await f.scheduler.tickNow();
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(calls.slice(6), [lookup, token, ['GET', `/repos/${github.repo}/pulls`],
+    ...Array.from({ length: 8 }, (_, i) => ['PATCH', `/repos/${github.repo}/check-runs/${91 + i}`])]);
+  assert.equal(f.store.get("SELECT check_run_id FROM reviews WHERE reason='runner_lost_terminal_pending'").check_run_id, 99);
+});
+
+test('a second live runner loss keeps first-write budget priority while a terminal PATCH is busy', { timeout: 5000 }, async t => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const budget = new GitHubBudget({ store: f.store, scope: 'busy-loss-terminal', now: f.scheduler.now });
+  const dispatched = Promise.withResolvers(), reply = Promise.withResolvers();
+  t.after(() => reply.resolve());
+  const reset = f.scheduler.now() + 3600000;
+  const patches = [];
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, budget, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      assert.equal(method, 'PATCH');
+      const id = Number(new URL(url).pathname.split('/').at(-1));
+      patches.push([id, JSON.parse(body).conclusion]);
+      if (id === 91) {
+        dispatched.resolve();
+        await reply.promise;
+      }
+      return Response.json({ id }, { headers: {
+        'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '1530', 'x-ratelimit-reset': String(reset / 1000),
+      } });
+    } });
+  github.cachedToken = { token: 'fixture-only-token', expiresAt: reset };
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store }) });
+  f.scheduler.fetch = async () => ({ status: 404 });
+  const row = pr => f.store.enqueue({ pr, head_sha: sha('c'), base_ref: 'main', reason: 'runner_lost',
+    due: f.scheduler.now(), attempt: 2 }, f.scheduler.now());
+  const lose = pr => f.scheduler.poll(f.store.update(row(pr).id, { status: 'running', run_id: `lost-${pr}`, check_run_id: 90 + pr }));
+  const historical = row(3);
+  f.store.update(historical.id, { status: 'failed', reason: 'runner_lost_terminal_pending', check_run_id: 93, conclusion: 'failure' });
+
+  await lose(1);
+  await dispatched.promise;
+  await lose(2);
+  assert.deepEqual(patches, [[91, 'failure']]);
+  reply.resolve();
+  await f.scheduler.runnerLossDrain;
+  f.scheduler.lastReconcileAt = f.scheduler.lastLaneReconcileAt = f.scheduler.now();
+  await f.scheduler.tickNow();
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(patches, [[91, 'failure'], [92, 'failure']]);
+  assert.equal(f.store.review(historical.id).due_at, reset, 'the same budget still defers historical replay');
+});
+
+test('historical terminal replay rotates through a small batch and backs off exact checks that still reject it', async t => {
+  const f = await fixture(t);
+  const patches = [];
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method }) => {
+      assert.equal(method, 'PATCH');
+      patches.push(Number(new URL(url).pathname.split('/').at(-1)));
+      return new Response(null, { status: 422 });
+    } });
+  github.cachedToken = { token: 'fixture-only-token', expiresAt: 5000000 };
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store }) });
+  for (let i = 1; i <= 9; i++) {
+    const row = f.store.enqueue({ pr: i, head_sha: sha('c'), base_ref: 'main', reason: 'runner_lost',
+      due: f.scheduler.now(), attempt: 2 }, 1);
+    f.store.update(row.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
+      check_run_id: 90 + i, conclusion: 'neutral', finished_at: f.scheduler.now() - 60000 });
+  }
+  const sweep = async () => {
+    f.scheduler.lastReconcileAt = f.scheduler.lastLaneReconcileAt = f.scheduler.now();
+    await f.scheduler.tickNow();
+    await f.scheduler.runnerLossDrain;
+  };
+  await sweep();
+  assert.deepEqual(patches, [91, 92, 93, 94, 95, 96, 97, 98]);
+  await sweep();
+  assert.equal(patches.length, 8, 'other ticks cannot start a second replay batch during the interval');
+  f.setNow(f.scheduler.now() + 60000);
+  await sweep();
+  assert.deepEqual(patches, [91, 92, 93, 94, 95, 96, 97, 98, 99]);
+  assert.equal(f.store.all("SELECT id FROM reviews WHERE reason='runner_lost_terminal_pending'").length, 9);
+});
 
 test('exhausted upgrade head is not automatically re-reviewed again after the hourly cap expires', async (t) => {
   const f = await shepherdFixture(t); f.add(1);

@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 
 const priorities = ['presentation', 'review', 'merge'];
 const context = new AsyncLocalStorage();
+const replayContext = new AsyncLocalStorage();
+const REPLAY_PRESENTATION_HEADROOM = 32;
 const MINUTE = 60_000;
 const WINDOW = 61 * MINUTE;
 const MAX_REVOCATION_RESERVE = 20;
@@ -19,6 +21,9 @@ const validPriority = (priority) => {
 export function githubPriority() { return context.getStore(); }
 export function withGitHubPriority(priority, callback) {
   return context.run(validPriority(priority), callback);
+}
+export function withGitHubReplayBudget(callback) {
+  return replayContext.run(true, callback);
 }
 export class GitHubBudgetDeferred extends Error {
   constructor(priority, retryAt, reason) {
@@ -156,21 +161,28 @@ export class GitHubBudget {
     validPriority(priority);
     try {
       return this.store.transaction(() => {
-        const s = this.load(), now = this.prune(s), limit = this.limits[priority];
+        const replay = replayContext.getStore() === true;
+        const budgetPriority = replay ? 'presentation' : priority;
+        const s = this.load(), now = this.prune(s), limit = this.limits[budgetPriority];
         const { total } = this.counts(s);
         const reserved = this.reservedAttempts(s);
         let used = 0;
         for (const attempts of reserved.values()) used += attempts;
         const metrics = ['charge', 'wire'];
+        const ceiling = metrics.map((k) => {
+          const limit = this.ordinaryCeiling(budgetPriority, k);
+          return replay ? limit - Math.min(REPLAY_PRESENTATION_HEADROOM, Math.ceil(limit / 2)) : limit;
+        });
         const pool = (counts, revocations) => {
           if (!metrics.every((k) => counts[k] < this.limits.merge[k])) return null;
-          if (metrics.every((k) => counts[k] - revocations < this.ordinaryCeiling(priority, k))) return 'ordinary';
-          return receiptRevocation && revocations < this.revocationReserve ? 'revocation' : null;
+          if (metrics.every((k, i) => counts[k] - revocations < ceiling[i])) return 'ordinary';
+          return !replay && receiptRevocation && revocations < this.revocationReserve ? 'revocation' : null;
         };
         const admitted = pool(total, used);
         const constraints = [];
         if (s.blockedUntil > now) constraints.push([s.blockedUntil, 'github_server_backoff']);
-        if (s.core && s.core.reset > now && s.core.remaining <= limit.floor) {
+        const floor = limit.floor + (replay ? REPLAY_PRESENTATION_HEADROOM : 0);
+        if (s.core && s.core.reset > now && s.core.remaining <= floor) {
           constraints.push([s.core.reset, 'github_core_reserve']);
         }
         if (!admitted) {
@@ -185,8 +197,9 @@ export class GitHubBudget {
           }
           constraints.push([expiry, 'github_hourly_budget']);
         }
-        if (s.pending.length >= this.maxPending) {
-          constraints.push([(Math.min(...s.pending.map((r) => r.minute)) + 61) * MINUTE, 'github_pending_budget']);
+        if (s.pending.length >= this.maxPending - Number(replay)) {
+          const oldest = s.pending.length ? Math.min(...s.pending.map((r) => r.minute)) * MINUTE : now;
+          constraints.push([oldest + WINDOW, 'github_pending_budget']);
         }
         if (constraints.length) {
           const [retryAt, reason] = constraints.reduce((a, b) => b[0] > a[0] ? b : a);
