@@ -454,9 +454,9 @@ export class Scheduler {
       ORDER BY id DESC LIMIT 1`, pr, head, Number(runnerLoss));
   }
   #runnerLossExhausted(pr, head) {
-    const failed = this.store.exhaustedFailure(pr, head);
-    return failed && ['runner_lost', 'runner_lost_terminal_pending'].includes(failed.reason)
-      && failed.id > (this.store.latest(pr, head)?.id ?? 0);
+    return this.store.get(`SELECT 1 FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
+      AND id>? AND status='failed' AND attempt>=2 AND reason IN ('runner_lost', 'runner_lost_terminal_pending')
+      LIMIT 1`, pr, head, this.store.latest(pr, head)?.id ?? 0);
   }
   async enqueue(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return null;
@@ -465,7 +465,9 @@ export class Scheduler {
       operation = { ...operation, base_ref: pr.base?.ref };
     }
     if (operation.base_ref !== 'main') { await this.cancel(operation.pr, 'target_changed'); return null; }
-    const blocked = () => (operation.reason !== 'comment_rereview'
+    // fail() passes attempt 2 for a bounded continuation of an already
+    // admitted review, not for fresh admission on an exhausted head.
+    const blocked = () => (operation.reason !== 'comment_rereview' && operation.attempt !== 2
       && this.#runnerLossExhausted(operation.pr, operation.head_sha))
       || (['reconcile', 'upgrade_rereview', 'reuse_verdict', 'synchronize', 'ambiguous_rereview'].includes(operation.reason)
         && this.pendingRestart(operation.pr, operation.head_sha, { runnerLoss: true }));
@@ -1123,8 +1125,8 @@ export class Scheduler {
         if (current.attempt >= 2) {
           // A later review may clear head exhaustion, but the requests that
           // were already bound when the runner was lost must not start over.
-          this.store.run(`UPDATE rerequests SET parked=1 WHERE pr=? AND head_sha=?
-            AND satisfied_by_review_id IS NULL AND moot_at IS NULL AND parked=0`, current.pr, current.head_sha);
+          this.store.run(`UPDATE rerequests SET moot_at=? WHERE pr=? AND head_sha=?
+            AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, now, current.pr, current.head_sha);
         }
         // The queued replacement has no check identity. Its normal execution
         // fence must verify this exact PR/head before any GitHub check is created.
@@ -1397,8 +1399,9 @@ export class Scheduler {
     request = this.store.bindRerequest(request.id, number, { verified });
     if (request.satisfied_by_review_id !== null || request.parked) return false;
     if (this.#runnerLossExhausted(number, request.head_sha)) {
-      this.store.run('UPDATE rerequests SET parked=1 WHERE id=?', request.id);
-      this.store.processedDelivery(request.delivery_id, this.now());
+      const now = this.now();
+      this.store.run('UPDATE rerequests SET moot_at=? WHERE id=?', now, request.id);
+      this.store.processedDelivery(request.delivery_id, now);
       return false;
     }
     const active = this.store.active(number);

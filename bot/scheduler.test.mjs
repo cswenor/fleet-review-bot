@@ -2379,7 +2379,7 @@ test('a cancelled review cannot downgrade a completed blocking finding', async (
 
 for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'cancelled-rewrite', 'policy-drift', 'revision-drift', 'new-head',
   'rerequest-pending', 'rerequest-during-proof', 'rerequest-during-run', 'rerequested',
-  'description-during-proof', 'description-during-run',
+  'description-during-proof', 'description-during-run', 'description-during-run-after-exhaustion',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
     const f = await fixture(t);
@@ -2389,6 +2389,10 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
     if (scenario === 'rerequest-pending') request();
     if (scenario === 'revision-drift') f.scheduler.revision = sha('f');
     if (scenario === 'policy-drift') f.scheduler.mirror.carry = async () => null;
+    if (scenario === 'description-during-run-after-exhaustion') {
+      const lost = f.store.enqueue({ pr: 1, base_ref: 'main', head_sha: sha('c'), due: 0, reason: 'runner_lost', attempt: 2 }, 900000);
+      f.store.update(lost.id, { status: 'failed', conclusion: 'failure' });
+    }
     if (['cancelled-resolution', 'cancelled-rewrite'].includes(scenario)) {
       const otherHead = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('b'), due: 0, reason: 'synchronize' }, 900000);
       const cancelled = f.store.update(otherHead.id, { status: 'running' });
@@ -2442,12 +2446,14 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
     assert.equal(f.store.review(row.id).status, 'running');
     assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
     if (scenario === 'rerequest-during-run') request();
-    if (scenario === 'description-during-run') body = 'Updated requirements';
+    const descriptionChanged = scenario.startsWith('description-during-run');
+    if (descriptionChanged) body = 'Updated requirements';
     await f.scheduler.poll(f.store.review(row.id));
     const completed = f.store.review(row.id);
-    if (scenario === 'description-during-run') {
+    if (descriptionChanged) {
       assert.equal(completed.conclusion, 'failure');
-      assert.equal(f.store.active(1)?.reason, 'pr_context_changed');
+      const retry = f.store.active(1);
+      assert.deepEqual([retry?.reason, retry?.attempt], ['pr_context_changed', 2]);
       return;
     }
     if (scenario === 'description-during-proof') assert.equal(preparedBody, 'Updated requirements');
@@ -4087,7 +4093,7 @@ function captureTerminalPatches(f) {
 
 for (const restart of ['comment', 'push']) test(`native runner loss exhausts the head until a fresh ${restart}`, async t => {
   const f = await fixture(t, { mergeLaneEnabled: false });
-  const { pr } = nativeApprovalFixture(f);
+  const { pr, reviews } = nativeApprovalFixture(f);
   pr.user = { id: 42, login: 'author', type: 'User' };
   const patches = captureTerminalPatches(f), started = [];
   f.scheduler.runner = async (method, runId) => {
@@ -4151,6 +4157,15 @@ for (const restart of ['comment', 'push']) test(`native runner loss exhausts the
     [1, pr.head.sha, restart === 'comment' ? 'comment_rereview' : 'synchronize']);
   await f.scheduler.start(fresh);
   assert.equal(started.length, 3);
+  if (restart === 'comment') {
+    // Refusing a late request must not fence this already-authorized review.
+    await rerun('native-during-comment');
+    f.scheduler.publisher.completed = async () => 'success';
+    const report = verdictReport(f);
+    f.store.publicationIntent(f.store.review(fresh.id), report);
+    await f.scheduler.publishNow(f.store.review(fresh.id), report);
+    assert.deepEqual(reviews.map(({ event, commit_id }) => [event, commit_id]), [['APPROVE', pr.head.sha]]);
+  }
 });
 test('all main-bound completed conclusions provide coverage even without report text', async (t) => {
   const f = await fixture(t); nativeApprovalFixture(f);
