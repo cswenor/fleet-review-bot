@@ -61,6 +61,8 @@ function safeErrorCause(error, depth = 0) {
 }
 
 export class Scheduler {
+  #freshRunnerLosses = new Set();
+
   constructor({ store, github, publisher, mirror, verdict, approval, admission, fetchImpl = fetch, runnerUrl = 'http://runner:8081', mode = 'advisory',
     concurrency = 2, retentionDays = 180, workRoot = '/work', sessionsRoot = '/sessions', now = Date.now, log = () => {},
     shepherd = null, approvalGate = null, revision = null, batchAuthor = null, batchMirror = null, batchMaxSize = 5,
@@ -673,35 +675,45 @@ export class Scheduler {
       await this.#finishRestartTerminal(row);
     }
   }
-  #startRunnerLossDrain(initial = null) {
+  #startRunnerLossDrain() {
     if (this.runnerLossDrain) return;
-    // The timer will find any obligations that arrive during this pass. A
-    // stalled historical check cannot hold up intake, maintenance or retry admission.
-    this.runnerLossDrain = this.#drainRunnerLossTerminals(initial)
+    // A stalled PATCH cannot hold up intake, maintenance or retry admission.
+    this.runnerLossDrain = this.#drainRunnerLossTerminals()
       .catch(error => this.log({ event: 'runner_loss_drain_failed', cause: safeErrorCause(error) }))
-      .finally(() => { this.runnerLossDrain = null; });
+      .finally(() => {
+        this.runnerLossDrain = null;
+        if (this.#freshRunnerLosses.size) this.#startRunnerLossDrain();
+      });
   }
-  async #drainRunnerLossTerminals(initial) {
-    if (initial !== null) {
-      const row = this.store.review(initial);
-      if (row.reason === 'runner_lost_terminal_pending' && row.due_at <= this.now()) {
-        await this.#writeRunnerLossTerminal(row, false);
-      }
-      return;
-    }
+  #runnerLossReplayBatch() {
     const now = this.now();
-    if (now < (this.runnerLossReplayAt ?? 0)) return;
+    if (now < (this.runnerLossReplayAt ?? 0)) return [];
     const rowsAfter = (id) => this.store.all(`SELECT * FROM reviews WHERE status='failed'
       AND reason='runner_lost_terminal_pending' AND due_at<=? AND id>? ORDER BY id LIMIT ?`,
     now, id, RUNNER_LOSS_BATCH);
-    // Every queued obligation is historical, including never-sent rows recovered
-    // from disk. Rotate past frozen rows and local faults without clearing them.
     const cursor = this.runnerLossCursor ?? 0;
-    let rows = rowsAfter(cursor);
-    if (!rows.length && cursor) rows = rowsAfter(0);
-    for (const row of rows) {
-      if (!(await this.#writeRunnerLossTerminal(row, true))) break;
-      this.runnerLossCursor = row.id;
+    const rows = rowsAfter(cursor);
+    return !rows.length && cursor ? rowsAfter(0) : rows;
+  }
+  async #drainRunnerLossTerminals() {
+    // Snapshot historical candidates before awaiting: newly recorded losses get
+    // one live attempt, and their repeat writes belong to a later sweep.
+    const replay = this.#freshRunnerLosses.size ? [] : this.#runnerLossReplayBatch();
+    let index = 0;
+    for (;;) {
+      const { value: id, done } = this.#freshRunnerLosses.values().next();
+      if (!done) {
+        this.#freshRunnerLosses.delete(id);
+        const row = this.store.review(id);
+        if (row.reason === 'runner_lost_terminal_pending' && row.due_at <= this.now()) {
+          await this.#writeRunnerLossTerminal(row, false);
+        }
+        continue;
+      }
+      const row = replay[index++];
+      if (!row) return;
+      if (await this.#writeRunnerLossTerminal(row, true)) this.runnerLossCursor = row.id;
+      else index = replay.length;
     }
   }
   async #writeRunnerLossTerminal(row, replay) {
@@ -1075,8 +1087,9 @@ export class Scheduler {
           base_ref: current.base_ref, due: now, reason, attempt: current.attempt + 1,
           ambiguousRereviews: current.ambiguous_rereviews, allowDraft: Boolean(current.allow_draft) }, now) : null;
       });
+      this.#freshRunnerLosses.add(current.id);
       if (replacement) await this.disarm(current.pr);
-      this.#startRunnerLossDrain(current.id);
+      this.#startRunnerLossDrain();
       if (replacement) await this.#publishQueuedCheck(replacement);
       return;
     }

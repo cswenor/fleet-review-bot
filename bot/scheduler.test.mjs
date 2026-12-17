@@ -4338,6 +4338,50 @@ test('a cold terminal backlog does not spend auth requests during repeated live 
   assert.equal(f.store.get("SELECT check_run_id FROM reviews WHERE reason='runner_lost_terminal_pending'").check_run_id, 99);
 });
 
+test('a second live runner loss keeps first-write budget priority while a terminal PATCH is busy', { timeout: 5000 }, async t => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const budget = new GitHubBudget({ store: f.store, scope: 'busy-loss-terminal', now: f.scheduler.now });
+  const dispatched = Promise.withResolvers(), reply = Promise.withResolvers();
+  t.after(() => reply.resolve());
+  const reset = f.scheduler.now() + 3600000;
+  const patches = [];
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, budget, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      assert.equal(method, 'PATCH');
+      const id = Number(new URL(url).pathname.split('/').at(-1));
+      patches.push([id, JSON.parse(body).conclusion]);
+      if (id === 91) {
+        dispatched.resolve();
+        await reply.promise;
+      }
+      return Response.json({ id }, { headers: {
+        'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '1530', 'x-ratelimit-reset': String(reset / 1000),
+      } });
+    } });
+  github.cachedToken = { token: 'fixture-only-token', expiresAt: reset };
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store }) });
+  f.scheduler.fetch = async () => ({ status: 404 });
+  const row = pr => f.store.enqueue({ pr, head_sha: sha('c'), base_ref: 'main', reason: 'runner_lost',
+    due: f.scheduler.now(), attempt: 2 }, f.scheduler.now());
+  const lose = pr => f.scheduler.poll(f.store.update(row(pr).id, { status: 'running', run_id: `lost-${pr}`, check_run_id: 90 + pr }));
+  const historical = row(3);
+  f.store.update(historical.id, { status: 'failed', reason: 'runner_lost_terminal_pending', check_run_id: 93, conclusion: 'failure' });
+
+  await lose(1);
+  await dispatched.promise;
+  await lose(2);
+  assert.deepEqual(patches, [[91, 'failure']]);
+  reply.resolve();
+  await f.scheduler.runnerLossDrain;
+  f.scheduler.lastReconcileAt = f.scheduler.lastLaneReconcileAt = f.scheduler.now();
+  await f.scheduler.tickNow();
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(patches, [[91, 'failure'], [92, 'failure']]);
+  assert.equal(f.store.review(historical.id).due_at, reset, 'the same budget still defers historical replay');
+});
+
 test('historical terminal replay rotates through a small batch and backs off exact checks that still reject it', async t => {
   const f = await fixture(t);
   const patches = [];

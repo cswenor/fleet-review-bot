@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- When a review runner is lost, `codex-review` marks the original check failed, even if its completion must be retried after a bot restart. A lost review cannot satisfy branch protection. The single automatic same-head retry uses its own check.
+- When the bot records a runner loss, `codex-review` marks the original check failed so that attempt cannot satisfy branch protection. If GitHub cannot accept the update, the bot retries it even after a restart. The single automatic same-head retry uses its own check.
 
 ## 0.2.11
 
