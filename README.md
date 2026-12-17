@@ -83,6 +83,9 @@ The native re-run button and synchronize events no longer start a review for
 that PR and commit, even after a successful `/rereview`. Push a new commit or
 post an authorized `/rereview` comment to start another review.
 
+For ready PRs, delayed push notifications for older commits do not replace
+the review of the current commit.
+
 The bot adds a Fleet divergence marker at four distinct source-reviewed heads.
 Repeat reviews on a head and carried-forward results do not add rounds. The
 marker reports review rounds, not diff growth or same-file recurrence. Fleet

@@ -925,8 +925,13 @@ test('a failed drain read revokes an old ACK without granting new selection or e
 });
 test('three synchronize events collapse into newest debounced head', async (t) => {
   const f = await fixture(t);
-  for (const [index, letter] of ['a', 'b', 'c'].entries()) await f.scheduler.handle({ type: 'enqueue', pr: 1,
-    head_sha: sha(letter), due: 1060000 + index * 1000, reason: 'synchronize' });
+  const pr = await f.github.request();
+  f.github.request = async () => pr;
+  for (const [index, letter] of ['a', 'b', 'c'].entries()) {
+    pr.head.sha = sha(letter);
+    await f.scheduler.handle({ type: 'enqueue', pr: 1, head_sha: pr.head.sha,
+      due: 1060000 + index * 1000, reason: 'synchronize' });
+  }
   assert.equal(f.store.counts().queued, 1);
   assert.equal(f.store.active(1).head_sha, sha('c'));
   assert.equal(f.store.active(1).due_at, 1062000);
@@ -1212,6 +1217,11 @@ for (const supersede of [false, true]) {
     const rejected = assert.rejects(polling, /publication_cancelled/u);
     await entered.promise;
     assert.equal(f.store.review(row.id).status, 'publishing');
+    if (supersede) {
+      const pr = await f.github.request();
+      pr.head.sha = sha('b');
+      f.github.request = async () => pr;
+    }
     const operation = f.scheduler.handle(supersede
       ? { type: 'enqueue', pr: 1, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'synchronize' }
       : { type: 'cancel', pr: 1, reason: 'closed' });
@@ -1223,6 +1233,76 @@ for (const supersede of [false, true]) {
     assert.equal(f.store.active(1)?.head_sha, supersede ? sha('b') : undefined);
   });
 }
+
+test('delayed synchronize for an old head does not cancel a publishing live head', async t => {
+  const f = await fixture(t);
+  const old = await f.scheduler.enqueue({ pr: 1, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'opened' });
+  const row = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' });
+  const running = f.store.update(row.id, { status: 'running', run_id: '1-cccccccccccc-12345678' });
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  f.scheduler.attachCi = async () => {};
+  f.scheduler.mirror.result = async () => ({ result: { pass: true }, priorFindingIds: [], findings: [], diff: '' });
+  f.scheduler.fetch = async () => ({ ok: true, status: 200, json: async () => ({ state: 'exited', exitCode: 0 }) });
+  f.scheduler.verdict.evaluate = async () => {
+    entered.resolve();
+    await release.promise;
+    return { decision: 'approve' };
+  };
+  const published = [];
+  f.scheduler.publisher.completed = async ({ head_sha }) => { published.push(head_sha); return 'success'; };
+  const secret = 'fixture-synchronize-secret';
+  const server = createWebhookServer({ store: f.store, scheduler: f.scheduler, secret });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  const polling = f.scheduler.poll(running);
+  await entered.promise;
+  try {
+    assert.equal(f.store.review(row.id).status, 'publishing');
+    const body = JSON.stringify({ action: 'synchronize', repository: { full_name: f.github.repo },
+      pull_request: { number: 1, draft: false, base: { ref: 'main' },
+        head: { sha: old.head_sha, repo: { full_name: f.github.repo } } } });
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+      headers: { 'x-github-event': 'pull_request', 'x-github-delivery': 'delayed-synchronize',
+        'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
+    assert.equal(response.status, 202);
+  } finally { release.resolve(); }
+  await Promise.all([polling, f.scheduler.operations]);
+  assert.deepEqual(published, [row.head_sha]);
+  assert.deepEqual(f.store.all('SELECT id FROM reviews WHERE pr=1 ORDER BY id').map(({ id }) => id),
+    [old.id, row.id], 'the old head was not queued again');
+  assert.equal(f.store.review(row.id).status, 'completed');
+  assert.equal(f.store.get('SELECT state FROM deliveries WHERE id=?', 'delayed-synchronize').state, 'processed');
+});
+
+test('a push back to the active head during synchronize validation preserves its review', async t => {
+  const f = await fixture(t);
+  const pr = { ...await f.github.request(), number: 1 };
+  const row = await f.scheduler.enqueue({ pr: 1, head_sha: pr.head.sha, base_ref: 'main', due: 0, reason: 'opened' });
+  let live = { ...pr, head: { ...pr.head, sha: sha('b') } };
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  f.github.request = async () => {
+    const snapshot = live;
+    entered.resolve();
+    await release.promise;
+    return snapshot;
+  };
+  const deliver = id => {
+    f.store.receiveDelivery(id, 'pull_request', minimalPayload({
+      repository: { full_name: f.github.repo }, action: 'synchronize', pull_request: live,
+    }), f.scheduler.now());
+    return f.scheduler.processDelivery(id);
+  };
+  const first = deliver('new-head');
+  await entered.promise;
+  live = pr;
+  const second = deliver('return-to-active-head');
+  release.resolve();
+  await Promise.all([first, second]);
+
+  assert.equal(f.store.active(1)?.id, row.id);
+  assert.deepEqual(f.store.all('SELECT head_sha FROM reviews WHERE pr=1').map(({ head_sha }) => head_sha), [row.head_sha]);
+});
 
 test('a blocked maintenance queue does not prevent tick execution polling and refill', async t => {
   const f = await queuedReviews(t, [1, 2].map(pr => ({ pr, created: pr })), 1);
@@ -1434,6 +1514,9 @@ test('cancel and newer head during CI pagination prevent old publication and fin
   let posts = 0; f.scheduler.publisher.completed = async () => { posts++; return 'failure'; };
   const poll = f.scheduler.poll(running);
   await waiting;
+  const pr = await f.github.request();
+  pr.head.sha = sha('b');
+  f.github.request = async () => pr;
   const cancel = f.scheduler.handle({ type: 'cancel', pr: 1, reason: 'superseded' });
   const newer = f.scheduler.handle({ type: 'enqueue', pr: 1, head_sha: sha('b'), due: 0, reason: 'synchronize' });
   release(); await Promise.all([poll, cancel, newer]);
@@ -2306,6 +2389,46 @@ for (const phase of ['approval', 'evidence', 'budget']) {
     assert.equal(evidenceWrites, 1);
   });
 }
+
+test('a synchronize received during the final PR read prevents stale finding settlement', async (t) => {
+  const f = await fixture(t);
+  const { target } = sameHeadPrior(f);
+  const row = publicationRow(f);
+  const priorFindings = f.store.findings(1, true);
+  const report = { ...verdictReport(f), priorFindings, priorFindingIds: [target],
+    findings: [{ ...priorFindings[0], status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }] };
+  f.store.publicationIntent(row, report);
+  const original = await f.github.request();
+  let live = original;
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  f.scheduler.publisher.completed = async () => {
+    f.github.request = async () => {
+      // The final publication GET took its snapshot before the new push.
+      const snapshot = live;
+      entered.resolve();
+      await release.promise;
+      return snapshot;
+    };
+    return 'success';
+  };
+  const publication = f.scheduler.serialize(() => f.scheduler.publishNow(row, report));
+  const result = publication.catch(error => {
+    if (error.message !== 'publication_cancelled') throw error;
+  });
+  await entered.promise;
+  live = { ...original, head: { ...original.head, sha: sha('b') } };
+  f.store.receiveDelivery('new-head-during-final-get', 'pull_request', minimalPayload({
+    repository: { full_name: f.github.repo }, action: 'synchronize',
+    pull_request: { ...live, number: 1 },
+  }), f.scheduler.now());
+  const delivery = f.scheduler.processDelivery('new-head-during-final-get');
+  release.resolve();
+  await Promise.all([result, delivery]);
+
+  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
+  assert.equal(f.store.review(row.id).status, 'cancelled');
+  assert.equal(f.store.active(1)?.head_sha, live.head.sha);
+});
 
 test('a late PR description edit cannot settle a judged same-head fix', async (t) => {
   const f = await fixture(t);

@@ -242,7 +242,9 @@ export class Scheduler {
     if (all) this.ciDisplay.clear();
     if (operation.head_sha) this.ciDisplay.delete(operation.head_sha);
     if (['enqueue', 'reuseVerdict', 'commentRereview'].includes(operation.type)) this.pendingEnqueues.add(operation);
-    if (operation.pr === undefined) return null;
+    // Synchronize may arrive out of order. It can replace a different
+    // review only after the serialized handler confirms its live head.
+    if (operation.pr === undefined || operation.reason === 'synchronize') return null;
     const row = this.store.active(operation.pr) ?? this.store.latest(operation.pr);
     if (!row || !(operation.type === 'cancel' || operation.type === 'markDraft'
       || (operation.type === 'enqueue' && (operation.head_sha !== row.head_sha || operation.reason === 'rerequested')))) return null;
@@ -400,7 +402,15 @@ export class Scheduler {
       }
       return;
     }
-    if (operation.type === 'enqueue') return this.enqueue(operation);
+    if (operation.type === 'enqueue') {
+      if (operation.reason === 'synchronize') {
+        if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
+        const pr = await this.#readReviewPr(operation.pr);
+        if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main'
+          || pr.head?.repo?.full_name !== this.github.repo || pr.head.sha !== operation.head_sha) return;
+      }
+      return this.enqueue(operation);
+    }
     if (operation.type === 'cancel') {
       if (operation.reason === 'draft') {
         // Skip a stale conversion only when the live read confirms ready.
@@ -1175,6 +1185,24 @@ export class Scheduler {
   async executionFence(row) {
     return Boolean(await this.#executionPr(row));
   }
+  #latestPendingPush(number) {
+    let push;
+    for (const operation of this.pendingEnqueues) {
+      if (operation.reason === 'synchronize' && operation.pr === number) push = operation;
+    }
+    return push;
+  }
+  async #readReviewPr(number) {
+    // A push delivered during the GET may be newer than its response. Read
+    // again before using that response, without trusting the delivery's SHA.
+    const path = `/repos/${this.github.repo}/pulls/${number}`;
+    let push, pr;
+    do {
+      push = this.#latestPendingPush(number);
+      pr = await this.github.request('GET', path);
+    } while (push !== this.#latestPendingPush(number));
+    return pr;
+  }
   async #executionPr(row) {
     if (this.frozenCarrier(row.pr)) return false;
     const eligible = () => {
@@ -1184,7 +1212,7 @@ export class Scheduler {
         && !this.pendingCancels.has(row.id) && !this.pendingCommentRereview(row);
     };
     if (!eligible()) return false;
-    const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`);
+    const pr = await this.#readReviewPr(row.pr);
     if (!eligible()) return false;
     if (row.base_ref === 'main' && this.store.review(row.id)?.base_ref === 'main' && pr.base?.ref === 'main'
       && pr.state === 'open' && pr.head.sha === row.head_sha && (!pr.draft || this.#canRerunDraft(row))
@@ -1205,7 +1233,7 @@ export class Scheduler {
       await this.cancel(row.pr, this.pendingCancels.get(row.id));
       return false;
     }
-    const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`);
+    const pr = await this.#readReviewPr(row.pr);
     if (this.mode === 'off' || this.admission?.state?.mode === 'off'
       || !['queued', 'running', 'publishing'].includes(this.store.review(row.id).status)) return false;
     if (this.pendingCancels.has(row.id)) {
