@@ -74,10 +74,12 @@ blocker, push a fix or post an explicit `/rereview` PR comment. You can also
 re-run a `codex-review` check whose receipt identifies the PR. Only the check
 rerun bypasses the fast CI gate for a model run.
 
-If the bot loses a runner, it automatically queues at most one retry for the
-same PR and head, with a new check. If GitHub times out while completing the
-lost attempt's check, the bot retries that update on the original check, even
-after a restart. No `/rereview` comment is needed for this retry.
+If the bot loses the first runner for a review, it automatically queues a
+second attempt on the same PR and head, with a new check. If GitHub cannot
+complete the lost attempt's check, the bot retries that update on the
+original check, even after a restart. No `/rereview` comment is needed.
+If the second runner is also lost, the PR status reports the failure and
+how to request another review, even if the old check cannot be updated.
 
 The bot adds a Fleet divergence marker at four distinct source-reviewed heads.
 Repeat reviews on a head and carried-forward results do not add rounds. The

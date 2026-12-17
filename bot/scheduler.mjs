@@ -444,6 +444,9 @@ export class Scheduler {
       AND NOT EXISTS (SELECT 1 FROM reviews AS newer WHERE newer.pr=pending.pr AND newer.id>pending.id)
       ORDER BY id DESC LIMIT 1`, pr, head);
   }
+  #exhaustedRunnerLoss(pending) {
+    return pending?.reason === 'runner_lost_terminal_pending' && pending.attempt >= 2;
+  }
   async enqueue(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return null;
     if (operation.base_ref === undefined) {
@@ -1565,8 +1568,9 @@ export class Scheduler {
     for await (const { item: { pr, key, seen }, value, error } of this.preparePresentations(candidates)) {
       try {
         if (error) throw error;
-        if (!value || value.skipped || this.mode === 'off' || this.now() < this.github?.retryAt
-          || this.pendingRestart(pr.number, pr.head.sha)) continue;
+        if (!value || value.skipped || this.mode === 'off' || this.now() < this.github?.retryAt) continue;
+        let pending = this.pendingRestart(pr.number, pr.head.sha);
+        if (pending && !this.#exhaustedRunnerLoss(pending)) continue;
         if (this.presentationPending(pr)) { this.skipPreparedReview(pr); continue; }
         if (value.identity !== this.presentationIdentity(pr)) continue;
         const failures = this.reconcileCounts?.failed;
@@ -1586,12 +1590,23 @@ export class Scheduler {
             conflicting: fresh.mergeable === false ? true : fresh.mergeable === true ? false : null };
         }
         if (this.presentationPending(pr)) { this.skipPreparedReview(pr); continue; }
-        if (value.identity !== this.presentationIdentity(pr) || this.pendingRestart(pr.number, pr.head.sha)) continue;
-        const shepherded = await withRequestPhase('inspect', pr.number, () =>
-          this.shepherdBefore(pr.number, inspection, value.inspectionError));
-        if (shepherded?.update !== 'accepted') await withRequestPhase('review', pr.number, () => this.reconcileReview(inspection?.pr ?? pr));
-        if (!this.pendingRestart(pr.number, pr.head.sha)) {
-          await withRequestPhase('status', pr.number, () => this.shepherdAfter(shepherded, value));
+        if (value.identity !== this.presentationIdentity(pr)) continue;
+        pending = this.pendingRestart(pr.number, pr.head.sha);
+        let shepherded;
+        if (pending) {
+          // A permanently rejected terminal PATCH must not hide exhausted
+          // runner loss. Only the status comment proceeds, not review or labels.
+          if (!this.#exhaustedRunnerLoss(pending) || !inspection) continue;
+          if (inspection.conflicting === null) this.reconcileSoon(60000);
+          shepherded = { inspection };
+        } else {
+          shepherded = await withRequestPhase('inspect', pr.number, () =>
+            this.shepherdBefore(pr.number, inspection, value.inspectionError));
+          if (shepherded?.update !== 'accepted') await withRequestPhase('review', pr.number, () => this.reconcileReview(inspection?.pr ?? pr));
+        }
+        const statusPending = this.pendingRestart(pr.number, pr.head.sha);
+        if (!statusPending || this.#exhaustedRunnerLoss(statusPending)) {
+          await withRequestPhase('status', pr.number, () => this.shepherdAfter(shepherded, value, { statusOnly: Boolean(statusPending) }));
         }
         const latest = this.store.latest(pr.number, pr.head.sha);
         const approvalRetry = latest?.result_json && JSON.parse(latest.result_json).approval?.arm_error;
@@ -1685,7 +1700,7 @@ export class Scheduler {
       }
     }));
   }
-  presentationGuard(pr, batch = null) {
+  presentationGuard(pr, batch = null, { allowExhaustedRunnerLoss = false } = {}) {
     const identity = this.presentationIdentity(pr);
     const refuse = (cause) => {
       throw Object.assign(new Error('publication_cancelled'), { presentationCause: cause });
@@ -1702,7 +1717,8 @@ export class Scheduler {
       if (this.mode === 'off') refuse('mode_off');
       if (this.admission?.state?.mode === 'off') refuse('admission_off');
       if (this.presentationPending(pr)) refuse('presentation_pending');
-      if (this.pendingRestart(pr.number, pr.head.sha)) refuse('restart_terminal_pending');
+      const pending = this.pendingRestart(pr.number, pr.head.sha);
+      if (pending && !(allowExhaustedRunnerLoss && this.#exhaustedRunnerLoss(pending))) refuse('restart_terminal_pending');
       if (identity !== this.presentationIdentity(pr)) refuse('presentation_identity_changed');
     };
     return async (phase) => {
@@ -1857,11 +1873,11 @@ export class Scheduler {
       this.reconcileSoon(0);
     }
   }
-  async shepherdAfter(s, presentation) {
+  async shepherdAfter(s, presentation, { statusOnly = false } = {}) {
     if (!s) return;
     let operation = 'upgrade_rereview';
     try {
-      if (s.update !== 'accepted') await this.upgradeRereview(s.inspection.pr);
+      if (!statusOnly && s.update !== 'accepted') await this.upgradeRereview(s.inspection.pr);
       operation = 'presentation';
       if (presentation?.presentationError) throw presentation.presentationError;
       operation = 'publish_status';
@@ -1907,12 +1923,13 @@ export class Scheduler {
   async #publishStatus(inspection, update, batch, presentation) {
     const { pr } = inspection;
     const head = pr.head.sha;
-    let guard = this.presentationGuard(pr, batch);
+    let guard = this.presentationGuard(pr, batch, { allowExhaustedRunnerLoss: true });
     const active = this.store.active(pr.number);
     const latest = this.store.latest(pr.number, head);
     let review = latest?.result_json ? JSON.parse(latest.result_json) : null;
     const failed = this.store.exhaustedFailure(pr.number, head);
-    const failedReason = failed && (!latest || failed.id > latest.id) ? failed.reason : null;
+    const failedReason = failed && (!latest || failed.id > latest.id)
+      ? (failed.reason === 'runner_lost_terminal_pending' ? 'runner_lost' : failed.reason) : null;
     if (failed && (!latest || failed.id > latest.id)) review = null;
     const humans = presentation?.humans ?? [...effectiveHumanReviews(await this.github.paginate(
       `/repos/${this.github.repo}/pulls/${pr.number}/reviews`, undefined, undefined, { informational: true, headSha: head, pr: pr.number })).values()];

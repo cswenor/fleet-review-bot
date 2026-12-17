@@ -4214,6 +4214,44 @@ for (const newerFailure of [true, false]) {
   });
 }
 
+test('an exhausted runner loss reports recovery instructions while its exact check keeps rejecting replay', async t => {
+  const f = await shepherdFixture(t);
+  const old = f.add(1);
+  const exhausted = f.store.enqueue({ pr: 1, head_sha: old.head_sha, base_ref: 'main', due: 0,
+    reason: 'runner_lost', attempt: 2 }, f.scheduler.now());
+  const lost = f.store.update(exhausted.id, { status: 'running', run_id: 'lost', check_run_id: 91 });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const writes = [];
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method }) => {
+      writes.push([method, new URL(url).pathname]);
+      return Response.json({ message: 'check cannot be updated' }, { status: 422 });
+    } });
+  github.cachedToken = { token: 'fixture-installation-token', expiresAt: 5000000 };
+  const request = f.github.request;
+  f.github.request = async (method, path, body, guard) => {
+    if (path.includes('/check-runs/')) return github.request(method, path, body, guard);
+    await guard?.('before_send');
+    return request(method, path, body);
+  };
+  f.scheduler.publisher = new Publisher({ github: f.github, store: f.store });
+  f.scheduler.fetch = async () => ({ status: 404 });
+  await f.scheduler.poll(lost);
+  await f.scheduler.runnerLossDrain;
+  await f.scheduler.reconcile();
+  const comment = f.api.find(call => call.method === 'POST' && call.path.endsWith('/issues/1/comments'));
+  assert.match(comment?.body.body ?? '', /codex-review could not complete.*`runner_lost`.*\/rereview/u);
+  assert.doesNotMatch(comment.body.body, /F1/u);
+  f.setNow(f.scheduler.now() + 60000);
+  await f.scheduler.tick();
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(writes, Array.from({ length: 2 }, () => ['PATCH', `/repos/${f.github.repo}/check-runs/91`]));
+  assert.equal(f.store.review(exhausted.id).reason, 'runner_lost_terminal_pending');
+  assert.equal(f.store.active(1), undefined);
+  assert.equal(f.store.get('SELECT MAX(id) AS id FROM reviews WHERE pr=1').id, exhausted.id);
+});
+
 test('exhausted upgrade head is not automatically re-reviewed again after the hourly cap expires', async (t) => {
   const f = await shepherdFixture(t); f.add(1);
   const failed = f.store.enqueue({ pr: 1, head_sha: sha('a'), base_ref: 'main',
