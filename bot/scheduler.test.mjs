@@ -4091,7 +4091,7 @@ function captureTerminalPatches(f) {
   return patches;
 }
 
-for (const restart of ['comment', 'push']) test(`native runner loss exhausts the head until a fresh ${restart}`, async t => {
+for (const restart of ['comment', 'push']) test(`native runner loss exhausts the head until a fresh ${restart}`, { timeout: 5000 }, async t => {
   const f = await fixture(t, { mergeLaneEnabled: false });
   const { pr, reviews } = nativeApprovalFixture(f);
   pr.user = { id: 42, login: 'author', type: 'User' };
@@ -4184,6 +4184,25 @@ for (const restart of ['comment', 'push']) test(`native runner loss exhausts the
     // Also cover deliveries first received after the authorized review succeeded.
     await rerun('native-after-success');
     await push('same-head-sync-after-success');
+
+    const reservedRead = Promise.withResolvers(), releaseRead = Promise.withResolvers();
+    t.after(() => releaseRead.resolve());
+    const request = f.github.request;
+    f.github.request = async (method, path, body, fence) => {
+      if (method === 'GET' && path.endsWith('/pulls/1') && f.store.approval(fresh.id)?.outcome === 'reserved') {
+        reservedRead.resolve();
+        await releaseRead.promise;
+      }
+      return request(method, path, body, fence);
+    };
+    const completed = f.store.review(fresh.id);
+    const approval = f.scheduler.serialize(() => f.scheduler.approveCompleted(completed, JSON.parse(completed.result_json)));
+    await reservedRead.promise;
+    const fencedDeliveries = [rerun('native-after-reservation'), push('same-head-sync-after-reservation')];
+    releaseRead.resolve();
+    await Promise.all([approval, ...fencedDeliveries]);
+    assert.deepEqual(reviews, [], 'the reserved approval cannot POST while delivery intake fences it');
+    f.github.request = request;
     f.setNow(f.scheduler.now() + 600000);
     await f.scheduler.reconcile();
     await f.scheduler.executionPump();
