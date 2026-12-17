@@ -652,9 +652,14 @@ export class Scheduler {
         await this.fail(row, 'review_evidence_failed');
         continue;
       }
+      const stopped = row.run_id ? await this.runner('DELETE', row.run_id).catch(() => null) : null;
+      if (stopped?.status === 404) {
+        resumes.push(this.fail(row, 'runner_lost', true).catch(error =>
+          this.recordPollFailure(row, error, 'runner_loss_recovery_failed')));
+        continue;
+      }
       this.store.update(row.id, { status: 'failed', reason: 'restart_terminal_pending',
-        conclusion: this.#failureConclusion(row), finished_at: this.now() });
-      if (row.run_id) { try { await this.runner('DELETE', row.run_id); } catch { /* Runner may also have restarted. */ } }
+        conclusion: 'failure', finished_at: this.now() });
     }
     await this.resumeRestartTerminals();
     if (waitForPublications) {
@@ -769,7 +774,8 @@ export class Scheduler {
       return;
     }
     try {
-      const conclusion = this.#failureConclusion(row);
+      // Older pending rows can contain neutral; a restart did not produce a review pass.
+      const conclusion = 'failure';
       await this.publisher.terminal(row, conclusion, 'restart');
       const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
       const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';

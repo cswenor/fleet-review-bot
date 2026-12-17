@@ -15,6 +15,7 @@ import { readSelectionDrainRequest } from './merge-drain.mjs';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { GitHubApp } from './github-app.mjs';
 import { createWebhookServer } from './server.mjs';
+import { createRunner } from './runner.mjs';
 import { GitHubBudget, GitHubBudgetDeferred } from './github-budget.mjs';
 const sha = (letter) => letter.repeat(40);
 const builder = { id: 1003, login: 'builder[bot]' };
@@ -1337,7 +1338,7 @@ for (const openBlocker of [false, true]) {
     assert.equal(second.attempt, 2);
     f.store.update(second.id, { status: 'running', check_run_id: second.id + 10 });
     await f.scheduler.recover();
-    const conclusion = openBlocker ? 'failure' : 'neutral';
+    const conclusion = 'failure';
     assert.equal(f.store.active(1), undefined);
     assert.equal(f.store.review(second.id).reason, 'restart');
     assert.equal(f.store.review(second.id).conclusion, conclusion);
@@ -5437,6 +5438,60 @@ test('queued creation retry shares a fresh lease and rejects a different row ide
   assert.equal(f.store.review(row.id).check_run_id, 93);
 });
 
+for (const attempt of [1, 2]) {
+  test(`startup with a missing runner fails the exact check and preserves the retry ceiling (attempt ${attempt})`, async t => {
+    const f = await fixture(t);
+    const { server } = createRunner({ homeRoot: join(f.root, 'runner-home') });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened', attempt }, 1);
+    f.store.update(row.id, { status: 'running', run_id: '1-cccccccccccc-12345678', check_run_id: 91 });
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const writes = [];
+    let unavailable = true;
+    const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
+      privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      sleep: async () => {},
+      fetchImpl: async (url, { method, body }) => {
+        const path = new URL(url).pathname;
+        if (method === 'GET') return path.endsWith('/pulls/1') ? Response.json(await f.github.request())
+          : Response.json({ check_runs: [] });
+        const { status, conclusion, output } = JSON.parse(body);
+        writes.push([method, path, status, conclusion, output?.summary]);
+        if (method === 'POST') return Response.json({ id: 92 }, { status: 201 });
+        return unavailable ? new Response('unavailable', { status: 503 }) : Response.json({ id: 91 });
+      } });
+    github.cachedToken = { token: 'fixture-token', expiresAt: f.scheduler.now() + 3600000 };
+    Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store, now: f.scheduler.now }),
+      concurrency: 0, fetch, runnerUrl: `http://127.0.0.1:${server.address().port}` });
+
+    await f.scheduler.recover();
+    await f.scheduler.runnerLossDrain;
+    const exact = ['PATCH', `/repos/${github.repo}/check-runs/91`, 'completed', 'failure', 'runner_lost'];
+    assert.deepEqual(writes.filter(([, , status]) => status === 'completed'), [exact]);
+    const pending = f.store.review(row.id);
+    assert.deepEqual([pending.reason, pending.due_at], ['runner_lost_terminal_pending', f.scheduler.now() + 60000]);
+    const retry = f.store.active(1);
+    if (attempt === 1) {
+      assert.deepEqual([retry.attempt, retry.head_sha, retry.reason], [2, row.head_sha, 'runner_lost']);
+      assert.notEqual(retry.check_run_id, 91);
+    } else assert.equal(retry, undefined);
+
+    unavailable = false;
+    f.setNow(pending.due_at - 1);
+    await f.scheduler.recover();
+    await f.scheduler.runnerLossDrain;
+    assert.deepEqual(writes.filter(([, , status]) => status === 'completed'), [exact]);
+    f.setNow(pending.due_at);
+    await f.scheduler.recover();
+    await f.scheduler.runnerLossDrain;
+    assert.deepEqual(writes.filter(([, , status]) => status === 'completed'), [exact, exact]);
+    assert.deepEqual([f.store.review(row.id).reason, f.store.review(row.id).conclusion], ['runner_lost', 'failure']);
+    assert.equal(f.store.active(1)?.id, retry?.id);
+    assert.equal(f.store.all('SELECT id FROM reviews WHERE pr=1').length, attempt === 1 ? 2 : 1);
+  });
+}
+
 for (const boundary of ['terminal', 'disarm']) {
   test(`restart replacement admission respects mode off during ${boundary}`, async t => {
     const f = await fixture(t);
@@ -5460,7 +5515,7 @@ for (const boundary of ['terminal', 'disarm']) {
     assert.equal(f.store.review(row.id).check_run_id, 91);
     assert.equal(f.store.active(1), undefined, 'off mode must not admit a replacement');
     assert.equal(f.store.all('SELECT id FROM reviews WHERE pr=1').length, 1);
-    assert.deepEqual(f.calls, [['check', row.id, 'neutral', 'restart']]);
+    assert.deepEqual(f.calls, [['check', row.id, 'failure', 'restart']]);
   });
 }
 
