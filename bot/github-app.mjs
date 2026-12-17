@@ -142,7 +142,8 @@ export class GitHubApp {
       this.log({ event: 'github_budget_accounting_failed', reason: 'settlement_failed' });
     }
   }
-  async send(method, path, body, token, guard = async () => {}, logicalRecorded = false, informational = null, onDispatch, receiptRevocation = false) {
+  async send(method, path, body, token, guard = async () => {}, logicalRecorded = false, informational = null, onDispatch,
+    receiptRevocation = false, retryServerErrors = true) {
     if (!logicalRecorded) recordLogicalRequest({ appId: this.appId, method });
     if (!path.startsWith('/') || path.startsWith('//')) throw new Error('GitHub path must be relative');
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -228,7 +229,7 @@ export class GitHubApp {
       }
       await requestGuard(guard, undefined, method, path);
       // Rate windows never sleep on the serialized publication/lane queue.
-      if (failure.retryAt || !['GET', 'PATCH'].includes(method) || response.status < 500 || attempt === 2) throw failure;
+      if (!retryServerErrors || failure.retryAt || !['GET', 'PATCH'].includes(method) || response.status < 500 || attempt === 2) throw failure;
       await this.sleep(attempt === 0 ? 1000 : 3000);
       await requestGuard(guard, undefined, method, path);
     }
@@ -286,7 +287,7 @@ export class GitHubApp {
           headSha: options.headSha, pr: options.pr }) : null;
       try {
         return await this.send(method, path, body, token, guard, true, informational, options.onDispatch,
-          options.receiptRevocation === true && method === 'PATCH');
+          options.receiptRevocation === true && method === 'PATCH', options.retryServerErrors !== false);
       }
       finally { informational?.release(); }
     });

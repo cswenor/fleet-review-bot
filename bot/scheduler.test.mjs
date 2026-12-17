@@ -1617,6 +1617,40 @@ for (const exactCarrier of [false, true]) {
   });
 }
 
+test('runner loss on a sealed carrier cannot spend its merge reserve on an ordinary due check', async t => {
+  const f = await fixture(t);
+  const ordinary = f.store.enqueue({ pr: 2, head_sha: sha('a'), base_ref: 'main', due: 0, reason: 'runner_lost', attempt: 2 }, 1);
+  f.store.update(ordinary.id, { status: 'failed', conclusion: 'neutral', check_run_id: 90, reason: 'runner_lost_terminal_pending' });
+  const carrier = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened', attempt: 2 }, 2);
+  f.store.update(carrier.id, { status: 'running', check_run_id: 91, run_id: 'lost' });
+  f.store.selectMergeBatch({ id: 'terminal-carrier', generation: 1, kind: 'batch', state: 'testing',
+    selected_at: 1, updated_at: 1, base_sha: sha('d'), head_sha: carrier.head_sha, tree_sha: sha('e'),
+    target_pr: carrier.pr, carrier_branch: 'integration/terminal', sealed: true, manifest_digest: 'a'.repeat(64),
+    members: [3, 4].map(pr => ({ pr, head_sha: sha('a'), review_id: null, publication_id: null,
+      github_review_id: null, pull_request_id: null, ci_run_id: null, ci_attempt: null, priority: null, created_at: null })) });
+  const budget = new GitHubBudget({ store: f.store, scope: 'terminal-carrier', now: f.scheduler.now,
+    limits: { presentation: { charge: 2, wire: 2, floor: 0 },
+      review: { charge: 3, wire: 3, floor: 0 }, merge: { charge: 100, wire: 100, floor: 0 } } });
+  for (let i = 0; i < 3; i++) budget.settle(budget.reserve('review'), { status: 200 });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const patches = [];
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, budget, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method }) => {
+      if (method === 'PATCH') patches.push(Number(new URL(url).pathname.split('/').at(-1)));
+      return Response.json({});
+    } });
+  github.cachedToken = { token: 'fixture-token', expiresAt: f.scheduler.now() + 3600000 };
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store }),
+    fetch: async () => ({ status: 404 }) });
+  await f.scheduler.poll(f.store.review(carrier.id));
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(patches, [91]);
+  assert.equal(f.store.review(carrier.id).reason, 'runner_lost');
+  assert.equal(f.store.review(ordinary.id).reason, 'runner_lost_terminal_pending');
+  assert.ok(f.store.review(ordinary.id).due_at > f.scheduler.now());
+});
+
 test('a queued sealed carrier starts through real ticks while ordinary discovery is already deferred', async (t) => {
   const f = await fixture(t), requests = [];
   const carrier = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 1005000, reason: 'opened' }, 1);
@@ -3475,6 +3509,47 @@ test('a stalled runner-loss PATCH does not hold up admission, cold recovery or d
   assert.deepEqual(patches, [exactPath]);
   assert.deepEqual(logs.filter(event => event.event === 'runner_lost_terminal_local_failure'), []);
 });
+
+for (const status of [422, 503]) {
+  test(`in-flight runner-loss HTTP ${status} is deferred despite another request's budget settlement fault`, async t => {
+    const f = await fixture(t, { mergeLaneEnabled: false });
+    const first = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    f.store.update(first.id, { status: 'failed', reason: 'runner_lost_terminal_pending', check_run_id: 91,
+      conclusion: 'neutral', due_at: f.scheduler.now() });
+    const budget = new GitHubBudget({ store: f.store, scope: 'terminal-overlap', now: f.scheduler.now });
+    const dispatched = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const paths = [];
+    const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, budget, now: f.scheduler.now,
+      privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      fetchImpl: async (url, { method }) => {
+        paths.push(new URL(url).pathname);
+        if (method !== 'PATCH') return Response.json({});
+        dispatched.resolve();
+        return reply.promise;
+      } });
+    github.cachedToken = { token: 'fixture-token', expiresAt: f.scheduler.now() + 3600000 };
+    Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store }) });
+    const recovery = f.scheduler.recover();
+    await dispatched.promise;
+    const settle = budget.settle.bind(budget);
+    try {
+      budget.settle = () => { throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' }); };
+      await github.request('GET', '/user');
+      assert.equal(github.budgetFailure, true);
+    } finally {
+      budget.settle = settle;
+      reply.resolve(new Response('check unavailable', { status }));
+      await recovery;
+      await f.scheduler.runnerLossDrain;
+    }
+    const row = f.store.review(first.id);
+    assert.deepEqual([row.reason, row.check_run_id, row.due_at],
+      ['runner_lost_terminal_pending', 91, f.scheduler.now() + 60000]);
+    assert.deepEqual(paths, [`/repos/${f.github.repo}/check-runs/91`, '/user']);
+  });
+}
 
 for (const failing of ['receipt', 'budget reservation']) {
   test(`runner loss surfaces a local ${failing} SQLite failure without deferring the remote write`, async t => {

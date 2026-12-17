@@ -685,7 +685,8 @@ export class Scheduler {
       if (this.frozenCarrier(row.pr)) continue;
       try {
         // Only the stored check may be settled; retry admission is already durable.
-        const outcome = await this.publisher.terminal(row, row.conclusion, 'runner_lost', undefined, { deferRequestFailure: true });
+        const outcome = await withGitHubPriority(this.reviewGitHubPriority(row), () =>
+          this.publisher.terminal(row, row.conclusion, 'runner_lost', undefined, { deferRequestFailure: true }));
         if (outcome?.requestFailure) {
           const error = outcome.requestFailure;
           const now = this.now();
