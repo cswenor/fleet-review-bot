@@ -296,23 +296,23 @@ test('default review-only CLI publishes exhausted runner loss while both check P
     child.once('close', resolve); child.once('error', reject);
   });
   let output = '';
+  const observed = new Store(db);
+  let progress, deadline;
   try {
     await new Promise((resolve, reject) => {
-      const deadline = setTimeout(() => reject(new Error(`CLI did not reconcile:\n${output}`)), 4000);
-      child.stdout.on('data', chunk => {
-        output += chunk;
-        if (output.includes('"event":"reconcile_completed"')) {
-          clearTimeout(deadline);
-          resolve();
-        }
-      });
+      deadline = setTimeout(() => reject(new Error(`CLI did not settle the notice and defer both checks:\n${output}`)), 4000);
+      progress = setInterval(() => {
+        if (observed.shepherdState(1)?.comment_id === 123
+          && observed.get('SELECT count(*) AS n FROM reviews WHERE due_at>finished_at').n === 2) resolve();
+      }, 20);
+      child.stdout.on('data', chunk => { output += chunk; });
       child.stderr.on('data', chunk => { output += chunk; });
-      stopped.then(() => {
-        clearTimeout(deadline);
-        reject(new Error(`CLI exited before reconciling:\n${output}`));
-      }, reject);
+      stopped.then(() => reject(new Error(`CLI exited before reconciling:\n${output}`)), reject);
     });
   } finally {
+    clearInterval(progress);
+    clearTimeout(deadline);
+    observed.close();
     child.kill('SIGTERM');
     const kill = setTimeout(() => child.kill('SIGKILL'), 1000);
     try { await stopped; } finally { clearTimeout(kill); }

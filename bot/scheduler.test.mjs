@@ -1645,6 +1645,9 @@ test('runner loss on a sealed carrier cannot spend its merge reserve on an ordin
     fetch: async () => ({ status: 404 }) });
   await f.scheduler.poll(f.store.review(carrier.id));
   await f.scheduler.runnerLossDrain;
+  f.scheduler.lastReconcileAt = f.scheduler.now();
+  await f.scheduler.tickNow();
+  await f.scheduler.runnerLossDrain;
   assert.deepEqual(patches, [91]);
   assert.equal(f.store.review(carrier.id).reason, 'runner_lost');
   assert.equal(f.store.review(ordinary.id).reason, 'runner_lost_terminal_pending');
@@ -3493,6 +3496,7 @@ for (const interrupted of ['not-applied', 'applied', 'body-lost', 'reset', 404, 
     const reset = new TypeError('fetch failed', { cause: Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }) });
     let atFirstPatch;
     const github = createGithub();
+    await github.request('GET', `/repos/${github.repo}/pulls/1`);
     Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store, now: f.scheduler.now }) });
     f.scheduler.fetch = async () => ({ status: 404 });
     await f.scheduler.poll(f.store.review(first.id));
@@ -3646,14 +3650,13 @@ for (const status of [422, 503]) {
     }
     const row = f.store.review(first.id);
     assert.deepEqual([row.reason, row.check_run_id, row.due_at],
-      ['runner_lost_terminal_pending', 91, f.scheduler.now() + 60000]);
+      ['runner_lost_terminal_pending', 91, f.scheduler.now() + 300000]);
     assert.deepEqual(paths, [`/repos/${f.github.repo}/check-runs/91`, '/user']);
   });
 }
 
-test('cold shared auth does not transfer an ordinary quota deadline onto either terminal row', { timeout: 5000 }, async t => {
-  const failures = [];
-  const f = await fixture(t, { log: event => { if (event.event === 'runner_lost_terminal_local_failure') failures.push(event.review); } });
+test('a cold terminal sweep never joins a live token refresh that exceeds its budget', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
   const carrier = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 7, reason: 'runner_lost', attempt: 2 }, 1);
   const ordinary = f.store.enqueue({ pr: 2, head_sha: sha('a'), base_ref: 'main', due: 8, reason: 'runner_lost', attempt: 2 }, 2);
   for (const [row, check_run_id] of [[carrier, 91], [ordinary, 92]]) {
@@ -3692,7 +3695,6 @@ test('cold shared auth does not transfer an ordinary quota deadline onto either 
   await f.scheduler.runnerLossDrain;
   assert.deepEqual(paths, [`/repos/${f.github.repo}/installation`]);
   assert.deepEqual([f.store.review(carrier.id).due_at, f.store.review(ordinary.id).due_at], [7, 8]);
-  assert.deepEqual(failures, [carrier.id, ordinary.id]);
 });
 
 test('two due runner-loss terminal rows do not inherit cold auth HTTP 429 as a PATCH deadline', async t => {
@@ -3708,6 +3710,7 @@ test('two due runner-loss terminal rows do not inherit cold auth HTTP 429 as a P
       if (path.endsWith('/access_tokens')) return f.scheduler.now() < 1120000
         ? Response.json({ message: 'rate limited' }, { status: 429, headers: { 'Retry-After': '120' } })
         : Response.json({ token: 'fixture-installation-token', expires_at: new Date(5000000).toISOString() });
+      if (path.endsWith('/pulls')) return Response.json([]);
       if (path.includes('/check-runs/')) return Response.json({});
       assert.fail(`unexpected wire request: ${path}`);
     } });
@@ -3719,6 +3722,8 @@ test('two due runner-loss terminal rows do not inherit cold auth HTTP 429 as a P
   });
   await f.scheduler.recover();
   await f.scheduler.runnerLossDrain;
+  assert.deepEqual(paths, [], 'startup does not authenticate for the terminal backlog');
+  await f.scheduler.reconcile();
   assert.deepEqual(paths, [`/repos/${f.github.repo}/installation`, '/app/installations/42/access_tokens']);
   assert.equal(github.retryAt, f.scheduler.now() + 120000);
   assert.deepEqual(rows.map(row => {
@@ -3726,7 +3731,8 @@ test('two due runner-loss terminal rows do not inherit cold auth HTTP 429 as a P
     return [reason, due_at];
   }), [['runner_lost_terminal_pending', 1], ['runner_lost_terminal_pending', 2]]);
   f.setNow(github.retryAt);
-  await f.scheduler.recover();
+  await f.scheduler.reconcile();
+  await f.scheduler.tickNow();
   await f.scheduler.runnerLossDrain;
   assert.deepEqual(paths.filter(path => path.includes('/check-runs/')),
     [91, 92].map(id => `/repos/${f.github.repo}/check-runs/${id}`));
@@ -3766,6 +3772,7 @@ for (const failing of ['receipt', 'budget reservation']) {
     } else {
       budgetStore.transaction = () => { throw sqliteBusy; };
     }
+    github.cachedToken = { token: 'fixture-only-token', expiresAt: 5000000 };
     f.scheduler.publisher = new Publisher({ github, store: f.store });
     await f.scheduler.recover();
     await f.scheduler.runnerLossDrain;
@@ -3781,7 +3788,7 @@ for (const failing of ['receipt', 'budget reservation']) {
     await f.scheduler.tickNow();
     await f.scheduler.runnerLossDrain;
     assert.equal(f.store.review(first.id).reason, 'runner_lost', 'repairing SQLite allows the next tick to write immediately');
-    assert.deepEqual(wire, ['GET', 'POST', 'PATCH']);
+    assert.deepEqual(wire, ['PATCH']);
   });
 }
 
@@ -4247,6 +4254,7 @@ test('an exhausted runner loss reports recovery instructions while its exact che
   await f.scheduler.poll(lost);
   await f.scheduler.runnerLossDrain;
   await f.scheduler.reconcile();
+  await f.scheduler.runnerLossNotices;
   const comment = f.api.find(call => call.method === 'POST' && call.path.endsWith('/issues/1/comments'));
   assert.match(comment?.body.body ?? '', /lost its runner \(`runner_lost`\)[\s\S]*not the current review status[\s\S]*\/rereview/u);
   assert.doesNotMatch(comment.body.body, /waiting on|edits this comment/u);
@@ -4282,6 +4290,7 @@ for (const draft of [false, true]) {
       return request(method, path, body);
     };
     await f.scheduler.reconcile();
+    await f.scheduler.runnerLossNotices;
     const current = f.store.active(1);
     assert.deepEqual([current.head_sha, current.attempt, current.rerequest_watermark], [old.head_sha, 1, requested.id]);
     assert.equal(f.store.get('SELECT satisfied_by_review_id FROM rerequests WHERE id=?', requested.id).satisfied_by_review_id, null);
@@ -4292,10 +4301,113 @@ for (const draft of [false, true]) {
       result_json: JSON.stringify({ result: { pass: true }, verdict: { decision: 'approve' } }) });
     f.store.satisfyRerequests(f.store.review(current.id));
     await f.scheduler.reconcile();
+    await f.scheduler.runnerLossNotices;
     assert.equal(comments().length, 1, 'a later result does not need to rewrite a historical notice');
     assert.equal(f.store.active(1), undefined);
   });
 }
+
+test('stalled historical status does not block signed deliveries or fresh PR discovery', { timeout: 5000 }, async t => {
+  const f = await shepherdFixture(t);
+  const old = f.add(1);
+  f.scheduler.statusPublisher = f.scheduler.shepherd;
+  f.scheduler.shepherd = null;
+  f.scheduler.mergeLaneEnabled = false;
+  const exhausted = f.store.enqueue({ pr: 1, head_sha: old.head_sha, base_ref: 'main', due: 0,
+    reason: 'runner_lost', attempt: 2 }, 2);
+  f.store.update(exhausted.id, { status: 'failed', reason: 'runner_lost_terminal_pending', check_run_id: 91 });
+  const discovered = [];
+  const paginate = f.github.paginate;
+  f.github.paginate = async path => {
+    if (path.includes('/pulls?')) discovered.push(path);
+    return paginate(path);
+  };
+  const sent = Promise.withResolvers(), reply = Promise.withResolvers();
+  let commentRequests = 0;
+  const request = f.github.request;
+  f.github.request = async (method, path, body, guard) => {
+    await guard?.('before_send');
+    if (method === 'POST' && path.endsWith('/issues/1/comments')) {
+      commentRequests++;
+      sent.resolve();
+      return reply.promise;
+    }
+    return request(method, path, body);
+  };
+  const secret = 'fixture-stalled-historical-notice';
+  const server = createWebhookServer({ store: f.store, scheduler: f.scheduler, secret });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const sweep = f.scheduler.serialize(() => f.scheduler.reconcile());
+    await sent.promise;
+    const sweepFinished = await Promise.race([sweep.then(() => true), new Promise(resolve => setImmediate(() => resolve(false)))]);
+    assert.ok(sweepFinished, 'the serialized discovery pass must not await the historical POST');
+
+    const pr = { ...f.prs[0], number: 2, head: { ...f.prs[0].head, sha: sha('b') } };
+    f.prs.push(pr);
+    const body = JSON.stringify({ action: 'opened', number: 2, pull_request: pr, repository: { full_name: f.github.repo } });
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+      headers: { 'x-github-event': 'pull_request', 'x-github-delivery': 'during-historical-notice',
+        'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
+    assert.equal(response.status, 202);
+    await f.scheduler.serialize(() => f.scheduler.reconcile());
+    assert.equal(f.store.active(2)?.head_sha, sha('b'));
+    assert.equal(discovered.length, 2);
+    assert.equal(commentRequests, 1, 'a second sweep cannot duplicate an in-flight historical POST');
+  } finally {
+    reply.resolve({ id: 123 });
+    await f.scheduler.runnerLossNotices;
+    await new Promise(resolve => server.close(resolve));
+  }
+  assert.equal(f.store.shepherdState(1).comment_id, 123);
+});
+
+test('a cold terminal backlog does not spend auth requests during repeated live token 503s', async t => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const calls = [];
+  let healthy = false;
+  const budget = new GitHubBudget({ store: f.store, scope: 'cold-terminal-backlog', now: f.scheduler.now });
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, budget, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method }) => {
+      const path = new URL(url).pathname;
+      calls.push([method, path]);
+      if (path.endsWith('/installation')) return Response.json({ id: 42 });
+      if (path.endsWith('/access_tokens')) return healthy
+        ? Response.json({ token: 'fixture-only-token', expires_at: new Date(5000000).toISOString() })
+        : new Response(null, { status: 503 });
+      if (path.endsWith('/pulls')) return Response.json([]);
+      return Response.json({ id: Number(path.split('/').at(-1)) });
+    } });
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store }) });
+  const initialDue = f.scheduler.now();
+  for (let pr = 1; pr <= 9; pr++) {
+    const row = f.store.enqueue({ pr, head_sha: sha('c'), base_ref: 'main', reason: 'runner_lost', due: initialDue }, 1);
+    f.store.update(row.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
+      check_run_id: 90 + pr, conclusion: 'neutral', finished_at: initialDue });
+  }
+  await f.scheduler.recover();
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(calls, [], 'cold recovery alone makes no auth request');
+  for (let tick = 0; tick < 3; tick++) {
+    f.setNow(f.scheduler.now() + 5000);
+    f.scheduler.reconcileSoon(0);
+    await f.scheduler.tickNow();
+    await f.scheduler.runnerLossDrain;
+  }
+  const lookup = ['GET', `/repos/${github.repo}/installation`], token = ['POST', '/app/installations/42/access_tokens'];
+  assert.deepEqual(calls, [lookup, token, lookup, token, lookup, token], 'only live discovery attempted auth');
+  assert.equal(f.store.get("SELECT count(*) AS n FROM reviews WHERE reason='runner_lost_terminal_pending' AND due_at=?", initialDue).n, 9);
+  healthy = true;
+  f.setNow(f.scheduler.now() + 5000);
+  await f.scheduler.reconcile();
+  await f.scheduler.tickNow();
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(calls.slice(6), [lookup, token, ['GET', `/repos/${github.repo}/pulls`],
+    ...Array.from({ length: 8 }, (_, i) => ['PATCH', `/repos/${github.repo}/check-runs/${91 + i}`])]);
+  assert.equal(f.store.get("SELECT check_run_id FROM reviews WHERE reason='runner_lost_terminal_pending'").check_run_id, 99);
+});
 
 test('historical terminal replay rotates through a small batch and backs off exact checks that still reject it', async t => {
   const f = await fixture(t);
