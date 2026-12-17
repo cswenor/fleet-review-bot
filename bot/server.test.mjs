@@ -226,6 +226,113 @@ test(`production CLI isolates a rejected historical cancellation (truncated body
   }
 });
 
+test('default review-only CLI publishes exhausted runner loss while both check PATCHes fail', { timeout: 10000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'review-runner-loss-cli-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const db = join(root, 'bot.sqlite'), head = 'c'.repeat(40);
+  const store = new Store(db);
+  const now = Date.now();
+  for (const attempt of [1, 2]) {
+    const row = store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: now,
+      reason: 'runner_lost', attempt }, now);
+    store.update(row.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
+      check_run_id: 900 + attempt, conclusion: 'neutral', finished_at: now });
+  }
+  store.close();
+
+  // Redirect only the external transport. The CLI must construct its own
+  // review-only scheduler and publish through its normal reconciliation timer.
+  const preload = join(root, 'transport.mjs');
+  await writeFile(preload, `
+    const repo = '/repos/example-org/example-project';
+    const pr = {number: 1, state: 'open', draft: false, mergeable: null, body: null, labels: [{name: 'hold'}],
+      head: {sha: ${JSON.stringify(head)}, repo: {full_name: 'example-org/example-project'}},
+      base: {ref: 'main', sha: 'd'.repeat(40)}};
+    globalThis.fetch = async (input, {method, body}) => {
+      const url = new URL(input);
+      if (url.hostname !== 'api.github.com') throw new Error('Unexpected non-GitHub fetch');
+      const path = url.pathname;
+      if (method === 'GET' && path === repo + '/installation') return Response.json({id: 42});
+      if (method === 'POST' && path === '/app/installations/42/access_tokens') {
+        return Response.json({token: 'fixture-only-token', expires_at: new Date(Date.now() + 3600000).toISOString()});
+      }
+      if (method === 'GET' && path === repo + '/pulls') return Response.json([pr]);
+      if (method === 'GET' && path === repo + '/pulls/1') return Response.json(pr);
+      if (method === 'GET' && path === repo + '/commits/' + pr.head.sha + '/check-runs') {
+        return Response.json({total_count: 0, check_runs: []});
+      }
+      if (method === 'GET' && path === repo + '/issues/1/comments') return Response.json([]);
+      const payload = body && JSON.parse(body);
+      if (method === 'POST' && path === '/graphql' && payload.query.includes('mergeQueue(')) {
+        return Response.json({data: {repository: {mergeQueue: null}}});
+      }
+      // The independent native hold check still runs in review-only mode.
+      if (payload?.name === 'app-approval' && ((method === 'POST' && path === repo + '/check-runs')
+        || (method === 'PATCH' && path === repo + '/check-runs/903'))) {
+        return Response.json({...payload, id: 903, head_sha: pr.head.sha});
+      }
+      console.log(JSON.stringify({fixtureRequest: method + ' ' + path, body: payload}));
+      if (method === 'PATCH' && [901, 902].some(id => path === repo + '/check-runs/' + id)) {
+        return Response.json({message: 'fixture check rejection'}, {status: 422});
+      }
+      if (method === 'POST' && path === repo + '/issues/1/comments') return Response.json({id: 123});
+      return Response.json({message: 'unexpected fixture request'}, {status: 400});
+    };
+    const interval = globalThis.setInterval;
+    globalThis.setInterval = (fn, delay, ...args) => interval(fn, delay === 5000 ? 20 : delay, ...args);
+  `);
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const child = spawn(process.execPath, ['--import', preload, fileURLToPath(new URL('./server.mjs', import.meta.url))], {
+    env: { PATH: process.env.PATH, REVIEW_BOT_MODE: 'advisory', STATE_ROOT: root,
+      WORK_ROOT: join(root, 'work'), SESSIONS_ROOT: join(root, 'sessions'), PORT: '0',
+      GITHUB_REPOSITORY: 'example-org/example-project', GITHUB_APP_ID: '123',
+      REVIEW_BOT_USER_ID: '124', REVIEW_BOT_LOGIN: 'fixture-review[bot]',
+      BUILDER_BOT_USER_ID: '125', BUILDER_BOT_LOGIN: 'fixture-builder[bot]', REVIEW_APPROVERS: 'fixture-approver:126',
+      GITHUB_WEBHOOK_SECRET: 'fixture-secret', OMP_GATEWAY_TOKEN: 'fixture-gateway-token',
+      GITHUB_APP_PRIVATE_KEY_B64: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'pem' })).toString('base64') },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const stopped = new Promise((resolve, reject) => {
+    child.once('close', resolve); child.once('error', reject);
+  });
+  let output = '';
+  try {
+    await new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error(`CLI did not reconcile:\n${output}`)), 4000);
+      child.stdout.on('data', chunk => {
+        output += chunk;
+        if (output.includes('"event":"reconcile_completed"')) {
+          clearTimeout(deadline);
+          resolve();
+        }
+      });
+      child.stderr.on('data', chunk => { output += chunk; });
+      stopped.then(() => {
+        clearTimeout(deadline);
+        reject(new Error(`CLI exited before reconciling:\n${output}`));
+      }, reject);
+    });
+  } finally {
+    child.kill('SIGTERM');
+    const kill = setTimeout(() => child.kill('SIGKILL'), 1000);
+    try { await stopped; } finally { clearTimeout(kill); }
+  }
+  const writes = output.split('\n').filter(line => line.startsWith('{"fixtureRequest"')).map(line => JSON.parse(line));
+  assert.deepEqual(writes.map(row => row.fixtureRequest).sort(), [
+    'PATCH /repos/example-org/example-project/check-runs/901',
+    'PATCH /repos/example-org/example-project/check-runs/902',
+    'POST /repos/example-org/example-project/issues/1/comments',
+  ]);
+  assert.match(writes.find(row => row.fixtureRequest.startsWith('POST')).body.body,
+    /head `cccccccccccc`[\s\S]*codex-review could not complete.*`runner_lost`.*\/rereview/u);
+  const reopened = new Store(db);
+  try {
+    assert.deepEqual(reopened.all('SELECT check_run_id, attempt, reason FROM reviews ORDER BY attempt').map(row => Object.values(row)),
+      [[901, 1, 'runner_lost_terminal_pending'], [902, 2, 'runner_lost_terminal_pending']]);
+    assert.equal(reopened.shepherdState(1).comment_id, 123);
+  } finally { reopened.close(); }
+});
+
 test('real health exposes rolling per-class SQLite usage and refunds without spending, and faults never report zero', async (t) => {
   const store = new Store(':memory:'); t.after(() => store.close());
   const now = 1000000;

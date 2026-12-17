@@ -67,6 +67,7 @@ export class Scheduler {
     if (!Number.isInteger(reconcileIntervalMs) || reconcileIntervalMs < 60000 || reconcileIntervalMs > 300000) throw new Error('Invalid reconcile interval (60000–300000 ms)');
     Object.assign(this, { store, github, publisher, mirror, verdict, approval, admission, fetch: fetchImpl, runnerUrl, mode, concurrency,
       retentionDays, workRoot, sessionsRoot, now, log, revision, readMergeDrain, reconcileIntervalMs, mergeLaneEnabled, approvalGate });
+    this.statusPublisher = shepherd;
     this.shepherd = mergeLaneEnabled ? shepherd : null;
     this.lastReconcileAt = 0;
     this.lastReconcileOkAt = null;
@@ -1593,7 +1594,13 @@ export class Scheduler {
         if (value.identity !== this.presentationIdentity(pr)) continue;
         pending = this.pendingRestart(pr.number, pr.head.sha);
         let shepherded;
-        if (pending) {
+        if (!this.mergeLaneEnabled && this.#reviewOnlyRunnerLoss(pr)) {
+          // Share the comment writer, not the merge-lane inspection or mutations.
+          await withRequestPhase('status', pr.number, () => withGitHubPriority('presentation', () =>
+            this.statusPublisher.publishStatus(pr.number, statusBody({
+              headSha: pr.head.sha, failedReason: 'runner_lost',
+            }), null, this.presentationGuard(pr, null, { allowExhaustedRunnerLoss: true }))));
+        } else if (pending) {
           // A permanently rejected terminal PATCH must not hide exhausted
           // runner loss. Only the status comment proceeds, not review or labels.
           if (!this.#exhaustedRunnerLoss(pending) || !inspection) continue;
@@ -1643,6 +1650,12 @@ export class Scheduler {
       reason: sanitize(error.reason ?? error.code, { limit: 100 }),
       priority: error.priority, retryAt: error.retryAt });
     return true;
+  }
+  #reviewOnlyRunnerLoss(pr) {
+    if (!this.statusPublisher || this.store.active(pr.number)) return false;
+    const failed = this.store.exhaustedFailure(pr.number, pr.head.sha);
+    return ['runner_lost_terminal_pending', 'runner_lost'].includes(failed?.reason)
+      && failed.id > (this.store.latest(pr.number, pr.head.sha)?.id ?? 0);
   }
   async *preparePresentations(candidates) {
     this.presentationPreparations++;
