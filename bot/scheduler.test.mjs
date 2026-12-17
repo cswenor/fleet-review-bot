@@ -1269,9 +1269,39 @@ test('delayed synchronize for an old head does not cancel a publishing live head
   } finally { release.resolve(); }
   await Promise.all([polling, f.scheduler.operations]);
   assert.deepEqual(published, [row.head_sha]);
-  assert.equal(f.store.latest(1).id, row.id, 'the old head was not queued again');
+  assert.deepEqual(f.store.all('SELECT id FROM reviews WHERE pr=1 ORDER BY id').map(({ id }) => id),
+    [old.id, row.id], 'the old head was not queued again');
   assert.equal(f.store.review(row.id).status, 'completed');
   assert.equal(f.store.get('SELECT state FROM deliveries WHERE id=?', 'delayed-synchronize').state, 'processed');
+});
+
+test('a push back to the active head during synchronize validation preserves its review', async t => {
+  const f = await fixture(t);
+  const pr = { ...await f.github.request(), number: 1 };
+  const row = await f.scheduler.enqueue({ pr: 1, head_sha: pr.head.sha, base_ref: 'main', due: 0, reason: 'opened' });
+  let live = { ...pr, head: { ...pr.head, sha: sha('b') } };
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  f.github.request = async () => {
+    const snapshot = live;
+    entered.resolve();
+    await release.promise;
+    return snapshot;
+  };
+  const deliver = id => {
+    f.store.receiveDelivery(id, 'pull_request', minimalPayload({
+      repository: { full_name: f.github.repo }, action: 'synchronize', pull_request: live,
+    }), f.scheduler.now());
+    return f.scheduler.processDelivery(id);
+  };
+  const first = deliver('new-head');
+  await entered.promise;
+  live = pr;
+  const second = deliver('return-to-active-head');
+  release.resolve();
+  await Promise.all([first, second]);
+
+  assert.equal(f.store.active(1)?.id, row.id);
+  assert.deepEqual(f.store.all('SELECT head_sha FROM reviews WHERE pr=1').map(({ head_sha }) => head_sha), [row.head_sha]);
 });
 
 test('a blocked maintenance queue does not prevent tick execution polling and refill', async t => {
@@ -2359,6 +2389,46 @@ for (const phase of ['approval', 'evidence', 'budget']) {
     assert.equal(evidenceWrites, 1);
   });
 }
+
+test('a synchronize received during the final PR read prevents stale finding settlement', async (t) => {
+  const f = await fixture(t);
+  const { target } = sameHeadPrior(f);
+  const row = publicationRow(f);
+  const priorFindings = f.store.findings(1, true);
+  const report = { ...verdictReport(f), priorFindings, priorFindingIds: [target],
+    findings: [{ ...priorFindings[0], status: 'resolved', resolution_reason: 'Added a guard at a.mjs:4' }] };
+  f.store.publicationIntent(row, report);
+  const original = await f.github.request();
+  let live = original;
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  f.scheduler.publisher.completed = async () => {
+    f.github.request = async () => {
+      // The final publication GET took its snapshot before the new push.
+      const snapshot = live;
+      entered.resolve();
+      await release.promise;
+      return snapshot;
+    };
+    return 'success';
+  };
+  const publication = f.scheduler.serialize(() => f.scheduler.publishNow(row, report));
+  const result = publication.catch(error => {
+    if (error.message !== 'publication_cancelled') throw error;
+  });
+  await entered.promise;
+  live = { ...original, head: { ...original.head, sha: sha('b') } };
+  f.store.receiveDelivery('new-head-during-final-get', 'pull_request', minimalPayload({
+    repository: { full_name: f.github.repo }, action: 'synchronize',
+    pull_request: { ...live, number: 1 },
+  }), f.scheduler.now());
+  const delivery = f.scheduler.processDelivery('new-head-during-final-get');
+  release.resolve();
+  await Promise.all([result, delivery]);
+
+  assert.deepEqual(f.store.findings(1, true).map(({ id }) => id), [target]);
+  assert.equal(f.store.review(row.id).status, 'cancelled');
+  assert.equal(f.store.active(1)?.head_sha, live.head.sha);
+});
 
 test('a late PR description edit cannot settle a judged same-head fix', async (t) => {
   const f = await fixture(t);
