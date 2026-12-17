@@ -813,9 +813,18 @@ export class Scheduler {
   start(row) {
     return withGitHubPriority(this.reviewGitHubPriority(row), () => withoutRequestMetrics(() => this.#startNow(row)));
   }
+  #runnerLossRetry(row) {
+    if (row.attempt !== 2) return false;
+    // The replacement can absorb /rereview and change its reason. Its
+    // predecessor retains the loss marker before and after the terminal PATCH.
+    const prior = this.store.get(`SELECT head_sha, attempt, status, reason FROM reviews
+      WHERE pr=? AND id<? ORDER BY id DESC LIMIT 1`, row.pr, row.id);
+    return prior?.head_sha === row.head_sha && prior.attempt === 1 && prior.status === 'failed'
+      && ['runner_lost_terminal_pending', 'runner_lost'].includes(prior.reason);
+  }
   async #startNow(row) {
     if (this.frozenCarrier(row.pr)) return;
-    if (row.reason === 'runner_lost' && this.mergeLaneEnabled && this.approval && this.store.armedApproval(row.pr)) {
+    if (this.mergeLaneEnabled && this.approval && this.store.armedApproval(row.pr) && this.#runnerLossRetry(row)) {
       // A crashed loss handler may have committed the retry before revoking
       // legacy auto-merge. Keep it queued until the durable receipt is cleared.
       try {
@@ -823,6 +832,12 @@ export class Scheduler {
           if (this.store.armedApproval(row.pr)) await this.disarm(row.pr);
         });
       } catch (error) {
+        const current = this.store.review(row.id);
+        if (current?.status === 'queued') {
+          const until = this.now() + 60000;
+          this.store.update(row.id, { due_at: Math.max(current.due_at, until,
+            Number.isSafeInteger(error.retryAt) ? error.retryAt : 0) });
+        }
         this.log({ event: 'runner_loss_retry_disarm_failed', review: row.id, cause: safeErrorCause(error) });
         return;
       }

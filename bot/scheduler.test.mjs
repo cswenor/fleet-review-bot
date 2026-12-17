@@ -2918,10 +2918,53 @@ test('runner loss survives an exit before legacy disarm; recovery fences the ret
   assert.ok(reader.armedApproval(1));
   restored = true;
   await restarted.executionPump();
+  assert.deepEqual(starts, [], 'revocation failure backs off the queued retry');
+  f.setNow(f.scheduler.now() + 60000);
+  await restarted.executionPump();
   assert.equal(reader.armedApproval(1), undefined);
   assert.equal(reader.active(1).id, retry.id);
   assert.equal(reader.review(retry.id).check_run_id, 92);
   assert.equal(starts.length, 1);
+});
+
+test('a comment absorbed by the same queued runner-loss retry cannot bypass armed revocation', async t => {
+  const f = await fixture(t);
+  const native = nativeApprovalFixture(f);
+  armReceipt(f, native);
+  native.pr.user = { id: 123 };
+  const first = f.store.enqueue({ pr: 1, head_sha: native.pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 2);
+  const lost = f.store.update(first.id, { status: 'running', check_run_id: 91, run_id: 'lost' });
+  f.github.graphql = async () => { throw new Error('revocation unavailable'); };
+  f.scheduler.fetch = async () => ({ status: 404 });
+  await assert.rejects(f.scheduler.poll(lost), /revocation unavailable/u);
+  const retry = f.store.active(1);
+  await f.scheduler.commentRereview({ pr: 1, due: f.scheduler.now(), commenter: native.pr.user });
+  assert.equal(f.store.active(1).id, retry.id);
+  assert.equal(f.store.review(retry.id).reason, 'comment_rereview');
+  await f.scheduler.executionPump();
+  assert.ok(f.store.armedApproval(1));
+  assert.equal(f.store.review(retry.id).check_run_id, null);
+  assert.equal(f.store.review(retry.id).status, 'queued');
+  assert.equal(f.calls.some(([method]) => method === 'POST'), false);
+});
+
+test('a failed runner-loss retry revocation does not starve another queued PR with one start slot', async t => {
+  const f = await fixture(t, { concurrency: 1 });
+  const native = nativeApprovalFixture(f);
+  armReceipt(f, native);
+  const first = f.store.enqueue({ pr: 1, head_sha: native.pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 2);
+  const lost = f.store.update(first.id, { status: 'running', check_run_id: 91, run_id: 'lost' });
+  f.github.graphql = async () => { throw new Error('revocation unavailable'); };
+  const fetch = f.scheduler.fetch;
+  f.scheduler.fetch = async (url, options) => options.method === 'GET' ? { status: 404 } : fetch(url, options);
+  await assert.rejects(f.scheduler.poll(lost), /revocation unavailable/u);
+  const retry = f.store.active(1);
+  const other = f.store.enqueue({ pr: 2, head_sha: retry.head_sha, base_ref: 'main', due: 0, reason: 'synchronize' }, f.scheduler.now() + 1);
+  await f.scheduler.executionPump();
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(retry.id).check_run_id, null);
+  assert.equal(f.store.review(other.id).status, 'running');
+  assert.ok(f.store.armedApproval(1));
 });
 
 test('armed reconcile retains a receipt until revocation is observed, not just acknowledged', async (t) => {
@@ -3643,6 +3686,44 @@ test('cold shared auth does not transfer an ordinary quota deadline onto either 
   assert.deepEqual(paths, [`/repos/${f.github.repo}/installation`]);
   assert.deepEqual([f.store.review(carrier.id).due_at, f.store.review(ordinary.id).due_at], [7, 8]);
   assert.deepEqual(failures, [carrier.id, ordinary.id]);
+});
+
+test('two due runner-loss terminal rows do not inherit cold auth HTTP 429 as a PATCH deadline', async t => {
+  const f = await fixture(t);
+  const paths = [];
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async url => {
+      const path = new URL(url).pathname;
+      paths.push(path);
+      if (path.endsWith('/installation')) return Response.json({ id: 42 });
+      if (path.endsWith('/access_tokens')) return f.scheduler.now() < 1120000
+        ? Response.json({ message: 'rate limited' }, { status: 429, headers: { 'Retry-After': '120' } })
+        : Response.json({ token: 'fixture-installation-token', expires_at: new Date(5000000).toISOString() });
+      if (path.includes('/check-runs/')) return Response.json({});
+      assert.fail(`unexpected wire request: ${path}`);
+    } });
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store }) });
+  const rows = [1, 2].map(pr => {
+    const row = f.store.enqueue({ pr, head_sha: sha('c'), base_ref: 'main', due: pr, reason: 'synchronize' }, pr);
+    return f.store.update(row.id, { status: 'failed', conclusion: 'neutral', check_run_id: 90 + pr,
+      reason: 'runner_lost_terminal_pending' });
+  });
+  await f.scheduler.recover();
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(paths, [`/repos/${f.github.repo}/installation`, '/app/installations/42/access_tokens']);
+  assert.equal(github.retryAt, f.scheduler.now() + 120000);
+  assert.deepEqual(rows.map(row => {
+    const { reason, due_at } = f.store.review(row.id);
+    return [reason, due_at];
+  }), [['runner_lost_terminal_pending', 1], ['runner_lost_terminal_pending', 2]]);
+  f.setNow(github.retryAt);
+  await f.scheduler.recover();
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(paths.filter(path => path.includes('/check-runs/')),
+    [91, 92].map(id => `/repos/${f.github.repo}/check-runs/${id}`));
+  assert.deepEqual(rows.map(row => f.store.review(row.id).reason), ['runner_lost', 'runner_lost']);
 });
 
 for (const failing of ['receipt', 'budget reservation']) {

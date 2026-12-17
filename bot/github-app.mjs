@@ -30,8 +30,10 @@ export function githubRequestRetryable(error, method, path) {
   // response nor its quota deadline belongs to the target request.
   if (request?.method !== method || request.path !== path || request.authFailure
     || error.reason === 'github_budget_accounting_unavailable') return false;
-  return remoteFailure(request) || (request.notDispatched
-    && ['github_rate_limited', 'github_budget_deferred'].includes(error.code) && Number.isSafeInteger(error.retryAt));
+  // A client-wide rate window can come from auth or any other request. It
+  // already gates dispatch; don't copy it into a target's durable deadline.
+  return remoteFailure(request) || (request.notDispatched && !request.localBackoff
+    && error.code === 'github_budget_deferred' && Number.isSafeInteger(error.retryAt));
 }
 
 function transportFailure(error, method, path, signal, status) {
