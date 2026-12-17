@@ -342,7 +342,7 @@ export class Scheduler {
         revocation = signed;
       }
     } finally {
-      if (!revocation && !pendingTerminal) charge();
+      if (!revocation && !pendingTerminal && terminalReviewId === null) charge();
     }
     if (deferred) return;
     if (pendingTerminal) {
@@ -357,8 +357,11 @@ export class Scheduler {
     }
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
     this.dirtyDelivery(delivery.event, payload);
-    if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined) === false) return;
+    // A settled hold still cannot spend an attempt on a locally blocked GET.
+    const chargeOnDispatch = revocation || (terminalReviewId !== null && !pendingTerminal);
+    if (await this.approvalGate?.delivery(delivery.event, payload, chargeOnDispatch ? charge : undefined) === false) return;
     if (pendingTerminal) return;
+    if (terminalReviewId !== null) charge();
     const pr = payload.pull_request;
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {

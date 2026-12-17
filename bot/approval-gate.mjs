@@ -335,7 +335,7 @@ export class ApprovalGate {
       && (isDismissal(event, payload) || isHoldAddition(event, payload));
   }
 
-  async delivery(event, payload, chargeRevocationAttempt) {
+  async delivery(event, payload, chargeAttempt) {
     if (payload.repository?.full_name !== this.github.repo) return;
     let number;
     let head = payload.pull_request?.head?.sha;
@@ -371,14 +371,14 @@ export class ApprovalGate {
         const path = `${this.base}/pulls/${number}`;
         let pr;
         try {
-          pr = await this.github.request('GET', path, undefined, undefined, { onDispatch: chargeRevocationAttempt });
+          pr = await this.github.request('GET', path, undefined, undefined, { onDispatch: chargeAttempt });
         } catch (error) {
           // Classify only the first live lookup, before fallback can replace its error.
-          if (chargeRevocationAttempt && githubRequestNotDispatched(error, 'GET', path)
+          if (chargeAttempt && githubRequestNotDispatched(error, 'GET', path)
             && (error.serverBackoff || error.code === 'github_rate_limited')) return false;
           throw error;
         }
-        chargeRevocationAttempt?.();
+        chargeAttempt?.();
         if (nativeAction && pr?.number !== number) throw new Error('Mismatched approval-gate PR identity');
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
@@ -397,7 +397,7 @@ export class ApprovalGate {
         }
       }
     } catch (error) {
-      chargeRevocationAttempt?.(); // Ordinary failures still count before fallback runs.
+      chargeAttempt?.(); // Ordinary failures still count before fallback runs.
       if (event === 'merge_group') {
         await this.revokeKnown([payload.merge_group?.head_sha].filter((sha) => SHA.test(sha)), 'unverified_synthetic');
       } else {

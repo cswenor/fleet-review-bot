@@ -2507,6 +2507,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
   'description-during-run-then-loss-native', 'description-during-run-then-loss-sync',
   'description-during-run-then-loss-sync-pending', 'description-during-run-then-loss-sync-stale',
   'description-during-run-then-loss-sync-backoff',
+  'description-during-run-then-loss-sync-settled-backoff',
   'description-during-run-then-loss-sync-explicit-queued', 'description-during-run-then-loss-sync-explicit-completed',
   'description-during-run-then-loss-sync-explicit-first',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
@@ -2631,6 +2632,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
 }
 async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
   const stale = scenario === 'stale', backoff = scenario === 'backoff';
+  const settledBackoff = scenario === 'settled-backoff';
   const started = Promise.withResolvers(), unavailable = Promise.withResolvers();
   const lostAt = f.scheduler.now();
   let patches = 0, approvalChecks = 0;
@@ -2641,7 +2643,11 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
     privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
     fetchImpl: async (url, { method, body }) => {
       if (method === 'GET') {
-        assert.equal(new URL(url).pathname, `/repos/${github.repo}/pulls/${pr.number}`);
+        const path = new URL(url).pathname;
+        if (settledBackoff && path === `/repos/${github.repo}`) {
+          return new Response('unavailable', { status: 503, headers: { 'Retry-After': '90' } });
+        }
+        assert.equal(path, `/repos/${github.repo}/pulls/${pr.number}`);
         return Response.json(pr);
       }
       assert.equal(method, 'PATCH');
@@ -2651,7 +2657,7 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
       if (++patches === 1) {
         started.resolve();
         await unavailable.promise;
-        return new Response('unavailable', { status: 503, headers: backoff ? { 'Retry-After': '90' } : {} });
+        if (!settledBackoff) return new Response('unavailable', { status: 503, headers: backoff ? { 'Retry-After': '90' } : {} });
       }
       terminalSettled = true;
       return Response.json({ id: lost.check_run_id });
@@ -2689,9 +2695,28 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
     if (!backoff) await deliver();
     assert.equal(f.store.active(pr.number)?.id, explicit?.id, 'cannot queue a review while the terminal check is in flight');
     if (explicit) assert.equal(f.store.review(explicit.id).due_at, explicit.due_at, 'intake cannot delay an earlier /rereview');
+    if (settledBackoff) {
+      await assert.rejects(github.request('GET', `/repos/${github.repo}`, undefined, undefined, { retryServerErrors: false }), /503/);
+      assert.equal(budget.serverBackoffActive(), true);
+    }
   } finally {
     unavailable.resolve();
     await drain;
+  }
+  if (settledBackoff) {
+    assert.equal(f.store.review(lost.id).reason, 'runner_lost', 'the already dispatched PATCH settled during shared backoff');
+    Object.assign(f.scheduler, { github, approvalGate: makeGate(f.store) });
+    for (const elapsed of [15000, 30000, 45000, 60000, 75000]) {
+      f.setNow(lostAt + elapsed);
+      await f.scheduler.retryReceivedNow();
+    }
+    assert.equal(approvalChecks, 0);
+    f.setNow(lostAt + 90000);
+    await f.scheduler.retryReceivedNow();
+    assert.equal(approvalChecks, 1, 'locally blocked approval reads cannot exhaust the held delivery');
+    const fresh = f.store.active(pr.number);
+    assert.deepEqual(fresh && [fresh.reason, fresh.attempt, fresh.head_sha], ['synchronize', 1, lost.head_sha]);
+    return;
   }
   if (backoff) {
     assert.equal(budget.serverBackoffActive(), true, 'the PATCH and approval gate share one budget');
