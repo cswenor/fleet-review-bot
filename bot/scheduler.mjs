@@ -671,6 +671,7 @@ export class Scheduler {
   async #finishFailedTerminal(row) {
     if (this.frozenCarrier(row.pr)) return;
     const runnerLost = row.reason === 'runner_lost_terminal_pending';
+    if (runnerLost && this.now() < row.due_at) return;
     if (!runnerLost && row.allow_draft && !this.#canRerunDraft(row)) {
       this.store.update(row.id, { reason: 'native_rerequest_origin_unverified' });
       return;
@@ -699,6 +700,16 @@ export class Scheduler {
         });
       } else this.store.update(row.id, { reason, conclusion });
     } catch (error) {
+      if (runnerLost && row.check_run_id && this.github && !this.github.budgetFailure) {
+        const path = `/repos/${this.github.repo}/check-runs/${row.check_run_id}`;
+        if (githubRequestRejected(error, 'PATCH', path, 422) || githubRequestRejected(error, 'PATCH', path, 404)) {
+          // A check-specific rejection must not block startup or unrelated maintenance.
+          // Keep the original write pending, using this failed row's due_at for the next PATCH.
+          this.store.update(row.id, { due_at: this.now() + 60000 });
+          this.log({ event: 'runner_lost_terminal_rejected', review: row.id });
+          return;
+        }
+      }
       if (!(['github_rate_limited', 'github_budget_deferred'].includes(error.code) && Number.isSafeInteger(error.retryAt))
         && error.message !== 'github_timeout' && !(error.github?.status >= 500 && error.github.status <= 599)) throw error;
       this.log({ event: `${reason}_terminal_deferred`, review: row.id });
