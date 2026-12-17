@@ -65,11 +65,6 @@ export function statusLines({ number, conflicting, behindBy, update, active, rev
   return lines;
 }
 export function statusBody(facts) {
-  if (facts.historicalRunnerLoss) {
-    return [STATUS_MARKER, `The final automatic \`codex-review\` attempt for head \`${facts.headSha.slice(0, 12)}\` lost its runner (\`runner_lost\`).`,
-      'This notice records that failed review cycle, not the current review status.',
-      'If another review is still needed, comment `/rereview` or re-run the codex-review check.'].join('\n');
-  }
   return sanitize([STATUS_MARKER, `**What this PR is waiting on** (head \`${facts.headSha.slice(0, 12)}\`)`, '',
     ...statusLines(facts).map((line) => '- ' + line), '', '_The review bot edits this comment in place whenever this changes._'].join('\n'), { secrets: facts.secrets ?? [] });
 }

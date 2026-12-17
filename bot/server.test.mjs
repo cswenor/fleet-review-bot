@@ -226,7 +226,7 @@ test(`production CLI isolates a rejected historical cancellation (truncated body
   }
 });
 
-test('default review-only CLI publishes exhausted runner loss while both check PATCHes fail', { timeout: 10000 }, async (t) => {
+test('default review-only CLI recovers exact runner-loss checks without a PR comment', { timeout: 10000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'review-runner-loss-cli-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const db = join(root, 'bot.sqlite'), head = 'c'.repeat(40);
@@ -240,8 +240,8 @@ test('default review-only CLI publishes exhausted runner loss while both check P
   }
   store.close();
 
-  // Redirect only the external transport. The CLI must construct its own
-  // review-only scheduler and publish through its normal reconciliation timer.
+  // Redirect only external transport. Exercise cold startup, live discovery
+  // warming installation auth, and the normal review-only reconciliation timer.
   const preload = join(root, 'transport.mjs');
   await writeFile(preload, `
     const repo = '/repos/example-org/example-project';
@@ -272,10 +272,10 @@ test('default review-only CLI publishes exhausted runner loss while both check P
         return Response.json({...payload, id: 903, head_sha: pr.head.sha});
       }
       console.log(JSON.stringify({fixtureRequest: method + ' ' + path, body: payload}));
-      if (method === 'PATCH' && [901, 902].some(id => path === repo + '/check-runs/' + id)) {
+      if (method === 'PATCH' && path === repo + '/check-runs/901') {
         return Response.json({message: 'fixture check rejection'}, {status: 422});
       }
-      if (method === 'POST' && path === repo + '/issues/1/comments') return Response.json({id: 123});
+      if (method === 'PATCH' && path === repo + '/check-runs/902') return Response.json({id: 902});
       return Response.json({message: 'unexpected fixture request'}, {status: 400});
     };
     const interval = globalThis.setInterval;
@@ -300,10 +300,10 @@ test('default review-only CLI publishes exhausted runner loss while both check P
   let progress, deadline;
   try {
     await new Promise((resolve, reject) => {
-      deadline = setTimeout(() => reject(new Error(`CLI did not settle the notice and defer both checks:\n${output}`)), 4000);
+      deadline = setTimeout(() => reject(new Error(`CLI did not settle check 902 and defer check 901:\n${output}`)), 4000);
       progress = setInterval(() => {
-        if (observed.shepherdState(1)?.comment_id === 123
-          && observed.get('SELECT count(*) AS n FROM reviews WHERE due_at>finished_at').n === 2) resolve();
+        if (observed.get('SELECT due_at>finished_at AS deferred FROM reviews WHERE check_run_id=901')?.deferred === 1
+          && observed.get('SELECT reason FROM reviews WHERE check_run_id=902')?.reason === 'runner_lost') resolve();
       }, 20);
       child.stdout.on('data', chunk => { output += chunk; });
       child.stderr.on('data', chunk => { output += chunk; });
@@ -321,15 +321,15 @@ test('default review-only CLI publishes exhausted runner loss while both check P
   assert.deepEqual(writes.map(row => row.fixtureRequest).sort(), [
     'PATCH /repos/example-org/example-project/check-runs/901',
     'PATCH /repos/example-org/example-project/check-runs/902',
-    'POST /repos/example-org/example-project/issues/1/comments',
   ]);
-  assert.match(writes.find(row => row.fixtureRequest.startsWith('POST')).body.body,
-    /final automatic `codex-review` attempt for head `cccccccccccc` lost its runner \(`runner_lost`\)[\s\S]*not the current review status[\s\S]*\/rereview/u);
+  for (const { body } of writes) {
+    assert.deepEqual([body.status, body.conclusion, body.output.summary], ['completed', 'neutral', 'runner_lost']);
+  }
   const reopened = new Store(db);
   try {
     assert.deepEqual(reopened.all('SELECT check_run_id, attempt, reason FROM reviews ORDER BY attempt').map(row => Object.values(row)),
-      [[901, 1, 'runner_lost_terminal_pending'], [902, 2, 'runner_lost_terminal_pending']]);
-    assert.equal(reopened.shepherdState(1).comment_id, 123);
+      [[901, 1, 'runner_lost_terminal_pending'], [902, 2, 'runner_lost']]);
+    assert.equal(reopened.shepherdState(1), undefined);
   } finally { reopened.close(); }
 });
 

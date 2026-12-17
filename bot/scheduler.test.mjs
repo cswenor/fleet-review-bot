@@ -4228,138 +4228,31 @@ for (const newerFailure of [true, false]) {
   });
 }
 
-test('an exhausted runner loss reports recovery instructions while its exact check keeps rejecting replay', async t => {
+test('conflict labels reconcile while an exhausted exact terminal check remains pending', async t => {
   const f = await shepherdFixture(t);
   const old = f.add(1);
+  const pr = f.prs[0];
   const exhausted = f.store.enqueue({ pr: 1, head_sha: old.head_sha, base_ref: 'main', due: 0,
     reason: 'runner_lost', attempt: 2 }, f.scheduler.now());
-  const lost = f.store.update(exhausted.id, { status: 'running', run_id: 'lost', check_run_id: 91 });
-  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-  const writes = [];
-  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
-    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
-    fetchImpl: async (url, { method }) => {
-      writes.push([method, new URL(url).pathname]);
-      return Response.json({ message: 'check cannot be updated' }, { status: 422 });
-    } });
-  github.cachedToken = { token: 'fixture-installation-token', expiresAt: 5000000 };
+  f.store.update(exhausted.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
+    check_run_id: 91, conclusion: 'neutral' });
   const request = f.github.request;
   f.github.request = async (method, path, body, guard) => {
-    if (path.includes('/check-runs/')) return github.request(method, path, body, guard);
     await guard?.('before_send');
     return request(method, path, body);
   };
-  f.scheduler.publisher = new Publisher({ github: f.github, store: f.store });
-  f.scheduler.fetch = async () => ({ status: 404 });
-  await f.scheduler.poll(lost);
-  await f.scheduler.runnerLossDrain;
+  pr.mergeable = false;
   await f.scheduler.reconcile();
-  await f.scheduler.runnerLossNotices;
-  const comment = f.api.find(call => call.method === 'POST' && call.path.endsWith('/issues/1/comments'));
-  assert.match(comment?.body.body ?? '', /lost its runner \(`runner_lost`\)[\s\S]*not the current review status[\s\S]*\/rereview/u);
-  assert.doesNotMatch(comment.body.body, /waiting on|edits this comment/u);
-  assert.doesNotMatch(comment.body.body, /F1/u);
-  f.setNow(f.scheduler.now() + 60000);
-  await f.scheduler.tick();
-  await f.scheduler.runnerLossDrain;
-  assert.deepEqual(writes, Array.from({ length: 2 }, () => ['PATCH', `/repos/${f.github.repo}/check-runs/91`]));
+  const labels = `/repos/${f.github.repo}/issues/1/labels`;
+  assert.deepEqual(f.api.find(call => call.method === 'POST' && call.path === labels)?.body, { labels: ['needs-update'] });
+
+  pr.labels = [{ name: 'needs-update' }];
+  pr.mergeable = true;
+  await f.scheduler.reconcile();
+  assert.ok(f.api.some(call => call.method === 'DELETE' && call.path === `${labels}/needs-update`));
+  assert.equal(f.api.some(call => ['POST', 'PATCH'].includes(call.method) && call.path.includes('/comments')), false);
   assert.equal(f.store.review(exhausted.id).reason, 'runner_lost_terminal_pending');
   assert.equal(f.store.active(1), undefined);
-  assert.equal(f.store.get('SELECT MAX(id) AS id FROM reviews WHERE pr=1').id, exhausted.id);
-});
-
-for (const draft of [false, true]) {
-  test(`a fresh native rerequest on an open ${draft ? 'authorized draft' : 'non-draft'} does not hide a historical failure`, async t => {
-    const f = await shepherdFixture(t);
-    const old = f.add(1);
-    f.prs[0].draft = draft;
-    f.scheduler.statusPublisher = f.scheduler.shepherd;
-    f.scheduler.shepherd = null;
-    f.scheduler.mergeLaneEnabled = false;
-    const origin = f.store.recordRerequest('original', old.head_sha, 1);
-    f.store.bindRerequest(origin.id, 1, { verified: draft });
-    f.store.run('UPDATE rerequests SET next_attempt_at=? WHERE id=?', f.scheduler.now() + 60000, origin.id);
-    const exhausted = f.store.enqueue({ pr: 1, head_sha: old.head_sha, base_ref: 'main', due: 0,
-      reason: 'runner_lost', attempt: 2, allowDraft: draft }, 2);
-    f.store.update(exhausted.id, { status: 'failed', reason: 'runner_lost_terminal_pending', check_run_id: 91 });
-    const requested = f.store.recordRerequest('fresh', old.head_sha, 3);
-    f.store.bindRerequest(requested.id, 1, { verified: true });
-    const request = f.github.request;
-    f.github.request = async (method, path, body, guard) => {
-      await guard?.('before_send');
-      return request(method, path, body);
-    };
-    await f.scheduler.reconcile();
-    await f.scheduler.runnerLossNotices;
-    const current = f.store.active(1);
-    assert.deepEqual([current.head_sha, current.attempt, current.rerequest_watermark], [old.head_sha, 1, requested.id]);
-    assert.equal(f.store.get('SELECT satisfied_by_review_id FROM rerequests WHERE id=?', requested.id).satisfied_by_review_id, null);
-    const comments = () => f.api.filter(({ method, path }) => method !== 'GET' && path.includes('/comments'));
-    assert.equal(comments().length, 1);
-    assert.match(comments()[0].body.body, /lost its runner.*\nThis notice records that failed review cycle, not the current review status\./u);
-    f.store.update(current.id, { status: 'completed', conclusion: 'success', bot_revision: sha('f'),
-      result_json: JSON.stringify({ result: { pass: true }, verdict: { decision: 'approve' } }) });
-    f.store.satisfyRerequests(f.store.review(current.id));
-    await f.scheduler.reconcile();
-    await f.scheduler.runnerLossNotices;
-    assert.equal(comments().length, 1, 'a later result does not need to rewrite a historical notice');
-    assert.equal(f.store.active(1), undefined);
-  });
-}
-
-test('stalled historical status does not block signed deliveries or fresh PR discovery', { timeout: 5000 }, async t => {
-  const f = await shepherdFixture(t);
-  const old = f.add(1);
-  f.scheduler.statusPublisher = f.scheduler.shepherd;
-  f.scheduler.shepherd = null;
-  f.scheduler.mergeLaneEnabled = false;
-  const exhausted = f.store.enqueue({ pr: 1, head_sha: old.head_sha, base_ref: 'main', due: 0,
-    reason: 'runner_lost', attempt: 2 }, 2);
-  f.store.update(exhausted.id, { status: 'failed', reason: 'runner_lost_terminal_pending', check_run_id: 91 });
-  const discovered = [];
-  const paginate = f.github.paginate;
-  f.github.paginate = async path => {
-    if (path.includes('/pulls?')) discovered.push(path);
-    return paginate(path);
-  };
-  const sent = Promise.withResolvers(), reply = Promise.withResolvers();
-  let commentRequests = 0;
-  const request = f.github.request;
-  f.github.request = async (method, path, body, guard) => {
-    await guard?.('before_send');
-    if (method === 'POST' && path.endsWith('/issues/1/comments')) {
-      commentRequests++;
-      sent.resolve();
-      return reply.promise;
-    }
-    return request(method, path, body);
-  };
-  const secret = 'fixture-stalled-historical-notice';
-  const server = createWebhookServer({ store: f.store, scheduler: f.scheduler, secret });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  try {
-    const sweep = f.scheduler.serialize(() => f.scheduler.reconcile());
-    await sent.promise;
-    const sweepFinished = await Promise.race([sweep.then(() => true), new Promise(resolve => setImmediate(() => resolve(false)))]);
-    assert.ok(sweepFinished, 'the serialized discovery pass must not await the historical POST');
-
-    const pr = { ...f.prs[0], number: 2, head: { ...f.prs[0].head, sha: sha('b') } };
-    f.prs.push(pr);
-    const body = JSON.stringify({ action: 'opened', number: 2, pull_request: pr, repository: { full_name: f.github.repo } });
-    const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
-      headers: { 'x-github-event': 'pull_request', 'x-github-delivery': 'during-historical-notice',
-        'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
-    assert.equal(response.status, 202);
-    await f.scheduler.serialize(() => f.scheduler.reconcile());
-    assert.equal(f.store.active(2)?.head_sha, sha('b'));
-    assert.equal(discovered.length, 2);
-    assert.equal(commentRequests, 1, 'a second sweep cannot duplicate an in-flight historical POST');
-  } finally {
-    reply.resolve({ id: 123 });
-    await f.scheduler.runnerLossNotices;
-    await new Promise(resolve => server.close(resolve));
-  }
-  assert.equal(f.store.shepherdState(1).comment_id, 123);
 });
 
 test('a cold terminal backlog does not spend auth requests during repeated live token 503s', async t => {
