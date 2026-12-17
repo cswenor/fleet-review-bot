@@ -1355,14 +1355,14 @@ test('off mode ignores enqueue and reconcile', async (t) => {
   await f.scheduler.reconcile(); await f.scheduler.tick(); assert.equal(f.store.counts().queued, 0);
 });
 
-test('lost runner is neutral and re-enqueued only once', async (t) => {
+test('lost runner fails the original check and is re-enqueued only once', async (t) => {
   const f = await fixture(t);
   const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'opened' });
   const running = f.store.update(row.id, { status: 'running', run_id: '1-aaaaaaaaaaaa-12345678' });
   f.scheduler.fetch = async () => ({ status: 404 });
   await f.scheduler.poll(running);
   await f.scheduler.runnerLossDrain;
-  assert.equal(f.store.review(row.id).reason, 'runner_lost');
+  assert.deepEqual([f.store.review(row.id).reason, f.store.review(row.id).conclusion], ['runner_lost', 'failure']);
   assert.equal(f.store.active(1).attempt, 2);
 });
 
@@ -2906,15 +2906,27 @@ test('runner loss survives an exit before legacy disarm; recovery fences the ret
 
   afterRestart = true;
   const terminals = [], starts = [];
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const checkGitHub = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      terminals.push([method, new URL(url).pathname, JSON.parse(body).conclusion, Boolean(reader.armedApproval(1))]);
+      return restored ? Response.json({ id: 91 }) : new Response('check unavailable', { status: 503 });
+    } });
+  checkGitHub.cachedToken = { token: 'fixture-token', expiresAt: f.scheduler.now() + 3600000 };
+  const publisher = new Publisher({ github: checkGitHub, store: reader, now: f.scheduler.now });
+  const startedAt = f.scheduler.now();
   const restarted = new Scheduler({ store: reader, github: f.github, now: f.scheduler.now, mirror: f.scheduler.mirror,
     workRoot: join(f.root, 'work'), sessionsRoot: join(f.root, 'sessions'), approval: new Approval({ github: f.github, store: reader }),
     publisher: { ...f.scheduler.publisher, queued: async row => reader.update(row.id, { check_run_id: 92 }),
-      terminal: async row => terminals.push(row.check_run_id) },
+      terminal: publisher.terminal.bind(publisher) },
     fetchImpl: async (url, { method }) => { if (method === 'POST') starts.push(url); return { status: 202 }; } });
   await restarted.recover();
   await restarted.runnerLossDrain;
   const retry = reader.active(1);
-  assert.deepEqual(terminals, [91]);
+  const exactPath = `/repos/${f.github.repo}/check-runs/91`;
+  assert.deepEqual(terminals, [['PATCH', exactPath, 'failure', true]]);
+  assert.equal(reader.review(first.id).reason, 'runner_lost_terminal_pending');
   assert.deepEqual(starts, []);
   assert.equal(retry.status, 'queued');
   assert.equal(retry.check_run_id, null);
@@ -2928,6 +2940,11 @@ test('runner loss survives an exit before legacy disarm; recovery fences the ret
   assert.equal(reader.active(1).id, retry.id);
   assert.equal(reader.review(retry.id).check_run_id, 92);
   assert.equal(starts.length, 1);
+  f.setNow(startedAt + 300000);
+  await restarted.tickNow();
+  await restarted.runnerLossDrain;
+  assert.deepEqual(terminals, [['PATCH', exactPath, 'failure', true], ['PATCH', exactPath, 'failure', false]]);
+  assert.equal(reader.review(first.id).reason, 'runner_lost');
 });
 
 test('a comment absorbed by the same queued runner-loss retry cannot bypass armed revocation', async t => {
@@ -3902,7 +3919,7 @@ function captureTerminalPatches(f) {
   return patches;
 }
 
-test('two runner losses exhaust head retries; reconciles stay neutral until an explicit re-request', async (t) => {
+test('two runner losses fail both exact checks and exhaust head retries until an explicit re-request', async (t) => {
   const f = await fixture(t); nativeApprovalFixture(f);
   const patches = captureTerminalPatches(f);
   f.scheduler.fetch = async () => ({ status: 404 });
@@ -3914,11 +3931,11 @@ test('two runner losses exhaust head retries; reconciles stay neutral until an e
   await f.scheduler.poll(f.store.update(retry.id, { status: 'running', run_id: '2-cccccccccccc-12345678' }));
   await f.scheduler.runnerLossDrain;
   assert.equal(f.store.review(retry.id).status, 'failed');
-  assert.equal(f.store.review(retry.id).conclusion, 'neutral');
+  assert.equal(f.store.review(retry.id).conclusion, 'failure');
   assert.equal(f.store.active(1), undefined);
   assert.deepEqual(patches, [
-    [first.check_run_id, 'neutral', 'runner_lost'],
-    [retry.check_run_id, 'neutral', 'runner_lost'],
+    [first.check_run_id, 'failure', 'runner_lost'],
+    [retry.check_run_id, 'failure', 'runner_lost'],
   ]);
   for (let sweep = 1; sweep <= 3; sweep++) {
     f.setNow(1000000 + sweep * 600000);
@@ -4237,6 +4254,7 @@ test('ordinary PR status and conflict labels still update while the exhausted ex
   f.github.request = async (method, path, body, guard) => {
     await guard?.('before_send');
     const receipt = await request(method, path, body);
+    if (path.includes('/compare/main...') && pr.head.ref?.startsWith('renovate/')) return { ...receipt, behind_by: 2 };
     return method === 'PATCH' && path.includes('/issues/comments/') ? { id: Number(path.split('/').at(-1)) } : receipt;
   };
   pr.mergeable = false;
@@ -4263,9 +4281,13 @@ test('ordinary PR status and conflict labels still update while the exhausted ex
 
   f.store.update(exhausted.id, { reason: 'runner_lost' });
   pr.labels = [];
+  pr.head.ref = 'renovate/example';
+  pr.user = { login: 'renovate[bot]', type: 'Bot' };
   await f.scheduler.reconcile();
   assert.equal(statusUpdates().length, 2);
-  assert.doesNotMatch(statusUpdates()[1], /`hold` label|runner_lost|Waiting for codex-review|Waiting for the bot's approval/u);
+  const [, behind] = statusUpdates();
+  assert.match(behind, /Behind `main`.*Renovate owns branch updates/u);
+  assert.doesNotMatch(behind, /`hold` label|runner_lost|Waiting for codex-review|Waiting for the bot's approval|approved, green source|may join/u);
   assert.equal(f.store.active(1), undefined);
 });
 

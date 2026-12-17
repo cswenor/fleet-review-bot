@@ -160,8 +160,9 @@ export class Publisher {
     if (summary === 'head_ref_stale') {
       summary = 'head_ref_stale: GitHub’s pull-request ref was missing or did not match the expected head, and the bot could not verify that commit by fetching its SHA. Re-run the check on the current head.';
     }
+    const title = summary === 'runner_lost' ? 'runner lost' : conclusion;
     const body = { status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(),
-      output: { title: `codex-review ${conclusion} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } };
+      output: { title: `codex-review ${title} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } };
     const deferRequestFailure = options?.deferRequestFailure;
     const path = `/repos/${this.github.repo}/check-runs/${row.check_run_id}`;
     try {

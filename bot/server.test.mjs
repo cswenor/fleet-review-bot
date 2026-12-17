@@ -323,7 +323,8 @@ test('default review-only CLI recovers exact runner-loss checks without a PR com
     'PATCH /repos/example-org/example-project/check-runs/902',
   ]);
   for (const { body } of writes) {
-    assert.deepEqual([body.status, body.conclusion, body.output.summary], ['completed', 'neutral', 'runner_lost']);
+    assert.deepEqual([body.status, body.conclusion, body.output.summary], ['completed', 'failure', 'runner_lost']);
+    assert.match(body.output.title, /runner lost/u);
   }
   const reopened = new Store(db);
   try {

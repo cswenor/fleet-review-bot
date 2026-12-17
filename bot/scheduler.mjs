@@ -710,7 +710,9 @@ export class Scheduler {
     try {
       // Only live discovery/refill may refresh auth. A cold installation leaves
       // the original check obligation and deadline untouched.
-      const write = () => this.publisher.terminal(row, row.conclusion, 'runner_lost', undefined,
+      // Even if revocation was interrupted (or an older row recorded neutral),
+      // completing the lost check must never satisfy branch protection.
+      const write = () => this.publisher.terminal(row, 'failure', 'runner_lost', undefined,
         { deferRequestFailure: true, cachedTokenOnly: true });
       const outcome = await withGitHubPriority(this.reviewGitHubPriority(row), () =>
         replay ? withGitHubReplayBudget(write) : write());
@@ -721,7 +723,7 @@ export class Scheduler {
         this.store.update(row.id, { due_at: Number.isSafeInteger(error.retryAt) ? Math.max(failedAt + 1000, error.retryAt)
           : failedAt + (replay ? RUNNER_LOSS_REPEAT_BACKOFF_MS : 60000) });
         this.recordPollFailure(row, error, 'runner_lost_terminal_deferred');
-      } else this.store.update(row.id, { reason: 'runner_lost' });
+      } else this.store.update(row.id, { reason: 'runner_lost', conclusion: 'failure' });
     } catch (error) {
       if (error.message === 'github_cached_token_unavailable') return false;
       // Local faults cannot reject the intake tick or hold other obligations.
@@ -1052,7 +1054,7 @@ export class Scheduler {
     const current = this.store.review(row.id);
     if (!['queued', 'running', 'publishing'].includes(current.status)) return;
     if (this.pendingCancels.has(row.id)) return this.cancel(row.pr, this.pendingCancels.get(row.id));
-    const conclusion = this.#failureConclusion(row);
+    const conclusion = reason === 'runner_lost' ? 'failure' : this.#failureConclusion(row);
     if ((current.result_json || current.execution_exit_json) && ['github_timeout', 'mirror_timeout'].includes(reason)) {
       // An unavailable publisher does not erase its durable identity or rerun the reviewer.
       this.store.update(row.id, { reason, conclusion });

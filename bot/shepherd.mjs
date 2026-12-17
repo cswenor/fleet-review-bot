@@ -59,9 +59,11 @@ export function statusLines({ number, conflicting, behindBy, update, active, rev
       : '**Waiting for the merge lane.** Approved PRs with green CI are ordered by `merge-priority:N` (lower first), then age; compatible batches share one carrier CI run.');
     else lines.push("**Waiting for the bot's approval** of this head.");
   }
-  if (!botUpdatesBranch && conflicting === false && behindBy > 0) lines.push(renovateBranch
-    ? '**Behind `main`.** Carrier-only while behind: this approved, green source may join a compatible companion without a branch update, but cannot merge alone. Renovate owns branch updates; the review bot never pushes to it.'
-    : '**Behind `main`.** Carrier-only while behind: this approved, green source may join a compatible companion without a branch update, but cannot merge alone. Its bot author owns branch updates; the review bot never pushes to it.');
+  if (!botUpdatesBranch && conflicting === false && behindBy > 0) {
+    const eligibility = checkOnlyFailure ? '' : 'Carrier-only while behind: this approved, green source may join a compatible companion without a branch update, but cannot merge alone. ';
+    const owner = renovateBranch ? 'Renovate' : 'Its bot author';
+    lines.push(`**Behind \`main\`.** ${eligibility}${owner} owns branch updates; the review bot never pushes to it.`);
+  }
   return lines;
 }
 export function statusBody(facts) {

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- When a review runner is lost, `codex-review` marks the original check failed, even if its completion must be retried after a bot restart. A lost review cannot satisfy branch protection. The single automatic same-head retry uses its own check.
+
 ## 0.2.11
 
 - **Before upgrading, freeze merges and drain old approval writes.** Every bot-governed PR that existed at cutover, including drafts, unapproved PRs, and PRs reopened later, needs a fresh passing review and a new App approval for its current head before merging. Dismiss old App approvals before posting `/rereview`; do not rely on a reused approval (Fleet TASK-393, #93).
