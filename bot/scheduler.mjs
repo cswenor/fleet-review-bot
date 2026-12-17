@@ -670,22 +670,26 @@ export class Scheduler {
   }
   async #finishFailedTerminal(row) {
     if (this.frozenCarrier(row.pr)) return;
-    const runnerLost = row.reason === 'runner_lost_terminal_pending';
-    if (runnerLost && this.now() < row.due_at) return;
-    if (!runnerLost && row.allow_draft && !this.#canRerunDraft(row)) {
+    if (row.reason === 'runner_lost_terminal_pending') {
+      if (this.now() < row.due_at) return;
+      // The retry already committed with the obligation. This replay can only
+      // settle the original check, and can never enqueue another attempt.
+      const outcome = await this.publisher.terminal(row, row.conclusion, 'runner_lost', undefined, { deferRequestFailure: true });
+      if (outcome?.requestFailure) {
+        const error = outcome.requestFailure;
+        const now = this.now();
+        this.store.update(row.id, { due_at: Number.isSafeInteger(error.retryAt) ? Math.max(now + 1000, error.retryAt) : now + 60000 });
+        this.recordPollFailure(row, error, 'runner_lost_terminal_deferred');
+      } else this.store.update(row.id, { reason: 'runner_lost' });
+      return;
+    }
+    if (row.allow_draft && !this.#canRerunDraft(row)) {
       this.store.update(row.id, { reason: 'native_rerequest_origin_unverified' });
       return;
     }
-    const reason = runnerLost ? 'runner_lost' : 'restart';
-    const conclusion = runnerLost ? row.conclusion : this.#failureConclusion(row);
     try {
-      await this.publisher.terminal(row, conclusion, reason);
-      // Runner-loss admission already committed with the obligation, before the
-      // PATCH. Replaying a historical check must never enqueue or touch the retry.
-      if (runnerLost) {
-        this.store.update(row.id, { reason });
-        return;
-      }
+      const conclusion = this.#failureConclusion(row);
+      await this.publisher.terminal(row, conclusion, 'restart');
       const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
       const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
       if (row.attempt < 2 && retryAllowed() && !replaced()) {
@@ -696,23 +700,13 @@ export class Scheduler {
           if (retryAllowed() && !replaced()) this.store.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref,
             due: this.now(), reason: 'restart', attempt: row.attempt + 1,
             ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) }, this.now());
-          this.store.update(row.id, { reason, conclusion });
+          this.store.update(row.id, { reason: 'restart', conclusion });
         });
-      } else this.store.update(row.id, { reason, conclusion });
+      } else this.store.update(row.id, { reason: 'restart', conclusion });
     } catch (error) {
-      if (runnerLost && row.check_run_id && this.github && !this.github.budgetFailure) {
-        const path = `/repos/${this.github.repo}/check-runs/${row.check_run_id}`;
-        if (githubRequestRejected(error, 'PATCH', path, 422) || githubRequestRejected(error, 'PATCH', path, 404)) {
-          // A check-specific rejection must not block startup or unrelated maintenance.
-          // Keep the original write pending, using this failed row's due_at for the next PATCH.
-          this.store.update(row.id, { due_at: this.now() + 60000 });
-          this.log({ event: 'runner_lost_terminal_rejected', review: row.id });
-          return;
-        }
-      }
       if (!(['github_rate_limited', 'github_budget_deferred'].includes(error.code) && Number.isSafeInteger(error.retryAt))
         && error.message !== 'github_timeout' && !(error.github?.status >= 500 && error.github.status <= 599)) throw error;
-      this.log({ event: `${reason}_terminal_deferred`, review: row.id });
+      this.log({ event: 'restart_terminal_deferred', review: row.id });
     }
   }
   queuedDue(row) {
@@ -997,7 +991,7 @@ export class Scheduler {
       const now = this.now();
       const [pending, replacement] = this.store.transaction(() => {
         const pending = this.store.update(current.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
-          conclusion, finished_at: now });
+          conclusion, finished_at: now, due_at: now });
         // The queued replacement has no check identity. Its normal execution
         // fence must verify this exact PR/head before any GitHub check is created.
         const replacement = retryAllowed() ? this.store.enqueue({ pr: current.pr, head_sha: current.head_sha,

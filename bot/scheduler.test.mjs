@@ -3301,21 +3301,27 @@ function seedEarlierBlocker(f, head_sha = sha('b')) {
   return earlier;
 }
 
-for (const interrupted of ['not-applied', 'applied', 404, 422]) {
+for (const interrupted of ['not-applied', 'applied', 'body-lost', 'reset', 404, 422]) {
   test(`runner loss keeps a single same-head retry across an interrupted terminal PATCH (${interrupted})`, async t => {
     const f = await fixture(t, { mergeLaneEnabled: false });
     const head = sha('c');
     const earlier = seedEarlierBlocker(f, head);
+    f.store.update(earlier.id, { check_run_id: 90 });
     const first = f.store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'comment_rereview' }, 2);
     f.store.update(first.id, { status: 'running', run_id: 'lost', check_run_id: 91 });
     const livePr = { number: 1, state: 'open', draft: false, head: { sha: head, repo: { full_name: f.github.repo } },
       base: { ref: 'main' } };
-    const checks = new Map([[90, { status: 'completed', conclusion: 'failure' }], [91, { status: 'in_progress' }]]);
+    const checks = new Map([[90, { status: 'completed', conclusion: 'failure' }], [91, { status: 'in_progress' }],
+      [93, { status: 'in_progress' }]]);
     const terminals = [];
+    const unrelated = f.store.enqueue({ pr: 2, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'restart', attempt: 2 }, 3);
+    f.store.update(unrelated.id, { status: 'failed', reason: 'restart_terminal_pending', check_run_id: 93 });
+    const store = new Store(join(f.root, 'state.sqlite'));
+    t.after(() => store.close());
     let blocked = true;
     const rejected = Number.isInteger(interrupted);
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-    const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
+    const createGithub = () => new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
       privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
       fetchImpl: async (url, { method, body: json }) => {
         const path = new URL(url).pathname;
@@ -3335,33 +3341,49 @@ for (const interrupted of ['not-applied', 'applied', 404, 422]) {
         }
         assert.equal(method, 'PATCH');
         const id = Number(path.split('/').at(-1));
-        if (body.status === 'completed') {
+        if (body.status === 'completed' && id !== 93) {
+          if (!terminals.length) {
+            const intent = store.review(first.id);
+            const replacement = store.active(1);
+            // Defer this assertion until after poll so a transport error handler
+            // cannot accidentally swallow the assertion from inside fetch.
+            atFirstPatch = [intent.status, intent.reason, intent.check_run_id,
+              replacement?.pr, replacement?.head_sha, replacement?.attempt, replacement?.check_run_id];
+          }
           terminals.push([id, body.conclusion]);
           if (blocked) {
             if (rejected) return new Response('check unavailable', { status: interrupted });
-            if (interrupted === 'applied') Object.assign(checks.get(id), body);
+            if (interrupted === 'applied' || interrupted === 'body-lost') Object.assign(checks.get(id), body);
+            if (interrupted === 'body-lost') return new Response('{"id":', { status: 200 });
+            if (interrupted === 'reset') throw reset;
             throw new Error('github_timeout');
           }
         }
         Object.assign(checks.get(id), body);
         return Response.json({ id });
       } });
+    const reset = new TypeError('fetch failed', { cause: Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }) });
+    let atFirstPatch;
+    const github = createGithub();
     Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store, now: f.scheduler.now }) });
     f.scheduler.fetch = async () => ({ status: 404 });
-    // The failed transport may throw or be deferred; what matters is whether the retry survives it.
+    // Let the pre-fix transport failure escape as far as recover(), which
+    // must not let it block startup on the reopened database.
     await f.scheduler.poll(f.store.review(first.id)).catch(error => {
-      if (!rejected) assert.equal(error.message, 'github_timeout');
+      if (interrupted === 'reset') assert.equal(error, reset);
+      else if (interrupted === 'body-lost') assert.ok(error instanceof SyntaxError);
+      else if (!rejected) assert.equal(error.message, 'github_timeout');
       else assert.equal(error.github?.status, interrupted);
     });
+    assert.deepEqual(atFirstPatch, ['failed', 'runner_lost_terminal_pending', 91, 1, head, 2, null]);
     assert.deepEqual(terminals, [[91, 'failure']]);
-    assert.equal(checks.get(91).status, interrupted === 'applied' ? 'completed' : 'in_progress');
+    assert.equal(checks.get(91).status, ['applied', 'body-lost'].includes(interrupted) ? 'completed' : 'in_progress');
 
-    const store = new Store(join(f.root, 'state.sqlite'));
-    t.after(() => store.close());
     const posts = [];
-    const restarted = new Scheduler({ store, github, mergeLaneEnabled: false, mirror: f.scheduler.mirror,
+    const restartedGitHub = createGithub();
+    const restarted = new Scheduler({ store, github: restartedGitHub, mergeLaneEnabled: false, mirror: f.scheduler.mirror,
       workRoot: join(f.root, 'work'), sessionsRoot: join(f.root, 'sessions'), now: f.scheduler.now,
-      publisher: new Publisher({ github, store, now: f.scheduler.now }),
+      publisher: new Publisher({ github: restartedGitHub, store, now: f.scheduler.now }),
       fetchImpl: async (url, { method }) => {
         if (method !== 'POST') return { status: 404 };
         posts.push(url);
@@ -3370,20 +3392,19 @@ for (const interrupted of ['not-applied', 'applied', 404, 422]) {
     const retry = store.active(1);
     assert.deepEqual([retry?.pr, retry?.head_sha, retry?.attempt], [1, head, 2]);
     assert.notEqual(retry.id, earlier.id);
-    if (rejected) f.setNow(restarted.now() + 60000);
+    f.setNow(restarted.now() + 60000);
     await restarted.recover();
+    assert.equal(checks.get(93).status, 'completed', 'the rejected runner-loss write cannot starve the next row');
     assert.equal(store.active(1).id, retry.id);
     assert.equal(store.review(retry.id).check_run_id, 92);
     assert.equal(checks.get(92).status, 'in_progress');
     assert.equal(posts.length, 1);
 
     blocked = false;
-    if (rejected) {
-      restarted.lastReconcileAt = restarted.now();
-      await restarted.tickNow();
-      assert.equal(terminals.length, 2, 'rejected replay backs off without aborting maintenance');
-      f.setNow(restarted.now() + 60000);
-    }
+    restarted.lastReconcileAt = restarted.now();
+    await restarted.tickNow();
+    assert.equal(terminals.length, 2, 'the failed replay backs off without aborting maintenance');
+    f.setNow(restarted.now() + 60000);
     restarted.lastReconcileAt = restarted.now();
     await restarted.tickNow();
     assert.deepEqual(terminals, [[91, 'failure'], [91, 'failure'], [91, 'failure']]);
@@ -3398,6 +3419,24 @@ for (const interrupted of ['not-applied', 'applied', 404, 422]) {
     assert.equal(store.all('SELECT id FROM reviews WHERE pr=1').length, 3, 'earlier review and exactly two attempts');
   });
 }
+
+test('runner loss surfaces a local output-receipt SQLite failure without patching or settling the check', async t => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const first = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+  f.store.update(first.id, { status: 'running', run_id: 'lost', check_run_id: 91 });
+  const run = f.store.run.bind(f.store);
+  const localFailure = Object.assign(new Error('disk I/O error'), { code: 'ERR_SQLITE_ERROR' });
+  f.store.run = (sql, ...args) => {
+    if (sql.startsWith('DELETE FROM check_output_receipts')) throw localFailure;
+    return run(sql, ...args);
+  };
+  f.github.request = async () => assert.fail('receipt deletion failed before the PATCH');
+  f.scheduler.publisher = new Publisher({ github: f.github, store: f.store });
+  f.scheduler.fetch = async () => ({ status: 404 });
+  await assert.rejects(f.scheduler.poll(f.store.review(first.id)), error => error === localFailure);
+  assert.equal(f.store.review(first.id).reason, 'runner_lost_terminal_pending');
+  assert.equal(f.store.active(1).attempt, 2);
+});
 
 test('first and exhausted retries publish failure while an earlier blocker remains open', async (t) => {
   const f = await fixture(t);

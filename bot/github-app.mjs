@@ -20,6 +20,17 @@ export function githubRequestRejected(error, method, path, status) {
   return request?.method === method && request.path === path && request.status === status;
 }
 
+export function githubRequestFailedRemotely(error) {
+  const request = requestDispatch.get(error);
+  return request?.transportFailure === true || request?.status >= 400;
+}
+
+function transportFailure(error, method, path, signal, status) {
+  const cause = signal.aborted ? new Error('github_timeout') : error;
+  if (cause && typeof cause === 'object') requestDispatch.set(cause, { method, path, status, transportFailure: true });
+  return cause;
+}
+
 function localAdmission(callback, method, path, attempted = false) {
   try { return callback(); }
   catch (error) {
@@ -150,14 +161,17 @@ export class GitHubApp {
       const finish = beginRequestAttempt({ appId: this.appId, method, retry: attempt > 0 });
       let started = metricTime();
       let latencyMs = 0;
+      let dispatched = false;
       try {
         if (attempt === 0) onDispatch?.();
+        dispatched = true;
         response = await this.fetch(`https://api.github.com${path}`, options);
       } catch (error) {
         if (error && typeof error === 'object') requestDispatch.delete(error);
         this.settleBudget(receipt);
         finish({ latencyMs: Math.max(0, metricTime() - started), outcome: signal.aborted ? 'timeout' : 'transport_error' });
-        if (signal.aborted) throw new Error('github_timeout'); throw error;
+        if (dispatched) throw transportFailure(error, method, path, signal);
+        throw error;
       }
       latencyMs += Math.max(0, metricTime() - started);
       // Only a conditional read earns the 304 refund. Receipt PATCHes always
@@ -174,7 +188,10 @@ export class GitHubApp {
             if (response.status === 304) {
               if (!etag) throw new Error('github_informational_304_without_representation');
               result = informational.representation();
-            } else result = response.status === 204 ? null : await response.json();
+            } else {
+              try { result = response.status === 204 ? null : await response.json(); }
+              catch (error) { throw transportFailure(error, method, path, signal); }
+            }
           }
           finally { latencyMs += Math.max(0, metricTime() - started); }
           finish({ status: response.status, latencyMs, outcome: 'success' });
@@ -185,7 +202,8 @@ export class GitHubApp {
           return result;
         } catch (error) {
           finish({ status: response.status, latencyMs, outcome: signal.aborted ? 'timeout' : outcome });
-          if (signal.aborted) throw new Error('github_timeout'); throw error;
+          if (signal.aborted && !githubRequestFailedRemotely(error)) throw new Error('github_timeout');
+          throw error;
         }
       }
       let detail;
@@ -196,13 +214,9 @@ export class GitHubApp {
           outcome: signal.aborted ? 'timeout' : 'body_error' });
         if (!['GET', 'PATCH'].includes(method) && response.status >= 400 && response.status < 500) detail = '';
         else {
-          const cause = signal.aborted ? new Error('github_timeout') : error;
-          // The received PATCH rejection is independent of its diagnostic body.
-          // Preserve the original error contract for callers that don't opt in.
-          if (method === 'PATCH' && response.status === 422 && cause && typeof cause === 'object') {
-            requestDispatch.set(cause, { method, path, status: 422 });
-          }
-          throw cause;
+          // A received PATCH 422 is proven even without its diagnostic body.
+          const status = method === 'PATCH' && response.status === 422 ? 422 : undefined;
+          throw transportFailure(error, method, path, signal, status);
         }
       }
       latencyMs += Math.max(0, metricTime() - started);
