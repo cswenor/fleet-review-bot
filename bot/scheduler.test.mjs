@@ -1361,6 +1361,7 @@ test('lost runner is neutral and re-enqueued only once', async (t) => {
   const running = f.store.update(row.id, { status: 'running', run_id: '1-aaaaaaaaaaaa-12345678' });
   f.scheduler.fetch = async () => ({ status: 404 });
   await f.scheduler.poll(running);
+  await f.scheduler.runnerLossDrain;
   assert.equal(f.store.review(row.id).reason, 'runner_lost');
   assert.equal(f.store.active(1).attempt, 2);
 });
@@ -3348,7 +3349,7 @@ for (const interrupted of ['not-applied', 'applied', 'body-lost', 'reset', 404, 
             // Defer this assertion until after poll so a transport error handler
             // cannot accidentally swallow the assertion from inside fetch.
             atFirstPatch = [intent.status, intent.reason, intent.check_run_id,
-              replacement?.pr, replacement?.head_sha, replacement?.attempt, replacement?.check_run_id];
+              replacement?.pr, replacement?.head_sha, replacement?.attempt];
           }
           terminals.push([id, body.conclusion]);
           if (blocked) {
@@ -3367,15 +3368,9 @@ for (const interrupted of ['not-applied', 'applied', 'body-lost', 'reset', 404, 
     const github = createGithub();
     Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store, now: f.scheduler.now }) });
     f.scheduler.fetch = async () => ({ status: 404 });
-    // Let the pre-fix transport failure escape as far as recover(), which
-    // must not let it block startup on the reopened database.
-    await f.scheduler.poll(f.store.review(first.id)).catch(error => {
-      if (interrupted === 'reset') assert.equal(error, reset);
-      else if (interrupted === 'body-lost') assert.ok(error instanceof SyntaxError);
-      else if (!rejected) assert.equal(error.message, 'github_timeout');
-      else assert.equal(error.github?.status, interrupted);
-    });
-    assert.deepEqual(atFirstPatch, ['failed', 'runner_lost_terminal_pending', 91, 1, head, 2, null]);
+    await f.scheduler.poll(f.store.review(first.id));
+    await f.scheduler.runnerLossDrain;
+    assert.deepEqual(atFirstPatch, ['failed', 'runner_lost_terminal_pending', 91, 1, head, 2]);
     assert.deepEqual(terminals, [[91, 'failure']]);
     assert.equal(checks.get(91).status, ['applied', 'body-lost'].includes(interrupted) ? 'completed' : 'in_progress');
 
@@ -3400,6 +3395,7 @@ for (const interrupted of ['not-applied', 'applied', 'body-lost', 'reset', 404, 
     assert.equal(checks.get(92).status, 'in_progress');
     assert.equal(posts.length, 1);
 
+    await restarted.runnerLossDrain;
     blocked = false;
     restarted.lastReconcileAt = restarted.now();
     await restarted.tickNow();
@@ -3407,12 +3403,14 @@ for (const interrupted of ['not-applied', 'applied', 'body-lost', 'reset', 404, 
     f.setNow(restarted.now() + 60000);
     restarted.lastReconcileAt = restarted.now();
     await restarted.tickNow();
+    await restarted.runnerLossDrain;
     assert.deepEqual(terminals, [[91, 'failure'], [91, 'failure'], [91, 'failure']]);
     assert.equal(checks.get(91).status, 'completed');
     assert.equal(checks.get(92).status, 'in_progress', 'historical replay cannot complete the retry');
     assert.deepEqual(checks.get(90), { status: 'completed', conclusion: 'failure' });
     await restarted.poll(store.review(retry.id));
     await restarted.tickNow();
+    await restarted.runnerLossDrain;
     await restarted.reconcileReview(livePr);
     assert.equal(store.active(1), undefined);
     assert.deepEqual(terminals, [[91, 'failure'], [91, 'failure'], [91, 'failure'], [92, 'failure']]);
@@ -3420,23 +3418,115 @@ for (const interrupted of ['not-applied', 'applied', 'body-lost', 'reset', 404, 
   });
 }
 
-test('runner loss surfaces a local output-receipt SQLite failure without patching or settling the check', async t => {
-  const f = await fixture(t, { mergeLaneEnabled: false });
+test('a stalled runner-loss PATCH does not hold up admission, cold recovery or delivery maintenance', { timeout: 5000 }, async t => {
+  const logs = [];
+  const f = await fixture(t, { mergeLaneEnabled: false, log: event => logs.push(event) });
   const first = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
-  f.store.update(first.id, { status: 'running', run_id: 'lost', check_run_id: 91 });
-  const run = f.store.run.bind(f.store);
-  const localFailure = Object.assign(new Error('disk I/O error'), { code: 'ERR_SQLITE_ERROR' });
-  f.store.run = (sql, ...args) => {
-    if (sql.startsWith('DELETE FROM check_output_receipts')) throw localFailure;
-    return run(sql, ...args);
+  const pending = f.store.update(first.id, { status: 'failed', reason: 'runner_lost_terminal_pending', check_run_id: 91,
+    conclusion: 'neutral', due_at: f.scheduler.now() });
+  const retry = f.store.enqueue({ pr: 1, head_sha: first.head_sha, base_ref: 'main', due: 0, reason: 'runner_lost', attempt: 2 }, 2);
+  const patches = [];
+  const dispatched = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  t.after(() => reply.resolve({ id: 91 }));
+  const secret = 'fixture-runner-loss';
+  const server = createWebhookServer({ store: f.store, scheduler: f.scheduler, secret });
+  t.after(() => server.listening && new Promise(resolve => server.close(resolve)));
+  const livePr = { number: 2, state: 'open', draft: false, head: { sha: sha('b'), repo: { full_name: f.github.repo } },
+    base: { ref: 'main' } };
+  const realPublisher = new Publisher({ github: f.github, store: f.store, now: f.scheduler.now });
+  f.scheduler.publisher.terminal = realPublisher.terminal.bind(realPublisher);
+  f.github.request = async (method, path) => {
+    if (method === 'PATCH') {
+      patches.push(path);
+      dispatched.resolve();
+      return reply.promise;
+    }
+    if (path.endsWith('/pulls/2')) return livePr;
+    return { ...livePr, number: 1, head: { ...livePr.head, sha: first.head_sha } };
   };
-  f.github.request = async () => assert.fail('receipt deletion failed before the PATCH');
-  f.scheduler.publisher = new Publisher({ github: f.github, store: f.store });
-  f.scheduler.fetch = async () => ({ status: 404 });
-  await assert.rejects(f.scheduler.poll(f.store.review(first.id)), error => error === localFailure);
-  assert.equal(f.store.review(first.id).reason, 'runner_lost_terminal_pending');
-  assert.equal(f.store.active(1).attempt, 2);
+  const recovery = f.scheduler.recover({ waitForPublications: false });
+  await dispatched.promise;
+  // Recovery has no network wait left in this fixture once the drain detaches.
+  const recovered = await Promise.race([recovery.then(() => true), new Promise(resolve => setImmediate(() => resolve(false)))]);
+  if (!recovered) {
+    reply.resolve({ id: 91 });
+    await recovery;
+  }
+  assert.ok(recovered, 'startup returned before the stalled PATCH responded');
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const body = JSON.stringify({ action: 'opened', number: 2, pull_request: livePr, repository: { full_name: f.github.repo } });
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+    headers: { 'x-github-event': 'pull_request', 'x-github-delivery': 'unrelated-delivery',
+      'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
+  assert.equal(response.status, 202);
+  f.scheduler.lastReconcileAt = f.scheduler.now();
+  await f.scheduler.tick();
+  await f.scheduler.tick();
+  assert.equal(f.store.active(2)?.head_sha, sha('b'));
+  assert.equal(f.store.active(1)?.id, retry.id);
+  assert.equal(f.store.review(retry.id).status, 'running');
+  assert.equal(f.store.review(first.id).reason, pending.reason);
+  const exactPath = `/repos/${f.github.repo}/check-runs/91`;
+  assert.deepEqual(patches, [exactPath]);
+  reply.resolve({ id: 91 });
+  await f.scheduler.runnerLossDrain;
+  assert.equal(f.store.review(first.id).reason, 'runner_lost');
+  assert.deepEqual(patches, [exactPath]);
+  assert.deepEqual(logs.filter(event => event.event === 'runner_lost_terminal_local_failure'), []);
 });
+
+for (const failing of ['receipt', 'budget reservation']) {
+  test(`runner loss surfaces a local ${failing} SQLite failure without deferring the remote write`, async t => {
+    const logs = [];
+    const f = await fixture(t, { mergeLaneEnabled: false, log: event => logs.push(event) });
+    const first = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    const pending = f.store.update(first.id, { status: 'failed', reason: 'runner_lost_terminal_pending', check_run_id: 91,
+      conclusion: 'neutral', due_at: f.scheduler.now() });
+    const sqliteBusy = Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const budgetStore = new Store(join(f.root, 'state.sqlite'));
+    t.after(() => budgetStore.close());
+    const budget = new GitHubBudget({ store: budgetStore, scope: 'runner-loss', now: f.scheduler.now });
+    const wire = [];
+    const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now, budget,
+      privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      fetchImpl: async (url, { method }) => {
+        wire.push(method);
+        if (url.endsWith('/installation')) return Response.json({ id: 42 });
+        if (url.endsWith('/access_tokens')) return Response.json({ token: 'fixture', expires_at: '2099-01-01T00:00:00Z' });
+        return Response.json({ id: 91 });
+      } });
+    const original = {
+      run: f.store.run.bind(f.store),
+      transaction: budgetStore.transaction.bind(budgetStore),
+    };
+    if (failing === 'receipt') {
+      f.store.run = (sql, ...args) => {
+        if (sql.startsWith('DELETE FROM check_output_receipts')) throw sqliteBusy;
+        return original.run(sql, ...args);
+      };
+    } else {
+      budgetStore.transaction = () => { throw sqliteBusy; };
+    }
+    f.scheduler.publisher = new Publisher({ github, store: f.store });
+    await f.scheduler.recover();
+    await f.scheduler.runnerLossDrain;
+    assert.deepEqual(wire, []);
+    assert.deepEqual([f.store.review(first.id).reason, f.store.review(first.id).due_at], [pending.reason, pending.due_at]);
+    const [fault] = logs.filter(event => event.event === 'runner_lost_terminal_local_failure');
+    assert.equal(fault?.review, first.id);
+    assert.equal(fault.cause.code, failing === 'receipt' ? 'SQLITE_BUSY' : 'github_budget_deferred');
+    if (failing === 'budget reservation') assert.equal(fault.reason, 'github_budget_accounting_unavailable');
+    f.store.run = original.run;
+    budgetStore.transaction = original.transaction;
+    f.scheduler.lastReconcileAt = f.scheduler.now();
+    await f.scheduler.tickNow();
+    await f.scheduler.runnerLossDrain;
+    assert.equal(f.store.review(first.id).reason, 'runner_lost', 'repairing SQLite allows the next tick to write immediately');
+    assert.deepEqual(wire, ['GET', 'POST', 'PATCH']);
+  });
+}
 
 test('first and exhausted retries publish failure while an earlier blocker remains open', async (t) => {
   const f = await fixture(t);
@@ -3446,6 +3536,7 @@ test('first and exhausted retries publish failure while an earlier blocker remai
   f.scheduler.fetch = async () => ({ status: 404 });
   const first = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), due: 0, reason: 'synchronize' });
   await f.scheduler.poll(f.store.update(first.id, { status: 'running', run_id: '1-cccccccccccc-12345678' }));
+  await f.scheduler.runnerLossDrain;
   const retry = f.store.active(1);
   assert.equal(retry.attempt, 2);
 
@@ -3553,9 +3644,11 @@ test('two runner losses exhaust head retries; reconciles stay neutral until an e
   f.scheduler.fetch = async () => ({ status: 404 });
   const first = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });
   await f.scheduler.poll(f.store.update(first.id, { status: 'running', run_id: '1-cccccccccccc-12345678' }));
+  await f.scheduler.runnerLossDrain;
   const retry = f.store.active(1);
   assert.equal(retry.attempt, 2);
   await f.scheduler.poll(f.store.update(retry.id, { status: 'running', run_id: '2-cccccccccccc-12345678' }));
+  await f.scheduler.runnerLossDrain;
   assert.equal(f.store.review(retry.id).status, 'failed');
   assert.equal(f.store.review(retry.id).conclusion, 'neutral');
   assert.equal(f.store.active(1), undefined);

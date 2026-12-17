@@ -94,6 +94,7 @@ export class Scheduler {
     this.reconcileSoonAt = null;
     this.orphanSweepDue = false;
     this.orphanSweep = null;
+    this.runnerLossDrain = null;
     this.laneCandidates = [];
     this.laneCursor = 0;
     this.lastLaneReconcileAt = 0;
@@ -605,6 +606,7 @@ export class Scheduler {
   async recover({ waitForPublications = true } = {}) {
     await this.resumeCancellationTerminals();
     if (this.mode === 'off') { await this.reconcileArmed(); return; }
+    this.#startRunnerLossDrain();
     const rows = this.store.all("SELECT * FROM reviews WHERE status IN ('running','publishing')");
     // Fast CI still owns admission. No runner dispatch or in-progress check
     // PATCH was attempted for these leases; retain their original attempt.
@@ -664,25 +666,41 @@ export class Scheduler {
   }
   async resumeRestartTerminals() {
     for (const row of this.store.all(`SELECT * FROM reviews WHERE status='failed'
-      AND reason IN ('restart_terminal_pending','runner_lost_terminal_pending') ORDER BY id`)) {
-      await this.#finishFailedTerminal(row);
+      AND reason='restart_terminal_pending' ORDER BY id`)) {
+      await this.#finishRestartTerminal(row);
     }
   }
-  async #finishFailedTerminal(row) {
-    if (this.frozenCarrier(row.pr)) return;
-    if (row.reason === 'runner_lost_terminal_pending') {
-      if (this.now() < row.due_at) return;
-      // The retry already committed with the obligation. This replay can only
-      // settle the original check, and can never enqueue another attempt.
-      const outcome = await this.publisher.terminal(row, row.conclusion, 'runner_lost', undefined, { deferRequestFailure: true });
-      if (outcome?.requestFailure) {
-        const error = outcome.requestFailure;
-        const now = this.now();
-        this.store.update(row.id, { due_at: Number.isSafeInteger(error.retryAt) ? Math.max(now + 1000, error.retryAt) : now + 60000 });
-        this.recordPollFailure(row, error, 'runner_lost_terminal_deferred');
-      } else this.store.update(row.id, { reason: 'runner_lost' });
-      return;
+  #startRunnerLossDrain() {
+    if (this.runnerLossDrain) return;
+    // The timer will find any obligations that arrive during this pass. A
+    // stalled historical check cannot hold up intake, maintenance or retry admission.
+    this.runnerLossDrain = this.#drainRunnerLossTerminals()
+      .catch(error => this.log({ event: 'runner_loss_drain_failed', cause: safeErrorCause(error) }))
+      .finally(() => { this.runnerLossDrain = null; });
+  }
+  async #drainRunnerLossTerminals() {
+    for (const row of this.store.all(`SELECT * FROM reviews WHERE status='failed'
+      AND reason='runner_lost_terminal_pending' AND due_at<=? ORDER BY due_at,id`, this.now())) {
+      if (this.mode === 'off' || this.admission?.state?.mode === 'off') return;
+      if (this.frozenCarrier(row.pr)) continue;
+      try {
+        // Only the stored check may be settled; retry admission is already durable.
+        const outcome = await this.publisher.terminal(row, row.conclusion, 'runner_lost', undefined, { deferRequestFailure: true });
+        if (outcome?.requestFailure) {
+          const error = outcome.requestFailure;
+          const now = this.now();
+          this.store.update(row.id, { due_at: Number.isSafeInteger(error.retryAt) ? Math.max(now + 1000, error.retryAt) : now + 60000 });
+          this.recordPollFailure(row, error, 'runner_lost_terminal_deferred');
+        } else this.store.update(row.id, { reason: 'runner_lost' });
+      } catch (error) {
+        // Local faults cannot reject the intake tick or hold other obligations.
+        this.log({ event: 'runner_lost_terminal_local_failure', review: row.id, cause: safeErrorCause(error),
+          ...(error?.reason === 'github_budget_accounting_unavailable' ? { reason: error.reason } : {}) });
+      }
     }
+  }
+  async #finishRestartTerminal(row) {
+    if (this.frozenCarrier(row.pr)) return;
     if (row.allow_draft && !this.#canRerunDraft(row)) {
       this.store.update(row.id, { reason: 'native_rerequest_origin_unverified' });
       return;
@@ -989,17 +1007,16 @@ export class Scheduler {
         && this.mode !== 'off' && this.admission?.state?.mode !== 'off' && !this.pendingCancels.has(current.id);
       if (retryAllowed()) await this.disarm(current.pr);
       const now = this.now();
-      const [pending, replacement] = this.store.transaction(() => {
-        const pending = this.store.update(current.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
+      const replacement = this.store.transaction(() => {
+        this.store.update(current.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
           conclusion, finished_at: now, due_at: now });
         // The queued replacement has no check identity. Its normal execution
         // fence must verify this exact PR/head before any GitHub check is created.
-        const replacement = retryAllowed() ? this.store.enqueue({ pr: current.pr, head_sha: current.head_sha,
+        return retryAllowed() ? this.store.enqueue({ pr: current.pr, head_sha: current.head_sha,
           base_ref: current.base_ref, due: now, reason, attempt: current.attempt + 1,
           ambiguousRereviews: current.ambiguous_rereviews, allowDraft: Boolean(current.allow_draft) }, now) : null;
-        return [pending, replacement];
       });
-      await this.#finishFailedTerminal(pending);
+      this.#startRunnerLossDrain();
       if (replacement) await this.#publishQueuedCheck(replacement);
       return;
     }
@@ -2043,6 +2060,7 @@ export class Scheduler {
         this.approvalGate?.deferSweep('github_rate_limited');
         return;
       }
+      this.#startRunnerLossDrain();
       await this.approvalGate?.reconcile();
       await this.resumeRestartTerminals();
       await this.reconcileRerequests();

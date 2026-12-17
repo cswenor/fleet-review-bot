@@ -167,8 +167,9 @@ export class Publisher {
     } catch (error) {
       // Only a recovering caller opts in. Receipt writes and local budget
       // accounting errors must not be relabeled as failed GitHub effects.
+      if (!options?.deferRequestFailure || this.github.budgetFailure || error?.reason === 'github_budget_accounting_unavailable') throw error;
       const deferred = ['github_rate_limited', 'github_budget_deferred'].includes(error?.code) && Number.isSafeInteger(error.retryAt);
-      if (!options?.deferRequestFailure || this.github.budgetFailure || !(deferred || githubRequestFailedRemotely(error))) throw error;
+      if (!(deferred || githubRequestFailedRemotely(error))) throw error;
       return { requestFailure: error };
     }
   }
