@@ -2874,6 +2874,56 @@ test('armed reconcile disarms a missed draft transition and retries failed revoc
   assert.equal(native.pr.auto_merge, null);
   await f.scheduler.reconcile(); assert.equal(attempts, 2);
 });
+test('runner loss survives an exit before legacy disarm; recovery fences the retry until revocation', async t => {
+  const f = await fixture(t);
+  const native = nativeApprovalFixture(f);
+  armReceipt(f, native);
+  const first = f.store.enqueue({ pr: 1, head_sha: native.pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 2);
+  f.store.update(first.id, { status: 'running', check_run_id: 91, run_id: 'lost' });
+  const reader = new Store(join(f.root, 'state.sqlite'));
+  t.after(() => reader.close());
+  const interrupted = new Error('legacy disarm interrupted');
+  const graphql = f.github.graphql;
+  let atDisarm, afterRestart = false, restored = false;
+  f.github.graphql = async (...args) => {
+    if (args[0].includes('disablePullRequestAutoMerge(input:')) {
+      if (!afterRestart) {
+        const original = reader.review(first.id);
+        const retry = reader.active(1);
+        atDisarm = [original.reason, original.check_run_id, retry?.status, retry?.attempt, retry?.head_sha];
+      }
+      if (!restored) throw interrupted;
+    }
+    return graphql(...args);
+  };
+  f.scheduler.fetch = async () => ({ status: 404 });
+  await assert.rejects(f.scheduler.poll(f.store.review(first.id)), error => error === interrupted);
+  assert.deepEqual(atDisarm, ['runner_lost_terminal_pending', 91, 'queued', 2, first.head_sha]);
+  assert.ok(reader.armedApproval(1));
+
+  afterRestart = true;
+  const terminals = [], starts = [];
+  const restarted = new Scheduler({ store: reader, github: f.github, now: f.scheduler.now, mirror: f.scheduler.mirror,
+    workRoot: join(f.root, 'work'), sessionsRoot: join(f.root, 'sessions'), approval: new Approval({ github: f.github, store: reader }),
+    publisher: { ...f.scheduler.publisher, queued: async row => reader.update(row.id, { check_run_id: 92 }),
+      terminal: async row => terminals.push(row.check_run_id) },
+    fetchImpl: async (url, { method }) => { if (method === 'POST') starts.push(url); return { status: 202 }; } });
+  await restarted.recover();
+  await restarted.runnerLossDrain;
+  const retry = reader.active(1);
+  assert.deepEqual(terminals, [91]);
+  assert.deepEqual(starts, []);
+  assert.equal(retry.status, 'queued');
+  assert.equal(retry.check_run_id, null);
+  assert.ok(reader.armedApproval(1));
+  restored = true;
+  await restarted.executionPump();
+  assert.equal(reader.armedApproval(1), undefined);
+  assert.equal(reader.active(1).id, retry.id);
+  assert.equal(reader.review(retry.id).check_run_id, 92);
+  assert.equal(starts.length, 1);
+});
+
 test('armed reconcile retains a receipt until revocation is observed, not just acknowledged', async (t) => {
   const f = await fixture(t), native = nativeApprovalFixture(f);
   const { row } = armReceipt(f, native); native.pr.draft = true;
@@ -3550,6 +3600,50 @@ for (const status of [422, 503]) {
     assert.deepEqual(paths, [`/repos/${f.github.repo}/check-runs/91`, '/user']);
   });
 }
+
+test('cold shared auth does not transfer an ordinary quota deadline onto either terminal row', { timeout: 5000 }, async t => {
+  const failures = [];
+  const f = await fixture(t, { log: event => { if (event.event === 'runner_lost_terminal_local_failure') failures.push(event.review); } });
+  const carrier = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 7, reason: 'runner_lost', attempt: 2 }, 1);
+  const ordinary = f.store.enqueue({ pr: 2, head_sha: sha('a'), base_ref: 'main', due: 8, reason: 'runner_lost', attempt: 2 }, 2);
+  for (const [row, check_run_id] of [[carrier, 91], [ordinary, 92]]) {
+    f.store.update(row.id, { status: 'failed', conclusion: 'neutral', check_run_id, reason: 'runner_lost_terminal_pending' });
+  }
+  f.store.selectMergeBatch({ id: 'auth-carrier', generation: 1, kind: 'batch', state: 'testing',
+    selected_at: 1, updated_at: 1, base_sha: sha('d'), head_sha: carrier.head_sha, tree_sha: sha('e'),
+    target_pr: carrier.pr, carrier_branch: 'integration/auth', sealed: true, manifest_digest: 'a'.repeat(64),
+    members: [3, 4].map(pr => ({ pr, head_sha: sha('a'), review_id: null, publication_id: null,
+      github_review_id: null, pull_request_id: null, ci_run_id: null, ci_attempt: null, priority: null, created_at: null })) });
+  const budget = new GitHubBudget({ store: f.store, scope: 'terminal-auth', now: f.scheduler.now,
+    limits: { presentation: { charge: 2, wire: 2, floor: 0 },
+      review: { charge: 3, wire: 3, floor: 0 }, merge: { charge: 100, wire: 100, floor: 0 } } });
+  for (let i = 0; i < 2; i++) budget.settle(budget.reserve('review'), { status: 200 });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const installation = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  const paths = [];
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, budget, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async url => {
+      const path = new URL(url).pathname;
+      paths.push(path);
+      if (path.endsWith('/installation')) {
+        installation.resolve();
+        return reply.promise;
+      }
+      assert.fail(`unexpected wire request: ${path}`);
+    } });
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store }) });
+  const ordinaryRequest = assert.rejects(github.request('GET', '/user'), { code: 'github_budget_deferred' });
+  await installation.promise;
+  await f.scheduler.recover({ waitForPublications: false });
+  reply.resolve(Response.json({ id: 42 }));
+  await ordinaryRequest;
+  await f.scheduler.runnerLossDrain;
+  assert.deepEqual(paths, [`/repos/${f.github.repo}/installation`]);
+  assert.deepEqual([f.store.review(carrier.id).due_at, f.store.review(ordinary.id).due_at], [7, 8]);
+  assert.deepEqual(failures, [carrier.id, ordinary.id]);
+});
 
 for (const failing of ['receipt', 'budget reservation']) {
   test(`runner loss surfaces a local ${failing} SQLite failure without deferring the remote write`, async t => {

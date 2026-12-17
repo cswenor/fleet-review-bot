@@ -20,9 +20,18 @@ export function githubRequestRejected(error, method, path, status) {
   return request?.method === method && request.path === path && request.status === status;
 }
 
-export function githubRequestFailedRemotely(error) {
-  const request = requestDispatch.get(error);
+function remoteFailure(request) {
   return request?.transportFailure === true || request?.status >= 400;
+}
+
+export function githubRequestRetryable(error, method, path) {
+  const request = requestDispatch.get(error);
+  // A token refresh may be shared across priorities. Neither its HTTP
+  // response nor its quota deadline belongs to the target request.
+  if (request?.method !== method || request.path !== path || request.authFailure
+    || error.reason === 'github_budget_accounting_unavailable') return false;
+  return remoteFailure(request) || (request.notDispatched
+    && ['github_rate_limited', 'github_budget_deferred'].includes(error.code) && Number.isSafeInteger(error.retryAt));
 }
 
 function transportFailure(error, method, path, signal, status) {
@@ -203,7 +212,7 @@ export class GitHubApp {
           return result;
         } catch (error) {
           finish({ status: response.status, latencyMs, outcome: signal.aborted ? 'timeout' : outcome });
-          if (signal.aborted && !githubRequestFailedRemotely(error)) throw new Error('github_timeout');
+          if (signal.aborted && !remoteFailure(requestDispatch.get(error))) throw new Error('github_timeout');
           throw error;
         }
       }
@@ -276,7 +285,7 @@ export class GitHubApp {
         deferred.cause = error;
         deferred.serverBackoff = localBackoff;
         if (error.serverBackoffUntil !== undefined) deferred.serverBackoffUntil = error.serverBackoffUntil;
-        requestDispatch.set(deferred, { method, path, notDispatched: true });
+        requestDispatch.set(deferred, { method, path, notDispatched: true, authFailure: true });
         throw deferred;
       }
       await requestGuard(guard, undefined, method, path);

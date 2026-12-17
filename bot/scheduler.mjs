@@ -815,6 +815,18 @@ export class Scheduler {
   }
   async #startNow(row) {
     if (this.frozenCarrier(row.pr)) return;
+    if (row.reason === 'runner_lost' && this.mergeLaneEnabled && this.approval && this.store.armedApproval(row.pr)) {
+      // A crashed loss handler may have committed the retry before revoking
+      // legacy auto-merge. Keep it queued until the durable receipt is cleared.
+      try {
+        await this.serialize(async () => {
+          if (this.store.armedApproval(row.pr)) await this.disarm(row.pr);
+        });
+      } catch (error) {
+        this.log({ event: 'runner_loss_retry_disarm_failed', review: row.id, cause: safeErrorCause(error) });
+        return;
+      }
+    }
     let pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`);
     if (!this.queuedDue(row)) return;
     row = this.store.review(row.id);
@@ -1006,7 +1018,6 @@ export class Scheduler {
     if (reason === 'runner_lost') {
       const retryAllowed = () => retry && current.attempt < 2 && current.base_ref === 'main'
         && this.mode !== 'off' && this.admission?.state?.mode !== 'off' && !this.pendingCancels.has(current.id);
-      if (retryAllowed()) await this.disarm(current.pr);
       const now = this.now();
       const replacement = this.store.transaction(() => {
         this.store.update(current.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
@@ -1017,6 +1028,7 @@ export class Scheduler {
           base_ref: current.base_ref, due: now, reason, attempt: current.attempt + 1,
           ambiguousRereviews: current.ambiguous_rereviews, allowDraft: Boolean(current.allow_draft) }, now) : null;
       });
+      if (replacement) await this.disarm(current.pr);
       this.#startRunnerLossDrain();
       if (replacement) await this.#publishQueuedCheck(replacement);
       return;

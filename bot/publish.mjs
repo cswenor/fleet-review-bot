@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
-import { githubRequestFailedRemotely, githubRequestNotDispatched } from './github-app.mjs';
+import { githubRequestRetryable, githubRequestNotDispatched } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
@@ -163,15 +163,13 @@ export class Publisher {
     const body = { status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(),
       output: { title: `codex-review ${conclusion} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } };
     const deferRequestFailure = options?.deferRequestFailure;
+    const path = `/repos/${this.github.repo}/check-runs/${row.check_run_id}`;
     try {
       // The durable drain owns retries. A second wire attempt could obscure a
       // confirmed rejection if the client's budget becomes unavailable after it.
-      await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, body, guard,
-        deferRequestFailure ? { ...options, retryServerErrors: false } : options);
+      await this.github.request('PATCH', path, body, guard, deferRequestFailure ? { ...options, retryServerErrors: false } : options);
     } catch (error) {
-      if (!deferRequestFailure || error?.reason === 'github_budget_accounting_unavailable') throw error;
-      const deferred = ['github_rate_limited', 'github_budget_deferred'].includes(error?.code) && Number.isSafeInteger(error.retryAt);
-      if (!(deferred || githubRequestFailedRemotely(error))) throw error;
+      if (!deferRequestFailure || !githubRequestRetryable(error, 'PATCH', path)) throw error;
       return { requestFailure: error };
     }
   }
