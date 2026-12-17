@@ -2504,6 +2504,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
   'rerequest-pending', 'rerequest-during-proof', 'rerequest-during-run', 'rerequested',
   'description-during-proof', 'description-during-run', 'description-during-run-after-exhaustion',
   'description-during-run-then-loss-native', 'description-during-run-then-loss-sync',
+  'description-during-run-then-loss-sync-pending', 'description-during-run-then-loss-sync-stale',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
     const f = await fixture(t);
@@ -2588,6 +2589,12 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
           return method === 'POST' ? { status: 202 } : { status: 404 };
         };
         await f.scheduler.start(retry);
+        if (scenario.endsWith('-pending') || scenario.endsWith('-stale')) {
+          await synchronizeDuringTerminalFailure(t, f, native.pr, f.store.review(retry.id), {
+            stale: scenario.endsWith('-stale'),
+          });
+          return;
+        }
         await f.scheduler.poll(f.store.review(retry.id));
         await f.scheduler.runnerLossDrain;
         assert.equal(f.store.review(retry.id).reason, 'runner_lost');
@@ -2619,6 +2626,76 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
     ] : []);
   });
 }
+async function synchronizeDuringTerminalFailure(t, f, pr, lost, { stale }) {
+  const started = Promise.withResolvers(), unavailable = Promise.withResolvers();
+  let patches = 0;
+  let terminalSettled = false;
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      assert.equal(method, 'PATCH');
+      assert.equal(new URL(url).pathname, `/repos/${github.repo}/check-runs/${lost.check_run_id}`);
+      const check = JSON.parse(body);
+      assert.deepEqual([check.status, check.conclusion, check.output.summary], ['completed', 'failure', 'runner_lost']);
+      if (++patches === 1) {
+        started.resolve();
+        await unavailable.promise;
+        return new Response('unavailable', { status: 503 });
+      }
+      terminalSettled = true;
+      return Response.json({ id: lost.check_run_id });
+    } });
+  github.cachedToken = { token: 'fixture-token', expiresAt: f.scheduler.now() + 3600000 };
+  const terminal = new Publisher({ github, store: f.store, now: f.scheduler.now });
+  f.scheduler.publisher.terminal = terminal.terminal.bind(terminal);
+  await f.scheduler.poll(lost);
+  const drain = f.scheduler.runnerLossDrain;
+  try {
+    await started.promise;
+    f.store.receiveDelivery('during-terminal', 'pull_request',
+      minimalPayload({ repository: { full_name: github.repo }, action: 'synchronize', pull_request: pr }), f.scheduler.now());
+    await f.scheduler.processDelivery('during-terminal');
+    assert.equal(f.store.active(pr.number), undefined, 'cannot queue a review while the terminal check is in flight');
+  } finally {
+    unavailable.resolve();
+    await drain;
+  }
+
+  const pending = f.store.review(lost.id);
+  assert.deepEqual([patches, pending.reason, pending.due_at], [1, 'runner_lost_terminal_pending', f.scheduler.now() + 60000]);
+  const reopened = new Store(join(f.root, 'state.sqlite'));
+  t.after(() => reopened.close());
+  const recoveredTerminal = new Publisher({ github, store: reopened, now: f.scheduler.now });
+  const restarted = new Scheduler({
+    store: reopened, github: f.github, now: f.scheduler.now, concurrency: 0,
+    publisher: {
+      terminal: recoveredTerminal.terminal.bind(recoveredTerminal),
+      queued: async row => {
+        assert.equal(terminalSettled, true);
+        return reopened.update(row.id, { check_run_id: row.id + 10 });
+      },
+    },
+  });
+  for (const remaining of [45000, 30000, 15000, 1]) {
+    f.setNow(pending.due_at - remaining);
+    await restarted.retryReceivedNow();
+    assert.equal(reopened.active(pr.number), undefined, '503 must not admit an automatic replacement');
+  }
+  if (stale) pr.head = { ...pr.head, sha: sha('b') };
+  f.setNow(pending.due_at);
+  await restarted.recover();
+  await restarted.runnerLossDrain;
+  await restarted.retryReceivedNow();
+
+  assert.equal(patches, 2);
+  assert.equal(reopened.review(lost.id).reason, 'runner_lost');
+  const fresh = reopened.active(pr.number);
+  assert.deepEqual(fresh && [fresh.reason, fresh.attempt, fresh.head_sha],
+    stale ? undefined : ['synchronize', 1, lost.head_sha]);
+  assert.equal(reopened.get("SELECT state FROM deliveries WHERE id='during-terminal'").state, 'processed');
+}
+
 test('changed patch disables the prior arm before starting full closure', async (t) => {
   const f = await fixture(t); const order = [];
   f.scheduler.approval = { disable: async () => order.push('disable') };
@@ -4275,8 +4352,24 @@ for (const restart of ['comment', 'push']) test(`native runner loss exhausts the
     attempts.push(row);
     await f.scheduler.start(row);
     assert.equal(started.length, attempt);
-    await f.scheduler.poll(f.store.review(row.id));
-    await f.scheduler.runnerLossDrain;
+    if (attempt === 2) {
+      const terminal = f.scheduler.publisher.terminal;
+      const settled = Promise.withResolvers();
+      f.scheduler.publisher.terminal = async (...args) => { await settled.promise; return terminal(...args); };
+      try {
+        await f.scheduler.poll(f.store.review(row.id));
+        await push('during-second-loss');
+        assert.equal(f.store.active(1), undefined);
+        assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='during-second-loss'").state, 'processed');
+      } finally {
+        settled.resolve();
+        await f.scheduler.runnerLossDrain;
+        f.scheduler.publisher.terminal = terminal;
+      }
+    } else {
+      await f.scheduler.poll(f.store.review(row.id));
+      await f.scheduler.runnerLossDrain;
+    }
   }
   assert.deepEqual(patches, attempts.map(row => [row.check_run_id, 'failure', 'runner_lost']));
 

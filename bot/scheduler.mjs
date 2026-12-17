@@ -277,7 +277,7 @@ export class Scheduler {
     const delivery = this.store.get('SELECT * FROM deliveries WHERE id=?', id);
     const marked = [];
     const pending = [];
-    if (delivery?.state === 'received' && delivery.payload_json) {
+    if (delivery && delivery.state !== 'processed' && delivery.payload_json) {
       const payload = JSON.parse(delivery.payload_json);
       this.dirtyDelivery(delivery.event, payload);
       const head = payload.workflow_run?.head_sha ?? payload.check_run?.head_sha ?? payload.check_suite?.head_sha
@@ -316,24 +316,32 @@ export class Scheduler {
     const rerequest = this.store.get('SELECT * FROM rerequests WHERE delivery_id=?', id);
     if (delivery.attempts >= 3 && !rerequest) throw new Error('Delivery retries exhausted');
     let payload;
+    let synchronize;
     let revocation = false;
     let deferred = false;
     let charged = false;
     const charge = () => {
       if (charged) return;
-      this.store.run('UPDATE deliveries SET attempts=attempts+1,updated_at=? WHERE id=?', this.now(), id);
+      this.store.run("UPDATE deliveries SET state='received',attempts=attempts+1,updated_at=? WHERE id=?", this.now(), id);
       charged = true;
     };
     try {
       if (!rerequest) {
         payload = JSON.parse(delivery.payload_json);
+        if (delivery.event === 'pull_request' && payload?.action === 'synchronize') {
+          synchronize = this.deliveryOperations(delivery.event, payload, { now: this.now() })
+            .find(operation => operation.reason === 'synchronize');
+        }
         // Lifecycle events retain their write-ahead attempt accounting.
         const signed = this.approvalGate?.isSignedRevocation(delivery.event, payload);
         deferred = signed && replay && this.github.budget?.serverBackoffActive();
         revocation = signed;
       }
     } finally {
-      if (!revocation) charge();
+      if (!revocation) {
+        deferred = delivery.state === 'synchronize_pending' && this.#synchronizeWaitsForTerminal(synchronize);
+        if (!deferred) charge();
+      }
     }
     if (deferred) return;
     if (rerequest) {
@@ -344,6 +352,11 @@ export class Scheduler {
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
     this.dirtyDelivery(delivery.event, payload);
     if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined) === false) return;
+    if (this.#synchronizeWaitsForTerminal(synchronize)) {
+      // The approval gate ran; waiting for the old check is not a failed delivery attempt.
+      this.store.run("UPDATE deliveries SET state='synchronize_pending',attempts=attempts-1 WHERE id=?", id);
+      return;
+    }
     const pr = payload.pull_request;
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
@@ -351,9 +364,16 @@ export class Scheduler {
     })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
     this.store.processedDelivery(id, this.now());
   }
+  #synchronizeWaitsForTerminal(operation) {
+    if (!operation || this.mode === 'off' || this.frozenCarrier(operation.pr, operation.head_sha)) return false;
+    const { pr, head_sha: head } = operation;
+    const pending = this.pendingRestart(pr, head, { runnerLoss: true });
+    return pending?.reason === 'runner_lost_terminal_pending' && pending.attempt === 2
+      && !this.#runnerLossExhausted(pr, head);
+  }
   async retryReceivedNow() {
     if (this.mode === 'off') return;
-    for (const delivery of this.store.all("SELECT id FROM deliveries WHERE state='received' AND attempts<3 AND received_at<=? AND updated_at<=? AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id)",
+    for (const delivery of this.store.all("SELECT id FROM deliveries WHERE state IN ('received','synchronize_pending') AND attempts<3 AND received_at<=? AND updated_at<=? AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id)",
       this.now() - 15000, this.now() - 15000)) {
       try { await this.processDeliveryNow(delivery.id, true); } catch (error) {
         if (this.reconcileCounts) this.reconcileCounts.failed++;
@@ -2138,9 +2158,10 @@ export class Scheduler {
         if (info.isDirectory() && !info.isSymbolicLink() && info.mtimeMs < cutoff) await rm(path, { recursive: true });
       }
     }
-    // Keep approval-fencing comments and unresolved check identities needed for
-    // correlation. Once a rerun is bound, the durable PR number suffices.
+    // Keep pending synchronizes, approval-fencing comments and unresolved check
+    // identities needed for correlation. Once a rerun is bound, the PR number suffices.
     this.store.run(`DELETE FROM deliveries WHERE received_at<?
+      AND state!='synchronize_pending'
       AND NOT (state='received' AND event='issue_comment')
       AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id
         AND pr IS NULL AND parked=0 AND satisfied_by_review_id IS NULL AND moot_at IS NULL)`, this.now() - 7 * 86400000);
