@@ -2877,6 +2877,45 @@ test('armed reconcile disarms a missed draft transition and retries failed revoc
   assert.equal(native.pr.auto_merge, null);
   await f.scheduler.reconcile(); assert.equal(attempts, 2);
 });
+test('a live lost check takes the last available core slot before legacy disarm without blocking retry fencing', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const native = nativeApprovalFixture(f);
+  armReceipt(f, native);
+  const first = f.store.enqueue({ pr: 1, head_sha: native.pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 2);
+  const lost = f.store.update(first.id, { status: 'running', check_run_id: 91, run_id: 'lost' });
+  const reset = f.scheduler.now() + 3600000;
+  const budget = new GitHubBudget({ store: f.store, scope: 'lost-check-before-disarm', now: f.scheduler.now });
+  budget.settle(budget.reserve(), { status: 200, headers: new Headers({
+    'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '801', 'x-ratelimit-reset': String(reset / 1000),
+  }) });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const calls = [], reply = Promise.withResolvers();
+  t.after(() => reply.resolve());
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, budget, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      calls.push([method, new URL(url).pathname, body ? JSON.parse(body).conclusion : null]);
+      if (method === 'PATCH') {
+        await reply.promise;
+        return Response.json({ id: 91 });
+      }
+      return Response.json(native.pr);
+    } });
+  github.cachedToken = { token: 'fixture-only-token', expiresAt: reset };
+  Object.assign(f.scheduler, { github, approval: new Approval({ github, store: f.store }),
+    publisher: new Publisher({ github, store: f.store, now: f.scheduler.now }) });
+  f.scheduler.fetch = async () => ({ status: 404 });
+
+  await assert.rejects(f.scheduler.poll(lost), { code: 'github_budget_deferred', reason: 'github_core_reserve' });
+  assert.deepEqual(calls, [['PATCH', `/repos/${github.repo}/check-runs/91`, 'failure']]);
+  assert.ok(f.store.armedApproval(1));
+  assert.deepEqual([f.store.active(1).attempt, f.store.active(1).check_run_id], [2, null]);
+  assert.equal(f.store.review(first.id).reason, 'runner_lost_terminal_pending');
+  reply.resolve();
+  await f.scheduler.runnerLossDrain;
+  assert.equal(f.store.review(first.id).reason, 'runner_lost');
+});
+
 test('runner loss survives an exit before legacy disarm; recovery fences the retry until revocation', async t => {
   const f = await fixture(t);
   const native = nativeApprovalFixture(f);
@@ -2899,8 +2938,10 @@ test('runner loss survives an exit before legacy disarm; recovery fences the ret
     }
     return graphql(...args);
   };
+  f.scheduler.publisher.terminal = async () => { throw new Error('github_cached_token_unavailable'); };
   f.scheduler.fetch = async () => ({ status: 404 });
   await assert.rejects(f.scheduler.poll(f.store.review(first.id)), error => error === interrupted);
+  await f.scheduler.runnerLossDrain;
   assert.deepEqual(atDisarm, ['runner_lost_terminal_pending', 91, 'queued', 2, first.head_sha]);
   assert.ok(reader.armedApproval(1));
 

@@ -1088,8 +1088,10 @@ export class Scheduler {
           ambiguousRereviews: current.ambiguous_rereviews, allowDraft: Boolean(current.allow_draft) }, now) : null;
       });
       this.#freshRunnerLosses.add(current.id);
-      if (replacement) await this.disarm(current.pr);
+      // A blocking completion is safe while armed. Give it admission before
+      // revocation can consume the remaining budget without waiting for its reply.
       this.#startRunnerLossDrain();
+      if (replacement) await this.disarm(current.pr);
       if (replacement) await this.#publishQueuedCheck(replacement);
       return;
     }
