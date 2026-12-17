@@ -324,7 +324,7 @@ test('default review-only CLI publishes exhausted runner loss while both check P
     'POST /repos/example-org/example-project/issues/1/comments',
   ]);
   assert.match(writes.find(row => row.fixtureRequest.startsWith('POST')).body.body,
-    /head `cccccccccccc`[\s\S]*codex-review could not complete.*`runner_lost`.*\/rereview/u);
+    /final automatic `codex-review` attempt for head `cccccccccccc` lost its runner \(`runner_lost`\)[\s\S]*not the current review status[\s\S]*\/rereview/u);
   const reopened = new Store(db);
   try {
     assert.deepEqual(reopened.all('SELECT check_run_id, attempt, reason FROM reviews ORDER BY attempt').map(row => Object.values(row)),

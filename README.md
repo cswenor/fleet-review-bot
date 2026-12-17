@@ -78,9 +78,10 @@ If the bot loses the first runner for a review, it automatically queues a
 second attempt on the same PR and head, with a new check. If GitHub cannot
 complete the lost attempt's check, the bot retries that update on the
 original check, even after a restart. No `/rereview` comment is needed.
-If the second runner is also lost, the PR status comment reports the failure
-and how to request another review, including in review-only mode and even
-if the old check cannot be updated.
+If the second runner is also lost, the bot can post a notice about that
+failed review cycle, including in review-only mode and even if the old
+check cannot be updated. The notice is historical; check the current
+`codex-review` run before requesting another review.
 
 The bot adds a Fleet divergence marker at four distinct source-reviewed heads.
 Repeat reviews on a head and carried-forward results do not add rounds. The

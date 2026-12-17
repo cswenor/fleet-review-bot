@@ -14,13 +14,16 @@ import { findCommitWorkflowRuns } from '../scripts/ci-tested-tree.mjs';
 import { withReconcileMetrics, withRequestPhase, withoutRequestMetrics } from './request-metrics.mjs';
 import { invalidateInformational } from './informational-cache.mjs';
 import { prepareInOrder } from './read-preparation.mjs';
-import { withGitHubPriority } from './github-budget.mjs';
+import { withGitHubPriority, withGitHubReplayBudget } from './github-budget.mjs';
 import { githubRequestRejected } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
 const FAST_CI_RECHECK_MS = 60000;
+const RUNNER_LOSS_BATCH = 8;
+const RUNNER_LOSS_REPLAY_INTERVAL_MS = 5000;
+const RUNNER_LOSS_REPEAT_BACKOFF_MS = 300000;
 // A comment this long before a review started was visible when the review read the PR (clock-skew margin).
 const COMMENT_COVERAGE_MARGIN_MS = 30000;
 // Reasons eligible for branch-update carry, which does not read comments.
@@ -445,9 +448,6 @@ export class Scheduler {
       AND NOT EXISTS (SELECT 1 FROM reviews AS newer WHERE newer.pr=pending.pr AND newer.id>pending.id)
       ORDER BY id DESC LIMIT 1`, pr, head);
   }
-  #exhaustedRunnerLoss(pending) {
-    return pending?.reason === 'runner_lost_terminal_pending' && pending.attempt >= 2;
-  }
   async enqueue(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return null;
     if (operation.base_ref === undefined) {
@@ -683,21 +683,37 @@ export class Scheduler {
       .finally(() => { this.runnerLossDrain = null; });
   }
   async #drainRunnerLossTerminals() {
-    for (const row of this.store.all(`SELECT * FROM reviews WHERE status='failed'
-      AND reason='runner_lost_terminal_pending' AND due_at<=? ORDER BY due_at,id`, this.now())) {
+    const now = this.now();
+    const replayDue = now >= (this.runnerLossReplayAt ?? 0);
+    const rowsAfter = (id) => this.store.all(`SELECT * FROM reviews WHERE status='failed'
+      AND reason='runner_lost_terminal_pending' AND due_at<=? AND id>?
+      AND (? OR finished_at IS NULL OR due_at<=finished_at) ORDER BY id LIMIT ?`,
+    now, id, Number(replayDue), RUNNER_LOSS_BATCH);
+    // Rotate past frozen rows and local faults without clearing their obligations.
+    const cursor = this.runnerLossCursor ?? 0;
+    let rows = rowsAfter(cursor);
+    if (!rows.length && cursor) rows = rowsAfter(0);
+    for (const row of rows) {
+      this.runnerLossCursor = row.id;
       if (this.mode === 'off' || this.admission?.state?.mode === 'off') return;
       if (this.frozenCarrier(row.pr)) continue;
+      const replay = row.finished_at !== null && row.due_at > row.finished_at;
       try {
         // Only the stored check may be settled; retry admission is already durable.
+        const write = () => this.publisher.terminal(row, row.conclusion, 'runner_lost', undefined,
+          { deferRequestFailure: true, cachedTokenOnly: replay });
         const outcome = await withGitHubPriority(this.reviewGitHubPriority(row), () =>
-          this.publisher.terminal(row, row.conclusion, 'runner_lost', undefined, { deferRequestFailure: true }));
+          replay ? withGitHubReplayBudget(write) : write());
+        if (replay) this.runnerLossReplayAt = this.now() + RUNNER_LOSS_REPLAY_INTERVAL_MS;
         if (outcome?.requestFailure) {
           const error = outcome.requestFailure;
-          const now = this.now();
-          this.store.update(row.id, { due_at: Number.isSafeInteger(error.retryAt) ? Math.max(now + 1000, error.retryAt) : now + 60000 });
+          const failedAt = this.now();
+          this.store.update(row.id, { due_at: Number.isSafeInteger(error.retryAt) ? Math.max(failedAt + 1000, error.retryAt)
+            : failedAt + (replay ? RUNNER_LOSS_REPEAT_BACKOFF_MS : 60000) });
           this.recordPollFailure(row, error, 'runner_lost_terminal_deferred');
         } else this.store.update(row.id, { reason: 'runner_lost' });
       } catch (error) {
+        if (replay && error.message === 'github_cached_token_unavailable') continue;
         // Local faults cannot reject the intake tick or hold other obligations.
         this.log({ event: 'runner_lost_terminal_local_failure', review: row.id, cause: safeErrorCause(error),
           ...(error?.reason === 'github_budget_accounting_unavailable' ? { reason: error.reason } : {}) });
@@ -1544,8 +1560,18 @@ export class Scheduler {
       try {
         if (this.frozenCarrier(pr.number)) continue;
         if (unresolved.has(pr.number)) continue;
-        if (pr.head.repo?.full_name !== this.github.repo || pr.base?.ref !== 'main' || pr.draft) continue;
+        if (pr.head.repo?.full_name !== this.github.repo || pr.base?.ref !== 'main') continue;
         const active = this.store.active(pr.number);
+        const statusPublisher = this.shepherd ?? this.statusPublisher;
+        const loss = statusPublisher && (!active || active.head_sha === pr.head.sha) && this.#runnerLossNotice(pr);
+        if (loss) {
+          // A historical notice makes no claim about a newer review/request.
+          // It never bypasses a pending-work fence for ordinary status or approval.
+          await withRequestPhase('status', pr.number, () => withGitHubPriority('presentation', () =>
+            this.#publishRunnerLossNotice(statusPublisher, pr, loss)));
+          continue;
+        }
+        if (pr.draft) continue;
         if (active?.base_ref === 'main' && active.head_sha === pr.head.sha && !this.pendingCancels.has(active.id)) continue;
         // Ignore updated_at: our status comments change it without changing PR semantics.
         const key = JSON.stringify([pr.head.sha, pr.base.sha, pr.base.ref, pr.head.repo?.full_name,
@@ -1561,6 +1587,7 @@ export class Scheduler {
         }
         candidates.push({ pr, key, seen });
       } catch (error) {
+        if (this.deferBudget(error, pr.number, 'candidate')) continue;
         this.reconcileCounts.failed++;
         this.log({ event: 'reconcile_pr_failed', pr: pr.number, step: 'candidate',
           cause: sanitize(error.message, { secrets: this.publisher?.secrets ?? [], limit: 1000 }) });
@@ -1570,8 +1597,7 @@ export class Scheduler {
       try {
         if (error) throw error;
         if (!value || value.skipped || this.mode === 'off' || this.now() < this.github?.retryAt) continue;
-        let pending = this.pendingRestart(pr.number, pr.head.sha);
-        if (pending && !this.#exhaustedRunnerLoss(pending)) continue;
+        if (this.pendingRestart(pr.number, pr.head.sha)) continue;
         if (this.presentationPending(pr)) { this.skipPreparedReview(pr); continue; }
         if (value.identity !== this.presentationIdentity(pr)) continue;
         const failures = this.reconcileCounts?.failed;
@@ -1592,28 +1618,12 @@ export class Scheduler {
         }
         if (this.presentationPending(pr)) { this.skipPreparedReview(pr); continue; }
         if (value.identity !== this.presentationIdentity(pr)) continue;
-        pending = this.pendingRestart(pr.number, pr.head.sha);
-        let shepherded;
-        if (!this.mergeLaneEnabled && this.#reviewOnlyRunnerLoss(pr)) {
-          // Share the comment writer, not the merge-lane inspection or mutations.
-          await withRequestPhase('status', pr.number, () => withGitHubPriority('presentation', () =>
-            this.statusPublisher.publishStatus(pr.number, statusBody({
-              headSha: pr.head.sha, failedReason: 'runner_lost',
-            }), null, this.presentationGuard(pr, null, { allowExhaustedRunnerLoss: true }))));
-        } else if (pending) {
-          // A permanently rejected terminal PATCH must not hide exhausted
-          // runner loss. Only the status comment proceeds, not review or labels.
-          if (!this.#exhaustedRunnerLoss(pending) || !inspection) continue;
-          if (inspection.conflicting === null) this.reconcileSoon(60000);
-          shepherded = { inspection };
-        } else {
-          shepherded = await withRequestPhase('inspect', pr.number, () =>
-            this.shepherdBefore(pr.number, inspection, value.inspectionError));
-          if (shepherded?.update !== 'accepted') await withRequestPhase('review', pr.number, () => this.reconcileReview(inspection?.pr ?? pr));
-        }
-        const statusPending = this.pendingRestart(pr.number, pr.head.sha);
-        if (!statusPending || this.#exhaustedRunnerLoss(statusPending)) {
-          await withRequestPhase('status', pr.number, () => this.shepherdAfter(shepherded, value, { statusOnly: Boolean(statusPending) }));
+        if (this.pendingRestart(pr.number, pr.head.sha)) continue;
+        const shepherded = await withRequestPhase('inspect', pr.number, () =>
+          this.shepherdBefore(pr.number, inspection, value.inspectionError));
+        if (shepherded?.update !== 'accepted') await withRequestPhase('review', pr.number, () => this.reconcileReview(inspection?.pr ?? pr));
+        if (!this.pendingRestart(pr.number, pr.head.sha)) {
+          await withRequestPhase('status', pr.number, () => this.shepherdAfter(shepherded, value));
         }
         const latest = this.store.latest(pr.number, pr.head.sha);
         const approvalRetry = latest?.result_json && JSON.parse(latest.result_json).approval?.arm_error;
@@ -1651,11 +1661,20 @@ export class Scheduler {
       priority: error.priority, retryAt: error.retryAt });
     return true;
   }
-  #reviewOnlyRunnerLoss(pr) {
-    if (!this.statusPublisher || this.store.active(pr.number)) return false;
+  #runnerLossNotice(pr) {
     const failed = this.store.exhaustedFailure(pr.number, pr.head.sha);
-    return ['runner_lost_terminal_pending', 'runner_lost'].includes(failed?.reason)
-      && failed.id > (this.store.latest(pr.number, pr.head.sha)?.id ?? 0);
+    if (!['runner_lost_terminal_pending', 'runner_lost'].includes(failed?.reason)
+      || failed.id <= (this.store.latest(pr.number, pr.head.sha)?.id ?? 0)) return null;
+    if (pr.draft && !this.#canRerunDraft(this.store.review(failed.id))) return null;
+    return failed.id;
+  }
+  async #publishRunnerLossNotice(publisher, pr, loss) {
+    try {
+      return await publisher.publishStatus(pr.number, statusBody({ headSha: pr.head.sha, historicalRunnerLoss: true }),
+        null, this.presentationGuard(pr, null, { historicalLoss: loss }));
+    } catch (error) {
+      if (error.message !== 'publication_cancelled') throw error;
+    }
   }
   async *preparePresentations(candidates) {
     this.presentationPreparations++;
@@ -1713,8 +1732,8 @@ export class Scheduler {
       }
     }));
   }
-  presentationGuard(pr, batch = null, { allowExhaustedRunnerLoss = false } = {}) {
-    const identity = this.presentationIdentity(pr);
+  presentationGuard(pr, batch = null, { historicalLoss = null } = {}) {
+    const identity = historicalLoss ? null : this.presentationIdentity(pr);
     const refuse = (cause) => {
       throw Object.assign(new Error('publication_cancelled'), { presentationCause: cause });
     };
@@ -1729,9 +1748,12 @@ export class Scheduler {
     const checkpoint = () => {
       if (this.mode === 'off') refuse('mode_off');
       if (this.admission?.state?.mode === 'off') refuse('admission_off');
+      if (historicalLoss) {
+        if (this.frozenCarrier(pr.number) || historicalLoss !== this.#runnerLossNotice(pr)) refuse('runner_loss_changed');
+        return;
+      }
       if (this.presentationPending(pr)) refuse('presentation_pending');
-      const pending = this.pendingRestart(pr.number, pr.head.sha);
-      if (pending && !(allowExhaustedRunnerLoss && this.#exhaustedRunnerLoss(pending))) refuse('restart_terminal_pending');
+      if (this.pendingRestart(pr.number, pr.head.sha)) refuse('restart_terminal_pending');
       if (identity !== this.presentationIdentity(pr)) refuse('presentation_identity_changed');
     };
     return async (phase) => {
@@ -1742,7 +1764,7 @@ export class Scheduler {
         // A journaled post-merge receipt expects the source to be merged. Ordinary
         // presentation still requires an open PR, including a closed unmerged one.
         if (fresh.state !== 'open' && !(fresh.merged === true && mergedMember())) refuse('source_not_open');
-        if (fresh.draft) refuse('source_draft');
+        if (fresh.draft && (!historicalLoss || historicalLoss !== this.#runnerLossNotice(fresh))) refuse('source_draft');
         if (fresh.head?.sha !== pr.head.sha) refuse('source_head_changed');
         if (fresh.base?.ref !== pr.base?.ref) refuse('source_base_ref_changed');
         if (fresh.base?.sha !== pr.base?.sha) refuse('source_base_sha_changed');
@@ -1886,11 +1908,11 @@ export class Scheduler {
       this.reconcileSoon(0);
     }
   }
-  async shepherdAfter(s, presentation, { statusOnly = false } = {}) {
+  async shepherdAfter(s, presentation) {
     if (!s) return;
     let operation = 'upgrade_rereview';
     try {
-      if (!statusOnly && s.update !== 'accepted') await this.upgradeRereview(s.inspection.pr);
+      if (s.update !== 'accepted') await this.upgradeRereview(s.inspection.pr);
       operation = 'presentation';
       if (presentation?.presentationError) throw presentation.presentationError;
       operation = 'publish_status';
@@ -1936,7 +1958,9 @@ export class Scheduler {
   async #publishStatus(inspection, update, batch, presentation) {
     const { pr } = inspection;
     const head = pr.head.sha;
-    let guard = this.presentationGuard(pr, batch, { allowExhaustedRunnerLoss: true });
+    const loss = !batch && this.#runnerLossNotice(pr);
+    if (loss) return this.#publishRunnerLossNotice(this.shepherd, pr, loss);
+    let guard = this.presentationGuard(pr, batch);
     const active = this.store.active(pr.number);
     const latest = this.store.latest(pr.number, head);
     let review = latest?.result_json ? JSON.parse(latest.result_json) : null;

@@ -3523,11 +3523,18 @@ for (const interrupted of ['not-applied', 'applied', 'body-lost', 'reset', 404, 
     assert.equal(posts.length, 1);
 
     await restarted.runnerLossDrain;
-    blocked = false;
     restarted.lastReconcileAt = restarted.now();
     await restarted.tickNow();
+    await restarted.runnerLossDrain;
     assert.equal(terminals.length, 2, 'the failed replay backs off without aborting maintenance');
+    assert.equal(store.review(first.id).reason, 'runner_lost_terminal_pending');
+    blocked = false;
     f.setNow(restarted.now() + 60000);
+    restarted.lastReconcileAt = restarted.now();
+    await restarted.tickNow();
+    await restarted.runnerLossDrain;
+    assert.equal(terminals.length, 2, 'a repeated rejection backs off for longer');
+    f.setNow(store.review(first.id).due_at);
     restarted.lastReconcileAt = restarted.now();
     await restarted.tickNow();
     await restarted.runnerLossDrain;
@@ -4241,7 +4248,8 @@ test('an exhausted runner loss reports recovery instructions while its exact che
   await f.scheduler.runnerLossDrain;
   await f.scheduler.reconcile();
   const comment = f.api.find(call => call.method === 'POST' && call.path.endsWith('/issues/1/comments'));
-  assert.match(comment?.body.body ?? '', /codex-review could not complete.*`runner_lost`.*\/rereview/u);
+  assert.match(comment?.body.body ?? '', /lost its runner \(`runner_lost`\)[\s\S]*not the current review status[\s\S]*\/rereview/u);
+  assert.doesNotMatch(comment.body.body, /waiting on|edits this comment/u);
   assert.doesNotMatch(comment.body.body, /F1/u);
   f.setNow(f.scheduler.now() + 60000);
   await f.scheduler.tick();
@@ -4250,6 +4258,77 @@ test('an exhausted runner loss reports recovery instructions while its exact che
   assert.equal(f.store.review(exhausted.id).reason, 'runner_lost_terminal_pending');
   assert.equal(f.store.active(1), undefined);
   assert.equal(f.store.get('SELECT MAX(id) AS id FROM reviews WHERE pr=1').id, exhausted.id);
+});
+
+for (const draft of [false, true]) {
+  test(`a fresh native rerequest on an open ${draft ? 'authorized draft' : 'non-draft'} does not hide a historical failure`, async t => {
+    const f = await shepherdFixture(t);
+    const old = f.add(1);
+    f.prs[0].draft = draft;
+    f.scheduler.statusPublisher = f.scheduler.shepherd;
+    f.scheduler.shepherd = null;
+    f.scheduler.mergeLaneEnabled = false;
+    const origin = f.store.recordRerequest('original', old.head_sha, 1);
+    f.store.bindRerequest(origin.id, 1, { verified: draft });
+    f.store.run('UPDATE rerequests SET next_attempt_at=? WHERE id=?', f.scheduler.now() + 60000, origin.id);
+    const exhausted = f.store.enqueue({ pr: 1, head_sha: old.head_sha, base_ref: 'main', due: 0,
+      reason: 'runner_lost', attempt: 2, allowDraft: draft }, 2);
+    f.store.update(exhausted.id, { status: 'failed', reason: 'runner_lost_terminal_pending', check_run_id: 91 });
+    const requested = f.store.recordRerequest('fresh', old.head_sha, 3);
+    f.store.bindRerequest(requested.id, 1, { verified: true });
+    const request = f.github.request;
+    f.github.request = async (method, path, body, guard) => {
+      await guard?.('before_send');
+      return request(method, path, body);
+    };
+    await f.scheduler.reconcile();
+    const current = f.store.active(1);
+    assert.deepEqual([current.head_sha, current.attempt, current.rerequest_watermark], [old.head_sha, 1, requested.id]);
+    assert.equal(f.store.get('SELECT satisfied_by_review_id FROM rerequests WHERE id=?', requested.id).satisfied_by_review_id, null);
+    const comments = () => f.api.filter(({ method, path }) => method !== 'GET' && path.includes('/comments'));
+    assert.equal(comments().length, 1);
+    assert.match(comments()[0].body.body, /lost its runner.*\nThis notice records that failed review cycle, not the current review status\./u);
+    f.store.update(current.id, { status: 'completed', conclusion: 'success', bot_revision: sha('f'),
+      result_json: JSON.stringify({ result: { pass: true }, verdict: { decision: 'approve' } }) });
+    f.store.satisfyRerequests(f.store.review(current.id));
+    await f.scheduler.reconcile();
+    assert.equal(comments().length, 1, 'a later result does not need to rewrite a historical notice');
+    assert.equal(f.store.active(1), undefined);
+  });
+}
+
+test('historical terminal replay rotates through a small batch and backs off exact checks that still reject it', async t => {
+  const f = await fixture(t);
+  const patches = [];
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method }) => {
+      assert.equal(method, 'PATCH');
+      patches.push(Number(new URL(url).pathname.split('/').at(-1)));
+      return new Response(null, { status: 422 });
+    } });
+  github.cachedToken = { token: 'fixture-only-token', expiresAt: 5000000 };
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store }) });
+  for (let i = 1; i <= 9; i++) {
+    const row = f.store.enqueue({ pr: i, head_sha: sha('c'), base_ref: 'main', reason: 'runner_lost',
+      due: f.scheduler.now(), attempt: 2 }, 1);
+    f.store.update(row.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
+      check_run_id: 90 + i, conclusion: 'neutral', finished_at: f.scheduler.now() - 60000 });
+  }
+  const sweep = async () => {
+    f.scheduler.lastReconcileAt = f.scheduler.lastLaneReconcileAt = f.scheduler.now();
+    await f.scheduler.tickNow();
+    await f.scheduler.runnerLossDrain;
+  };
+  await sweep();
+  assert.deepEqual(patches, [91, 92, 93, 94, 95, 96, 97, 98]);
+  await sweep();
+  assert.equal(patches.length, 8, 'other ticks cannot start a second replay batch during the interval');
+  f.setNow(f.scheduler.now() + 60000);
+  await sweep();
+  assert.deepEqual(patches, [91, 92, 93, 94, 95, 96, 97, 98, 99]);
+  assert.equal(f.store.all("SELECT id FROM reviews WHERE reason='runner_lost_terminal_pending'").length, 9);
 });
 
 test('exhausted upgrade head is not automatically re-reviewed again after the hourly cap expires', async (t) => {
