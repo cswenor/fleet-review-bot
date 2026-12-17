@@ -1540,7 +1540,10 @@ export class Scheduler {
     // Clean cutover: no open PR keeps a legacy bot-owned auto-merge request.
     // Human requests remain human-owned; strict main checks still govern them.
     for (const { pr: number } of this.store.all('SELECT DISTINCT pr FROM approvals WHERE armed=1')) {
-      if (this.#runnerLossAdmissionPending(number) || this.#deferRunnerLossRevocation(this.store.active(number))) {
+      // Off mode will not dispatch the check or its retry. Revocation must
+      // still run, regardless of either review deadline.
+      if (this.mode !== 'off'
+        && (this.#runnerLossAdmissionPending(number) || this.#deferRunnerLossRevocation(this.store.active(number)))) {
         unresolved.add(number);
         continue;
       }

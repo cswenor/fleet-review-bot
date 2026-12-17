@@ -3130,6 +3130,28 @@ test('a pending runner-loss retry revocation does not reserve the only runner sl
   assert.equal(f.store.armedApproval(1), undefined);
 });
 
+test('off-mode startup revokes a legacy arm without releasing the pending lost check or future retry', async t => {
+  const f = await fixture(t);
+  const native = nativeApprovalFixture(f);
+  armReceipt(f, native);
+  f.scheduler.mode = 'off';
+  const review = { pr: 1, head_sha: native.pr.head.sha, base_ref: 'main', reason: 'runner_lost' };
+  const now = f.scheduler.now();
+  const original = f.store.enqueue({ ...review, due: now }, now);
+  f.store.update(original.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
+    check_run_id: 91, conclusion: 'failure', finished_at: now });
+  const retry = f.store.enqueue({ ...review, attempt: 2, due: now + 60000 }, now);
+  const pending = f.store.review(original.id);
+
+  await f.scheduler.recover();
+
+  assert.equal(native.pr.auto_merge, null);
+  assert.equal(f.store.armedApproval(1), undefined);
+  assert.deepEqual(f.store.review(original.id), pending);
+  assert.deepEqual(f.store.active(1), retry);
+  assert.deepEqual(f.calls, []);
+});
+
 test('armed reconcile retains a receipt until revocation is observed, not just acknowledged', async (t) => {
   const f = await fixture(t), native = nativeApprovalFixture(f);
   const { row } = armReceipt(f, native); native.pr.draft = true;
