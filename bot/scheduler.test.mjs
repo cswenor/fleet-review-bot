@@ -2380,6 +2380,7 @@ test('a cancelled review cannot downgrade a completed blocking finding', async (
 for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'cancelled-rewrite', 'policy-drift', 'revision-drift', 'new-head',
   'rerequest-pending', 'rerequest-during-proof', 'rerequest-during-run', 'rerequested',
   'description-during-proof', 'description-during-run', 'description-during-run-after-exhaustion',
+  'description-during-run-then-loss-native', 'description-during-run-then-loss-sync',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
     const f = await fixture(t);
@@ -2390,9 +2391,13 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
     if (scenario === 'revision-drift') f.scheduler.revision = sha('f');
     if (scenario === 'policy-drift') f.scheduler.mirror.carry = async () => null;
     if (scenario === 'description-during-run-after-exhaustion') {
-      const lost = f.store.enqueue({ pr: 1, base_ref: 'main', head_sha: sha('c'), due: 0, reason: 'runner_lost', attempt: 2 }, 900000);
-      f.store.update(lost.id, { status: 'failed', conclusion: 'failure' });
+      for (const attempt of [1, 2]) {
+        const lost = f.store.enqueue({ pr: 1, base_ref: 'main', head_sha: sha('c'), due: 0, reason: 'runner_lost', attempt }, 900000);
+        f.store.update(lost.id, { status: 'failed', conclusion: 'failure' });
+      }
     }
+    const mixedRetry = scenario.startsWith('description-during-run-then-loss-');
+    const native = mixedRetry ? nativeApprovalFixture(f) : null;
     if (['cancelled-resolution', 'cancelled-rewrite'].includes(scenario)) {
       const otherHead = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('b'), due: 0, reason: 'synchronize' }, 900000);
       const cancelled = f.store.update(otherHead.id, { status: 'running' });
@@ -2454,6 +2459,24 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
       assert.equal(completed.conclusion, 'failure');
       const retry = f.store.active(1);
       assert.deepEqual([retry?.reason, retry?.attempt], ['pr_context_changed', 2]);
+      if (mixedRetry) {
+        f.scheduler.runner = async (method) => {
+          f.calls.push([method]);
+          return method === 'POST' ? { status: 202 } : { status: 404 };
+        };
+        await f.scheduler.start(retry);
+        await f.scheduler.poll(f.store.review(retry.id));
+        await f.scheduler.runnerLossDrain;
+        assert.equal(f.store.review(retry.id).reason, 'runner_lost');
+        assert.equal(f.store.active(1), undefined, 'no automatic third attempt');
+        const rerun = scenario.endsWith('-native');
+        f.store.receiveDelivery('after-mixed-retry', rerun ? 'check_run' : 'pull_request', rerun
+          ? rerequestPayload(f)
+          : { repository: { full_name: f.github.repo }, action: 'synchronize', pull_request: native.pr }, f.scheduler.now());
+        await f.scheduler.processDelivery('after-mixed-retry');
+        const fresh = f.store.active(1);
+        assert.deepEqual([fresh?.reason, fresh?.attempt], [rerun ? 'rerequested' : 'synchronize', 1]);
+      }
       return;
     }
     if (scenario === 'description-during-proof') assert.equal(preparedBody, 'Updated requirements');

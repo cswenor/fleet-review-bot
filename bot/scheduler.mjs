@@ -454,8 +454,14 @@ export class Scheduler {
       ORDER BY id DESC LIMIT 1`, pr, head, Number(runnerLoss));
   }
   #runnerLossExhausted(pr, head, afterReviewId = 0) {
-    return this.store.get(`SELECT 1 FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
-      AND id>? AND status='failed' AND attempt>=2 AND reason IN ('runner_lost', 'runner_lost_terminal_pending')
+    // A non-runner failure can also spend attempt 1. Only a second loss
+    // in the same retry chain closes native and synchronize admission.
+    return this.store.get(`SELECT 1 FROM reviews AS lost
+      JOIN reviews AS prior ON prior.id=(SELECT id FROM reviews WHERE pr=lost.pr AND id<lost.id ORDER BY id DESC LIMIT 1)
+      WHERE lost.pr=? AND lost.head_sha=? AND lost.base_ref='main' AND lost.id>?
+        AND lost.status='failed' AND lost.attempt=2 AND lost.reason IN ('runner_lost', 'runner_lost_terminal_pending')
+        AND prior.head_sha=lost.head_sha AND prior.base_ref=lost.base_ref
+        AND prior.status='failed' AND prior.attempt=1 AND prior.reason IN ('runner_lost', 'runner_lost_terminal_pending')
       LIMIT 1`, pr, head, afterReviewId);
   }
   async enqueue(operation) {
@@ -897,9 +903,9 @@ export class Scheduler {
     if (row.attempt !== 2) return false;
     // The replacement can absorb /rereview and change its reason. Its
     // predecessor retains the loss marker before and after the terminal PATCH.
-    const prior = this.store.get(`SELECT head_sha, attempt, status, reason FROM reviews
+    const prior = this.store.get(`SELECT head_sha, base_ref, attempt, status, reason FROM reviews
       WHERE pr=? AND id<? ORDER BY id DESC LIMIT 1`, row.pr, row.id);
-    return prior?.head_sha === row.head_sha && prior.attempt === 1 && prior.status === 'failed'
+    return prior?.head_sha === row.head_sha && prior.base_ref === row.base_ref && prior.attempt === 1 && prior.status === 'failed'
       && ['runner_lost_terminal_pending', 'runner_lost'].includes(prior.reason);
   }
   #armedRunnerLossRetry(row) {
@@ -1125,7 +1131,7 @@ export class Scheduler {
       const replacement = this.store.transaction(() => {
         this.store.update(current.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
           conclusion, finished_at: now, due_at: now });
-        if (current.attempt >= 2) {
+        if (current.base_ref === 'main' && this.#runnerLossRetry(current)) {
           // Retire already-bound requests in the same commit as exhaustion
           // so they cannot keep fencing approval of a later explicit review.
           this.store.run(`UPDATE rerequests SET moot_at=? WHERE pr=? AND head_sha=?
