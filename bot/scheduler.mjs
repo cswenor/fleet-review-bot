@@ -331,7 +331,7 @@ export class Scheduler {
     try {
       if (!rerequest) {
         payload = JSON.parse(delivery.payload_json);
-        if (delivery.event === 'pull_request' && payload?.action === 'synchronize') {
+        if (terminalReviewId === null && delivery.event === 'pull_request' && payload?.action === 'synchronize') {
           const synchronize = this.deliveryOperations(delivery.event, payload, { now: this.now() })
             .find(operation => operation.reason === 'synchronize');
           pendingTerminal = this.#pendingSynchronizeTerminal(synchronize);

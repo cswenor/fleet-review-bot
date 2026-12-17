@@ -2510,6 +2510,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
   'description-during-run-then-loss-sync-settled-backoff',
   'description-during-run-then-loss-sync-explicit-queued', 'description-during-run-then-loss-sync-explicit-completed',
   'description-during-run-then-loss-sync-explicit-first',
+  'description-during-run-then-loss-sync-explicit-after-second-terminal',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
     const f = await fixture(t);
@@ -2732,8 +2733,15 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
   const pending = f.store.review(lost.id);
   const settleAt = lostAt + (backoff ? 90000 : 60000);
   assert.deepEqual([patches, pending.reason, pending.due_at], [1, 'runner_lost_terminal_pending', lostAt + 60000]);
+  let secondTerminal;
   if (scenario.startsWith('explicit-') && !explicit) {
     f.setNow(lostAt + 1000);
+    if (scenario === 'explicit-after-second-terminal') {
+      const row = f.store.enqueue({ pr: pr.number, head_sha: lost.head_sha, base_ref: 'main',
+        reason: 'runner_lost', attempt: 2, due: settleAt + 60000 }, f.scheduler.now());
+      secondTerminal = f.store.update(row.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
+        check_run_id: lost.check_run_id + 100, conclusion: 'failure' });
+    }
     explicit = await queueExplicit();
     if (scenario === 'explicit-completed') {
       explicit = f.store.update(explicit.id, { status: 'completed', conclusion: 'failure', finished_at: f.scheduler.now() });
@@ -2781,7 +2789,12 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
     assert.deepEqual(fresh && [fresh.reason, fresh.attempt, fresh.head_sha],
       stale ? undefined : ['synchronize', 1, lost.head_sha]);
   }
-  assert.equal(reopened.get("SELECT state FROM deliveries WHERE id='during-terminal'").state, 'processed');
+  const delivery = reopened.get("SELECT state,terminal_review_id FROM deliveries WHERE id='during-terminal'");
+  assert.equal(delivery.state, 'processed');
+  if (secondTerminal) {
+    assert.equal(reopened.review(secondTerminal.id).reason, 'runner_lost_terminal_pending');
+    assert.equal(delivery.terminal_review_id, lost.id, 'a newer terminal check cannot replace the original binding');
+  }
 }
 
 test('changed patch disables the prior arm before starting full closure', async (t) => {
