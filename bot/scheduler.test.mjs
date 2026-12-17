@@ -2916,6 +2916,67 @@ test('a live lost check takes the last available core slot before legacy disarm 
   assert.equal(f.store.review(first.id).reason, 'runner_lost');
 });
 
+test('busy lost-check worker fences revocation from consuming the next loss admission', { timeout: 5000 }, async t => {
+  const events = [];
+  const f = await fixture(t, { log: event => events.push(event) });
+  const native = nativeApprovalFixture(f);
+  armReceipt(f, native);
+  const reset = f.scheduler.now() + 3600000;
+  const budget = new GitHubBudget({ store: f.store, scope: 'queued-loss-before-disarm', now: f.scheduler.now });
+  budget.settle(budget.reserve(), { status: 200, headers: new Headers({
+    'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '802', 'x-ratelimit-reset': String(reset / 1000),
+  }) });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const held = [Promise.withResolvers(), Promise.withResolvers()];
+  const started = [Promise.withResolvers(), Promise.withResolvers()];
+  t.after(() => held.forEach(({ resolve }) => resolve()));
+  const calls = [];
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, budget, now: f.scheduler.now,
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      const path = new URL(url).pathname;
+      calls.push([method, path, body ? JSON.parse(body).conclusion : null]);
+      if (method !== 'PATCH') return Response.json(native.pr);
+      const id = Number(path.split('/').at(-1));
+      started[id - 91].resolve();
+      await held[id - 91].promise;
+      return Response.json({ id });
+    } });
+  github.cachedToken = { token: 'fixture-only-token', expiresAt: reset };
+  Object.assign(f.scheduler, { github, approval: new Approval({ github, store: f.store }),
+    publisher: new Publisher({ github, store: f.store, now: f.scheduler.now }) });
+  f.scheduler.fetch = async () => ({ status: 404 });
+  const running = (pr, attempt, check) => {
+    const row = f.store.enqueue({ pr, head_sha: native.pr.head.sha, base_ref: 'main', due: 0, reason: 'synchronize', attempt }, 2);
+    return f.store.update(row.id, { status: 'running', check_run_id: check, run_id: `lost-${check}` });
+  };
+
+  await f.scheduler.poll(running(2, 2, 91));
+  await started[0].promise;
+  const lost = running(1, 1, 92);
+  await f.scheduler.poll(lost);
+  const retry = f.store.active(1);
+  const deferredDisarms = () => events.filter(event => event.event === 'approval_disarm_retry_pending' && event.pr === 1).length;
+  assert.deepEqual([...await f.scheduler.reconcileArmed()], [1]);
+  assert.equal(deferredDisarms(), 0, 'the revocation has not reached admission yet');
+  await f.scheduler.start(retry);
+  const exact = id => ['PATCH', `/repos/${github.repo}/check-runs/${id}`, 'failure'];
+  assert.deepEqual(calls, [exact(91)]);
+  assert.equal(f.store.review(retry.id).check_run_id, null);
+
+  held[0].resolve();
+  await started[1].promise;
+  // Revocation no longer waits for the response, but cannot take the reserved slot.
+  assert.deepEqual([...await f.scheduler.reconcileArmed()], [1]);
+  assert.equal(deferredDisarms(), 1);
+  assert.deepEqual(calls, [exact(91), exact(92)]);
+  assert.ok(f.store.armedApproval(1));
+  assert.equal(f.store.review(retry.id).check_run_id, null);
+  held[1].resolve();
+  await f.scheduler.runnerLossDrain;
+  assert.equal(f.store.review(lost.id).reason, 'runner_lost');
+});
+
 test('runner loss survives an exit before legacy disarm; recovery fences the retry until revocation', async t => {
   const f = await fixture(t);
   const native = nativeApprovalFixture(f);

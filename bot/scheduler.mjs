@@ -61,7 +61,8 @@ function safeErrorCause(error, depth = 0) {
 }
 
 export class Scheduler {
-  #freshRunnerLosses = new Set();
+  #freshRunnerLosses = new Map();
+  #admittingRunnerLoss = null;
 
   constructor({ store, github, publisher, mirror, verdict, approval, admission, fetchImpl = fetch, runnerUrl = 'http://runner:8081', mode = 'advisory',
     concurrency = 2, retentionDays = 180, workRoot = '/work', sessionsRoot = '/sessions', now = Date.now, log = () => {},
@@ -675,6 +676,11 @@ export class Scheduler {
       await this.#finishRestartTerminal(row);
     }
   }
+  #runnerLossAdmissionPending(pr) {
+    if (this.#admittingRunnerLoss?.pr === pr) return true;
+    for (const loss of this.#freshRunnerLosses.values()) if (loss.pr === pr) return true;
+    return false;
+  }
   #startRunnerLossDrain() {
     if (this.runnerLossDrain) return;
     // A stalled PATCH cannot hold up intake, maintenance or retry admission.
@@ -701,13 +707,22 @@ export class Scheduler {
     const replay = this.#freshRunnerLosses.size ? [] : this.#runnerLossReplayBatch();
     let index = 0;
     for (;;) {
-      const { value: id, done } = this.#freshRunnerLosses.values().next();
+      const { value: entry, done } = this.#freshRunnerLosses.entries().next();
       if (!done) {
+        const [id, loss] = entry;
         this.#freshRunnerLosses.delete(id);
-        const row = this.store.review(id);
-        if (row.reason === 'runner_lost_terminal_pending' && row.due_at <= this.now()) {
-          await this.#writeRunnerLossTerminal(row, false);
-        }
+        this.#admittingRunnerLoss = loss;
+        const admitted = () => {
+          if (this.#admittingRunnerLoss !== loss) return;
+          this.#admittingRunnerLoss = null;
+          loss.ready?.();
+        };
+        try {
+          const row = this.store.review(id);
+          if (row.reason === 'runner_lost_terminal_pending' && row.due_at <= this.now()) {
+            await this.#writeRunnerLossTerminal(row, false, admitted);
+          }
+        } finally { admitted(); } // Also release if the first request was refused locally.
         continue;
       }
       const row = replay[index++];
@@ -716,7 +731,7 @@ export class Scheduler {
       else index = replay.length;
     }
   }
-  async #writeRunnerLossTerminal(row, replay) {
+  async #writeRunnerLossTerminal(row, replay, onDispatch) {
     if (this.mode === 'off' || this.admission?.state?.mode === 'off') return false;
     if (this.frozenCarrier(row.pr)) return true;
     try {
@@ -725,7 +740,7 @@ export class Scheduler {
       // Even if revocation was interrupted (or an older row recorded neutral),
       // completing the lost check must never satisfy branch protection.
       const write = () => this.publisher.terminal(row, 'failure', 'runner_lost', undefined,
-        { deferRequestFailure: true, cachedTokenOnly: true });
+        { deferRequestFailure: true, cachedTokenOnly: true, onDispatch });
       const outcome = await withGitHubPriority(this.reviewGitHubPriority(row), () =>
         replay ? withGitHubReplayBudget(write) : write());
       if (replay) this.runnerLossReplayAt = this.now() + RUNNER_LOSS_REPLAY_INTERVAL_MS;
@@ -872,9 +887,12 @@ export class Scheduler {
       // A crashed loss handler may have committed the retry before revoking
       // legacy auto-merge. Keep it queued until the durable receipt is cleared.
       try {
-        await this.serialize(async () => {
+        const ready = await this.serialize(async () => {
+          if (this.#runnerLossAdmissionPending(row.pr)) return false;
           if (this.store.armedApproval(row.pr)) await this.disarm(row.pr);
+          return true;
         });
+        if (!ready) return;
       } catch (error) {
         const current = this.store.review(row.id);
         if (current?.status === 'queued') {
@@ -1087,12 +1105,17 @@ export class Scheduler {
           base_ref: current.base_ref, due: now, reason, attempt: current.attempt + 1,
           ambiguousRereviews: current.ambiguous_rereviews, allowDraft: Boolean(current.allow_draft) }, now) : null;
       });
-      this.#freshRunnerLosses.add(current.id);
-      // A blocking completion is safe while armed. Give it admission before
-      // revocation can consume the remaining budget without waiting for its reply.
+      const armed = replacement && this.mergeLaneEnabled && this.approval && this.store.armedApproval(current.pr);
+      const admission = armed && !this.runnerLossDrain ? Promise.withResolvers() : null;
+      this.#freshRunnerLosses.set(current.id, { pr: current.pr, ready: admission?.resolve });
+      // A blocking completion is safe while armed. Wait only for admission if
+      // idle; if busy, leave disarm and admission of the retry to the next tick.
       this.#startRunnerLossDrain();
-      if (replacement) await this.disarm(current.pr);
-      if (replacement) await this.#publishQueuedCheck(replacement);
+      if (!replacement) return;
+      if (admission) await admission.promise;
+      if (armed && this.#runnerLossAdmissionPending(current.pr)) return;
+      await this.disarm(current.pr);
+      await this.#publishQueuedCheck(replacement);
       return;
     }
     this.store.update(row.id, { status: 'failed', reason, conclusion, finished_at: this.now() });
@@ -1506,6 +1529,10 @@ export class Scheduler {
     // Clean cutover: no open PR keeps a legacy bot-owned auto-merge request.
     // Human requests remain human-owned; strict main checks still govern them.
     for (const { pr: number } of this.store.all('SELECT DISTINCT pr FROM approvals WHERE armed=1')) {
+      if (this.#runnerLossAdmissionPending(number)) {
+        unresolved.add(number);
+        continue;
+      }
       try { await withRequestPhase('disarm', number, () => this.disarm(number)); }
       catch {
         unresolved.add(number);
