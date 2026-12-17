@@ -1941,12 +1941,11 @@ export class Scheduler {
     const latest = this.store.latest(pr.number, head);
     const failed = this.store.exhaustedFailure(pr.number, head);
     const exhausted = failed && (!latest || failed.id > latest.id);
-    // Exact check conclusions report runner-loss exhaustion. Do not write a PR
-    // summary for it, or interfere with an existing batch's journaled status.
-    if (!batch && exhausted && ['runner_lost', 'runner_lost_terminal_pending'].includes(failed.reason)) return;
+    // The exact check reports exhaustion; the existing comment still tracks ordinary PR status.
+    const checkOnlyFailure = Boolean(exhausted && ['runner_lost', 'runner_lost_terminal_pending'].includes(failed.reason));
     let guard = this.presentationGuard(pr, batch);
     let review = !exhausted && latest?.result_json ? JSON.parse(latest.result_json) : null;
-    const failedReason = exhausted ? (failed.reason === 'runner_lost_terminal_pending' ? 'runner_lost' : failed.reason) : null;
+    const failedReason = exhausted && !checkOnlyFailure ? failed.reason : null;
     const humans = presentation?.humans ?? [...effectiveHumanReviews(await this.github.paginate(
       `/repos/${this.github.repo}/pulls/${pr.number}/reviews`, undefined, undefined, { informational: true, headSha: head, pr: pr.number })).values()];
     if (update === undefined) update = botMayUpdateBranch(pr) ? this.store.failedUpdate(pr.number, head)?.outcome ?? null : null;
@@ -1968,7 +1967,7 @@ export class Scheduler {
     return this.shepherd.publishStatus(pr.number, statusBody({
       number: pr.number, headSha: head, author: pr.user?.login, conflicting: inspection.conflicting,
       behindBy: inspection.behindBy, update, botUpdatesBranch: botMayUpdateBranch(pr), renovateBranch: renovatePr(pr),
-      active: active?.head_sha === head ? active.status : null, review, failedReason,
+      active: active?.head_sha === head ? active.status : null, review, failedReason, checkOnlyFailure,
       botApproved: latest && ['approved', 'merged_direct'].includes(this.store.approvalForReview(latest.id)?.outcome),
       reviewApproved: this.reviewApproved(pr, humans),
       changesRequestedBy: humans.filter((r) => r.state === 'CHANGES_REQUESTED').map((r) => r.user.login),

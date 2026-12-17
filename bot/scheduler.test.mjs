@@ -4228,30 +4228,44 @@ for (const newerFailure of [true, false]) {
   });
 }
 
-test('conflict labels reconcile while an exhausted exact terminal check remains pending', async t => {
+test('ordinary PR status and conflict labels still update while the exhausted exact check remains pending or settles', async t => {
   const f = await shepherdFixture(t);
   const old = f.add(1);
+  f.store.update(old.id, { bot_revision: f.scheduler.revision });
   const pr = f.prs[0];
-  const exhausted = f.store.enqueue({ pr: 1, head_sha: old.head_sha, base_ref: 'main', due: 0,
-    reason: 'runner_lost', attempt: 2 }, f.scheduler.now());
-  f.store.update(exhausted.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
-    check_run_id: 91, conclusion: 'neutral' });
   const request = f.github.request;
   f.github.request = async (method, path, body, guard) => {
     await guard?.('before_send');
-    return request(method, path, body);
+    const receipt = await request(method, path, body);
+    return method === 'PATCH' && path.includes('/issues/comments/') ? { id: Number(path.split('/').at(-1)) } : receipt;
   };
   pr.mergeable = false;
   await f.scheduler.reconcile();
   const labels = `/repos/${f.github.repo}/issues/1/labels`;
   assert.deepEqual(f.api.find(call => call.method === 'POST' && call.path === labels)?.body, { labels: ['needs-update'] });
+  const created = f.api.find(call => call.method === 'POST' && call.path.endsWith('/issues/1/comments'));
+  assert.match(created?.body.body ?? '', /Conflicts with `main`/u);
+  const commentPath = `/repos/${f.github.repo}/issues/comments/${f.store.shepherdState(1).comment_id}`;
 
-  pr.labels = [{ name: 'needs-update' }];
+  const exhausted = f.store.enqueue({ pr: 1, head_sha: old.head_sha, base_ref: 'main', due: 0,
+    reason: 'runner_lost', attempt: 2 }, f.scheduler.now());
+  f.store.update(exhausted.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
+    check_run_id: 91, conclusion: 'neutral' });
+  pr.labels = [{ name: 'needs-update' }, { name: 'hold' }];
   pr.mergeable = true;
   await f.scheduler.reconcile();
   assert.ok(f.api.some(call => call.method === 'DELETE' && call.path === `${labels}/needs-update`));
-  assert.equal(f.api.some(call => ['POST', 'PATCH'].includes(call.method) && call.path.includes('/comments')), false);
+  const statusUpdates = () => f.api.filter(call => call.method === 'PATCH' && call.path === commentPath).map(call => call.body.body);
+  const [held] = statusUpdates();
+  assert.match(held ?? '', /`hold` label/u);
+  assert.doesNotMatch(held, /Conflicts with|runner_lost|Waiting for codex-review|Waiting for the bot's approval/u);
   assert.equal(f.store.review(exhausted.id).reason, 'runner_lost_terminal_pending');
+
+  f.store.update(exhausted.id, { reason: 'runner_lost' });
+  pr.labels = [];
+  await f.scheduler.reconcile();
+  assert.equal(statusUpdates().length, 2);
+  assert.doesNotMatch(statusUpdates()[1], /`hold` label|runner_lost|Waiting for codex-review|Waiting for the bot's approval/u);
   assert.equal(f.store.active(1), undefined);
 });
 

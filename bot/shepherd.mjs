@@ -17,7 +17,7 @@ export const botMayUpdateBranch = (pr) => !pr.head?.ref?.startsWith('renovate/')
 
 export const renovatePr = (pr) => pr.head?.ref?.startsWith('renovate/') === true;
 
-export function statusLines({ number, conflicting, behindBy, update, active, review, failedReason, botApproved,
+export function statusLines({ number, conflicting, behindBy, update, active, review, failedReason, checkOnlyFailure, botApproved,
   reviewApproved = false, changesRequestedBy = [], ci, autoMerge, gate, mergeSelected = false, botUpdatesBranch = true, renovateBranch = false, batch = [] }) {
   const lines = [];
   const holds = [];
@@ -45,7 +45,7 @@ export function statusLines({ number, conflicting, behindBy, update, active, rev
       ? `**${blockers.length} codex-review finding(s) to fix or answer:** ${blockers.map(({ id }) => id).join(', ')}. Push a fix or reply with fixing-code file:line evidence. ${rereview}`
       : `**Prior codex-review verdict blocked this head.** P2/P3 findings are advisory under the current review rules. ${rereview}`);
   } else if (review?.verdict?.decision === 'ambiguous' && review.waitingForHuman === true && !reviewApproved) lines.push(`**Needs a human approval** from ${APPROVER_NAMES} (not the author): codex-review stayed ambiguous after its re-review.`);
-  else if (!review) lines.push('**Waiting for codex-review** on this head.');
+  else if (!review && !checkOnlyFailure) lines.push('**Waiting for codex-review** on this head.');
   if (changesRequestedBy.length) lines.push(`**Changes requested** by ${changesRequestedBy.join(', ')}. Address them and ask for a re-review.`);
   if (['failure', 'timed_out', 'startup_failure'].includes(ci?.conclusion)) lines.push(`**CI failing:** [${ci.conclusion}](${ci.html_url}).`);
   if (batch.length) return [...lines, ...holds, ...batch];
@@ -53,7 +53,7 @@ export function statusLines({ number, conflicting, behindBy, update, active, rev
     lines.push('**Behind `main`.** Only the single approved, green next-to-merge PR is refreshed. Compatible approved sources can share a carrier without member CI churn; resolve real conflicts yourself.');
   }
   lines.push(...holds);
-  if (!lines.length) {
+  if (!lines.length && !checkOnlyFailure) {
     if (botApproved || reviewApproved) lines.push(mergeSelected
       ? '**Selected merge lane.** Waiting for the exact refreshed head to pass review and CI; the bot then merges it before advancing.'
       : '**Waiting for the merge lane.** Approved PRs with green CI are ordered by `merge-priority:N` (lower first), then age; compatible batches share one carrier CI run.');
