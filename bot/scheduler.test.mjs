@@ -9,6 +9,7 @@ import { Publisher } from './publish.mjs';
 import { Mirror } from './mirror.mjs';
 import { prContextDigest } from './evidence.mjs';
 import { Approval } from './approval.mjs';
+import { ApprovalGate } from './approval-gate.mjs';
 import { Shepherd } from './shepherd.mjs';
 import { minimalPayload } from './webhook.mjs';
 import { readSelectionDrainRequest } from './merge-drain.mjs';
@@ -2505,6 +2506,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
   'description-during-proof', 'description-during-run', 'description-during-run-after-exhaustion',
   'description-during-run-then-loss-native', 'description-during-run-then-loss-sync',
   'description-during-run-then-loss-sync-pending', 'description-during-run-then-loss-sync-stale',
+  'description-during-run-then-loss-sync-backoff',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
     const f = await fixture(t);
@@ -2589,9 +2591,9 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
           return method === 'POST' ? { status: 202 } : { status: 404 };
         };
         await f.scheduler.start(retry);
-        if (scenario.endsWith('-pending') || scenario.endsWith('-stale')) {
+        if (['pending', 'stale', 'backoff'].includes(scenario.split('-').at(-1))) {
           await synchronizeDuringTerminalFailure(t, f, native.pr, f.store.review(retry.id), {
-            stale: scenario.endsWith('-stale'),
+            stale: scenario.endsWith('-stale'), backoff: scenario.endsWith('-backoff'),
           });
           return;
         }
@@ -2626,14 +2628,20 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
     ] : []);
   });
 }
-async function synchronizeDuringTerminalFailure(t, f, pr, lost, { stale }) {
+async function synchronizeDuringTerminalFailure(t, f, pr, lost, { stale, backoff }) {
   const started = Promise.withResolvers(), unavailable = Promise.withResolvers();
-  let patches = 0;
+  const lostAt = f.scheduler.now();
+  let patches = 0, approvalChecks = 0;
   let terminalSettled = false;
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
+  const budget = new GitHubBudget({ store: f.store, scope: 'mixed-retry', now: f.scheduler.now });
+  const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now, budget,
     privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
     fetchImpl: async (url, { method, body }) => {
+      if (method === 'GET') {
+        assert.equal(new URL(url).pathname, `/repos/${github.repo}/pulls/${pr.number}`);
+        return Response.json(pr);
+      }
       assert.equal(method, 'PATCH');
       assert.equal(new URL(url).pathname, `/repos/${github.repo}/check-runs/${lost.check_run_id}`);
       const check = JSON.parse(body);
@@ -2641,7 +2649,7 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, { stale }) {
       if (++patches === 1) {
         started.resolve();
         await unavailable.promise;
-        return new Response('unavailable', { status: 503 });
+        return new Response('unavailable', { status: 503, headers: backoff ? { 'Retry-After': '90' } : {} });
       }
       terminalSettled = true;
       return Response.json({ id: lost.check_run_id });
@@ -2651,24 +2659,44 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, { stale }) {
   f.scheduler.publisher.terminal = terminal.terminal.bind(terminal);
   await f.scheduler.poll(lost);
   const drain = f.scheduler.runnerLossDrain;
-  try {
-    await started.promise;
+  const deliver = () => {
     f.store.receiveDelivery('during-terminal', 'pull_request',
       minimalPayload({ repository: { full_name: github.repo }, action: 'synchronize', pull_request: pr }), f.scheduler.now());
-    await f.scheduler.processDelivery('during-terminal');
+    return f.scheduler.processDelivery('during-terminal');
+  };
+  const makeGate = (store) => {
+    const gate = new ApprovalGate({ github, store, now: f.scheduler.now });
+    gate.evaluate = async () => { approvalChecks++; };
+    return gate;
+  };
+  try {
+    await started.promise;
+    if (!backoff) await deliver();
     assert.equal(f.store.active(pr.number), undefined, 'cannot queue a review while the terminal check is in flight');
   } finally {
     unavailable.resolve();
     await drain;
   }
+  if (backoff) {
+    assert.equal(budget.serverBackoffActive(), true, 'the PATCH and approval gate share one budget');
+    Object.assign(f.scheduler, { github, approvalGate: makeGate(f.store) });
+    await assert.rejects(deliver());
+    for (const elapsed of [15000, 30000]) {
+      f.setNow(lostAt + elapsed);
+      await f.scheduler.retryReceivedNow();
+    }
+    assert.equal(approvalChecks, 0, 'approval read is blocked during Retry-After');
+  }
 
   const pending = f.store.review(lost.id);
-  assert.deepEqual([patches, pending.reason, pending.due_at], [1, 'runner_lost_terminal_pending', f.scheduler.now() + 60000]);
+  const settleAt = lostAt + (backoff ? 90000 : 60000);
+  assert.deepEqual([patches, pending.reason, pending.due_at], [1, 'runner_lost_terminal_pending', lostAt + 60000]);
   const reopened = new Store(join(f.root, 'state.sqlite'));
   t.after(() => reopened.close());
   const recoveredTerminal = new Publisher({ github, store: reopened, now: f.scheduler.now });
   const restarted = new Scheduler({
-    store: reopened, github: f.github, now: f.scheduler.now, concurrency: 0,
+    store: reopened, github: backoff ? github : f.github, now: f.scheduler.now, concurrency: 0,
+    approvalGate: backoff ? makeGate(reopened) : undefined,
     publisher: {
       terminal: recoveredTerminal.terminal.bind(recoveredTerminal),
       queued: async row => {
@@ -2678,17 +2706,18 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, { stale }) {
     },
   });
   for (const remaining of [45000, 30000, 15000, 1]) {
-    f.setNow(pending.due_at - remaining);
+    f.setNow(settleAt - remaining);
     await restarted.retryReceivedNow();
     assert.equal(reopened.active(pr.number), undefined, '503 must not admit an automatic replacement');
   }
   if (stale) pr.head = { ...pr.head, sha: sha('b') };
-  f.setNow(pending.due_at);
+  f.setNow(settleAt);
   await restarted.recover();
   await restarted.runnerLossDrain;
   await restarted.retryReceivedNow();
 
   assert.equal(patches, 2);
+  if (backoff) assert.equal(approvalChecks, 1, 'approval gate must run before replayed admission');
   assert.equal(reopened.review(lost.id).reason, 'runner_lost');
   const fresh = reopened.active(pr.number);
   assert.deepEqual(fresh && [fresh.reason, fresh.attempt, fresh.head_sha],

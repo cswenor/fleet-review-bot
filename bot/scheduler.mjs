@@ -316,7 +316,7 @@ export class Scheduler {
     const rerequest = this.store.get('SELECT * FROM rerequests WHERE delivery_id=?', id);
     if (delivery.attempts >= 3 && !rerequest) throw new Error('Delivery retries exhausted');
     let payload;
-    let synchronize;
+    let waitsForTerminal = false;
     let revocation = false;
     let deferred = false;
     let charged = false;
@@ -329,8 +329,9 @@ export class Scheduler {
       if (!rerequest) {
         payload = JSON.parse(delivery.payload_json);
         if (delivery.event === 'pull_request' && payload?.action === 'synchronize') {
-          synchronize = this.deliveryOperations(delivery.event, payload, { now: this.now() })
+          const synchronize = this.deliveryOperations(delivery.event, payload, { now: this.now() })
             .find(operation => operation.reason === 'synchronize');
+          waitsForTerminal = this.#synchronizeWaitsForTerminal(synchronize);
         }
         // Lifecycle events retain their write-ahead attempt accounting.
         const signed = this.approvalGate?.isSignedRevocation(delivery.event, payload);
@@ -338,12 +339,15 @@ export class Scheduler {
         revocation = signed;
       }
     } finally {
-      if (!revocation) {
-        deferred = delivery.state === 'synchronize_pending' && this.#synchronizeWaitsForTerminal(synchronize);
-        if (!deferred) charge();
-      }
+      if (!revocation && !waitsForTerminal) charge();
     }
     if (deferred) return;
+    if (waitsForTerminal) {
+      if (delivery.state === 'synchronize_pending') return;
+      // Preserve intake before the approval lookup: the same terminal PATCH
+      // can put GitHub into backoff. Replay both gate and admission after settlement.
+      this.store.run("UPDATE deliveries SET state='synchronize_pending',updated_at=? WHERE id=?", this.now(), id);
+    }
     if (rerequest) {
       if (this.mode !== 'off') await withRequestPhase('deliveries', rerequest.pr, () => this.queueRerequest(rerequest, 'rerequested'));
       this.store.processedDelivery(id, this.now());
@@ -352,11 +356,7 @@ export class Scheduler {
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
     this.dirtyDelivery(delivery.event, payload);
     if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined) === false) return;
-    if (this.#synchronizeWaitsForTerminal(synchronize)) {
-      // The approval gate ran; waiting for the old check is not a failed delivery attempt.
-      this.store.run("UPDATE deliveries SET state='synchronize_pending',attempts=attempts-1 WHERE id=?", id);
-      return;
-    }
+    if (waitsForTerminal) return;
     const pr = payload.pull_request;
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
