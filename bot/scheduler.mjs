@@ -453,6 +453,11 @@ export class Scheduler {
       AND NOT EXISTS (SELECT 1 FROM reviews AS newer WHERE newer.pr=pending.pr AND newer.id>pending.id)
       ORDER BY id DESC LIMIT 1`, pr, head, Number(runnerLoss));
   }
+  #runnerLossExhausted(pr, head) {
+    const failed = this.store.exhaustedFailure(pr, head);
+    return failed && ['runner_lost', 'runner_lost_terminal_pending'].includes(failed.reason)
+      && failed.id > (this.store.latest(pr, head)?.id ?? 0);
+  }
   async enqueue(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return null;
     if (operation.base_ref === undefined) {
@@ -460,9 +465,11 @@ export class Scheduler {
       operation = { ...operation, base_ref: pr.base?.ref };
     }
     if (operation.base_ref !== 'main') { await this.cancel(operation.pr, 'target_changed'); return null; }
-    const pendingAutomaticRetry = () => ['reconcile', 'upgrade_rereview', 'reuse_verdict', 'synchronize', 'ambiguous_rereview'].includes(operation.reason)
-      && this.pendingRestart(operation.pr, operation.head_sha, { runnerLoss: true });
-    if (pendingAutomaticRetry()) return null;
+    const blocked = () => (operation.reason !== 'comment_rereview'
+      && this.#runnerLossExhausted(operation.pr, operation.head_sha))
+      || (['reconcile', 'upgrade_rereview', 'reuse_verdict', 'synchronize', 'ambiguous_rereview'].includes(operation.reason)
+        && this.pendingRestart(operation.pr, operation.head_sha, { runnerLoss: true }));
+    if (blocked()) return null;
     const active = this.store.active(operation.pr);
     if (active && active.base_ref === 'main' && active.head_sha === operation.head_sha
       && operation.reason !== 'rerequested' && operation.reason !== 'rerequest_recovered'
@@ -472,7 +479,7 @@ export class Scheduler {
     }
     if (active) await this.cancel(operation.pr, 'superseded');
     else await this.disarm(operation.pr);
-    if (pendingAutomaticRetry()) return null;
+    if (blocked()) return null;
     return this.#publishQueuedCheck(this.store.enqueue(operation, this.now()));
   }
   async #publishQueuedCheck(row) {
@@ -1113,6 +1120,12 @@ export class Scheduler {
       const replacement = this.store.transaction(() => {
         this.store.update(current.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
           conclusion, finished_at: now, due_at: now });
+        if (current.attempt >= 2) {
+          // A later review may clear head exhaustion, but the requests that
+          // were already bound when the runner was lost must not start over.
+          this.store.run(`UPDATE rerequests SET parked=1 WHERE pr=? AND head_sha=?
+            AND satisfied_by_review_id IS NULL AND moot_at IS NULL AND parked=0`, current.pr, current.head_sha);
+        }
         // The queued replacement has no check identity. Its normal execution
         // fence must verify this exact PR/head before any GitHub check is created.
         return retryAllowed() ? this.store.enqueue({ pr: current.pr, head_sha: current.head_sha,
@@ -1383,12 +1396,18 @@ export class Scheduler {
     }
     request = this.store.bindRerequest(request.id, number, { verified });
     if (request.satisfied_by_review_id !== null || request.parked) return false;
+    if (this.#runnerLossExhausted(number, request.head_sha)) {
+      this.store.run('UPDATE rerequests SET parked=1 WHERE id=?', request.id);
+      this.store.processedDelivery(request.delivery_id, this.now());
+      return false;
+    }
     const active = this.store.active(number);
     // An automatic row queued after delivery intake can have the watermark
     // without having granted the explicit fast CI bypass.
     if (active?.head_sha === request.head_sha && active.allow_draft && !active.fast_ci_admission
       && !this.#requiresFastCi(active) && active.rerequest_watermark >= request.id) return false;
-    await this.enqueue({ pr: number, head_sha: request.head_sha, base_ref: pr.base.ref, due: this.now(), reason, allowDraft: true });
+    const queued = await this.enqueue({ pr: number, head_sha: request.head_sha, base_ref: pr.base.ref, due: this.now(), reason, allowDraft: true });
+    if (!queued) return false;
     this.store.processedDelivery(request.delivery_id, this.now());
     if (this.reconcileCounts) this.reconcileCounts.recovered++;
     this.log({ event: 'rerequest_queued', pr: number, rerequest: request.id });

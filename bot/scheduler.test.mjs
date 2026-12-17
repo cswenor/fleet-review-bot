@@ -4085,39 +4085,72 @@ function captureTerminalPatches(f) {
   return patches;
 }
 
-test('two runner losses fail both exact checks and exhaust head retries until an explicit re-request', async (t) => {
-  const f = await fixture(t); nativeApprovalFixture(f);
-  const patches = captureTerminalPatches(f);
-  f.scheduler.fetch = async () => ({ status: 404 });
-  const first = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });
-  await f.scheduler.poll(f.store.update(first.id, { status: 'running', run_id: '1-cccccccccccc-12345678' }));
-  await f.scheduler.runnerLossDrain;
-  const retry = f.store.active(1);
-  assert.equal(retry.attempt, 2);
-  await f.scheduler.poll(f.store.update(retry.id, { status: 'running', run_id: '2-cccccccccccc-12345678' }));
-  await f.scheduler.runnerLossDrain;
-  assert.equal(f.store.review(retry.id).status, 'failed');
-  assert.equal(f.store.review(retry.id).conclusion, 'failure');
-  assert.equal(f.store.active(1), undefined);
-  assert.deepEqual(patches, [
-    [first.check_run_id, 'failure', 'runner_lost'],
-    [retry.check_run_id, 'failure', 'runner_lost'],
-  ]);
+for (const restart of ['comment', 'push']) test(`native runner loss exhausts the head until a fresh ${restart}`, async t => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const { pr } = nativeApprovalFixture(f);
+  pr.user = { id: 42, login: 'author', type: 'User' };
+  const patches = captureTerminalPatches(f), started = [];
+  f.scheduler.runner = async (method, runId) => {
+    if (method === 'POST') { started.push(runId); return { status: 202 }; }
+    return { status: 404 };
+  };
+  const deliver = async (id, event, payload) => {
+    f.store.receiveDelivery(id, event, minimalPayload({ repository: { full_name: f.github.repo }, ...payload }), f.scheduler.now());
+    await f.scheduler.processDelivery(id);
+  };
+  const rerun = id => {
+    const payload = rerequestPayload(f);
+    return deliver(id, 'check_run', { ...payload, check_run: {
+      ...payload.check_run, id: 75, external_id: `draft:${pr.number}:${pr.head.sha}`,
+    } });
+  };
+  const push = id => deliver(id, 'pull_request', { action: 'synchronize', pull_request: pr });
+  const comment = (id, user) => deliver(id, 'issue_comment', { action: 'created',
+    issue: { number: pr.number, pull_request: true },
+    comment: { id: 901, body: '/rereview', created_at: new Date(f.scheduler.now()).toISOString(), user },
+  });
+  await rerun('native-first');
+  const attempts = [];
+  for (const attempt of [1, 2]) {
+    const row = f.store.active(1);
+    assert.equal(row.attempt, attempt);
+    attempts.push(row);
+    await f.scheduler.start(row);
+    assert.equal(started.length, attempt);
+    await f.scheduler.poll(f.store.review(row.id));
+    await f.scheduler.runnerLossDrain;
+  }
+  assert.deepEqual(patches, attempts.map(row => [row.check_run_id, 'failure', 'runner_lost']));
+
+  // Let both the original delivery's backoff and repeated reconciliation pass.
   for (let sweep = 1; sweep <= 3; sweep++) {
     f.setNow(1000000 + sweep * 600000);
+    await f.scheduler.recover();
     await f.scheduler.reconcile();
+    await f.scheduler.executionPump();
     assert.equal(f.store.active(1), undefined);
-    assert.equal(f.store.get('SELECT COUNT(*) AS count FROM reviews').count, 2);
+    assert.equal(started.length, 2);
   }
-  f.store.receiveDelivery('exhausted-rerequest', 'check_run', rerequestPayload(f), f.scheduler.now());
-  await f.scheduler.processDelivery('exhausted-rerequest');
-  const requested = f.store.active(1);
-  assert.equal(requested.reason, 'rerequested');
-  assert.equal(requested.attempt, 1);
-  await f.scheduler.processDelivery('exhausted-rerequest');
-  await f.scheduler.reconcile();
-  assert.equal(f.store.active(1).id, requested.id);
-  assert.equal(f.store.get('SELECT COUNT(*) AS count FROM reviews').count, 3);
+  await push('late-same-head-sync');
+  await rerun('native-new');
+  await comment('unauthorized-comment', { id: 99, login: 'other', type: 'User' });
+  f.setNow(f.scheduler.now() + 600000);
+  await f.scheduler.recover();
+  await f.scheduler.executionPump();
+  assert.equal(f.store.active(1), undefined);
+  assert.equal(started.length, 2);
+
+  if (restart === 'comment') await comment('authorized-comment', pr.user);
+  else {
+    pr.head.sha = sha('b');
+    await push('new-head-sync');
+    f.setNow(f.scheduler.now() + 60000);
+  }
+  const fresh = f.store.active(1);
+  assert.deepEqual([fresh.attempt, fresh.head_sha, fresh.reason],
+    [1, pr.head.sha, restart === 'comment' ? 'comment_rereview' : 'synchronize']);
+  await f.scheduler.start(fresh);
+  assert.equal(started.length, 3);
 });
 test('all main-bound completed conclusions provide coverage even without report text', async (t) => {
   const f = await fixture(t); nativeApprovalFixture(f);
@@ -5474,7 +5507,7 @@ for (const attempt of [1, 2]) {
     const retry = f.store.active(1);
     if (attempt === 1) {
       assert.deepEqual([retry.attempt, retry.head_sha, retry.reason], [2, row.head_sha, 'runner_lost']);
-      assert.notEqual(retry.check_run_id, 91);
+      assert.equal(retry.check_run_id, 92);
     } else assert.equal(retry, undefined);
 
     unavailable = false;
@@ -5486,6 +5519,8 @@ for (const attempt of [1, 2]) {
     await f.scheduler.recover();
     await f.scheduler.runnerLossDrain;
     assert.deepEqual(writes.filter(([, , status]) => status === 'completed'), [exact, exact]);
+    assert.deepEqual(writes.filter(([method]) => method === 'POST').map(([method, path, status]) => [method, path, status]),
+      attempt === 1 ? [['POST', `/repos/${github.repo}/check-runs`, 'queued']] : []);
     assert.deepEqual([f.store.review(row.id).reason, f.store.review(row.id).conclusion], ['runner_lost', 'failure']);
     assert.equal(f.store.active(1)?.id, retry?.id);
     assert.equal(f.store.all('SELECT id FROM reviews WHERE pr=1').length, attempt === 1 ? 2 : 1);
