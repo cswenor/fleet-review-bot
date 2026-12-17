@@ -453,10 +453,10 @@ export class Scheduler {
       AND NOT EXISTS (SELECT 1 FROM reviews AS newer WHERE newer.pr=pending.pr AND newer.id>pending.id)
       ORDER BY id DESC LIMIT 1`, pr, head, Number(runnerLoss));
   }
-  #runnerLossExhausted(pr, head) {
+  #runnerLossExhausted(pr, head, afterReviewId = 0) {
     return this.store.get(`SELECT 1 FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
       AND id>? AND status='failed' AND attempt>=2 AND reason IN ('runner_lost', 'runner_lost_terminal_pending')
-      LIMIT 1`, pr, head, this.store.latest(pr, head)?.id ?? 0);
+      LIMIT 1`, pr, head, afterReviewId);
   }
   async enqueue(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return null;
@@ -467,8 +467,11 @@ export class Scheduler {
     if (operation.base_ref !== 'main') { await this.cancel(operation.pr, 'target_changed'); return null; }
     // fail() passes attempt 2 for a bounded continuation of an already
     // admitted review, not for fresh admission on an exhausted head.
+    // A successful explicit review can restore normal maintenance, but cannot
+    // re-enable synchronize for the exhausted head (including delayed events).
     const blocked = () => (operation.reason !== 'comment_rereview' && operation.attempt !== 2
-      && this.#runnerLossExhausted(operation.pr, operation.head_sha))
+      && this.#runnerLossExhausted(operation.pr, operation.head_sha, operation.reason === 'synchronize'
+        ? 0 : this.store.latest(operation.pr, operation.head_sha)?.id ?? 0))
       || (['reconcile', 'upgrade_rereview', 'reuse_verdict', 'synchronize', 'ambiguous_rereview'].includes(operation.reason)
         && this.pendingRestart(operation.pr, operation.head_sha, { runnerLoss: true }));
     if (blocked()) return null;
@@ -1123,8 +1126,8 @@ export class Scheduler {
         this.store.update(current.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
           conclusion, finished_at: now, due_at: now });
         if (current.attempt >= 2) {
-          // A later review may clear head exhaustion, but the requests that
-          // were already bound when the runner was lost must not start over.
+          // Retire already-bound requests in the same commit as exhaustion
+          // so they cannot keep fencing approval of a later explicit review.
           this.store.run(`UPDATE rerequests SET moot_at=? WHERE pr=? AND head_sha=?
             AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, now, current.pr, current.head_sha);
         }

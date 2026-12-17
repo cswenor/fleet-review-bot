@@ -79,8 +79,9 @@ second attempt on the same PR and head, with a new check. If GitHub cannot
 complete the lost attempt's check, the bot retries that update on the
 original check, even after a restart. No `/rereview` comment is needed.
 If the retry also loses its runner, the bot completes that retry's check too.
-Re-running the check or replaying a push event for the same commit won't start
-another review. Push a new commit or post an authorized `/rereview` comment.
+The native re-run button and synchronize events no longer start a review for
+that PR and commit, even after a successful `/rereview`. Push a new commit or
+post an authorized `/rereview` comment to start another review.
 
 The bot adds a Fleet divergence marker at four distinct source-reviewed heads.
 Repeat reviews on a head and carried-forward results do not add rounds. The

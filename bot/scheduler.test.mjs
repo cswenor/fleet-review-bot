@@ -4095,7 +4095,13 @@ for (const restart of ['comment', 'push']) test(`native runner loss exhausts the
   const f = await fixture(t, { mergeLaneEnabled: false });
   const { pr, reviews } = nativeApprovalFixture(f);
   pr.user = { id: 42, login: 'author', type: 'User' };
-  const patches = captureTerminalPatches(f), started = [];
+  const patches = captureTerminalPatches(f), started = [], checkIds = [];
+  const queued = f.scheduler.publisher.queued;
+  f.scheduler.publisher.queued = async row => {
+    const persisted = await queued(row);
+    checkIds.push(persisted.check_run_id);
+    return persisted;
+  };
   f.scheduler.runner = async (method, runId) => {
     if (method === 'POST') { started.push(runId); return { status: 202 }; }
     return { status: 404 };
@@ -4160,10 +4166,29 @@ for (const restart of ['comment', 'push']) test(`native runner loss exhausts the
   if (restart === 'comment') {
     // Refusing a late request must not fence this already-authorized review.
     await rerun('native-during-comment');
-    f.scheduler.publisher.completed = async () => 'success';
+    const publishing = Promise.withResolvers(), release = Promise.withResolvers();
+    t.after(() => release.resolve());
+    f.scheduler.publisher.completed = async () => {
+      publishing.resolve();
+      await release.promise;
+      return 'success';
+    };
     const report = verdictReport(f);
     f.store.publicationIntent(f.store.review(fresh.id), report);
-    await f.scheduler.publishNow(f.store.review(fresh.id), report);
+    const publication = f.scheduler.serialize(() => f.scheduler.publishNow(f.store.review(fresh.id), report));
+    await publishing.promise;
+    const deliveries = [rerun('native-while-publishing'), push('same-head-sync-while-publishing')];
+    release.resolve();
+    await Promise.all([publication, ...deliveries]);
+    assert.equal(f.store.review(fresh.id).status, 'completed');
+    // Also cover deliveries first received after the authorized review succeeded.
+    await rerun('native-after-success');
+    await push('same-head-sync-after-success');
+    f.setNow(f.scheduler.now() + 600000);
+    await f.scheduler.reconcile();
+    await f.scheduler.executionPump();
+    assert.deepEqual(checkIds, [...attempts, fresh].map(row => row.check_run_id));
+    assert.equal(started.length, 3);
     assert.deepEqual(reviews.map(({ event, commit_id }) => [event, commit_id]), [['APPROVE', pr.head.sha]]);
   }
 });
