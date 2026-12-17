@@ -63,6 +63,7 @@ function safeErrorCause(error, depth = 0) {
 export class Scheduler {
   #freshRunnerLosses = new Map();
   #admittingRunnerLoss = null;
+  #runnerLossRevocations = new Map();
 
   constructor({ store, github, publisher, mirror, verdict, approval, admission, fetchImpl = fetch, runnerUrl = 'http://runner:8081', mode = 'advisory',
     concurrency = 2, retentionDays = 180, workRoot = '/work', sessionsRoot = '/sessions', now = Date.now, log = () => {},
@@ -440,6 +441,8 @@ export class Scheduler {
   }
   disarm(pr) {
     if (!this.mergeLaneEnabled || !this.approval) return;
+    const pending = this.#runnerLossRevocations.get(pr);
+    if (pending) return pending;
     if (!this.disarmSweep) return this.approval.disable(pr);
     if (!this.disarmSweep.has(pr)) this.disarmSweep.set(pr, this.approval.disable(pr));
     return this.disarmSweep.get(pr);
@@ -791,7 +794,7 @@ export class Scheduler {
     if (this.frozenCarrier(row.pr)) return false;
     const current = this.store.review(row.id);
     return current?.status === 'queued' && current.due_at <= this.now()
-      && !this.pendingCancels.has(row.id) && !this.pendingCommentRereview(current)
+      && !this.pendingCancels.has(row.id) && !this.pendingCommentRereview(current) && !this.#armedRunnerLossRetry(current)
       && this.mode !== 'off' && this.admission?.state?.mode !== 'off';
   }
 
@@ -881,29 +884,34 @@ export class Scheduler {
     return prior?.head_sha === row.head_sha && prior.attempt === 1 && prior.status === 'failed'
       && ['runner_lost_terminal_pending', 'runner_lost'].includes(prior.reason);
   }
-  async #startNow(row) {
-    if (this.frozenCarrier(row.pr)) return;
-    if (this.mergeLaneEnabled && this.approval && this.store.armedApproval(row.pr) && this.#runnerLossRetry(row)) {
-      // A crashed loss handler may have committed the retry before revoking
-      // legacy auto-merge. Keep it queued until the durable receipt is cleared.
-      try {
-        const ready = await this.serialize(async () => {
-          if (this.#runnerLossAdmissionPending(row.pr)) return false;
-          if (this.store.armedApproval(row.pr)) await this.disarm(row.pr);
-          return true;
-        });
-        if (!ready) return;
-      } catch (error) {
-        const current = this.store.review(row.id);
+  #armedRunnerLossRetry(row) {
+    return row?.status === 'queued' && row.attempt === 2 && this.mergeLaneEnabled && this.approval
+      && this.store.armedApproval(row.pr) && this.#runnerLossRetry(row);
+  }
+  #deferRunnerLossRevocation(row) {
+    if (!this.#armedRunnerLossRetry(row)) return false;
+    const { pr, id } = row;
+    if (row.due_at <= this.now() && !this.#runnerLossAdmissionPending(pr) && !this.#runnerLossRevocations.has(pr)) {
+      const work = Promise.resolve().then(() => {
+        if (this.#runnerLossAdmissionPending(pr) || !this.#armedRunnerLossRetry(this.store.review(id))) return;
+        return this.disarmSweep?.get(pr) ?? this.approval.disable(pr);
+      });
+      this.#runnerLossRevocations.set(pr, work);
+      void work.catch(error => {
+        const current = this.store.review(id);
         if (current?.status === 'queued') {
-          const until = this.now() + 60000;
-          this.store.update(row.id, { due_at: Math.max(current.due_at, until,
+          this.store.update(id, { due_at: Math.max(current.due_at, this.now() + 60000,
             Number.isSafeInteger(error.retryAt) ? error.retryAt : 0) });
         }
-        this.log({ event: 'runner_loss_retry_disarm_failed', review: row.id, cause: safeErrorCause(error) });
-        return;
-      }
+        this.log({ event: 'runner_loss_retry_disarm_failed', pr, review: id, cause: safeErrorCause(error) });
+      }).finally(() => this.#runnerLossRevocations.delete(pr)).catch(error => {
+        this.log({ event: 'runner_loss_retry_disarm_local_failure', pr, review: id, cause: safeErrorCause(error) });
+      });
     }
+    return true;
+  }
+  async #startNow(row) {
+    if (this.frozenCarrier(row.pr) || this.#deferRunnerLossRevocation(row)) return;
     let pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`);
     if (!this.queuedDue(row)) return;
     row = this.store.review(row.id);
@@ -1113,7 +1121,7 @@ export class Scheduler {
       this.#startRunnerLossDrain();
       if (!replacement) return;
       if (admission) await admission.promise;
-      if (armed && this.#runnerLossAdmissionPending(current.pr)) return;
+      if (this.#deferRunnerLossRevocation(replacement)) return;
       await this.disarm(current.pr);
       await this.#publishQueuedCheck(replacement);
       return;
@@ -1139,9 +1147,12 @@ export class Scheduler {
   }
   async #executionPr(row) {
     if (this.frozenCarrier(row.pr)) return false;
-    const eligible = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off'
-      && ['queued', 'running', 'publishing'].includes(this.store.review(row.id)?.status)
-      && !this.pendingCancels.has(row.id) && !this.pendingCommentRereview(row);
+    const eligible = () => {
+      const current = this.store.review(row.id);
+      return this.mode !== 'off' && this.admission?.state?.mode !== 'off'
+        && ['queued', 'running', 'publishing'].includes(current?.status) && !this.#armedRunnerLossRetry(current)
+        && !this.pendingCancels.has(row.id) && !this.pendingCommentRereview(row);
+    };
     if (!eligible()) return false;
     const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`);
     if (!eligible()) return false;
@@ -1529,7 +1540,7 @@ export class Scheduler {
     // Clean cutover: no open PR keeps a legacy bot-owned auto-merge request.
     // Human requests remain human-owned; strict main checks still govern them.
     for (const { pr: number } of this.store.all('SELECT DISTINCT pr FROM approvals WHERE armed=1')) {
-      if (this.#runnerLossAdmissionPending(number)) {
+      if (this.#runnerLossAdmissionPending(number) || this.#deferRunnerLossRevocation(this.store.active(number))) {
         unresolved.add(number);
         continue;
       }
@@ -2086,7 +2097,7 @@ export class Scheduler {
       const retryAt = new Map(candidates.map(row => [row.id,
         this.fastCiRetry.has(row.head_sha) && this.#requiresFastCi(row) ? this.fastCiRetry.get(row.head_sha).at : 0]));
       let queued = candidates.filter((row) => !this.frozenCarrier(row.pr) && !this.starting.has(row.id)
-        && !this.pendingCancels.has(row.id) && retryAt.get(row.id) <= now);
+        && !this.pendingCancels.has(row.id) && retryAt.get(row.id) <= now && !this.#deferRunnerLossRevocation(row));
       if (!queued.length) return [];
       let open = [];
       // This process-local latch gates only broad review-priority discovery. A
@@ -2118,7 +2129,7 @@ export class Scheduler {
         if (this.mode === 'off' || this.admission?.state?.mode === 'off') break;
         // Starting rows already running count once; exited rows no longer reserve.
         if (occupied() >= this.concurrency) break;
-        if (this.starting.has(row.id) || !this.queuedDue(row)) continue;
+        if (this.starting.has(row.id) || this.#deferRunnerLossRevocation(row) || !this.queuedDue(row)) continue;
         this.starting.set(row.id, null);
         const start = this.start(row).catch((error) => error.retryAt ? this.deferStart(row, error) : this.serialize(() =>
           this.fail(row, error.message === 'github_timeout' ? 'github_timeout' : 'review_start_failed')))
