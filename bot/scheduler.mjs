@@ -438,12 +438,12 @@ export class Scheduler {
         const pr = await this.#readReviewPr(operation.pr);
         if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main'
           || pr.head?.repo?.full_name !== this.github.repo || pr.head.sha !== operation.head_sha) return;
-        // A newer explicit review already covers this held event. Don't move
-        // its due time or schedule a duplicate if it has finished.
+        // Newer active work already covers this held event, even when a
+        // retry changed its reason. A finished explicit review also covers it.
         if (operation.afterTerminalReviewId !== undefined && this.store.get(`SELECT 1 FROM reviews
           WHERE pr=? AND head_sha=? AND base_ref='main' AND id>?
-            AND reason IN ('comment_rereview','rerequested','rerequest_recovered')
-            AND status IN ('queued','running','publishing','completed') LIMIT 1`,
+            AND (status IN ('queued','running','publishing') OR (status='completed'
+              AND reason IN ('comment_rereview','rerequested','rerequest_recovered'))) LIMIT 1`,
         operation.pr, operation.head_sha, operation.afterTerminalReviewId)) return;
       }
       return this.enqueue(operation);

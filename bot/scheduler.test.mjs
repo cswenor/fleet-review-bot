@@ -2511,6 +2511,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
   'description-during-run-then-loss-sync-explicit-queued', 'description-during-run-then-loss-sync-explicit-completed',
   'description-during-run-then-loss-sync-explicit-first',
   'description-during-run-then-loss-sync-explicit-after-second-terminal',
+  'description-during-run-then-loss-sync-explicit-churn',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
     const f = await fixture(t);
@@ -2665,7 +2666,10 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
     } });
   github.cachedToken = { token: 'fixture-token', expiresAt: f.scheduler.now() + 3600000 };
   const terminal = new Publisher({ github, store: f.store, now: f.scheduler.now });
-  f.scheduler.publisher.terminal = terminal.terminal.bind(terminal);
+  const publishOther = f.scheduler.publisher.terminal.bind(f.scheduler.publisher);
+  f.scheduler.publisher.terminal = (row, ...args) => row.id === lost.id
+    ? terminal.terminal(row, ...args)
+    : publishOther(row, ...args);
   await f.scheduler.poll(lost);
   const drain = f.scheduler.runnerLossDrain;
   const deliver = () => {
@@ -2743,7 +2747,14 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
         check_run_id: lost.check_run_id + 100, conclusion: 'failure' });
     }
     explicit = await queueExplicit();
-    if (scenario === 'explicit-completed') {
+    if (scenario === 'explicit-churn') {
+      await f.scheduler.start(explicit);
+      const running = f.store.review(explicit.id);
+      assert.equal(running.status, 'running');
+      await f.scheduler.fail(running, 'pr_context_changed', true);
+      explicit = f.store.active(pr.number);
+      assert.deepEqual([explicit?.reason, explicit?.attempt], ['pr_context_changed', 2]);
+    } else if (scenario === 'explicit-completed') {
       explicit = f.store.update(explicit.id, { status: 'completed', conclusion: 'failure', finished_at: f.scheduler.now() });
     }
   }
