@@ -139,7 +139,7 @@ export class Approval {
     let approvalBlocked = null;
     let postStarted = false;
     let sendAuthorized = false;
-    let guardBudgetUnsent = false;
+    let guardProvedUnsent = false;
     const reviewPath = `/repos/${this.github.repo}/pulls/${row.pr}/reviews`;
     const approvalAuthorization = async (phase) => {
       await mutationGuard();
@@ -165,7 +165,8 @@ export class Approval {
       } catch (error) {
         // A nested read refusal describes that read, not the POST. Our own
         // first send fence can still prove that APPROVE was never authorized.
-        if (error.code === 'github_budget_deferred' && !sendAuthorized) guardBudgetUnsent = true;
+        if (!sendAuthorized && (error.code === 'github_budget_deferred'
+          || error.message === 'publication_cancelled')) guardProvedUnsent = true;
         throw error;
       }
     };
@@ -190,9 +191,9 @@ export class Approval {
             commit_id: row.head_sha, event: 'APPROVE', body: `${marker}\n${APPROVE_BODY}`,
           }, approvalGuard);
         } catch (error) {
-          if (approvalBlocked) throw error;
+          if (approvalBlocked || (error.message === 'publication_cancelled' && guardProvedUnsent)) throw error;
           if (error.code === 'github_budget_deferred'
-            && (guardBudgetUnsent || githubRequestNotDispatched(error, 'POST', reviewPath))) {
+            && (guardProvedUnsent || githubRequestNotDispatched(error, 'POST', reviewPath))) {
             // This request never reached fetch, including any transport retries.
             this.store.updateApproval(row.publication_id, { outcome: 'approval_review_blocked' }, this.now());
             throw error;
@@ -217,6 +218,12 @@ export class Approval {
         throw error;
       }
       if (!reserved) return null;
+      if (error.message === 'publication_cancelled' && (!postStarted || guardProvedUnsent)) {
+        // A transient delivery fence may clear without producing a new review.
+        // Retry through all authority checks only when no APPROVE could have been sent.
+        this.store.updateApproval(row.publication_id, { outcome: 'approval_review_blocked' }, this.now());
+        return null;
+      }
       if (approvalBlocked) {
         this.log({ event: 'approval_skipped', pr: row.pr, skipped: approvalBlocked });
         try { await this.releaseBlockedApproval(row); } catch (releaseError) {

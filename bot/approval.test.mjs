@@ -256,7 +256,7 @@ for (const uncertainPost of [true, false]) test(`uncertain approval is never rep
   assert.equal(posts(f).length, 1); assert.equal(merges(f).length, 0);
 });
 
-test('cancellation before send prevents POST and never becomes merge authority', async (t) => {
+test('cancellation before send cannot approve until a fresh pass through the fences', async (t) => {
   const f = await fixture(t);
   const request = f.github.request;
   let cancelled = false;
@@ -264,11 +264,18 @@ test('cancellation before send prevents POST and never becomes merge authority',
     if (method === 'POST') cancelled = true;
     return request(method, ...args);
   };
-  const receipt = await f.approval.run(f.row, f.report, async () => {
+  const run = () => f.approval.run(f.row, f.report, async () => {
     if (cancelled) throw new Error('publication_cancelled');
   });
-  assert.equal(receipt.outcome, 'failed:publication_cancelled');
+  assert.equal(await run(), null);
   assert.equal(posts(f).length + merges(f).length, 0);
+  restartApproval(f);
+  assert.equal(await run(), null);
+  assert.equal(posts(f).length, 0);
+  cancelled = false;
+  f.github.request = request;
+  assert.equal((await run()).outcome, 'approved');
+  assert.equal(posts(f).length, 1);
 });
 
 test('cancellation after uncertain send still adopts the exact posted approval', async (t) => {
