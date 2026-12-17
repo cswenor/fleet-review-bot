@@ -2507,6 +2507,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
   'description-during-run-then-loss-native', 'description-during-run-then-loss-sync',
   'description-during-run-then-loss-sync-pending', 'description-during-run-then-loss-sync-stale',
   'description-during-run-then-loss-sync-backoff',
+  'description-during-run-then-loss-sync-explicit-queued', 'description-during-run-then-loss-sync-explicit-completed',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
     const f = await fixture(t);
@@ -2591,10 +2592,9 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
           return method === 'POST' ? { status: 202 } : { status: 404 };
         };
         await f.scheduler.start(retry);
-        if (['pending', 'stale', 'backoff'].includes(scenario.split('-').at(-1))) {
-          await synchronizeDuringTerminalFailure(t, f, native.pr, f.store.review(retry.id), {
-            stale: scenario.endsWith('-stale'), backoff: scenario.endsWith('-backoff'),
-          });
+        const afterLoss = scenario.split('-then-loss-sync-')[1];
+        if (afterLoss) {
+          await synchronizeDuringTerminalFailure(t, f, native.pr, f.store.review(retry.id), afterLoss);
           return;
         }
         await f.scheduler.poll(f.store.review(retry.id));
@@ -2628,7 +2628,8 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
     ] : []);
   });
 }
-async function synchronizeDuringTerminalFailure(t, f, pr, lost, { stale, backoff }) {
+async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
+  const stale = scenario === 'stale', backoff = scenario === 'backoff';
   const started = Promise.withResolvers(), unavailable = Promise.withResolvers();
   const lostAt = f.scheduler.now();
   let patches = 0, approvalChecks = 0;
@@ -2691,6 +2692,21 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, { stale, backoff
   const pending = f.store.review(lost.id);
   const settleAt = lostAt + (backoff ? 90000 : 60000);
   assert.deepEqual([patches, pending.reason, pending.due_at], [1, 'runner_lost_terminal_pending', lostAt + 60000]);
+  let explicit;
+  if (scenario.startsWith('explicit-')) {
+    pr.user = { id: 42, login: 'author', type: 'User' };
+    f.setNow(lostAt + 1000);
+    f.store.receiveDelivery('after-terminal-comment', 'issue_comment', minimalPayload({
+      repository: { full_name: github.repo }, action: 'created', issue: { number: pr.number, pull_request: true },
+      comment: { id: 901, body: '/rereview', created_at: new Date(f.scheduler.now()).toISOString(), user: pr.user },
+    }), f.scheduler.now());
+    await f.scheduler.processDelivery('after-terminal-comment');
+    explicit = f.store.active(pr.number);
+    assert.equal(explicit.reason, 'comment_rereview');
+    if (scenario === 'explicit-completed') {
+      explicit = f.store.update(explicit.id, { status: 'completed', conclusion: 'failure', finished_at: f.scheduler.now() });
+    }
+  }
   const reopened = new Store(join(f.root, 'state.sqlite'));
   t.after(() => reopened.close());
   const recoveredTerminal = new Publisher({ github, store: reopened, now: f.scheduler.now });
@@ -2708,7 +2724,13 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, { stale, backoff
   for (const remaining of [45000, 30000, 15000, 1]) {
     f.setNow(settleAt - remaining);
     await restarted.retryReceivedNow();
-    assert.equal(reopened.active(pr.number), undefined, '503 must not admit an automatic replacement');
+    assert.equal(reopened.active(pr.number)?.id, explicit?.status === 'queued' ? explicit.id : undefined,
+      '503 must not admit an automatic replacement');
+    if (explicit) {
+      assert.equal(reopened.review(explicit.id).due_at, explicit.due_at, 'held synchronize cannot delay /rereview');
+      assert.notEqual(reopened.get("SELECT state FROM deliveries WHERE id='during-terminal'").state, 'processed',
+        'a later review does not settle this delivery’s terminal check');
+    }
   }
   if (stale) pr.head = { ...pr.head, sha: sha('b') };
   f.setNow(settleAt);
@@ -2720,8 +2742,13 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, { stale, backoff
   if (backoff) assert.equal(approvalChecks, 1, 'approval gate must run before replayed admission');
   assert.equal(reopened.review(lost.id).reason, 'runner_lost');
   const fresh = reopened.active(pr.number);
-  assert.deepEqual(fresh && [fresh.reason, fresh.attempt, fresh.head_sha],
-    stale ? undefined : ['synchronize', 1, lost.head_sha]);
+  if (explicit) {
+    assert.equal(reopened.review(explicit.id).due_at, explicit.due_at);
+    assert.equal(fresh?.id, explicit.status === 'queued' ? explicit.id : undefined);
+  } else {
+    assert.deepEqual(fresh && [fresh.reason, fresh.attempt, fresh.head_sha],
+      stale ? undefined : ['synchronize', 1, lost.head_sha]);
+  }
   assert.equal(reopened.get("SELECT state FROM deliveries WHERE id='during-terminal'").state, 'processed');
 }
 
