@@ -242,7 +242,9 @@ export class Scheduler {
     if (all) this.ciDisplay.clear();
     if (operation.head_sha) this.ciDisplay.delete(operation.head_sha);
     if (['enqueue', 'reuseVerdict', 'commentRereview'].includes(operation.type)) this.pendingEnqueues.add(operation);
-    if (operation.pr === undefined) return null;
+    // Synchronize may arrive out of order. It can replace a different
+    // review only after the serialized handler confirms its live head.
+    if (operation.pr === undefined || operation.reason === 'synchronize') return null;
     const row = this.store.active(operation.pr) ?? this.store.latest(operation.pr);
     if (!row || !(operation.type === 'cancel' || operation.type === 'markDraft'
       || (operation.type === 'enqueue' && (operation.head_sha !== row.head_sha || operation.reason === 'rerequested')))) return null;
@@ -400,7 +402,15 @@ export class Scheduler {
       }
       return;
     }
-    if (operation.type === 'enqueue') return this.enqueue(operation);
+    if (operation.type === 'enqueue') {
+      if (operation.reason === 'synchronize') {
+        if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
+        const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
+        if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main'
+          || pr.head?.repo?.full_name !== this.github.repo || pr.head.sha !== operation.head_sha) return;
+      }
+      return this.enqueue(operation);
+    }
     if (operation.type === 'cancel') {
       if (operation.reason === 'draft') {
         // Skip a stale conversion only when the live read confirms ready.
@@ -1324,6 +1334,9 @@ export class Scheduler {
       if (operation.deliveryId) {
         const target = this.store.get('SELECT pr FROM rerequests WHERE delivery_id=?', operation.deliveryId)?.pr;
         if (operation.head_sha === row.head_sha && (target == null || target === row.pr)) return true;
+      } else if (operation.reason === 'synchronize') {
+        // An unverified push is not an approval fence for a different head.
+        if (operation.pr === row.pr && operation.head_sha === row.head_sha) return true;
       } else if (operation.head_sha === row.head_sha || operation.pr === row.pr) return true;
     }
     if (this.pendingCommentRereview(row)) return true;

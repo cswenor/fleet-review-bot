@@ -925,8 +925,13 @@ test('a failed drain read revokes an old ACK without granting new selection or e
 });
 test('three synchronize events collapse into newest debounced head', async (t) => {
   const f = await fixture(t);
-  for (const [index, letter] of ['a', 'b', 'c'].entries()) await f.scheduler.handle({ type: 'enqueue', pr: 1,
-    head_sha: sha(letter), due: 1060000 + index * 1000, reason: 'synchronize' });
+  const pr = await f.github.request();
+  f.github.request = async () => pr;
+  for (const [index, letter] of ['a', 'b', 'c'].entries()) {
+    pr.head.sha = sha(letter);
+    await f.scheduler.handle({ type: 'enqueue', pr: 1, head_sha: pr.head.sha,
+      due: 1060000 + index * 1000, reason: 'synchronize' });
+  }
   assert.equal(f.store.counts().queued, 1);
   assert.equal(f.store.active(1).head_sha, sha('c'));
   assert.equal(f.store.active(1).due_at, 1062000);
@@ -1212,6 +1217,11 @@ for (const supersede of [false, true]) {
     const rejected = assert.rejects(polling, /publication_cancelled/u);
     await entered.promise;
     assert.equal(f.store.review(row.id).status, 'publishing');
+    if (supersede) {
+      const pr = await f.github.request();
+      pr.head.sha = sha('b');
+      f.github.request = async () => pr;
+    }
     const operation = f.scheduler.handle(supersede
       ? { type: 'enqueue', pr: 1, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'synchronize' }
       : { type: 'cancel', pr: 1, reason: 'closed' });
@@ -1223,6 +1233,46 @@ for (const supersede of [false, true]) {
     assert.equal(f.store.active(1)?.head_sha, supersede ? sha('b') : undefined);
   });
 }
+
+test('delayed synchronize for an old head does not cancel a publishing live head', async t => {
+  const f = await fixture(t);
+  const old = await f.scheduler.enqueue({ pr: 1, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'opened' });
+  const row = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' });
+  const running = f.store.update(row.id, { status: 'running', run_id: '1-cccccccccccc-12345678' });
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  f.scheduler.attachCi = async () => {};
+  f.scheduler.mirror.result = async () => ({ result: { pass: true }, priorFindingIds: [], findings: [], diff: '' });
+  f.scheduler.fetch = async () => ({ ok: true, status: 200, json: async () => ({ state: 'exited', exitCode: 0 }) });
+  f.scheduler.verdict.evaluate = async () => {
+    entered.resolve();
+    await release.promise;
+    return { decision: 'approve' };
+  };
+  const published = [];
+  f.scheduler.publisher.completed = async ({ head_sha }) => { published.push(head_sha); return 'success'; };
+  const secret = 'fixture-synchronize-secret';
+  const server = createWebhookServer({ store: f.store, scheduler: f.scheduler, secret });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  const polling = f.scheduler.poll(running);
+  await entered.promise;
+  try {
+    assert.equal(f.store.review(row.id).status, 'publishing');
+    const body = JSON.stringify({ action: 'synchronize', repository: { full_name: f.github.repo },
+      pull_request: { number: 1, draft: false, base: { ref: 'main' },
+        head: { sha: old.head_sha, repo: { full_name: f.github.repo } } } });
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+      headers: { 'x-github-event': 'pull_request', 'x-github-delivery': 'delayed-synchronize',
+        'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
+    assert.equal(response.status, 202);
+  } finally { release.resolve(); }
+  await Promise.all([polling, f.scheduler.operations]);
+  assert.deepEqual(published, [row.head_sha]);
+  assert.equal(f.store.latest(1).id, row.id, 'the old head was not queued again');
+  assert.equal(f.store.review(row.id).status, 'completed');
+  assert.equal(f.store.get('SELECT state FROM deliveries WHERE id=?', 'delayed-synchronize').state, 'processed');
+});
 
 test('a blocked maintenance queue does not prevent tick execution polling and refill', async t => {
   const f = await queuedReviews(t, [1, 2].map(pr => ({ pr, created: pr })), 1);
@@ -1434,6 +1484,9 @@ test('cancel and newer head during CI pagination prevent old publication and fin
   let posts = 0; f.scheduler.publisher.completed = async () => { posts++; return 'failure'; };
   const poll = f.scheduler.poll(running);
   await waiting;
+  const pr = await f.github.request();
+  pr.head.sha = sha('b');
+  f.github.request = async () => pr;
   const cancel = f.scheduler.handle({ type: 'cancel', pr: 1, reason: 'superseded' });
   const newer = f.scheduler.handle({ type: 'enqueue', pr: 1, head_sha: sha('b'), due: 0, reason: 'synchronize' });
   release(); await Promise.all([poll, cancel, newer]);
