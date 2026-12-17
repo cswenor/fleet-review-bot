@@ -439,7 +439,7 @@ export class Scheduler {
   }
   pendingRestart(pr, head) {
     return this.store.get(`SELECT * FROM reviews AS pending WHERE pr=? AND head_sha=?
-      AND status='failed' AND reason='restart_terminal_pending'
+      AND status='failed' AND reason IN ('restart_terminal_pending','runner_lost_terminal_pending')
       AND NOT EXISTS (SELECT 1 FROM reviews AS newer WHERE newer.pr=pending.pr AND newer.id>pending.id)
       ORDER BY id DESC LIMIT 1`, pr, head);
   }
@@ -463,7 +463,9 @@ export class Scheduler {
     if (active) await this.cancel(operation.pr, 'superseded');
     else await this.disarm(operation.pr);
     if (pendingAutomaticRetry()) return null;
-    const row = this.store.enqueue(operation, this.now());
+    return this.#publishQueuedCheck(this.store.enqueue(operation, this.now()));
+  }
+  async #publishQueuedCheck(row) {
     try { return await this.publisher.queued(row, async () => {
       if (!await this.executionFence(row)) throw new Error('publication_cancelled');
     }); }
@@ -661,33 +663,45 @@ export class Scheduler {
     }
   }
   async resumeRestartTerminals() {
-    for (const row of this.store.all("SELECT * FROM reviews WHERE status='failed' AND reason='restart_terminal_pending' ORDER BY id")) {
-      if (this.frozenCarrier(row.pr)) continue;
-      if (row.allow_draft && !this.#canRerunDraft(row)) {
-        this.store.update(row.id, { reason: 'native_rerequest_origin_unverified' });
-        continue;
+    for (const row of this.store.all(`SELECT * FROM reviews WHERE status='failed'
+      AND reason IN ('restart_terminal_pending','runner_lost_terminal_pending') ORDER BY id`)) {
+      await this.#finishFailedTerminal(row);
+    }
+  }
+  async #finishFailedTerminal(row) {
+    if (this.frozenCarrier(row.pr)) return;
+    const runnerLost = row.reason === 'runner_lost_terminal_pending';
+    if (!runnerLost && row.allow_draft && !this.#canRerunDraft(row)) {
+      this.store.update(row.id, { reason: 'native_rerequest_origin_unverified' });
+      return;
+    }
+    const reason = runnerLost ? 'runner_lost' : 'restart';
+    const conclusion = runnerLost ? row.conclusion : this.#failureConclusion(row);
+    try {
+      await this.publisher.terminal(row, conclusion, reason);
+      // Runner-loss admission already committed with the obligation, before the
+      // PATCH. Replaying a historical check must never enqueue or touch the retry.
+      if (runnerLost) {
+        this.store.update(row.id, { reason });
+        return;
       }
-      try {
-        const conclusion = this.#failureConclusion(row);
-        await this.publisher.terminal(row, conclusion, 'restart');
-        const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
-        const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
-        if (row.attempt < 2 && retryAllowed() && !replaced()) {
-          await this.disarm(row.pr);
-          // The replacement and completion marker commit together. A crash after
-          // the remote PATCH can repeat it, but cannot consume another attempt.
-          this.store.transaction(() => {
-            if (retryAllowed() && !replaced()) this.store.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref,
-              due: this.now(), reason: 'restart', attempt: row.attempt + 1,
-              ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) }, this.now());
-            this.store.update(row.id, { reason: 'restart', conclusion });
-          });
-        } else this.store.update(row.id, { reason: 'restart', conclusion });
-      } catch (error) {
-        if (!(['github_rate_limited', 'github_budget_deferred'].includes(error.code) && Number.isSafeInteger(error.retryAt))
-          && error.message !== 'github_timeout' && !(error.github?.status >= 500 && error.github.status <= 599)) throw error;
-        this.log({ event: 'restart_terminal_deferred', review: row.id });
-      }
+      const replaced = () => this.store.get('SELECT id FROM reviews WHERE pr=? AND id>? LIMIT 1', row.pr, row.id);
+      const retryAllowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off';
+      if (row.attempt < 2 && retryAllowed() && !replaced()) {
+        await this.disarm(row.pr);
+        // The replacement and completion marker commit together. A crash after
+        // the remote PATCH can repeat it, but cannot consume another attempt.
+        this.store.transaction(() => {
+          if (retryAllowed() && !replaced()) this.store.enqueue({ pr: row.pr, head_sha: row.head_sha, base_ref: row.base_ref,
+            due: this.now(), reason: 'restart', attempt: row.attempt + 1,
+            ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) }, this.now());
+          this.store.update(row.id, { reason, conclusion });
+        });
+      } else this.store.update(row.id, { reason, conclusion });
+    } catch (error) {
+      if (!(['github_rate_limited', 'github_budget_deferred'].includes(error.code) && Number.isSafeInteger(error.retryAt))
+        && error.message !== 'github_timeout' && !(error.github?.status >= 500 && error.github.status <= 599)) throw error;
+      this.log({ event: `${reason}_terminal_deferred`, review: row.id });
     }
   }
   queuedDue(row) {
@@ -963,6 +977,25 @@ export class Scheduler {
       this.store.update(row.id, { reason, conclusion });
       try { await this.publisher.terminal(row, conclusion, reason); }
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
+      return;
+    }
+    if (reason === 'runner_lost') {
+      const retryAllowed = () => retry && current.attempt < 2 && current.base_ref === 'main'
+        && this.mode !== 'off' && this.admission?.state?.mode !== 'off' && !this.pendingCancels.has(current.id);
+      if (retryAllowed()) await this.disarm(current.pr);
+      const now = this.now();
+      const [pending, replacement] = this.store.transaction(() => {
+        const pending = this.store.update(current.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
+          conclusion, finished_at: now });
+        // The queued replacement has no check identity. Its normal execution
+        // fence must verify this exact PR/head before any GitHub check is created.
+        const replacement = retryAllowed() ? this.store.enqueue({ pr: current.pr, head_sha: current.head_sha,
+          base_ref: current.base_ref, due: now, reason, attempt: current.attempt + 1,
+          ambiguousRereviews: current.ambiguous_rereviews, allowDraft: Boolean(current.allow_draft) }, now) : null;
+        return [pending, replacement];
+      });
+      await this.#finishFailedTerminal(pending);
+      if (replacement) await this.#publishQueuedCheck(replacement);
       return;
     }
     this.store.update(row.id, { status: 'failed', reason, conclusion, finished_at: this.now() });

@@ -3293,11 +3293,93 @@ for (const conclusion of ['cancelled', 'skipped', 'success']) {
   });
 }
 
-function seedEarlierBlocker(f) {
-  const earlier = f.store.enqueue({ pr: 1, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+function seedEarlierBlocker(f, head_sha = sha('b')) {
+  const earlier = f.store.enqueue({ pr: 1, head_sha, base_ref: 'main', due: 0, reason: 'opened' }, 1);
   f.store.update(earlier.id, { status: 'completed', conclusion: 'failure' });
   f.store.saveFindings(earlier, [{ severity: 'blocking', status: 'new', file: 'a.mjs', line: 3,
     title: 'Writes can be lost', scenario: 'A failed write is reported as successful.' }]);
+  return earlier;
+}
+
+for (const applied of [false, true]) {
+  test(`runner loss keeps a single same-head retry across a terminal PATCH timeout (applied: ${applied})`, async t => {
+    const f = await fixture(t, { mergeLaneEnabled: false });
+    const head = sha('c');
+    const earlier = seedEarlierBlocker(f, head);
+    const first = f.store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'comment_rereview' }, 2);
+    f.store.update(first.id, { status: 'running', run_id: 'lost', check_run_id: 91 });
+    const livePr = { number: 1, state: 'open', draft: false, head: { sha: head, repo: { full_name: f.github.repo } },
+      base: { ref: 'main' } };
+    const checks = new Map([[90, { status: 'completed', conclusion: 'failure' }], [91, { status: 'in_progress' }]]);
+    const terminals = [];
+    let blocked = true;
+    f.github.request = async (method, path, body) => {
+      if (method === 'GET') {
+        assert.equal(path, `/repos/${f.github.repo}/pulls/1`);
+        return livePr;
+      }
+      if (method === 'POST') {
+        assert.equal(path, `/repos/${f.github.repo}/check-runs`);
+        assert.equal(body.head_sha, head);
+        assert.match(body.external_id, /^review:1:/u);
+        assert.equal(checks.has(92), false, 'retry creates just one check');
+        checks.set(92, body);
+        return { id: 92 };
+      }
+      assert.equal(method, 'PATCH');
+      const id = Number(path.split('/').at(-1));
+      if (body.status === 'completed') {
+        terminals.push([id, body.conclusion]);
+        if (blocked) {
+          if (applied) Object.assign(checks.get(id), body);
+          throw new Error('github_timeout');
+        }
+      }
+      Object.assign(checks.get(id), body);
+    };
+    f.scheduler.publisher = new Publisher({ github: f.github, store: f.store, now: f.scheduler.now });
+    f.scheduler.fetch = async () => ({ status: 404 });
+    // The failed transport may throw or be deferred; what matters is whether the retry survives it.
+    await f.scheduler.poll(f.store.review(first.id)).catch(error => {
+      assert.equal(error.message, 'github_timeout');
+    });
+    assert.deepEqual(terminals, [[91, 'failure']]);
+    assert.equal(checks.get(91).status, applied ? 'completed' : 'in_progress');
+
+    const store = new Store(join(f.root, 'state.sqlite'));
+    t.after(() => store.close());
+    const posts = [];
+    const restarted = new Scheduler({ store, github: f.github, mergeLaneEnabled: false, mirror: f.scheduler.mirror,
+      workRoot: join(f.root, 'work'), sessionsRoot: join(f.root, 'sessions'), now: f.scheduler.now,
+      publisher: new Publisher({ github: f.github, store, now: f.scheduler.now }),
+      fetchImpl: async (url, { method }) => {
+        if (method !== 'POST') return { status: 404 };
+        posts.push(url);
+        return { status: 202 };
+      } });
+    const retry = store.active(1);
+    assert.deepEqual([retry?.pr, retry?.head_sha, retry?.attempt], [1, head, 2]);
+    assert.notEqual(retry.id, earlier.id);
+    await restarted.recover();
+    assert.equal(store.active(1).id, retry.id);
+    assert.equal(store.review(retry.id).check_run_id, 92);
+    assert.equal(checks.get(92).status, 'in_progress');
+    assert.equal(posts.length, 1);
+
+    blocked = false;
+    restarted.lastReconcileAt = restarted.now();
+    await restarted.tickNow();
+    assert.deepEqual(terminals, [[91, 'failure'], [91, 'failure'], [91, 'failure']]);
+    assert.equal(checks.get(91).status, 'completed');
+    assert.equal(checks.get(92).status, 'in_progress', 'historical replay cannot complete the retry');
+    assert.deepEqual(checks.get(90), { status: 'completed', conclusion: 'failure' });
+    await restarted.poll(store.review(retry.id));
+    await restarted.tickNow();
+    await restarted.reconcileReview(livePr);
+    assert.equal(store.active(1), undefined);
+    assert.deepEqual(terminals, [[91, 'failure'], [91, 'failure'], [91, 'failure'], [92, 'failure']]);
+    assert.equal(store.all('SELECT id FROM reviews WHERE pr=1').length, 3, 'earlier review and exactly two attempts');
+  });
 }
 
 test('first and exhausted retries publish failure while an earlier blocker remains open', async (t) => {
