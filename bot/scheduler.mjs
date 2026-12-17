@@ -372,9 +372,11 @@ export class Scheduler {
   #pendingSynchronizeTerminal(operation) {
     if (!operation || this.mode === 'off' || this.frozenCarrier(operation.pr, operation.head_sha)) return;
     const { pr, head_sha: head } = operation;
-    const pending = this.pendingRestart(pr, head, { runnerLoss: true });
-    if (pending?.reason === 'runner_lost_terminal_pending' && pending.attempt === 2
-      && !this.#runnerLossExhausted(pr, head)) return pending;
+    // Unlike ordinary restart admission, reporting remains outstanding even
+    // when an explicit review was queued before this delivery arrived.
+    const pending = this.store.get(`SELECT id FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
+      AND attempt=2 AND status='failed' AND reason='runner_lost_terminal_pending' ORDER BY id DESC LIMIT 1`, pr, head);
+    if (pending && !this.#runnerLossExhausted(pr, head)) return pending;
   }
   async retryReceivedNow() {
     if (this.mode === 'off') return;

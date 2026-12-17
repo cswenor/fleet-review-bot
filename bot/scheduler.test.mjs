@@ -2508,6 +2508,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
   'description-during-run-then-loss-sync-pending', 'description-during-run-then-loss-sync-stale',
   'description-during-run-then-loss-sync-backoff',
   'description-during-run-then-loss-sync-explicit-queued', 'description-during-run-then-loss-sync-explicit-completed',
+  'description-during-run-then-loss-sync-explicit-first',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
     const f = await fixture(t);
@@ -2670,10 +2671,24 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
     gate.evaluate = async () => { approvalChecks++; };
     return gate;
   };
+  const queueExplicit = async () => {
+    pr.user = { id: 42, login: 'author', type: 'User' };
+    f.store.receiveDelivery('after-terminal-comment', 'issue_comment', minimalPayload({
+      repository: { full_name: github.repo }, action: 'created', issue: { number: pr.number, pull_request: true },
+      comment: { id: 901, body: '/rereview', created_at: new Date(f.scheduler.now()).toISOString(), user: pr.user },
+    }), f.scheduler.now());
+    await f.scheduler.processDelivery('after-terminal-comment');
+    const review = f.store.active(pr.number);
+    assert.equal(review.reason, 'comment_rereview');
+    return review;
+  };
+  let explicit;
   try {
     await started.promise;
+    if (scenario === 'explicit-first') explicit = await queueExplicit();
     if (!backoff) await deliver();
-    assert.equal(f.store.active(pr.number), undefined, 'cannot queue a review while the terminal check is in flight');
+    assert.equal(f.store.active(pr.number)?.id, explicit?.id, 'cannot queue a review while the terminal check is in flight');
+    if (explicit) assert.equal(f.store.review(explicit.id).due_at, explicit.due_at, 'intake cannot delay an earlier /rereview');
   } finally {
     unavailable.resolve();
     await drain;
@@ -2692,17 +2707,9 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
   const pending = f.store.review(lost.id);
   const settleAt = lostAt + (backoff ? 90000 : 60000);
   assert.deepEqual([patches, pending.reason, pending.due_at], [1, 'runner_lost_terminal_pending', lostAt + 60000]);
-  let explicit;
-  if (scenario.startsWith('explicit-')) {
-    pr.user = { id: 42, login: 'author', type: 'User' };
+  if (scenario.startsWith('explicit-') && !explicit) {
     f.setNow(lostAt + 1000);
-    f.store.receiveDelivery('after-terminal-comment', 'issue_comment', minimalPayload({
-      repository: { full_name: github.repo }, action: 'created', issue: { number: pr.number, pull_request: true },
-      comment: { id: 901, body: '/rereview', created_at: new Date(f.scheduler.now()).toISOString(), user: pr.user },
-    }), f.scheduler.now());
-    await f.scheduler.processDelivery('after-terminal-comment');
-    explicit = f.store.active(pr.number);
-    assert.equal(explicit.reason, 'comment_rereview');
+    explicit = await queueExplicit();
     if (scenario === 'explicit-completed') {
       explicit = f.store.update(explicit.id, { status: 'completed', conclusion: 'failure', finished_at: f.scheduler.now() });
     }
