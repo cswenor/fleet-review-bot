@@ -65,14 +65,10 @@ the saved result, not running the review again. Every check summary includes a
 unresolved blocking-finding count, and one-based local publication attempt index
 for that PR. The attempt index is not the measured round count.
 
-For each release cohort, gather all `check_runs` for enrolled heads from the
-one repository and pass them as a JSON array to
-`node bot/shadow-measurements.mjs APP_ID < check-runs.json`. It takes the latest
-completed neutral record from that App per `(PR, head SHA)` by completion time,
-breaking ties by check ID. Rounds per PR count distinct measured heads; the
-judged block rate is `block / (approve + block)`, with ambiguous and unavailable
-counts reported separately. Use the retained check IDs for independent
-adjudication and report heads without a measurement separately.
+For analysis, use only completed neutral records from the dedicated App that
+match an enrolled `(PR, head SHA)` pair. HEAD SHA alone does not establish
+cohort membership. For each pair, use the latest completion, breaking ties by
+check ID. An outage uses `unavailable`, not `ambiguous`.
 
 If GitHub rejects the update to a historical cancellation check with HTTP 422,
 the bot starts and processes other checks. `/health` returns 503 and lists the

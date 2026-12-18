@@ -14,9 +14,9 @@ const { Store } = await import('./store.mjs');
 const { Scheduler } = await import('./scheduler.mjs');
 const { createWebhookServer } = await import('./server.mjs');
 const { REPOSITORY, REVIEW_APP_ID } = await import('./identity.mjs');
-const { collectShadowMeasurements } = await import('./shadow-measurements.mjs');
 
 const head = 'a'.repeat(40);
+const measurement = ({ output }) => JSON.parse(output.summary.split('\n\nshadow-measurement-v1: ')[1]);
 function fixture(t, attempt = 1) {
   const store = new Store(':memory:');
   t.after(() => store.close());
@@ -64,7 +64,7 @@ test('closing a PR during shadow check lookup cancels without stalling serialize
   assert.deepEqual(f.writes, []);
 });
 
-test('shadow duplicate after close/reopen is neutral and counts only the latest measurement', async t => {
+test('shadow close/reopen writes only neutral measurements with distinct attempt identities', async t => {
   const f = schedulerFixture(t);
   const publish = () => f.scheduler.publishNow(f.store.review(f.row.id), f.review);
   await assert.rejects(publish(), /queued_check_reconciliation_pending/u);
@@ -83,19 +83,10 @@ test('shadow duplicate after close/reopen is neutral and counts only the latest 
   assert.equal(older.conclusion, 'neutral');
   assert.equal(newer.conclusion, 'neutral');
   assert.notEqual(newer.external_id, older.external_id);
-  const data = collectShadowMeasurements([
-    newer,
-    { ...newer, id: 3, completed_at: new Date(f.scheduler.now() + 1).toISOString(), app: { id: REVIEW_APP_ID + 1 } },
-    { ...newer, id: 4, completed_at: new Date(f.scheduler.now() + 1).toISOString(), head_sha: 'b'.repeat(40) },
-    older,
-  ], REVIEW_APP_ID);
-  assert.deepEqual(data.counts, { approve: 1, block: 0, ambiguous: 0, unavailable: 0 });
-  assert.equal(data.judged_block_rate, 0);
-  assert.deepEqual(data.rounds_per_pr, { 1: 1 });
-  assert.deepEqual(data.records, [{
-    pr: 1, head_sha: head, attempt_nonce: newer.external_id, verdict: 'approve',
-    blocking_finding_count: 0, round_index: 2, check_id: newer.id, completed_at: newer.completed_at,
-  }]);
+  assert.deepEqual(measurement(older), { pr: 1, head_sha: head, attempt_nonce: older.external_id,
+    verdict: 'block', blocking_finding_count: 1, round_index: 1 });
+  assert.deepEqual(measurement(newer), { pr: 1, head_sha: head, attempt_nonce: newer.external_id,
+    verdict: 'approve', blocking_finding_count: 0, round_index: 2 });
 });
 
 test('expired lookup republishes the already-computed replacement verdict after a lost POST', async t => {
@@ -109,10 +100,7 @@ test('expired lookup republishes the already-computed replacement verdict after 
   assert.equal(completed.check_run_id, f.writes[1].id);
   assert.equal(f.writes[0].external_id, f.writes[1].external_id);
   assert.equal(f.writes[1].conclusion, 'neutral');
-  const data = collectShadowMeasurements(f.writes, REVIEW_APP_ID);
-  assert.equal(data.counts.block, 1);
-  assert.equal(data.records[0].round_index, 1);
-  assert.equal(data.records[0].check_id, f.writes[1].id);
+  assert.deepEqual(measurement(f.writes[1]), measurement(f.writes[0]), 'republishing does not change the measurement');
 });
 
 test('unavailable judge is not a measured ambiguous verdict', async t => {
@@ -120,9 +108,7 @@ test('unavailable judge is not a measured ambiguous verdict', async t => {
   f.review.verdict = { decision: 'ambiguous', reason: 'verdict_unavailable' };
   const publish = () => f.scheduler.publishNow(f.store.review(f.row.id), f.review);
   await assert.rejects(publish(), /queued_check_reconciliation_pending/u);
-  const data = collectShadowMeasurements(f.writes, REVIEW_APP_ID);
-  assert.deepEqual(data.counts, { approve: 0, block: 0, ambiguous: 0, unavailable: 1 });
-  assert.equal(data.judged_block_rate, null);
+  assert.equal(measurement(f.writes[0]).verdict, 'unavailable');
 });
 
 test('publishes the measured blocker only as one final neutral shadow check', async t => {
@@ -146,7 +132,7 @@ test('publishes the measured blocker only as one final neutral shadow check', as
   assert.deepEqual(writes.map(({ method, path, body }) => [method, path, body.name, body.head_sha, body.status, body.conclusion]),
     [['POST', `/repos/${REPOSITORY}/check-runs`, 'codex-review-shadow', head, 'completed', 'neutral']]);
   assert.match(writes[0].body.output.summary, /Verdict: block\..*would conclude: failure\./su);
-  const record = JSON.parse(writes[0].body.output.summary.split('shadow-measurement-v1: ')[1]);
+  const record = measurement(writes[0].body);
   assert.deepEqual(record, { pr: 1, head_sha: head, attempt_nonce: writes[0].body.external_id,
     verdict: 'block', blocking_finding_count: 1, round_index: 1 });
 });

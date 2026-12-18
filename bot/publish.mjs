@@ -5,7 +5,6 @@ import { ownUser } from './approval.mjs';
 import { githubRequestRetryable, githubRequestNotDispatched, githubRequestRejected } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
-import { shadowMeasurementLine } from './shadow-measurements.mjs';
 
 const CHECK_RECONCILE_INTERVAL_MS = 60000;
 const CHECK_RECONCILE_WINDOW_MS = 5 * CHECK_RECONCILE_INTERVAL_MS;
@@ -337,12 +336,12 @@ export class Publisher {
       await this.#ensureCheck(row, guard, (attempt) => {
         const { count } = this.store.get(`SELECT COUNT(*) AS count FROM reviews
           WHERE pr=? AND id<=? AND check_external_id IS NOT NULL`, attempt.pr, attempt.id);
-        const record = shadowMeasurementLine({ pr: attempt.pr, head_sha: attempt.head_sha,
+        const record = JSON.stringify({ pr: attempt.pr, head_sha: attempt.head_sha,
           attempt_nonce: attempt.check_external_id, verdict,
           blocking_finding_count: blockingCount, round_index: count });
         return { status: 'completed', conclusion: 'neutral', completed_at: new Date(this.now()).toISOString(),
           output: { title: `${REVIEW_CHECK_NAME} · PR #${attempt.pr} · ${attempt.head_sha.slice(0, 12)}`,
-            summary: `${summary}\n\n${record}` } };
+            summary: `${summary}\n\nshadow-measurement-v1: ${record}` } };
       });
       return conclusion;
     }

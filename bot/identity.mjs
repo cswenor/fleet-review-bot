@@ -1,5 +1,3 @@
-import { SHADOW_CHECK_NAME } from './shadow-measurements.mjs';
-
 // the single owner of the review bot's deployment identity. Read once from the
 // environment at import; any missing or malformed value fails the process at startup.
 const env = process.env;
@@ -27,7 +25,7 @@ export const REPOSITORY = repository;
 export const REPOSITORY_OWNER = repository.split("/")[0];
 export const REVIEW_APP_ID = userId("GITHUB_APP_ID");
 export const SHADOW_REVIEW = env.REVIEW_BOT_MODE === "shadow";
-export const REVIEW_CHECK_NAME = SHADOW_REVIEW ? SHADOW_CHECK_NAME : "codex-review";
+export const REVIEW_CHECK_NAME = SHADOW_REVIEW ? "codex-review-shadow" : "codex-review";
 
 const reviewId = userId("REVIEW_BOT_USER_ID");
 const reviewLogin = botLogin("REVIEW_BOT_LOGIN");
