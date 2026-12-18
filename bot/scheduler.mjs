@@ -313,9 +313,7 @@ export class Scheduler {
   async processDeliveryNow(id, replay = false) {
     const delivery = this.store.get('SELECT * FROM deliveries WHERE id=?', id);
     if (!delivery || delivery.state === 'processed') return;
-    const terminalReviewId = delivery.terminal_review_id;
-    if (terminalReviewId !== null && this.store.get(`SELECT 1 FROM reviews
-      WHERE id=? AND reason='runner_lost_terminal_pending'`, terminalReviewId)) return;
+    let terminalReviewId = delivery.terminal_review_id;
     const rerequest = this.store.get('SELECT * FROM rerequests WHERE delivery_id=?', id);
     if (delivery.attempts >= 3 && !rerequest) throw new Error('Delivery retries exhausted');
     let payload;
@@ -346,9 +344,9 @@ export class Scheduler {
     }
     if (deferred) return;
     if (pendingTerminal) {
-      // Bind the exact check before the approval lookup: the same PATCH can
-      // put GitHub into backoff, and newer reviews do not settle that check.
-      this.store.run('UPDATE deliveries SET terminal_review_id=?,updated_at=? WHERE id=?', pendingTerminal.id, this.now(), id);
+      // Bind once, before the approval lookup; a newer review never settles this check.
+      terminalReviewId = pendingTerminal.id;
+      this.store.run('UPDATE deliveries SET terminal_review_id=? WHERE id=?', terminalReviewId, id);
     }
     if (rerequest) {
       if (this.mode !== 'off') await withRequestPhase('deliveries', rerequest.pr, () => this.queueRerequest(rerequest, 'rerequested'));
@@ -356,21 +354,46 @@ export class Scheduler {
       return;
     }
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
+    if (terminalReviewId !== null) {
+      const outcome = await this.#replayBoundSynchronize(delivery, payload, terminalReviewId, charge);
+      if (outcome === 'consumed' || outcome === 'admitted') this.store.processedDelivery(id, this.now());
+      return;
+    }
     this.dirtyDelivery(delivery.event, payload);
-    // A settled hold still cannot spend an attempt on a locally blocked GET.
-    const chargeOnDispatch = revocation || (terminalReviewId !== null && !pendingTerminal);
-    if (await this.approvalGate?.delivery(delivery.event, payload, chargeOnDispatch ? charge : undefined) === false) return;
-    if (pendingTerminal) return;
-    if (terminalReviewId !== null) charge();
+    if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined) === false) return;
     const pr = payload.pull_request;
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
       appId: this.github.appId, now: this.now(), completed,
     })) {
-      if (terminalReviewId !== null && operation.reason === 'synchronize') operation.afterTerminalReviewId = terminalReviewId;
       await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
     }
     this.store.processedDelivery(id, this.now());
+  }
+  async #replayBoundSynchronize(delivery, payload, terminalReviewId, charge) {
+    const held = this.store.get(`SELECT 1 FROM reviews WHERE id=? AND reason='runner_lost_terminal_pending'`, terminalReviewId);
+    if (held && delivery.held_approval_done) return 'deferred';
+    // Age retries independently of the attempt counter. A locally refused
+    // approval GET, or a terminal hold, is not a failed admission attempt.
+    this.store.run('UPDATE deliveries SET updated_at=? WHERE id=?', this.now(), delivery.id);
+    try {
+      this.dirtyDelivery(delivery.event, payload);
+      if (await this.approvalGate?.delivery(delivery.event, payload, () => {}) === false) return 'deferred';
+      if (held) {
+        this.store.run('UPDATE deliveries SET held_approval_done=1 WHERE id=?', delivery.id);
+        return 'deferred';
+      }
+      const operation = this.mode !== 'off' && this.deliveryOperations(delivery.event, payload, { now: this.now() })
+        .find(item => item.reason === 'synchronize');
+      if (!operation) return 'consumed';
+      operation.afterTerminalReviewId = terminalReviewId;
+      const outcome = await withRequestPhase('deliveries', operation.pr, () => this.apply(operation));
+      if (outcome !== 'deferred') charge();
+      return outcome;
+    } catch (error) {
+      if (!held) charge();
+      throw error;
+    }
   }
   #pendingSynchronizeTerminal(operation) {
     if (!operation || this.mode === 'off' || this.frozenCarrier(operation.pr, operation.head_sha)) return;
@@ -434,17 +457,11 @@ export class Scheduler {
     }
     if (operation.type === 'enqueue') {
       if (operation.reason === 'synchronize') {
-        if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
+        const ineligible = operation.afterTerminalReviewId === undefined ? undefined : 'consumed';
+        if (this.frozenCarrier(operation.pr, operation.head_sha)) return ineligible;
         const pr = await this.#readReviewPr(operation.pr);
         if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main'
-          || pr.head?.repo?.full_name !== this.github.repo || pr.head.sha !== operation.head_sha) return;
-        // Newer active work already covers this held event, even when a
-        // retry changed its reason. A finished explicit review also covers it.
-        if (operation.afterTerminalReviewId !== undefined && this.store.get(`SELECT 1 FROM reviews
-          WHERE pr=? AND head_sha=? AND base_ref='main' AND id>?
-            AND (status IN ('queued','running','publishing') OR (status='completed'
-              AND reason IN ('comment_rereview','rerequested','rerequest_recovered'))) LIMIT 1`,
-        operation.pr, operation.head_sha, operation.afterTerminalReviewId)) return;
+          || pr.head?.repo?.full_name !== this.github.repo || pr.head.sha !== operation.head_sha) return ineligible;
       }
       return this.enqueue(operation);
     }
@@ -511,8 +528,16 @@ export class Scheduler {
         AND prior.status='failed' AND prior.attempt=1 AND prior.reason IN ('runner_lost', 'runner_lost_terminal_pending')
       LIMIT 1`, pr, head, afterReviewId);
   }
+  #boundSynchronizeRefusal({ pr, head_sha: head, afterTerminalReviewId }) {
+    if (this.frozenCarrier(pr, head) || this.#runnerLossExhausted(pr, head)) return 'consumed';
+    if (this.store.get(`SELECT 1 FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main' AND id>?
+      AND (status IN ('queued','running','publishing') OR (status='completed'
+        AND reason IN ('comment_rereview','rerequested','rerequest_recovered'))) LIMIT 1`, pr, head, afterTerminalReviewId)) return 'consumed';
+    if (this.pendingRestart(pr, head, { runnerLoss: true })) return 'deferred';
+  }
   async enqueue(operation) {
-    if (this.frozenCarrier(operation.pr, operation.head_sha)) return null;
+    const bound = operation.afterTerminalReviewId !== undefined;
+    if (this.frozenCarrier(operation.pr, operation.head_sha)) return bound ? 'consumed' : null;
     if (operation.base_ref === undefined) {
       const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
       operation = { ...operation, base_ref: pr.base?.ref };
@@ -527,7 +552,9 @@ export class Scheduler {
         ? 0 : this.store.latest(operation.pr, operation.head_sha)?.id ?? 0))
       || (['reconcile', 'upgrade_rereview', 'reuse_verdict', 'synchronize', 'ambiguous_rereview'].includes(operation.reason)
         && this.pendingRestart(operation.pr, operation.head_sha, { runnerLoss: true }));
-    if (blocked()) return null;
+    const check = () => bound ? this.#boundSynchronizeRefusal(operation) : blocked() ? 'blocked' : undefined;
+    const refusal = check();
+    if (refusal) return bound ? refusal : null;
     const active = this.store.active(operation.pr);
     if (active && active.base_ref === 'main' && active.head_sha === operation.head_sha
       && operation.reason !== 'rerequested' && operation.reason !== 'rerequest_recovered'
@@ -537,8 +564,12 @@ export class Scheduler {
     }
     if (active) await this.cancel(operation.pr, 'superseded');
     else await this.disarm(operation.pr);
-    if (blocked()) return null;
-    return this.#publishQueuedCheck(this.store.enqueue(operation, this.now()));
+    const finalRefusal = check();
+    if (finalRefusal) return bound ? finalRefusal : null;
+    const publication = this.#publishQueuedCheck(this.store.enqueue(operation, this.now()));
+    if (!bound) return publication;
+    await publication;
+    return 'admitted';
   }
   async #publishQueuedCheck(row) {
     try { return await this.publisher.queued(row, async () => {

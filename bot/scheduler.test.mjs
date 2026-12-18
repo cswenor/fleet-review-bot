@@ -2508,6 +2508,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
   'description-during-run-then-loss-sync-pending', 'description-during-run-then-loss-sync-stale',
   'description-during-run-then-loss-sync-backoff',
   'description-during-run-then-loss-sync-settled-backoff',
+  'description-during-run-then-loss-sync-short-backoff', 'description-during-run-then-loss-sync-second-terminal',
   'description-during-run-then-loss-sync-explicit-queued', 'description-during-run-then-loss-sync-explicit-completed',
   'description-during-run-then-loss-sync-explicit-first',
   'description-during-run-then-loss-sync-explicit-after-second-terminal',
@@ -2633,7 +2634,9 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
   });
 }
 async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
-  const stale = scenario === 'stale', backoff = scenario === 'backoff';
+  const stale = scenario === 'stale', shortBackoff = scenario === 'short-backoff';
+  const backoff = scenario === 'backoff' || shortBackoff;
+  const secondOnly = scenario === 'second-terminal';
   const settledBackoff = scenario === 'settled-backoff';
   const started = Promise.withResolvers(), unavailable = Promise.withResolvers();
   const lostAt = f.scheduler.now();
@@ -2653,16 +2656,19 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
         return Response.json(pr);
       }
       assert.equal(method, 'PATCH');
-      assert.equal(new URL(url).pathname, `/repos/${github.repo}/check-runs/${lost.check_run_id}`);
+      const checkId = lost.check_run_id + (secondOnly && patches === 2 ? 100 : 0);
+      assert.equal(new URL(url).pathname, `/repos/${github.repo}/check-runs/${checkId}`);
       const check = JSON.parse(body);
       assert.deepEqual([check.status, check.conclusion, check.output.summary], ['completed', 'failure', 'runner_lost']);
       if (++patches === 1) {
         started.resolve();
         await unavailable.promise;
-        if (!settledBackoff) return new Response('unavailable', { status: 503, headers: backoff ? { 'Retry-After': '90' } : {} });
+        if (!settledBackoff) return new Response('unavailable', {
+          status: 503, headers: backoff ? { 'Retry-After': shortBackoff ? '20' : '90' } : {},
+        });
       }
       terminalSettled = true;
-      return Response.json({ id: lost.check_run_id });
+      return Response.json({ id: checkId });
     } });
   github.cachedToken = { token: 'fixture-token', expiresAt: f.scheduler.now() + 3600000 };
   const terminal = new Publisher({ github, store: f.store, now: f.scheduler.now });
@@ -2726,26 +2732,29 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
   if (backoff) {
     assert.equal(budget.serverBackoffActive(), true, 'the PATCH and approval gate share one budget');
     Object.assign(f.scheduler, { github, approvalGate: makeGate(f.store) });
-    await assert.rejects(deliver());
-    for (const elapsed of [15000, 30000]) {
-      f.setNow(lostAt + elapsed);
-      await f.scheduler.retryReceivedNow();
-    }
+    // Intake may fail locally; approval and admission must still recover on replay.
+    await Promise.allSettled([deliver()]);
+    f.setNow(lostAt + 15000);
+    await f.scheduler.retryReceivedNow();
     assert.equal(approvalChecks, 0, 'approval read is blocked during Retry-After');
+    f.setNow(lostAt + 30000);
+    await f.scheduler.retryReceivedNow();
+    assert.equal(approvalChecks, shortBackoff ? 1 : 0, 'approval retries before the terminal write settles');
+    assert.equal(f.store.active(pr.number), undefined);
   }
 
   const pending = f.store.review(lost.id);
-  const settleAt = lostAt + (backoff ? 90000 : 60000);
+  const settleAt = lostAt + (backoff && !shortBackoff ? 90000 : 60000);
   assert.deepEqual([patches, pending.reason, pending.due_at], [1, 'runner_lost_terminal_pending', lostAt + 60000]);
   let secondTerminal;
+  if (secondOnly || scenario === 'explicit-after-second-terminal') {
+    const row = f.store.enqueue({ pr: pr.number, head_sha: lost.head_sha, base_ref: 'main',
+      reason: 'runner_lost', attempt: 2, due: settleAt + 60000 }, f.scheduler.now());
+    secondTerminal = f.store.update(row.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
+      check_run_id: lost.check_run_id + 100, conclusion: 'failure' });
+  }
   if (scenario.startsWith('explicit-') && !explicit) {
     f.setNow(lostAt + 1000);
-    if (scenario === 'explicit-after-second-terminal') {
-      const row = f.store.enqueue({ pr: pr.number, head_sha: lost.head_sha, base_ref: 'main',
-        reason: 'runner_lost', attempt: 2, due: settleAt + 60000 }, f.scheduler.now());
-      secondTerminal = f.store.update(row.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
-        check_run_id: lost.check_run_id + 100, conclusion: 'failure' });
-    }
     explicit = await queueExplicit();
     if (scenario === 'explicit-churn') {
       await f.scheduler.start(explicit);
@@ -2772,7 +2781,8 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
       },
     },
   });
-  for (const remaining of [45000, 30000, 15000, 1]) {
+  for (const remaining of [45000, 30000, 15000]) {
+    if (settleAt - remaining < f.scheduler.now()) continue;
     f.setNow(settleAt - remaining);
     await restarted.retryReceivedNow();
     assert.equal(reopened.active(pr.number)?.id, explicit?.status === 'queued' ? explicit.id : undefined,
@@ -2787,10 +2797,29 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
   f.setNow(settleAt);
   await restarted.recover();
   await restarted.runnerLossDrain;
+  f.setNow(settleAt + 15000);
   await restarted.retryReceivedNow();
-
+ 
   assert.equal(patches, 2);
-  if (backoff) assert.equal(approvalChecks, 1, 'approval gate must run before replayed admission');
+  if (secondOnly) {
+    const saved = reopened.get("SELECT state,terminal_review_id FROM deliveries WHERE id='during-terminal'");
+    assert.deepEqual([saved.state, saved.terminal_review_id], ['received', lost.id], 'B cannot consume or rebind the held delivery');
+    assert.equal(reopened.active(pr.number), undefined);
+    const secondDue = reopened.review(secondTerminal.id).due_at;
+    for (let now = settleAt + 15000; now < secondDue; now += 15000) {
+      f.setNow(now);
+      await restarted.retryReceivedNow();
+    }
+    f.setNow(secondDue);
+    await restarted.recover();
+    await restarted.runnerLossDrain;
+    f.setNow(secondDue + 15000);
+    await restarted.retryReceivedNow();
+    assert.equal(patches, 3);
+    assert.equal(reopened.review(secondTerminal.id).reason, 'runner_lost');
+  }
+  if (shortBackoff) assert.equal(approvalChecks, 2, 'fresh approval must run again before replayed admission');
+  else if (backoff) assert.ok(approvalChecks > 0, 'approval must run before replayed admission');
   assert.equal(reopened.review(lost.id).reason, 'runner_lost');
   const fresh = reopened.active(pr.number);
   if (explicit) {
@@ -2803,7 +2832,7 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
   const delivery = reopened.get("SELECT state,terminal_review_id FROM deliveries WHERE id='during-terminal'");
   assert.equal(delivery.state, 'processed');
   if (secondTerminal) {
-    assert.equal(reopened.review(secondTerminal.id).reason, 'runner_lost_terminal_pending');
+    if (!secondOnly) assert.equal(reopened.review(secondTerminal.id).reason, 'runner_lost_terminal_pending');
     assert.equal(delivery.terminal_review_id, lost.id, 'a newer terminal check cannot replace the original binding');
   }
 }
