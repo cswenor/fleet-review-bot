@@ -359,6 +359,7 @@ export class Store {
       }
       const intent = JSON.parse(JSON.stringify(review));
       delete intent.waiverTargets;
+      delete intent.waiverCheckId;
       if (intent.result.pass && !intent.findingsAssigned && !intent.carried_forward_from) {
         const proposed = new Set(intent.result.policyReclassifiedIds);
         const blockers = new Set(this.findings(current.pr, true, intent.waivedFindingIds).map(({ id }) => id));
@@ -465,8 +466,9 @@ export class Store {
     if (provenWaiverPaths) {
       // pollNow already supplies the frozen targets from result_json on retry.
       // Write even an empty set before any token can reach the check.
-      const frozen = JSON.parse(current.result_json)?.waiverTargets;
-      review.waiverTargets = frozen ?? waiverTargets(review, (id) => this.blockerDescription(row.pr, id), provenWaiverPaths);
+      const frozen = JSON.parse(current.result_json);
+      review.waiverTargets = frozen?.waiverTargets ?? waiverTargets(review, (id) => this.blockerDescription(row.pr, id), provenWaiverPaths);
+      review.waiverCheckId = frozen?.waiverCheckId ?? current.check_run_id;
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }
@@ -907,19 +909,23 @@ export class Store {
         OR (json_extract(payload_json,'$.action')='edited' AND json_type(payload_json,'$.changes.base') IS NOT NULL))
       LIMIT 1`, pr));
   }
+  waiverPublication(checkId, pr, head) {
+    return this.get(`SELECT status, finished_at, result_json FROM reviews WHERE check_run_id=? AND pr=? AND head_sha=?
+      AND base_ref='main' ORDER BY id DESC LIMIT 1`, checkId, pr, head);
+  }
   recordFindingWaiver(pr, head, { comment_id, created_at, received_at, commenter, waiver }) {
     return this.transaction(() => {
       const existing = this.findingWaiver(comment_id);
       if (existing) return existing.pr === pr && existing.head_sha === head ? existing : null;
       // GitHub rounds creation to seconds. No authority for ambiguous ordering.
       const commentSecond = Math.floor(created_at / 1000) * 1000;
-      const publication = this.get(`SELECT result_json FROM reviews WHERE id=? AND pr=? AND head_sha=?
-        AND base_ref='main' AND status='completed' AND finished_at<? AND finished_at<=?`,
-      waiver.publicationId, pr, head, commentSecond, received_at);
-      if (!publication?.result_json) return null;
+      const publication = this.waiverPublication(waiver.publicationId, pr, head);
+      if (publication?.status !== 'completed' || !(publication.finished_at < commentSecond)
+        || !(publication.finished_at <= received_at) || !publication.result_json) return null;
       const review = JSON.parse(publication.result_json);
       const evidence = review.waiverTargets?.[waiver.findingId];
-      if (review.publication_state !== 'completed' || !evidence?.paths?.length) return null;
+      if (review.publication_state !== 'completed' || review.waiverCheckId !== waiver.publicationId
+        || !evidence?.citations?.length) return null;
       this.run(`INSERT INTO finding_waivers(pr,finding_id,publication_id,head_sha,evidence_json,reason,approver_login,approver_id,comment_id,review_floor)
         VALUES(?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(id),0) FROM reviews WHERE pr=?))`,
       pr, waiver.findingId, waiver.publicationId, head, JSON.stringify(evidence), waiver.reason,

@@ -32,7 +32,8 @@ export function waiverTargets(review, blockerDescription, provenPaths) {
     const displayed = showsOriginal(review, finding) ? blockerDescription(finding.id) : finding;
     if (!provenPaths.has(displayed?.file) || !provenPaths.has(finding.file)) return [];
     const { file, line, title, scenario, category, stock_replacement, introduced_by_pr } = displayed;
-    return [[finding.id, { paths: file === finding.file ? [file] : [file, finding.file],
+    const paths = file === finding.file ? [file] : [file, finding.file];
+    return [[finding.id, { citations: paths.map((path) => ({ path, ...provenPaths.get(path) })),
       description: { file, line, title, scenario, category, stock_replacement, introduced_by_pr } }]];
   }));
 }

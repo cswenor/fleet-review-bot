@@ -9,7 +9,7 @@ import { Publisher } from "./publish.mjs";
 import { createWebhookServer } from "./server.mjs";
 import { prContextDigest } from "./evidence.mjs";
 
-async function fixture(t, initialHead = "c".repeat(40), initialProof = new Set()) {
+async function fixture(t, initialHead = "c".repeat(40), initialProof = new Map()) {
   const root = await mkdtemp(join(tmpdir(), "publication-health-"));
   let store = new Store(join(root, "state.sqlite"));
   t.after(async () => {
@@ -158,21 +158,22 @@ async function fixture(t, initialHead = "c".repeat(40), initialProof = new Set()
 
 for (const proven of [true, false]) {
   test(`publication restart reuses the ${proven ? "proven" : "empty"} waiver set and the same check`, async (t) => {
-    const f = await fixture(t, undefined, new Set(proven ? ["src/file.mjs"] : []));
+    const citations = [{ path: "src/file.mjs", head: `100644 ${"a".repeat(40)}` }];
+    const f = await fixture(t, undefined, new Map(proven ? [[citations[0].path, { head: citations[0].head }]] : []));
     await f.makeScheduler().tick();
     const first = f.result();
     const target = first.waiverTargets.F1;
     assert.equal(Boolean(target), proven);
     assert.deepEqual(Object.keys(first.waiverTargets), proven ? ["F1"] : []);
     if (proven) {
-      assert.deepEqual(target.paths, ["src/file.mjs"]);
+      assert.deepEqual(target.citations, citations);
       assert.equal(target.description.scenario, "A shipped consumer fails");
     }
     assert.equal(f.reviewBodies.length, 1);
     assert.doesNotMatch(f.reviewBodies[0], /\/waive/u);
     assert.equal(f.checkBodies[0].status, "completed");
     assert.deepEqual(f.checkBodies[0].frozen, first.waiverTargets, "Freeze must precede the check write");
-    assert.equal(f.checkBodies[0].output.summary.includes(`/waive F1 P${first.publication_id}`), proven);
+    assert.equal(f.checkBodies[0].output.summary.includes(`/waive F1 P${first.waiverCheckId}`), proven);
     f.reopenStore();
     f.allowPublication();
     f.advance();
@@ -181,6 +182,7 @@ for (const proven of [true, false]) {
     assert.equal(f.proofReads(), 1);
     assert.deepEqual(final.waiverTargets, first.waiverTargets);
     assert.equal(final.publication_id, first.publication_id);
+    assert.equal(final.waiverCheckId, first.waiverCheckId);
     assert.equal(f.checkBodies[1].path, f.checkBodies[0].path);
     assert.equal(f.checkBodies[1].output.summary, f.checkBodies[0].output.summary);
     assert.equal(f.calls().reviewPosts, 1);

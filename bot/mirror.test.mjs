@@ -32,25 +32,38 @@ test('literal Git tree comparison respects identical rebases, changed citations 
   const identical = git('commit-tree', git('rev-parse', `${original}^{tree}`), '-p', base, '-m', 'Different commit, same tree');
   await writeFile(join(root, 'original.mjs'), 'changed original source\n');
   const changed = commit('Original citation changed');
+  await writeFile(join(root, 'reported.mjs'), 'changed reported source\n');
+  const changedBase = commit('Upstream changed reported citation');
   await rm(join(root, 'reported.mjs'));
   const deleted = commit('Reported citation removed');
   const mirror = new Mirror({ github: {} }); mirror.gitDir = join(root, '.git');
   const description = { file: 'original.mjs', line: 1, title: 'Pinned defect', scenario: 'Original scenario' };
-  const waiver = { finding_id: 'F1', head_sha: original, paths: ['original.mjs', 'reported.mjs'],
-    description, reason: 'Accepted for this PR' };
+  const headProof = await mirror.provenWaiverPaths(original, base, ['original.mjs', 'reported.mjs']);
+  const waiver = { finding_id: 'F1', head_sha: original,
+    citations: Array.from(headProof, ([path, entry]) => ({ path, ...entry })), description, reason: 'Accepted for this PR' };
+  assert.equal(waiver.citations.length, 2);
   const citations = ['reported.mjs', 'original.mjs', 'review/head/reported.mjs', '*.mjs', '.omp'];
   const proven = await mirror.provenWaiverPaths(deleted, original, citations);
-  assert.deepEqual([...proven].sort(), ['original.mjs', 'reported.mjs']);
+  assert.deepEqual([...proven.keys()].sort(), ['original.mjs', 'reported.mjs']);
   assert.deepEqual([...await mirror.provenWaiverPaths(deleted, mainSha, citations)], []);
-  for (const head of [original, unrelated, identical, mainSha]) {
-    assert.deepEqual(await mirror.draftWaiverScope(1, head, [waiver]), ['F1']);
-  }
-  for (const head of [changed, deleted]) assert.deepEqual(await mirror.draftWaiverScope(1, head, [waiver]), []);
-  assert.deepEqual(await mirror.draftWaiverScope(1, changed, [{ ...waiver, paths: ['*.mjs'] }]), ['F1']);
 
-  mirror.fetchHead = async () => {}; // Both exact commits already exist.
+  mirror.fetchHead = async () => {}; // Exact commits and main already exist in the fixture.
   mirror.stateRoot = root;
   mirror.policyReceipt = async () => ({ revision: original });
+  git('update-ref', 'refs/heads/main', original);
+  for (const head of [original, unrelated, identical]) {
+    assert.deepEqual(await mirror.draftWaiverScope(1, head, [waiver]), ['F1']);
+  }
+  for (const head of [changed, deleted, mainSha]) assert.deepEqual(await mirror.draftWaiverScope(1, head, [waiver]), []);
+
+  const baseOnly = { finding_id: 'F2', head_sha: deleted,
+    citations: [{ path: 'reported.mjs', ...proven.get('reported.mjs') }] };
+  assert.equal(baseOnly.citations[0].head, null);
+  assert.match(baseOnly.citations[0].base, /^100644 [a-f0-9]{40}$/u);
+  assert.deepEqual(await mirror.draftWaiverScope(1, deleted, [baseOnly]), ['F2']);
+  const rebasedDeletion = git('commit-tree', git('rev-parse', `${deleted}^{tree}`), '-p', changedBase, '-m', 'Same deletion after rebase');
+  git('update-ref', 'refs/heads/main', changedBase);
+  assert.deepEqual(await mirror.draftWaiverScope(1, rebasedDeletion, [baseOnly]), []);
   git('update-ref', 'refs/heads/main', original);
   let scoped;
   for (const [head, active] of [[changed, []], [identical, ['F1']]]) {
@@ -64,6 +77,18 @@ test('literal Git tree comparison respects identical rebases, changed citations 
         waivers: [waiver], saveWaiverScope: (ids) => { scoped = ids; },
       }), /discussion lookup failed/u);
   }
+  const realGit = mirror.git.bind(mirror);
+  const missingEntryRead = new Error('Waiver Git read failed');
+  mirror.git = (...args) => {
+    if (args.includes('ls-tree')) throw missingEntryRead;
+    return realGit(...args);
+  };
+  await assert.rejects(mirror.prepare({ pr: 1, head_sha: changed, base_ref: 'main' }, { base: { ref: 'main' } },
+    [{ id: 'F1' }], null, null, null, false, false, {
+      waivers: [waiver], saveWaiverScope: () => assert.fail('Failed Git read must not save a waiving scope'),
+    }), missingEntryRead);
+  assert.deepEqual(await mirror.draftWaiverScope(1, changed, [waiver]), []);
+  mirror.git = realGit;
   mirror.workRoot = root;
   mirror.closure = async () => [];
   mirror.policyReceipt = async () => ({ review_policy_text: '# Review policy\nReview the proposed source changes.' });
@@ -72,7 +97,7 @@ test('literal Git tree comparison respects identical rebases, changed citations 
       waivers: [waiver], saveWaiverScope: (ids) => { scoped = ids; },
     });
   const worksheet = JSON.parse(await readFile(join(root, 'waived', 'repo', 'review', 'prior-findings.json'), 'utf8'));
-  assert.deepEqual(worksheet.waivedFindings, [{ id: 'F1', paths: waiver.paths, description }]);
+  assert.deepEqual(worksheet.waivedFindings, [{ id: 'F1', paths: ['original.mjs', 'reported.mjs'], description }]);
   assert.deepEqual(worksheet.findings, []);
 });
 

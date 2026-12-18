@@ -221,41 +221,62 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
+  async #waiverEntries(sha, paths) {
+    const entries = new Map();
+    if (!paths.length) return entries;
+    if (!/^[a-f0-9]{40}$/u.test(sha ?? '')) throw new Error('Waiver tree unavailable');
+    const output = await this.git('--literal-pathspecs', 'ls-tree', '-z', '--full-tree',
+      '--format=%(objectmode) %(objectname)%x09%(path)', sha, '--', ...paths);
+    for (const line of output.split('\0')) {
+      const tab = line.indexOf('\t');
+      if (tab !== -1) entries.set(line.slice(tab + 1), line.slice(0, tab));
+    }
+    return entries;
+  }
   async provenWaiverPaths(head, base, paths) {
-    if (!paths.length || !/^[a-f0-9]{40}$/u.test(head) || !/^[a-f0-9]{40}$/u.test(base)) return new Set();
-    const proven = new Set();
+    const regular = (entry) => entry?.startsWith('100644 ') || entry?.startsWith('100755 ');
     try {
-      for (const sha of head === base ? [head] : [head, base]) {
-        const output = await this.git('--literal-pathspecs', 'ls-tree', '-z', '--full-tree',
-          '--format=%(objectmode)%x09%(path)', sha, '--', ...paths);
-        for (const entry of output.split('\0')) {
-          if (entry.startsWith('100644\t') || entry.startsWith('100755\t')) proven.add(entry.slice(7));
-        }
+      const headEntries = await this.#waiverEntries(head, paths);
+      const baseEntries = head === base ? headEntries
+        : await this.#waiverEntries(base, paths.filter((path) => !headEntries.has(path)));
+      const proven = new Map();
+      for (const path of paths) {
+        const headEntry = headEntries.get(path), baseEntry = baseEntries.get(path);
+        if (regular(headEntry)) proven.set(path, { head: headEntry });
+        else if (!headEntry && regular(baseEntry)) proven.set(path, { head: null, base: baseEntry });
       }
-    } catch { return new Set(); }
-    return proven;
+      return proven;
+    } catch {
+      return new Map();
+    }
   }
 
-  async #activeWaivers(head, waivers) {
-    const active = [];
-    for (const waiver of waivers) {
-      const { head_sha, paths } = waiver;
-      if (head !== head_sha) {
-        const tree = (sha) => this.git('--literal-pathspecs', 'ls-tree', '-z', '--full-tree', sha, '--', ...paths);
-        try { if (await tree(head_sha) !== await tree(head)) continue; }
-        catch { /* Missing Git evidence cannot reopen a waiver. */ }
+  async #activeWaivers(head, base, waivers) {
+    const headPaths = new Set(), basePaths = new Set();
+    for (const { head_sha, citations } of waivers) {
+      for (const citation of citations) {
+        if (head !== head_sha) headPaths.add(citation.path);
+        if (citation.base !== undefined) basePaths.add(citation.path);
       }
-      active.push(waiver);
     }
-    return active;
+    // A Git error is not an unchanged tree. Fail preparation before any waiver
+    // can remove a blocker from this attempt.
+    const headEntries = await this.#waiverEntries(head, [...headPaths]);
+    const baseEntries = await this.#waiverEntries(base, [...basePaths]);
+    return waivers.filter(({ head_sha, citations }) => citations.every((citation) =>
+      (head === head_sha || (headEntries.get(citation.path) ?? null) === citation.head)
+      && (citation.base === undefined || baseEntries.get(citation.path) === citation.base)));
   }
   draftWaiverScope(pr, head, waivers) {
     const work = this.chain.then(async () => {
-      if (waivers.some(({ head_sha }) => head_sha !== head)) {
-        try { await this.git('cat-file', '-e', `${head}^{commit}`); }
-        catch { try { await this.fetchHead(pr, head); } catch { /* Missing Git evidence cannot reopen. */ } }
+      try {
+        await this.fetchHead(pr, head);
+        const base = (await this.git('merge-base', 'refs/heads/main', head)).trim();
+        return (await this.#activeWaivers(head, base, waivers)).map(({ finding_id }) => finding_id);
+      } catch {
+        // Keep the draft marker blocking when the comparison is uncertain.
+        return [];
       }
-      return (await this.#activeWaivers(head, waivers)).map(({ finding_id }) => finding_id);
     });
     this.chain = work.catch(() => {});
     return work;
@@ -272,15 +293,15 @@ export class Mirror {
         await this.git('remote', 'add', 'origin', `https://github.com/${this.github.repo}.git`);
       }
       await this.fetchHead(row.pr, row.head_sha);
-      const active = waivers.length ? await this.#activeWaivers(row.head_sha, waivers) : [];
+      const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
+      const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
+      const active = waivers.length ? await this.#activeWaivers(row.head_sha, baseSha, waivers) : [];
       const waivedFindingIds = active.map(({ finding_id }) => finding_id);
       // Persist the exact-attempt scope before policy, comments, or export can fail.
       if (waivers.length) saveWaiverScope(waivedFindingIds);
       const waivedFindings = active.map(({ finding_id: id, publication_id, reason, comment_id, approver_login }) =>
         ({ id, publication_id, reason, comment_id, approver_login }));
       if (waivedFindingIds.length) findings = findings.filter(({ id }) => !waivedFindingIds.includes(id));
-      const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
-      const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       const policy = await this.policyReceipt(mainSha);
       const baselineReview = allowDelta && previous?.status === 'completed' && previous.head_sha !== row.head_sha
         && (!settledBaseline || baseSha === previous.base_sha)
@@ -289,7 +310,8 @@ export class Mirror {
         ? previous.head_sha : undefined;
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
       const prior = { prior_head_sha: previous?.head_sha ?? null, findings,
-        waivedFindings: active.map(({ finding_id: id, paths, description }) => ({ id, paths, description })) };
+        waivedFindings: active.map(({ finding_id: id, citations, description }) =>
+          ({ id, paths: citations.map(({ path }) => path), description })) };
       const outDir = join(this.workRoot, row.run_id);
       const exported = await exportWorkspace({ gitDir: this.gitDir, mainRef: mainSha, baseSha,
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },

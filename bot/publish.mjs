@@ -384,11 +384,12 @@ export class Publisher {
     }
     const output = this.#checkOutput(review);
     await this.guarded(guard, () => this.postReview(review, diff, row, guard, output));
-    const targets = Object.keys(review.waiverTargets ?? {});
-    if (targets.length) {
-      const commands = targets.map((id) => `- ${id}: \`/waive ${id} P${review.publication_id} <reason>\``);
-      output.summary = sanitize(`Waive a blocker (configured approvers only):\n${commands.join('\n')}\n\n${output.summary}`,
-        { secrets: this.secrets });
+    if (review.waiverTargets && review.waiverCheckId === row.check_run_id) {
+      const commands = Object.keys(review.waiverTargets).map((id) => `- ${id}: \`/waive ${id} P${review.waiverCheckId} <reason>\``);
+      if (commands.length) {
+        output.summary = sanitize(`Waive a blocker (configured approvers only):\n${commands.join('\n')}\n\n${output.summary}`,
+          { secrets: this.secrets });
+      }
     }
     this.#forgetOutput(row);
     await this.guarded(guard, () => this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {

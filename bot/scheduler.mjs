@@ -589,10 +589,9 @@ export class Scheduler {
     if (!authorized) return done('unauthorized');
     if (operation.waiver) {
       if (this.store.waiverLifecyclePending(pr.number)) return done('waiver_lifecycle_pending');
-      const publication = this.store.review(operation.waiver.publicationId);
+      const publication = this.store.waiverPublication(operation.waiver.publicationId, pr.number, pr.head.sha);
       const received_at = operation.received_at ?? this.now();
-      if (publication?.pr === pr.number && publication.head_sha === pr.head.sha && publication.base_ref === 'main'
-        && (['running', 'publishing'].includes(publication.status) || publication.finished_at > received_at
+      if (publication && (['running', 'publishing'].includes(publication.status) || publication.finished_at > received_at
           || publication.finished_at >= Math.floor(operation.created_at / 1000) * 1000)) {
         await this.github.request('POST', `/repos/${this.github.repo}/issues/${pr.number}/comments`, {
           body: `[Waiver request](#issuecomment-${operation.comment_id}) was not accepted: the comment was not posted in a later second than the review's settlement. Copy the command from the completed check and post a new PR comment.`,
@@ -1076,7 +1075,7 @@ export class Scheduler {
     row = this.store.review(row.id);
     const run_id = `${row.id}-${row.head_sha.slice(0, 12)}-${randomBytes(4).toString('hex')}`;
     const needsFastCi = this.#requiresFastCi(row);
-    row = this.store.update(row.id, { status: 'running', run_id, started_at: this.now(),
+    row = this.store.update(row.id, { status: 'running', run_id, started_at: this.now(), waived_findings_json: null,
       bot_revision: this.revision, fast_ci_admission: needsFastCi ? 'preparing' : null });
     const preparation = { run_id, head_sha: row.head_sha, revoked: false, fastCiInvalidated: false };
     this.preparing.set(row.id, preparation);
@@ -1716,7 +1715,7 @@ export class Scheduler {
         if (file) paths.add(file);
       }
       provenWaiverPaths = paths.size
-        ? await this.mirror.provenWaiverPaths(review.head_sha, review.base_sha, [...paths]) : paths;
+        ? await this.mirror.provenWaiverPaths(review.head_sha, review.base_sha, [...paths]) : new Map();
     }
     await guard();
     this.store.recordVerdict(row, review, provenWaiverPaths);
