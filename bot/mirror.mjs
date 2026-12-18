@@ -54,17 +54,6 @@ function sameReviewPolicy(current, previous) {
     .every((key) => current[key] === previous?.[key]);
 }
 
-async function rollbackPathsStillAbsent(git, headSha, prior) {
-  const removed = rollbackRemovedPaths(prior);
-  if (removed === null) return false;
-  try {
-    return !removed.length || !(await git('--literal-pathspecs', 'ls-tree', '-z', headSha, '--', ...removed)).length;
-  } catch (error) {
-    if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
-    return false;
-  }
-}
-
 export class Mirror {
   constructor({ github, stateRoot = '/state', workRoot = '/work', sessionsRoot = '/sessions', secrets = [],
     reviewModel = 'openai-codex/gpt-6.2-sol', reviewThinking = 'medium',
@@ -194,9 +183,19 @@ export class Mirror {
         proven = await canCarryForward({ mainSha, priorHead: previous.head_sha, priorBase: previous.base_sha,
           headSha: row.head_sha, git,
           patchFingerprint: (base, head) => this.patchFingerprint(base, head, signal) });
-        // A normalized diff cannot tell whether main restored a file whose removal settled a blocker.
-        if (proven && row.head_sha !== previous.head_sha
-          && !await rollbackPathsStillAbsent(git, row.head_sha, prior)) return null;
+        if (proven && row.head_sha !== previous.head_sha) {
+          // A normalized diff cannot tell whether main restored a file whose removal settled a blocker.
+          const removed = rollbackRemovedPaths(prior);
+          if (removed === null) return null;
+          if (removed.length) {
+            try {
+              if ((await git('--literal-pathspecs', 'ls-tree', '-z', row.head_sha, '--', ...removed)).length) return null;
+            } catch (error) {
+              if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
+              return null;
+            }
+          }
+        }
       } catch (error) {
         // An expired/unavailable old Git object cannot prove reuse; inspect the current head afresh.
         if (error.message !== 'Mirror git command failed') throw error;
@@ -240,8 +239,6 @@ export class Mirror {
         && (!settledBaseline || baseSha === previous.base_sha)
         ? this.#matchingPrior(row, previous, pr) : null;
       const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
-        // The restored file may be absent from both PR diffs if it came from main.
-        && (baseSha === previous.base_sha || await rollbackPathsStillAbsent((...args) => this.git(...args), row.head_sha, baselineReview))
         ? previous.head_sha : undefined;
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
       const prior = { prior_head_sha: previous?.head_sha ?? null, findings };

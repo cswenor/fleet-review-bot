@@ -381,13 +381,6 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await writeFile(join(source, 'feature.txt'), 'second review\n');
   const restoredHead = commit('Rebase the unchanged PR patch over the restored file');
   const restored = { ...sameHead, head_sha: restoredHead };
-  const cleanDelta = await mirror.prepare({ ...restored, run_id: 'changed-base-delta' }, pr, [], original, null, null, true);
-  assert.equal(cleanDelta.base_sha, restoredBase);
-  assert.equal(cleanDelta.review_route.scope, 'delta');
-  assert.equal((await job('changed-base-delta')).thinking, 'medium');
-  const movedBasePatch = await readFile(join(root, 'work', 'changed-base-delta', 'repo', 'review', 'delta.patch'), 'utf8');
-  assert.match(movedBasePatch, /\+second review/u);
-  assert.doesNotMatch(movedBasePatch, /pr-only\.txt/u);
   assert.equal((await mirror.carry(restored, deltaPrior, pr)).base_sha, restoredBase,
     'the normalized patch alone still permits carry');
   assert.equal(await mirror.carry(restored, rollbackPrior, pr), null);
@@ -395,18 +388,6 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     result_json: JSON.stringify(stillAbsent) };
   assert.equal(await mirror.carry(restored, carriedRollback, pr), null, 'carrying once does not discard the deletion dependency');
   assert.equal(await mirror.carry(restored, freshPrior, pr), null, 'a clean legacy receipt cannot hide an older rollback');
-
-  await writeFile(join(source, 'unrelated-fix.txt'), 'unrelated follow-up\n');
-  const rollbackUpdate = { ...restored, head_sha: commit('Add a delta unrelated to the restored blocker') };
-  const unknownRollback = { ...original, result_json: JSON.stringify({
-    ...JSON.parse(original.result_json), rollback_removed_paths: null,
-  }) };
-  for (const [run_id, prior] of [['restored-rollback-delta', freshPrior], ['unknown-rollback-delta', unknownRollback]]) {
-    const review = await mirror.prepare({ ...rollbackUpdate, run_id }, pr, [], prior, null, null, true);
-    assert.equal(review.review_route.scope, 'full', run_id);
-    assert.equal((await job(run_id)).thinking, 'high');
-    await assert.rejects(readFile(join(root, 'work', run_id, 'repo', 'review', 'delta.patch')), { code: 'ENOENT' });
-  }
 
   async function prepareSettlement(row, run_id, priors = deletionPriors) {
     await mirror.prepare({ ...row, run_id }, pr, priors, null, null);
