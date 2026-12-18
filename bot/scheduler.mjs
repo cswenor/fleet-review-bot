@@ -15,7 +15,7 @@ import { withReconcileMetrics, withRequestPhase, withoutRequestMetrics } from '.
 import { invalidateInformational } from './informational-cache.mjs';
 import { prepareInOrder } from './read-preparation.mjs';
 import { withGitHubPriority, withGitHubReplayBudget } from './github-budget.mjs';
-import { githubRequestLocallyBudgetDeferred, githubRequestRejected } from './github-app.mjs';
+import { githubRequestLocallyDeferred, githubRequestRejected } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
@@ -461,7 +461,7 @@ export class Scheduler {
         try {
           pr = await this.#readReviewPr(operation.pr);
         } catch (error) {
-          if (bound && githubRequestLocallyBudgetDeferred(error, 'GET', `/repos/${this.github.repo}/pulls/${operation.pr}`)) {
+          if (bound && githubRequestLocallyDeferred(error, 'GET', `/repos/${this.github.repo}/pulls/${operation.pr}`)) {
             return 'deferred';
           }
           throw error;

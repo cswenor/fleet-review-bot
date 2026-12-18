@@ -2510,6 +2510,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
   'description-during-run-then-loss-sync-backoff',
   'description-during-run-then-loss-sync-settled-backoff',
   'description-during-run-then-loss-sync-approval-reserve', 'description-during-run-then-loss-sync-admission-reserve',
+  'description-during-run-then-loss-sync-evaluation-reserve',
   'description-during-run-then-loss-sync-short-backoff', 'description-during-run-then-loss-sync-second-terminal',
   'description-during-run-then-loss-sync-second-terminal-hidden',
   'description-during-run-then-loss-sync-explicit-queued', 'description-during-run-then-loss-sync-explicit-completed',
@@ -2644,11 +2645,16 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
   const secondOnly = scenario === 'second-terminal' || secondHidden;
   const settledBackoff = scenario === 'settled-backoff';
   const approvalReserve = scenario === 'approval-reserve', admissionReserve = scenario === 'admission-reserve';
-  const settledWithBudgetHold = settledBackoff || approvalReserve || admissionReserve;
+  const evaluationReserve = scenario === 'evaluation-reserve';
+  const settledWithBudgetHold = settledBackoff || approvalReserve || admissionReserve || evaluationReserve;
   const started = Promise.withResolvers(), unavailable = Promise.withResolvers();
   const lostAt = f.scheduler.now();
-  let patches = 0, approvalChecks = 0;
+  let patches = 0, approvalChecks = 0, pullReads = 0, reviewerReads = 0;
   let terminalSettled = false;
+  const gateWrites = [];
+  const reviewer = { ...botUser, html_url: 'https://github.com/apps/example-review' };
+  const existingGate = { name: 'app-approval', id: 700, head_sha: lost.head_sha, status: 'completed',
+    conclusion: 'success', app: { id: f.github.appId } };
   const reserveHeaders = { 'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '1',
     'x-ratelimit-reset': String((lostAt + 90000) / 1000) };
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -2656,13 +2662,29 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
   const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now, budget,
     privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
     fetchImpl: async (url, { method, body }) => {
+      const path = new URL(url).pathname;
+      if (evaluationReserve) {
+        if (path === `/repos/${github.repo}/check-runs/${existingGate.id}`) {
+          const update = JSON.parse(body);
+          gateWrites.push(update.conclusion);
+          return Response.json({ ...existingGate, ...update });
+        }
+        if (path.endsWith(`/commits/${lost.head_sha}/check-runs`)) {
+          return Response.json({ check_runs: [existingGate] });
+        }
+        if (path.startsWith('/users/')) { reviewerReads++; return Response.json(reviewer); }
+        if (path === `/repos/${github.repo}/pulls`) return Response.json([pr]);
+        if (path.endsWith(`/pulls/${pr.number}/reviews`)) return Response.json([]);
+        if (path === '/graphql') return Response.json({ data: { repository: { mergeQueue: null } } });
+      }
       if (method === 'GET') {
-        const path = new URL(url).pathname;
         if (settledBackoff && path === `/repos/${github.repo}`) {
           return new Response('unavailable', { status: 503, headers: { 'Retry-After': '90' } });
         }
         assert.equal(path, `/repos/${github.repo}/pulls/${pr.number}`);
-        return Response.json(pr, { headers: admissionReserve && approvalChecks === 0 ? reserveHeaders : {} });
+        pullReads++;
+        const reserve = (admissionReserve && approvalChecks === 0) || (evaluationReserve && pullReads === 1);
+        return Response.json(pr, { headers: reserve ? reserveHeaders : {} });
       }
       assert.equal(method, 'PATCH');
       const checkId = lost.check_run_id + (secondOnly && patches === 2 ? 100 : 0);
@@ -2725,7 +2747,15 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
   }
   if (settledWithBudgetHold) {
     assert.equal(f.store.review(lost.id).reason, 'runner_lost', 'the dispatched PATCH settled');
-    Object.assign(f.scheduler, { github, approvalGate: makeGate(f.store) });
+    let gate;
+    if (evaluationReserve) {
+      f.store.run(`INSERT INTO approval_gate_heads(app_id,repo,head_sha,check_run_id,conclusion,origin)
+        VALUES(?,?,?,?,'success','ordinary')`, github.appId, github.repo, lost.head_sha, existingGate.id);
+      gate = new ApprovalGate({ github, store: f.store, now: f.scheduler.now, reviewer });
+    } else {
+      gate = makeGate(f.store);
+    }
+    Object.assign(f.scheduler, { github, approvalGate: gate });
     for (const elapsed of [15000, 30000, 45000, 60000, 75000]) {
       f.setNow(lostAt + elapsed);
       await f.scheduler.retryReceivedNow();
@@ -2734,9 +2764,15 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
     const held = f.store.get("SELECT state,attempts FROM deliveries WHERE id='during-terminal'");
     assert.deepEqual([held.state, held.attempts], ['received', 0], 'local refusal cannot spend delivery attempts');
     assert.equal(f.store.active(pr.number), undefined);
+    if (evaluationReserve) assert.deepEqual([pullReads, reviewerReads, gateWrites], [1, 0, []]);
     f.setNow(lostAt + 90000);
     await f.scheduler.retryReceivedNow();
-    assert.equal(approvalChecks, admissionReserve ? 2 : 1, 'fresh approval ran after the reserve cleared');
+    if (evaluationReserve) {
+      assert.equal(reviewerReads, 1, 'the real gate evaluated after the reserve cleared');
+      assert.deepEqual(gateWrites, ['failure'], 'fresh evaluation did not retain the old approval');
+    } else {
+      assert.equal(approvalChecks, admissionReserve ? 2 : 1, 'fresh approval ran after the reserve cleared');
+    }
     const fresh = f.store.active(pr.number);
     assert.deepEqual(fresh && [fresh.reason, fresh.attempt, fresh.head_sha], ['synchronize', 1, lost.head_sha]);
     return;
@@ -2895,6 +2931,54 @@ test('a lost runner execution retry still gets one independent ambiguity re-revi
   await f.scheduler.publishNow(closureRow, closure);
   assert.equal(f.store.active(1), undefined); assert.equal(closure.waitingForHuman, true);
 });
+
+for (const wireRefusal of [false, true]) {
+  test(`bound legacy synchronize ${wireRefusal ? 'charges a returned 429' : 'survives a rate window opening mid-tick'}`, async (t) => {
+    const f = await fixture(t, { mergeLaneEnabled: false, concurrency: 0 });
+    const { pr } = nativeApprovalFixture(f);
+    const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
+      attempt: 2, reason: 'runner_lost', due: 0 }, f.scheduler.now());
+    f.store.update(lost.id, { status: 'failed', reason: 'runner_lost_terminal_pending' });
+    f.store.receiveDelivery('bound', 'pull_request', minimalPayload({
+      action: 'synchronize', repository: { full_name: f.github.repo }, pull_request: pr,
+    }), f.scheduler.now());
+    await f.scheduler.processDelivery('bound');
+    f.store.update(lost.id, { reason: 'runner_lost' });
+    if (!wireRefusal) {
+      const native = rerequestPayload(f);
+      native.check_run.head_sha = sha('b');
+      f.store.receiveDelivery('unrelated-native', 'check_run', native, f.scheduler.now(), f.github.appId);
+      f.store.bindRerequest(f.store.get("SELECT id FROM rerequests WHERE delivery_id='unrelated-native'").id, 2, { verified: true });
+    }
+    let limitedRequests = 0, boundRequests = 0;
+    const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+    const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, now: f.scheduler.now, privateKey,
+      fetchImpl: async (url, { method }) => {
+        assert.equal(method, 'GET');
+        const path = new URL(url).pathname;
+        const isBound = path === `/repos/${f.github.repo}/pulls/${pr.number}`;
+        assert.ok(isBound || path === `/repos/${f.github.repo}/pulls/2`);
+        if (isBound) boundRequests++;
+        if (wireRefusal === isBound && limitedRequests++ < 3) {
+          return Response.json({}, { status: 429, headers: { 'Retry-After': '10' } });
+        }
+        return Response.json(isBound ? pr : { state: 'closed' });
+      } });
+    github.cachedToken = { token: 'fixture-token', expiresAt: f.scheduler.now() + 3600000 };
+    f.scheduler.github = github;
+    for (const elapsed of [15000, 60000, 120000, 240000]) {
+      f.setNow(f.scheduler.now() + elapsed);
+      f.scheduler.lastReconcileAt = f.scheduler.now();
+      await f.scheduler.tickNow();
+    }
+    const delivery = f.store.get("SELECT state,attempts FROM deliveries WHERE id='bound'");
+    assert.deepEqual([delivery.state, delivery.attempts, boundRequests],
+      wireRefusal ? ['received', 3, 3] : ['processed', 1, 1]);
+    const replacement = f.store.active(pr.number);
+    assert.deepEqual(replacement && [replacement.reason, replacement.attempt],
+      wireRefusal ? undefined : ['synchronize', 1]);
+  });
+}
 
 const botUser = { id: 1002, login: 'example-review[bot]', type: 'Bot' };
 function nativeApprovalFixture(f) {

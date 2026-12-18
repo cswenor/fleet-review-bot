@@ -15,10 +15,12 @@ export function githubRequestNotDispatched(error, method, path) {
   return Boolean(request && request.method === method && request.path === path && request.notDispatched === true);
 }
 
-export function githubRequestLocallyBudgetDeferred(error, method, path) {
-  return githubRequestNotDispatched(error, method, path)
-    && error.code === 'github_budget_deferred'
-    && error.reason !== 'github_budget_accounting_unavailable';
+export function githubRequestLocallyDeferred(error, method, path) {
+  const request = requestDispatch.get(error);
+  return request?.notDispatched === true
+    && (method === undefined || (request.method === method && request.path === path))
+    && (error.code === 'github_rate_limited' || (error.code === 'github_budget_deferred'
+      && error.reason !== 'github_budget_accounting_unavailable'));
 }
 
 export function githubRequestRejected(error, method, path, status) {
