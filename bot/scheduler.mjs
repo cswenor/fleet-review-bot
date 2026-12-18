@@ -1138,7 +1138,8 @@ export class Scheduler {
           && ledgerMatches(previousReport), settledBaseline, closures);
       workspacePrepared = true;
       if (!currentPreparation()) return;
-      this.store.update(row.id, { base_sha: metadata.base_sha });
+      this.store.update(row.id, { base_sha: metadata.base_sha,
+        ...(metadata.reopenedClosureIds?.length && { reopened_closures_json: JSON.stringify(metadata.reopenedClosureIds) }) });
       if (!await this.executionFence(row) || !currentPreparation()) return;
       preparation.fastCiInvalidated = false;
       if (needsFastCi && !await this.#fastCiPassed(row)) {
@@ -1203,8 +1204,10 @@ export class Scheduler {
   #failureConclusion(row) {
     // A previous exact-head proof can still identify a reopened blocker if this
     // attempt failed before reaching the mirror. Different heads need new proof.
-    const scope = JSON.parse(row.result_json ?? this.store.latest(row.pr, row.head_sha)?.result_json ?? '{}');
-    return this.store.findings(row.pr, true, scope.reopenedClosureIds).length ? 'failure' : 'neutral';
+    const reopened = row.reopened_closures_json
+      ? JSON.parse(row.reopened_closures_json)
+      : JSON.parse(row.result_json ?? this.store.latest(row.pr, row.head_sha)?.result_json ?? '{}').reopenedClosureIds;
+    return this.store.findings(row.pr, true, reopened).length ? 'failure' : 'neutral';
   }
   async fail(row, reason, retry = false) {
     if (this.frozenCarrier(row.pr)) return;
@@ -1223,7 +1226,7 @@ export class Scheduler {
     // A check attached during start was still blocking when the final guard failed.
     // Completing it as neutral would let the failed attempt satisfy branch protection.
     const attachedDuringStart = !row.check_run_id && current.check_run_id;
-    const conclusion = reason === 'runner_lost' || attachedDuringStart ? 'failure' : this.#failureConclusion(row);
+    const conclusion = reason === 'runner_lost' || attachedDuringStart ? 'failure' : this.#failureConclusion(current);
     if ((current.result_json || current.execution_exit_json) && ['github_timeout', 'mirror_timeout'].includes(reason)) {
       // An unavailable publisher does not erase its durable identity or rerun the reviewer.
       this.store.update(row.id, { reason, conclusion });

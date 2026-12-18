@@ -14,7 +14,9 @@ test('finding closures upgrade an existing ledger and preserve waiver identity a
   const review = store.enqueue({ pr: 1, base_ref: 'main', head_sha: a, due: 0, reason: 'opened' }, 1);
   const [original] = store.saveFindings(review, [{ status: 'new', severity: 'blocking', file: 'a.mjs', line: 2,
     title: 'Missing guard', scenario: 'Caller can bypass guard' }]);
-  store.update(review.id, { status: 'completed', finished_at: 1 });
+  store.update(review.id, { status: 'completed', finished_at: 1, result_json: JSON.stringify({
+    publication_state: 'completed', result: { pass: true }, findings: [original],
+  }) });
   store.db.exec('DROP TABLE finding_closures');
   store.close(); store = new Store(path);
   assert.deepEqual(store.findings(1, true).map(({ id }) => id), [original.id]);
@@ -29,13 +31,43 @@ test('finding closures upgrade an existing ledger and preserve waiver identity a
   store.close(); store = new Store(path);
   assert.deepEqual(store.recordWaiver(1, b, command), first);
   const afterPush = store.enqueue({ pr: 1, base_ref: 'main', head_sha: b, due: 0, reason: 'synchronize' }, 2);
-  store.saveFindings(afterPush, [{ ...original, status: 'still_open' }]);
-  store.update(afterPush.id, { status: 'completed', finished_at: 3 });
+  const [reopened] = store.saveFindings(afterPush, [{ ...original, status: 'still_open' }]);
+  store.update(afterPush.id, { status: 'completed', finished_at: 3, result_json: JSON.stringify({
+    publication_state: 'completed', result: { pass: true }, findings: [reopened],
+  }) });
   assert.equal(store.recordWaiver(1, b, { ...command, comment_id: 502 }), null, 'a later review cannot authorize an old comment');
   const second = store.recordWaiver(1, b, { ...command, comment_id: 503, created_at: 4 });
   assert.deepEqual(store.findings(1, true, [first.id]), [], 'old reopen proof cannot override a fresh waiver');
   assert.equal(store.findingClosures(1)[0].id, second.id);
   assert.equal(store.findings(1)[0].title, original.title);
+});
+
+for (const intentRacesComment of [false, true]) test(intentRacesComment
+  ? 'a same-head publication intent cannot invalidate an earlier published waiver target'
+  : 'waivers retain the displayed and reported paths from the completed exact-head publication', (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const head = 'a'.repeat(40);
+  const review = () => store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'comment_rereview' }, 0);
+  const done = (row, findings, extra = {}) => store.update(row.id, { status: 'completed', finished_at: row.id,
+    result_json: JSON.stringify({ publication_state: 'completed', result: { pass: true }, findings, ...extra }) });
+  const first = review();
+  const [original] = store.saveFindings(first, [{ status: 'new', severity: 'blocking', file: 'displayed.mjs', line: 2,
+    title: 'Missing guard', scenario: 'Caller can bypass guard' }]);
+  done(first, [original]);
+  const later = review();
+  const prior = store.findings(1, true);
+  const [published] = store.saveFindings(later, [{ ...original, status: 'still_open', file: 'published.mjs' }]);
+  done(later, [published], { priorFindingIds: ['F1'], priorFindings: prior });
+  if (intentRacesComment) {
+    const inFlight = review();
+    store.update(inFlight.id, { status: 'running' });
+    store.publicationIntent(inFlight, { result: { pass: true }, findings: [{ ...published, file: 'unpublished.mjs' }] });
+    assert.equal(store.findings(1)[0].file, 'unpublished.mjs', 'intent advanced the mutable ledger');
+  }
+  assert.ok(store.recordWaiver(1, head, { comment_id: 501, created_at: 10,
+    commenter: { id: 1004, login: 'example-owner' }, waive: { id: 'F1', reason: 'Already guarded' } }));
+  assert.deepEqual(store.findingClosures(1)[0].paths, ['displayed.mjs', 'published.mjs']);
 });
 
 test('rollback receipt backfill fails closed when legacy history is missing or exceeds the scan budget', (t) => {

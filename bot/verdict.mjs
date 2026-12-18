@@ -143,6 +143,11 @@ export function scoreVerdict({ model, answers, thresholds, structuredFindings, f
     && (evidence.validatedWithdrawalIds?.length ?? 0) === withdrawalIds.length ? 'approve' : 'ambiguous', ...evidence };
 }
 
+export function showsOriginalFinding(review, { id, status }) {
+  return review.priorFindingIds?.includes(id) && (status === 'still_open' || status === 'withdrawn'
+    || (status === 'resolved' && !review.result?.baselineIds?.includes(id)));
+}
+
 export function findingsForPublication(review) {
   const findings = review.findings ?? [];
   const proposed = review.result?.policyReclassifiedIds ?? [];

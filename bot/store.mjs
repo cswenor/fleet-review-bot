@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { rollbackRemovedPaths } from './carry-forward.mjs';
+import { findingsForPublication, showsOriginalFinding } from './verdict.mjs';
 
 const MAX_LEGACY_ROLLBACK_RECEIPTS = 100;
 
@@ -229,6 +230,7 @@ export class Store {
     }
     const reviewColumns = new Set(this.all('PRAGMA table_info(reviews)').map(({ name }) => name));
     if (!reviewColumns.has('fast_ci_admission')) this.db.exec('ALTER TABLE reviews ADD COLUMN fast_ci_admission TEXT');
+    if (!reviewColumns.has('reopened_closures_json')) this.db.exec('ALTER TABLE reviews ADD COLUMN reopened_closures_json TEXT');
     if (!reviewColumns.has('check_external_id')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_external_id TEXT');
     if (!reviewColumns.has('check_cleanup_scans')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_cleanup_scans INTEGER');
     if (!reviewColumns.has('check_cleanup_at')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_cleanup_at INTEGER');
@@ -790,7 +792,7 @@ export class Store {
     });
   }
   update(id, values) {
-    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','fast_ci_admission','check_external_id','check_cleanup_scans','check_cleanup_at','queued_check_reconcile_until']);
+    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','fast_ci_admission','check_external_id','check_cleanup_scans','check_cleanup_at','queued_check_reconcile_until','reopened_closures_json']);
     const keys = Object.keys(values);
     if (!keys.length || keys.some((key) => !allowed.has(key))) throw new Error('Invalid review update');
     return this.transaction(() => {
@@ -903,18 +905,26 @@ export class Store {
     return this.transaction(() => {
       const existing = this.waiver(comment_id);
       if (existing) return existing.pr === pr ? existing : null;
-      const stored = this.get('SELECT * FROM findings WHERE pr=? AND finding_id=?', pr, waive.id);
-      if (!stored) return null;
-      const finding = this.restoreOpenBlocker(stored);
-      if (finding.status === 'resolved') return null;
-      // GitHub issue-comment events carry no head. Accept only the current
-      // published finding revision, already visible when the comment was created.
-      const published = this.get(`SELECT 1 FROM reviews WHERE pr=? AND id=? AND head_sha=?
-        AND status='completed' AND finished_at<?`, pr, finding.last_review_id, head, created_at ?? null);
+      // Issue-comment events have no head. Only a completed exact-head
+      // publication predating the comment can establish what was waived.
+      // An in-flight publication can already have changed the findings table.
+      const published = this.get(`SELECT r.result_json FROM reviews r
+        WHERE r.pr=? AND r.head_sha=? AND r.status='completed' AND r.finished_at<?
+          AND json_extract(r.result_json,'$.publication_state')='completed'
+          AND json_extract(r.result_json,'$.result.pass')=1
+          AND EXISTS (SELECT 1 FROM json_each(r.result_json,'$.findings') f WHERE f.value->>'id'=?)
+        ORDER BY r.finished_at DESC,r.id DESC LIMIT 1`, pr, head, created_at ?? null, waive.id);
       if (!published) return null;
+      const review = JSON.parse(published.result_json);
+      const finding = findingsForPublication(review).find(({ id }) => id === waive.id);
+      if (!['new', 'still_open'].includes(finding.status) || !finding.file) return null;
+      const displayed = showsOriginalFinding(review, finding)
+        ? review.priorFindings?.find(({ id }) => id === waive.id)?.blocker_origin?.file : finding.file;
+      if (!displayed) return null;
+      const paths = displayed === finding.file ? [displayed] : [displayed, finding.file];
       this.run(`INSERT INTO finding_closures(pr,finding_id,head_sha,paths_json,reason,comment_id,approver_login,approver_id,review_floor)
         VALUES(?,?,?,?,?,?,?,?,(SELECT coalesce(max(id),0) FROM reviews WHERE pr=?))`,
-      pr, waive.id, head, JSON.stringify([finding.file]), waive.reason, comment_id, commenter.login, commenter.id, pr);
+      pr, waive.id, head, JSON.stringify(paths), waive.reason, comment_id, commenter.login, commenter.id, pr);
       return this.waiver(comment_id);
     });
   }

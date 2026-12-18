@@ -4386,12 +4386,39 @@ for (const draftConclusion of ['skipped', 'neutral']) {
   });
 }
 
+test('runner start rejection keeps a proven reopened blocker failing on the first attempt for the new head', async (t) => {
+  const f = await fixture(t);
+  const prior = f.store.enqueue({ pr: 1, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'opened' }, 0);
+  const findings = f.store.saveFindings(prior, [{ status: 'new', severity: 'blocking', file: 'guard.mjs', line: 1,
+    title: 'Missing guard', scenario: 'A caller bypasses the guard' }]);
+  f.store.update(prior.id, { status: 'completed', finished_at: 1, result_json: JSON.stringify({
+    publication_state: 'completed', result: { pass: true }, findings,
+  }) });
+  const waiver = f.store.recordWaiver(1, sha('b'), { comment_id: 501, created_at: 2,
+    commenter: { id: 1004, login: 'example-owner' }, waive: { id: 'F1', reason: 'Already guarded' } });
+  assert.ok(waiver);
+  f.scheduler.mirror.prepare = async () => ({ base_sha: sha('d'), reopenedClosureIds: [waiver.id] });
+  const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'synchronize' }, 2);
+  let dispatchEvidence;
+  f.scheduler.fetch = async () => {
+    dispatchEvidence = f.store.review(row.id).reopened_closures_json;
+    return { status: 503, ok: false };
+  };
+  await f.scheduler.start(row);
+  assert.deepEqual(f.calls, [['check', row.id, 'failure', 'workspace_export_failed']]);
+  assert.deepEqual(JSON.parse(dispatchEvidence), [waiver.id]);
+  assert.equal(f.store.review(row.id).conclusion, 'failure');
+  assert.equal(f.store.review(row.id).result_json, null);
+});
+
 test('a draft with changed cited paths reports the waived blocker open again', async (t) => {
   const f = await fixture(t);
   const review = f.store.enqueue({ pr: 1, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'opened' }, 0);
-  f.store.saveFindings(review, [{ status: 'new', severity: 'blocking', file: 'guard.mjs', line: 1,
+  const findings = f.store.saveFindings(review, [{ status: 'new', severity: 'blocking', file: 'guard.mjs', line: 1,
     title: 'Missing guard', scenario: 'A caller bypasses the guard' }]);
-  f.store.update(review.id, { status: 'completed', finished_at: 1 });
+  f.store.update(review.id, { status: 'completed', finished_at: 1, result_json: JSON.stringify({
+    publication_state: 'completed', result: { pass: true }, findings,
+  }) });
   const closure = f.store.recordWaiver(1, sha('b'), { comment_id: 501, created_at: 2,
     commenter: { id: 1004, login: 'example-owner' }, waive: { id: 'F1', reason: 'Already guarded' } });
   const checks = [];
@@ -5117,7 +5144,10 @@ test('signed waiver delivery survives restart during publication without duplica
   commentFixture(f);
   f.store.run("UPDATE findings SET severity='blocking',file='guard.mjs',line=1 WHERE pr=1");
   const earlier = f.store.enqueue({ pr: 1, base_ref: 'main', head_sha: sha('c'), due: 0, reason: 'opened' }, 0);
-  f.store.update(earlier.id, { status: 'completed', finished_at: 999000 });
+  const findings = f.store.findings(1);
+  f.store.update(earlier.id, { status: 'completed', finished_at: 999000, result_json: JSON.stringify({
+    publication_state: 'completed', result: { pass: true }, findings,
+  }) });
   f.store.run('UPDATE findings SET first_review_id=?,last_review_id=? WHERE pr=1', earlier.id, earlier.id);
   const old = f.store.enqueue({ pr: 1, base_ref: 'main', head_sha: sha('c'), due: 0, reason: 'comment_rereview' }, 0);
   f.store.update(old.id, { status: 'publishing' });

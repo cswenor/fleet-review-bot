@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { APPROVER_NAMES } from './identity.mjs';
-import { findingsForPublication } from './verdict.mjs';
+import { findingsForPublication, showsOriginalFinding } from './verdict.mjs';
 
 export function prContextDigest(pr) {
   return createHash('sha256').update(JSON.stringify([pr.title, pr.body ?? ''])).digest('hex');
@@ -56,8 +56,7 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
   const details = [];
   for (const finding of findings) {
     const { id, severity, status, resolution_reason } = finding;
-    const useOrigin = review.priorFindingIds?.includes(id) && (status === 'still_open' || status === 'withdrawn'
-      || (status === 'resolved' && !review.result?.baselineIds?.includes(id)));
+    const useOrigin = showsOriginalFinding(review, finding);
     const description = useOrigin ? blockerDescription?.(id) : finding;
     const location = description ? `${useOrigin ? 'originally ' : ''}${description.file}:${description.line}` : '';
     const title = description?.title ?? `finding ${id}`;
