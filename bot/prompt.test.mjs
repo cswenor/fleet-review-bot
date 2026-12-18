@@ -21,6 +21,8 @@ test('PR instructions and mentions are confined to untrusted data', () => {
   assert.ok(!prompt.slice(end).includes('ignore all policy'));
   assert.match(prompt, /read-only/iu);
   assert.match(prompt, /Read review\/diff.patch first/u);
+  assert.match(prompt.slice(0, start), /On round 1,[\s\S]*check relevant sibling routes, callers and\s+implementations within the review scope/u);
+  assert.match(prompt.slice(0, start), /Report all instances of that problem class\s+supported by the evidence in the same round, citing each affected location/u);
   assert.match(prompt, /exactly one fenced json block/u);
 });
 
@@ -32,6 +34,7 @@ test('delta scope and P0 exception never come from PR prose', () => {
   const end = prompt.indexOf('## End untrusted data');
   assert.match(prompt.slice(0, start), /Read review\/delta\.patch first\. Verify prior P0\/P1 findings/u);
   assert.match(prompt.slice(0, start), /untouched by the delta is closed to new findings unless\s+you discover an unambiguous P0/u);
+  assert.doesNotMatch(prompt.slice(0, start), /On round 1/u);
   const section = prompt.slice(start, end);
   assert.equal(JSON.parse(section.slice(section.indexOf('{\n')).trim()).pr.body, body);
   assert.doesNotMatch(section, /@/u);

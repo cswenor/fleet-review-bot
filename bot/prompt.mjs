@@ -11,7 +11,11 @@ introduced by this delta. Code untouched by the delta is closed to new findings 
 you discover an unambiguous P0 security, data-loss, or outage defect. Use review/diff.patch,
 review/head/, review/base/ and the checkout only as needed for context. For a delta-only
 deletion, review/prior/ (or review/symlinks/prior/) holds historical source, not evidence of a fix.`
-    : 'Read review/diff.patch first, then review/head/, review/base/ and the checkout for context.';
+    : `Read review/diff.patch first, then review/head/, review/base/ and the checkout for context.
+On round 1, when you identify a problem, check relevant sibling routes, callers and
+implementations within the review scope. Report all instances of that problem class
+supported by the evidence in the same round, citing each affected location rather
+than reporting one instance per round.`;
   return `# Read-only code review
 Review exactly head ${headSha}, against base ${baseSha}. Policy revision: ${mainSha}.
 ${scope}${deltaContext ? `
