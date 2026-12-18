@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, verify } from 'node:crypto';
-import { GitHubApp, githubRequestNotDispatched, githubRequestRejected } from './github-app.mjs';
+import { GitHubApp, githubRequestNotDispatched, githubRequestRejected, withGitHubRequestOutcomes } from './github-app.mjs';
 import { performance } from 'node:perf_hooks';
 import { withReconcileMetrics, withRequestPhase, withoutRequestMetrics } from './request-metrics.mjs';
 import { GitHubBudget, withGitHubPriority } from './github-budget.mjs';
@@ -118,15 +118,22 @@ test('stalled GitHub fetch aborts with github_timeout and never retries a create
   } finally { clearTimeout(hold); }
 });
 test('GraphQL uses the authenticated request path and distinguishes only clean-status errors', async () => {
-  const app = new GitHubApp({ appId: 1001, privateKey });
+  let response = { data: { receipt: true } };
   const calls = [];
-  app.request = async (...args) => { calls.push(args); return { data: { receipt: true } }; };
+  const app = new GitHubApp({ appId: 1001, privateKey, fetchImpl: async (url, { method, headers, body }) => {
+    calls.push({ path: new URL(url).pathname, method, headers, body: JSON.parse(body) });
+    return Response.json(response);
+  } });
+  app.cachedToken = { token: 'fixture-token', expiresAt: Date.now() + 3600000 };
   assert.deepEqual(await app.graphql('mutation fixture', { input: { expectedHeadOid: 'a'.repeat(40) } }), { receipt: true });
-  assert.equal(calls[0][0], 'POST'); assert.equal(calls[0][1], '/graphql');
-  assert.equal(calls[0][2].variables.input.expectedHeadOid, 'a'.repeat(40));
-  app.request = async () => ({ errors: [{ message: 'Pull request is in clean status' }] });
+  const [first] = calls;
+  assert.equal(first.method, 'POST');
+  assert.equal(first.path, '/graphql');
+  assert.equal(first.headers.Authorization, 'Bearer fixture-token');
+  assert.equal(first.body.variables.input.expectedHeadOid, 'a'.repeat(40));
+  response = { errors: [{ message: 'Pull request is in clean status' }] };
   await assert.rejects(app.graphql('fixture', {}), /^Error: pull_request_clean_status$/u);
-  app.request = async () => ({ errors: [{ message: 'Pull request is in clean status' }, { message: 'Forbidden' }] });
+  response = { errors: [{ message: 'Pull request is in clean status' }, { message: 'Forbidden' }] };
   await assert.rejects(app.graphql('fixture', {}), /^Error: github_graphql_failed$/u);
 });
 
@@ -337,6 +344,37 @@ test('a budget-deferred installation token refresh leaves the outer write undisp
     return true;
   });
   assert.deepEqual(calls, ['/repos/owner/repo/installation']);
+});
+
+test('shared failed auth refresh charges only the dispatch owner and leaves both targets unsent', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const now = () => 1000000;
+  const budget = new GitHubBudget({ store, scope: '7:owner/repo', now });
+  const installationStarted = Promise.withResolvers(), completeInstallation = Promise.withResolvers();
+  const calls = [], failures = [];
+  const app = new GitHubApp({ appId: 7, privateKey, repo: 'owner/repo', budget, now, sleep: async () => {},
+    fetchImpl: async (url) => {
+      calls.push(new URL(url).pathname);
+      installationStarted.resolve();
+      await completeInstallation.promise;
+      return Response.json({}, { status: 503, headers: { 'Retry-After': '60' } });
+    } });
+  const start = (path) => withGitHubRequestOutcomes(outcome => {
+    if (outcome === 'dispatched_failure') failures.push(path);
+  }, () => app.request('PATCH', path, {})).catch(error => error);
+  const ownerPath = '/repos/owner/repo/check-runs/9', joinerPath = '/repos/owner/repo/check-runs/10';
+  const owner = start(ownerPath);
+  await installationStarted.promise;
+  const joiner = start(joinerPath);
+  await new Promise(resolve => setImmediate(resolve));
+  completeInstallation.resolve();
+  const [ownerError, joinerError] = await Promise.all([owner, joiner]);
+  assert.deepEqual(calls, ['/repos/owner/repo/installation']);
+  assert.deepEqual(failures, [ownerPath], 'the single dispatch belongs to the refresh initiator');
+  assert.equal(githubRequestNotDispatched(ownerError, 'PATCH', ownerPath), true);
+  assert.equal(githubRequestNotDispatched(joinerError, 'PATCH', joinerPath), true);
+  assert.equal(ownerError.cause, joinerError.cause, 'the auth refusal can be shared without mutating its provenance');
 });
 
 test('every retry is charged, authenticated informational 304 refunds charge only, authority stays unconditional', async (t) => {

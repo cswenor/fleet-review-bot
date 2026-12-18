@@ -3024,13 +3024,15 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
     { name: 'superseded review terminal PATCH', method: 'PATCH', suffix: '/check-runs/701', supersede: true },
     { name: 'queued check POST', method: 'POST', suffix: '/check-runs' },
     { name: 'queued check POST before a locally refused guard GET', method: 'POST', suffix: '/check-runs', status: 503 },
+    { name: 'cold installation GET before locally refused re-admission', method: 'GET', suffix: '/installation', status: 503, held: true, cold: true },
+    { name: 'approval queue GraphQL execution error before successful fallback', method: 'POST', graphql: true, status: 200, held: true },
   ];
   const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
   for (const step of cases) for (const wire of step.status ? [true] : [false, true]) {
     await t.test(`${step.name}: ${wire ? `returned ${step.status ?? 429}` : 'local reserve refusal'}`, async (t) => {
       const f = await fixture(t, { mergeLaneEnabled: false });
       const { pr } = nativeApprovalFixture(f);
-      Object.assign(pr, { body: '', labels: [] });
+      Object.assign(pr, { body: step.graphql ? '- [x] Gate: owner sign-off' : '', labels: [] });
       const now = f.scheduler.now;
       const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
         attempt: 2, reason: 'runner_lost', due: now() }, now());
@@ -3052,30 +3054,38 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
         VALUES(?,?,?,700,'success','ordinary')`, f.github.appId, f.github.repo, pr.head.sha);
 
       const budget = new GitHubBudget({ store: f.store, scope: 'bound-steps', now });
-      const target = `/repos/${f.github.repo}${step.suffix}`;
-      let targeted = false, wireCalls = 0, laterGuardReads = 0;
+      const target = step.graphql ? '/graphql' : `/repos/${f.github.repo}${step.suffix}`;
+      let targeted = false, wireCalls = 0, laterGuardReads = 0, laterGraphqlReads = 0;
       const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, privateKey, now, budget,
         fetchImpl: async (url, { method, body }) => {
           const path = new URL(url).pathname;
-          if (method === step.method && path === target) {
+          if (method === step.method && path === target && (!step.graphql || wireCalls === 0)) {
             wireCalls++;
+            if (step.graphql) return Response.json({ errors: [{ message: 'Queue read failed' }] });
             return Response.json({}, { status: step.status ?? 429, headers: { 'Retry-After': '60' } });
           }
-          if (step.status && wireCalls && path.endsWith('/pulls/1')) assert.fail('guard GET escaped shared Retry-After');
+          if (step.status === 503 && wireCalls && path.endsWith('/pulls/1')) assert.fail('PR GET escaped shared Retry-After');
           if (path === `/repos/${f.github.repo}/pulls/1`) return Response.json(pr);
-          if (path.endsWith('/pulls/1/reviews')) return Response.json([]);
-          if (path === '/graphql') return Response.json({ data: { repository: { mergeQueue: null } } });
+          if (path === `/repos/${f.github.repo}/pulls` && step.graphql) return Response.json([pr]);
+          if (path.endsWith('/pulls/1/reviews')) return Response.json(step.graphql ? [{
+            id: 1, user: { ...botUser, html_url: 'https://github.com/apps/example-review' }, state: 'APPROVED',
+            commit_id: pr.head.sha, submitted_at: '2026-11-12T12:00:00Z',
+          }] : []);
+          if (path === '/graphql') {
+            if (step.graphql) laterGraphqlReads++;
+            return Response.json({ data: { repository: { mergeQueue: null } } });
+          }
           if (path.startsWith('/users/')) return Response.json({ ...botUser, html_url: 'https://github.com/apps/example-review' });
           if (path.endsWith(`/commits/${pr.head.sha}/check-runs`)) return Response.json({ check_runs: [] });
           if (path === `/repos/${f.github.repo}/check-runs/700`) {
             return Response.json({ ...JSON.parse(body), id: 700, head_sha: pr.head.sha, app: { id: github.appId } });
           }
           throw new Error(`Unexpected fixture request: ${method} ${path}`);
-        } });
-      github.cachedToken = { token: 'fixture-token', expiresAt: now() + 3600000 };
+        }, sleep: async () => {} });
+      if (!step.cold) github.cachedToken = { token: 'fixture-token', expiresAt: now() + 3600000 };
       const request = github.request.bind(github);
       github.request = (method, path, body, guard, options) => {
-        if (step.status && wireCalls && method === 'GET' && path.endsWith('/pulls/1')) {
+        if (!step.cold && step.status === 503 && wireCalls && method === 'GET' && path.endsWith('/pulls/1')) {
           return request(method, path, body, guard, options).catch(error => {
             if (error.serverBackoff) laterGuardReads++;
             throw error;
@@ -3099,9 +3109,10 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
       if (step.held) await Promise.allSettled([f.scheduler.processDelivery('bound')]);
       else await f.scheduler.retryReceivedNow();
 
-      assert.equal(targeted, true, 'the selected production call was reached');
+      assert.equal(step.cold ? wireCalls > 0 : targeted, true, 'the selected production call was reached');
       assert.equal(wireCalls, Number(wire));
-      if (step.status) assert.ok(laterGuardReads > 0, 'the POST response caused a no-wire guard GET refusal');
+      if (!step.cold && step.status === 503) assert.ok(laterGuardReads > 0, 'the POST response caused a no-wire guard GET refusal');
+      if (step.graphql) assert.ok(laterGraphqlReads > 0, 'the GraphQL fallback succeeded');
       const delivery = f.store.get("SELECT state,attempts,terminal_review_id,held_approval_done FROM deliveries WHERE id='bound'");
       assert.deepEqual([delivery.state, delivery.attempts, delivery.terminal_review_id], ['received', Number(wire), lost.id]);
       if (step.held) {

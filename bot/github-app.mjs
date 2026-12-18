@@ -72,6 +72,16 @@ async function requestGuard(guard, phase, method, path) {
   }
 }
 
+function graphqlData(response) {
+  if (response?.errors?.length) {
+    const clean = Array.isArray(response.errors)
+      && response.errors.every((error) => typeof error?.message === 'string' && error.message.includes('Pull request is in clean status'));
+    throw new Error(clean ? 'pull_request_clean_status' : 'github_graphql_failed');
+  }
+  if (!response?.data || typeof response.data !== 'object') throw new Error('github_graphql_failed');
+  return response.data;
+}
+
 function metricTime() {
   try { return performance.now(); } catch { return 0; }
 }
@@ -165,14 +175,26 @@ export class GitHubApp {
     }
   }
   async send(method, path, body, token, guard = async () => {}, logicalRecorded = false, informational = null, onDispatch,
-    receiptRevocation = false, retryServerErrors = true) {
+    receiptRevocation = false, retryServerErrors = true, validateResponse) {
     const observe = requestOutcomes.getStore();
     if (!logicalRecorded) recordLogicalRequest({ appId: this.appId, method });
     if (!path.startsWith('/') || path.startsWith('//')) throw new Error('GitHub path must be relative');
     for (let attempt = 0; attempt < 3; attempt++) {
       // Authorization still wins over a local backoff; no API call is made in either case.
-      await requestGuard(guard, 'before_send', method, path);
-      localAdmission(() => this.available(), method, path, attempt > 0);
+      const admit = (callback) => {
+        try { return localAdmission(callback, method, path, attempt > 0); }
+        catch (error) {
+          // A refused re-admission makes the previous wire failure final.
+          if (attempt > 0) observe?.('dispatched_failure');
+          throw error;
+        }
+      };
+      try { await requestGuard(guard, 'before_send', method, path); }
+      catch (error) {
+        if (attempt > 0) observe?.('dispatched_failure');
+        throw error;
+      }
+      admit(() => this.available());
       const signal = AbortSignal.timeout(this.timeoutMs);
       let response;
       const etag = informational?.etag();
@@ -181,7 +203,7 @@ export class GitHubApp {
           ...(etag ? { 'If-None-Match': etag } : {}),
           Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
         body: body === undefined ? undefined : JSON.stringify(body), signal };
-      const receipt = localAdmission(() => this.budget?.reserve(githubPriority() ?? 'review', receiptRevocation), method, path, attempt > 0);
+      const receipt = admit(() => this.budget?.reserve(githubPriority() ?? 'review', receiptRevocation));
       const finish = beginRequestAttempt({ appId: this.appId, method, retry: attempt > 0 });
       let started = metricTime();
       let latencyMs = 0;
@@ -207,7 +229,7 @@ export class GitHubApp {
       if (response.ok || (response.status === 304 && informational)) {
         let outcome = 'guard_refused';
         try {
-          await requestGuard(guard, undefined, method, path);
+          if (!validateResponse) await requestGuard(guard, undefined, method, path);
           outcome = 'body_error';
           started = metricTime();
           let result;
@@ -224,6 +246,15 @@ export class GitHubApp {
             }
           }
           finally { latencyMs += Math.max(0, metricTime() - started); }
+          if (validateResponse) {
+            try { result = validateResponse(result); }
+            catch (error) {
+              observe?.('dispatched_failure');
+              throw error;
+            }
+            outcome = 'guard_refused';
+            await requestGuard(guard, undefined, method, path);
+          }
           finish({ status: response.status, latencyMs, outcome: 'success' });
           await requestGuard(guard, undefined, method, path);
           if (response.status === 304) result = informational.representation();
@@ -296,19 +327,9 @@ export class GitHubApp {
     const pending = this.#request(method, path, body, guard, options);
     if (!observe) return pending;
 
-    try {
-      const result = await pending;
-      observe('completed');
-      return result;
-    } catch (error) {
-      // Classify the completed logical call before a fallback can replace its
-      // error. Refusal after a wire attempt is not a no-wire deferral.
-      const request = requestDispatch.get(error);
-      if (remoteFailure(request) || (request?.notDispatched === false && retryableAdmissionRefusal(error))) {
-        observe('dispatched_failure');
-      } else if (request?.notDispatched === true && retryableAdmissionRefusal(error)) {
-        observe('locally_deferred');
-      } else observe('other_failure');
+    try { return await pending; }
+    catch (error) {
+      if (requestDispatch.get(error)?.notDispatched === true && retryableAdmissionRefusal(error)) observe('locally_deferred');
       throw error;
     }
   }
@@ -328,7 +349,11 @@ export class GitHubApp {
       } catch (error) {
         // A terminal local refusal during an auth retry is independent of
         // whether an earlier auth call ran. The target has not reached send().
-        const localBackoff = requestDispatch.get(error)?.localBackoff === true;
+        const authRequest = requestDispatch.get(error);
+        const localBackoff = authRequest?.localBackoff === true;
+        // The refresh dispatch belongs to the scope that created tokenPromise.
+        // Every waiter’s target is unsent, even when the shared auth call was not.
+        if (remoteFailure(authRequest) || retryableAdmissionRefusal(error)) requestOutcomes.getStore()?.('locally_deferred');
         const localRateLimit = options.onDispatch && localBackoff && error.code === 'github_rate_limited';
         if (error.code !== 'github_budget_deferred' && !localRateLimit) throw error;
         // The shared auth failure may be reused by several outer requests.
@@ -350,20 +375,13 @@ export class GitHubApp {
           headSha: options.headSha, pr: options.pr }) : null;
       try {
         return await this.send(method, path, body, token, guard, true, informational, options.onDispatch,
-          options.receiptRevocation === true && method === 'PATCH', options.retryServerErrors !== false);
+          options.receiptRevocation === true && method === 'PATCH', options.retryServerErrors !== false, options.validateResponse);
       }
       finally { informational?.release(); }
     });
   }
-  async graphql(query, variables, guard = async () => {}) {
-    const response = await this.request('POST', '/graphql', { query, variables }, guard);
-    if (response?.errors?.length) {
-      const clean = Array.isArray(response.errors)
-        && response.errors.every((error) => typeof error?.message === 'string' && error.message.includes('Pull request is in clean status'));
-      throw new Error(clean ? 'pull_request_clean_status' : 'github_graphql_failed');
-    }
-    if (!response?.data || typeof response.data !== 'object') throw new Error('github_graphql_failed');
-    return response.data;
+  graphql(query, variables, guard = async () => {}) {
+    return this.request('POST', '/graphql', { query, variables }, guard, { validateResponse: graphqlData });
   }
   async paginate(path, key = null, guard = async () => {}, options = {}) {
     const rows = [];
