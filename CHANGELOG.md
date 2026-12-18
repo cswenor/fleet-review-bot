@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Neutral `codex-review-shadow` checks now report blocking finding IDs, severities, categories, and short redacted titles in `shadow-measurement-v2`. The full count remains available when finding details exceed the summary limit (Fleet TASK-576).
+
 ## 0.2.14
 
 - A dedicated `shadow` instance reports measured verdicts as completed neutral `codex-review-shadow` checks. It does not publish PR reviews, approvals, or merge-queue checks (Fleet TASK-563).
