@@ -3,7 +3,7 @@ import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID, REVIEW_CHECK_NAME, SHADOW_REVIEW } from './identity.mjs';
 import { ownUser } from './approval.mjs';
 import { githubRequestRetryable, githubRequestNotDispatched, githubRequestRejected } from './github-app.mjs';
-import { divergenceMarker } from './divergence.mjs';
+import { ROUND_CAP, ROUND_CAP_COMMENT, ROUND_CAP_NOTICE, scoredRound, substantiveHeads } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
 const CHECK_RECONCILE_INTERVAL_MS = 60000;
@@ -245,6 +245,9 @@ export class Publisher {
       summary = 'head_ref_stale: GitHub’s pull-request ref was missing or did not match the expected head, and the bot could not verify that commit by fetching its SHA. Re-run the check on the current head.';
     }
     const title = summary === 'runner_lost' ? 'runner lost' : conclusion;
+    if (Number.isSafeInteger(row.pr) && substantiveHeads(this.store, row.pr).length >= ROUND_CAP) {
+      summary = `${ROUND_CAP_NOTICE}\n\n${summary}`;
+    }
     const body = { status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(),
       output: { title: `codex-review ${title} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } };
     const deferRequestFailure = options?.deferRequestFailure;
@@ -286,12 +289,54 @@ export class Publisher {
     return buildCheckOutput(review, { secrets: this.secrets,
       blockerDescription: (id) => this.store.blockerDescription(review.pr, id) });
   }
+  #addRoundCapSummary(review, output) {
+    const heads = substantiveHeads(this.store, review.pr);
+    if (heads.length >= ROUND_CAP || (heads.length === ROUND_CAP - 1
+      && scoredRound(review) && !heads.includes(review.head_sha))) {
+      output.summary = sanitize(`${ROUND_CAP_NOTICE}\n\n${output.summary}`, { limit: 65_000 });
+    }
+  }
+  async publishRoundCap(pr, guard) {
+    const saved = this.store.get('SELECT comment_id FROM round_cap_notices WHERE pr=?', pr);
+    if (saved?.comment_id) return true;
+    const path = `/repos/${this.github.repo}/issues/${pr}/comments`;
+    const matchesNotice = (comment) => Number.isSafeInteger(comment?.id) && comment.id > 0
+      && ownUser(comment.user) && comment.body === ROUND_CAP_COMMENT;
+    const record = (id) => this.store.run('UPDATE round_cap_notices SET comment_id=? WHERE pr=? AND comment_id IS NULL', id, pr);
+    if (saved) {
+      const matches = (await this.github.paginate(path, null, guard)).filter(matchesNotice);
+      if (matches.length !== 1) return false;
+      record(matches[0].id);
+      return true;
+    }
+    let claimed = false;
+    try {
+      const comment = await this.github.request('POST', path, { body: ROUND_CAP_COMMENT }, async (phase) => {
+        await guard(phase);
+        if (phase === 'before_send') {
+          claimed = this.store.run('INSERT OR IGNORE INTO round_cap_notices (pr) VALUES (?)', pr).changes === 1;
+          if (!claimed) throw new Error('publication_cancelled');
+        }
+      }, { retryServerErrors: false });
+      if (!matchesNotice(comment)) return false;
+      record(comment.id);
+      return true;
+    } catch (error) {
+      // A sent POST with no conclusive response may still land later. Never
+      // delete the intent based on the absence of a matching list result.
+      if (claimed && (githubRequestNotDispatched(error, 'POST', path)
+        || [400, 401, 403, 404, 410, 422, 429].some((status) => githubRequestRejected(error, 'POST', path, status)))) {
+        this.store.run('DELETE FROM round_cap_notices WHERE pr=? AND comment_id IS NULL', pr);
+      }
+      throw error;
+    }
+  }
   async postReview(review, diff, row, guard = async () => {}, output) {
     if (!review.result.pass || review.carried_forward_from) return;
     if (!review.findings.length && !review.priorFindingIds.length
       && !(review.sameHeadRereview && review.suggestions?.length)) return;
     const clean = (text, limit) => sanitize(text, { secrets: this.secrets, limit });
-    const prose = (text, limit) => clean(text.replaceAll('<!-- codex-review divergence', '< !- codex-review divergence'), limit);
+    const prose = (text, limit) => clean(text.replaceAll('<!-- codex-review round cap', '< !- codex-review round cap'), limit);
     const eligible = rightSideLines(diff);
     const comments = review.findings.filter((finding) => finding.status === 'new' && eligible.get(finding.file)?.has(finding.line)
       && clean(finding.file) === finding.file)
@@ -302,8 +347,7 @@ export class Publisher {
       let receipt = await this.findReview(review, marker, guard);
       if (!receipt) {
         output ??= this.#checkOutput(review);
-        const findingsBody = prose(`${marker}\n${output.summary}\n\n${output.text}`, 65_000);
-        const body = findingsBody + divergenceMarker(this.store, review, 65_000 - findingsBody.length);
+        const body = prose(`${marker}\n${output.summary}\n\n${output.text}`, 65_000);
         try {
           receipt = await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`, {
             commit_id: review.head_sha, event: 'COMMENT', body, comments }, guard));
@@ -384,6 +428,7 @@ export class Publisher {
     }
     const output = this.#checkOutput(review);
     await this.guarded(guard, () => this.postReview(review, diff, row, guard, output));
+    this.#addRoundCapSummary(review, output);
     this.#forgetOutput(row);
     await this.guarded(guard, () => this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(), output }, guard));
@@ -409,6 +454,7 @@ export class Publisher {
   async updateEvidence(row, review) {
     review.outcome = row.conclusion;
     const output = this.#checkOutput(review);
+    this.#addRoundCapSummary(review, output);
     const receipt = this.#outputReceipt(row, review, output);
     // Scheduler serializes publication. This is only an accepted display-output
     // receipt, never review/approval/admission authority or a completion shortcut.

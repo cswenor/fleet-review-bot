@@ -42,6 +42,74 @@ async function fixture(t, options = {}) {
   return { root, store, scheduler, calls, github, setNow: (value) => { now = value; } };
 }
 
+test('three distinct published heads pin the cap even on same-head reruns and changed bases', async t => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const pr = { number: 1, state: 'open', draft: false,
+    head: { sha: sha('c'), ref: 'feature', repo: { full_name: f.github.repo } }, base: { ref: 'main', sha: sha('a') } };
+  f.github.request = async () => pr;
+  const scopes = [];
+  f.scheduler.mirror.prepare = async (row, live, _findings, _previous, _since, _same, _delta, _baseline, options) => {
+    scopes.push([row.head_sha, live.base.sha, options?.verifyPriorOnly ?? false]);
+    return { base_sha: live.base.sha };
+  };
+  const seed = (head_sha, extras = {}) => f.store.run(`INSERT INTO reviews (pr,head_sha,base_ref,status,result_json)
+    VALUES (1,?,'main','completed',?)`, head_sha,
+  JSON.stringify({ result: { pass: true }, verdict: { decision: 'block' }, ...extras }));
+  const run = async reason => {
+    const row = f.store.enqueue({ pr: 1, head_sha: pr.head.sha, base_ref: 'main', due: 0, reason }, 0);
+    await f.scheduler.executionPump();
+    assert.equal(f.store.review(row.id).status, 'running');
+    f.store.update(row.id, { status: 'failed' });
+  };
+  seed(sha('a'));
+  seed(sha('b'));
+  seed(sha('b'));
+  seed(sha('e'), { carried_forward_from: sha('a') });
+  await run('synchronize');
+  seed(sha('c'));
+  await run('rerequested');
+  pr.head.sha = sha('d');
+  pr.base.sha = sha('f');
+  await run('synchronize');
+  pr.head.sha = sha('b');
+  await run('comment_rereview');
+  assert.deepEqual(scopes, [
+    [sha('c'), sha('a'), false], [sha('c'), sha('a'), true],
+    [sha('d'), sha('f'), true], [sha('b'), sha('f'), true],
+  ]);
+});
+
+test('reconciliation hands off a capped PR even while another review is active', async t => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const pr = { number: 1, state: 'open', draft: false,
+    head: { sha: sha('d'), ref: 'feature', repo: { full_name: f.github.repo } }, base: { ref: 'main', sha: sha('a') } };
+  f.github.request = async () => pr;
+  f.github.paginate = async path => path.endsWith('/pulls?state=open') ? [pr] : [];
+  f.scheduler.publisher = new Publisher({ github: f.github, store: f.store });
+  const notices = [];
+  f.github.request = async (method, path, body, guard) => {
+    if (method === 'GET') return pr;
+    assert.equal(method, 'POST');
+    assert.match(path, /\/issues\/1\/comments$/u);
+    await guard('before_send');
+    const receipt = { id: 21, user: { id: 1002, login: 'example-review[bot]' }, ...body };
+    notices.push(receipt);
+    return receipt;
+  };
+  f.store.enqueue({ pr: 1, head_sha: sha('d'), base_ref: 'main', due: 0, reason: 'synchronize' }, 0);
+  for (const letter of ['a', 'b', 'c']) {
+    f.store.run(`INSERT INTO reviews (pr,head_sha,base_ref,status,result_json) VALUES (1,?,'main','completed',?)`,
+      sha(letter), JSON.stringify({ result: { pass: true }, verdict: { decision: 'block' } }));
+    await f.scheduler.reconcile();
+    assert.equal(notices.length, letter === 'c' ? 1 : 0);
+  }
+  await f.scheduler.reconcile();
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].body, /Project Main: please take over/u);
+  assert.notEqual(f.store.active(1), undefined);
+  assert.equal(f.store.get('SELECT COUNT(*) AS n FROM approvals').n, 0);
+});
+
 const fastRun = (id, name, conclusion = 'success', head_sha = sha('c'), status = 'completed') =>
   ({ id, name, status, conclusion, head_sha });
 

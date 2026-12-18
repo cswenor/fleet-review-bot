@@ -221,7 +221,8 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
-  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false) {
+  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false,
+    { verifyPriorOnly = false, knownFindingKeys } = {}) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -245,7 +246,8 @@ export class Mirror {
       const outDir = join(this.workRoot, row.run_id);
       const exported = await exportWorkspace({ gitDir: this.gitDir, mainRef: mainSha, baseSha,
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },
-        priorFindings: prior, replies, outDir, reviewPolicy: policy.review_policy_text, deltaBase, priorBaseSha: previous?.base_sha });
+        priorFindings: prior, replies, outDir, reviewPolicy: policy.review_policy_text,
+        deltaBase, priorBaseSha: previous?.base_sha, verifyPriorOnly });
       const thinking = exported.delta ? this.reviewThinking : this.reviewRound1Thinking;
       const review_route = { model: this.reviewModel, thinking, scope: exported.delta ? 'delta' : 'full' };
       if (exported.delta) review_route.full_review = baselineReview.review_route.full_review ?? {
@@ -258,6 +260,7 @@ export class Mirror {
         unknownOriginalSourceIds: exported.unknownOriginalSourceIds,
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
         policy, review_route, finding_calibration: 1,
+        ...(verifyPriorOnly && { verifyPriorOnly, knownFindingKeys }),
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
           .map(({ id, blocker_policy }) => [id, blocker_policy])),
         pr_context_sha256: prContextDigest(pr) };
@@ -329,6 +332,7 @@ export class Mirror {
     session.toolReads = session.toolReads.map((read) => typeof read.path === 'string' && read.path.startsWith(prefix)
       ? { ...read, path: read.path.slice(prefix.length) } : read);
     // An exit receipt can outlive the image that prepared the review prompt.
+    const { knownFindingKeys, ...reviewMetadata } = metadata;
     const calibrateNewFindings = metadata.finding_calibration === 1;
     const { findings = [], suggestions = [], ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
@@ -337,13 +341,13 @@ export class Mirror {
       policyDirectiveLine: freshDowngradeDirectiveLine(metadata.policy.review_policy_text),
       trustedFullReviewPolicy: metadata.review_route.scope === 'full' ? metadata.policy.review_policy_text : undefined,
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
-      allowModelFallback: false, calibrateNewFindings,
+      allowModelFallback: false, calibrateNewFindings, verifyPriorOnly: metadata.verifyPriorOnly === true, knownFindingKeys,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });
     // Keep the historical judge input for old workspaces; new ones supply the
     // same calibrated severities to the judge and the ledger.
     const reportText = !result.pass ? session.finalText : calibrateNewFindings ? JSON.stringify({ findings, suggestions })
       : metadata.review_route.scope === 'delta' ? JSON.stringify({ findings }) : session.finalText;
-    return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript,
+    return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...reviewMetadata, result, transcript,
       prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings, suggestions, exit,
       diff: await readFile(join(work, 'repo', 'review', 'diff.patch'), 'utf8') };
   }

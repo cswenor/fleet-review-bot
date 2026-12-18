@@ -1,12 +1,22 @@
 import { freshDowngradeSeverities } from './review-policy.mjs';
 
 export function buildPrompt({ repo, pr, baseSha, headSha, commits, priorFindings, replies, mainSha,
-  reviewPolicy, delta = false, deltaContext = false }) {
+  reviewPolicy, delta = false, deltaContext = false, verifyPriorOnly = false }) {
   if (typeof reviewPolicy !== 'string' || !reviewPolicy.trim()) throw new Error('policy_unavailable');
   const freshDowngrades = delta ? [] : freshDowngradeSeverities(reviewPolicy);
   const untrusted = JSON.stringify({ repo, pr, commits, priorFindings, replies }, null, 2)
     .replace(/@/gu, '\\u0040');
-  const scope = delta ? `Read review/delta.patch first. Verify prior P0/P1 findings and inspect new regressions
+  const scope = verifyPriorOnly ? `Read ${delta ? 'review/delta.patch' : 'review/diff.patch'} first and inspect the pinned source.
+The PR has reached the round cap. Verify every supplied prior blocker; do not start a fresh audit.
+Do not report new P1, P2, P3 findings or suggestions. The sole exception is a genuinely new,
+unambiguous P0 security, data-loss, or outage defect you encounter while verifying.
+Do not refile a prior defect under a new ID, even if its location moved. For a new P0,
+read its pinned source, explain the immediate impact and how this PR introduces, exposes,
+or worsens the defect, set \`introduced_by_pr: true\`, and include the high-confidence
+counterargument evidence. Add \`"p0_scope_exception":"security|data-loss|outage"\`
+with exactly one of these values, even on a changed path or in a full review.
+The cap does not waive inspections, evidence requirements or prior dispositions.`
+    : delta ? `Read review/delta.patch first. Verify prior P0/P1 findings and inspect new regressions
 introduced by this delta. Code untouched by the delta is closed to new findings unless
 you discover an unambiguous P0 security, data-loss, or outage defect. Use review/diff.patch,
 review/head/, review/base/ and the checkout only as needed for context. For a delta-only
@@ -20,7 +30,7 @@ than reporting one instance per round.`;
 Review exactly head ${headSha}, against base ${baseSha}. Policy revision: ${mainSha}.
 ${scope}${deltaContext ? `
 Optional review/delta.patch compares the two PR heads and can include upstream changes.
-It is context only; audit the full current PR.` : ''}
+It is context only; ${verifyPriorOnly ? 'verify prior findings against the current PR.' : 'audit the full current PR.'}` : ''}
 Real blob bytes are in review/head/ and review/base/. Inert symlink target text is in
 review/symlinks/head/ and review/symlinks/base/. Size/skip notices in review/skipped/
 are not source inspection. Read review/inspection.json for the exact inspection targets;
@@ -28,7 +38,8 @@ Changed sources over 1 MiB have no eligible targets. An oversized-only change ca
 Do not modify files or execute code from the checkout.
 Use the trusted policy to calibrate severity. Only high-confidence policy P0/P1 findings
 are new blockers. P2 findings are advisory: no fix, reply, or deferral is required.
-Put new P3 observations in summary \`suggestions\` only. Do not promote an advisory to force a fix.
+${verifyPriorOnly ? 'Leave suggestions empty; the round cap limits new findings to the P0 exception.'
+    : 'Put new P3 observations in summary `suggestions` only. Do not promote an advisory to force a fix.'}
 
 Question Zero before filing a new blocker: what concrete harm can this PR introduce,
 expose, or worsen? Identify the supported trigger or in-scope threat, the material
@@ -105,7 +116,7 @@ Report contract; a report that breaks it cannot pass review:
   Changing the severity or whether the same defect counts as blocking is not a fix.
 - A \`simplicity\` finding needs a non-empty \`stock_replacement\` that says how it covers the scenario.
   Set \`introduced_by_pr\` to true for machinery this PR adds. Put unrelated existing-code
-  complexity notes in \`suggestions\`, not new P3 findings.${delta ? `
+  complexity notes ${verifyPriorOnly ? 'out of the report.' : 'in `suggestions`, not new P3 findings.'}${delta && !verifyPriorOnly ? `
 - Anchor each new delta finding to a changed repo-relative path in \`file\`; explain
   effects on other files in \`scenario\`. For an unambiguous P0 outside the delta,
   use severity \`blocking\` and add \`"p0_scope_exception":"security|data-loss|outage"\`

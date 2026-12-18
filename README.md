@@ -269,6 +269,16 @@ the check even if trusted `priorResolvedMin` increases. The carry does not
 settle new downgrades; fresh reviews use the current trusted threshold.
 Other carry and approval requirements still apply.
 
+After three substantive rounds on distinct reviewed heads of a PR, the bot asks
+project Main to take over in the PR conversation. Subsequent fresh reviews, even
+same-head reruns or reviews after a rebase, verify prior findings and only report
+genuinely new, high-confidence P0 security, data-loss, or outage findings supported
+by the pinned sources. Failed or incomplete reviews and carried results do not
+advance the round count. The cap does not settle blockers, approve a PR, or
+change shadow reviews. The `codex-review` check summary also shows when the cap
+is reached. If GitHub does not confirm the PR comment, the bot looks for the
+original rather than risking a duplicate.
+
 An unchanged-baseline claim must also match the original blocker under that
 finding ID: same file, category, title, and scenario. The cited line may move.
 If the origin is missing or does not match, the bot keeps the blocker open and

@@ -47,8 +47,31 @@ function schedulerFixture(t, attempt) {
   const scheduler = new Scheduler({ github, publisher, store, now: () => now, mode: 'shadow',
     mergeLaneEnabled: false, mergeBatchEnabled: false });
   store.update(row.id, { status: 'publishing', result_json: JSON.stringify(review) });
-  return { store, row, review, pr, github, writes, scheduler, advance: (elapsed) => { now += elapsed; } };
+  return { store, row, review, pr, github, writes, publisher, scheduler, advance: (elapsed) => { now += elapsed; } };
 }
+
+test('shadow publishing and reconciliation do not escalate on the fourth distinct measured head', async t => {
+  const f = schedulerFixture(t);
+  for (const letter of ['b', 'c', 'd']) f.store.run(
+    "INSERT INTO reviews (pr,head_sha,base_ref,status,result_json) VALUES (1,?,'main','completed',?)",
+    letter.repeat(40), JSON.stringify({ result: { pass: true }, verdict: { decision: 'approve' } }));
+  f.github.paginate = async path => path.endsWith('/pulls?state=open') ? [f.pr] : [];
+  f.github.request = async (method, path, body, guard, options) => {
+    if (method === 'GET') return f.pr;
+    assert.equal(method, 'POST');
+    assert.match(path, /\/check-runs$/u);
+    await guard();
+    options.onDispatch();
+    f.writes.push(body);
+    return { id: 170, ...body };
+  };
+  await f.scheduler.reconcile();
+  await f.publisher.completed(f.row, f.review, '', async () => {});
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0].conclusion, 'neutral');
+  assert.doesNotMatch(f.writes[0].output.summary, /Project Main/u);
+  assert.equal(measurement(f.writes[0]).blocking_finding_count, 1);
+});
 
 test('closing a PR during shadow check lookup cancels without stalling serialized work', { timeout: 1000 }, async t => {
   const f = schedulerFixture(t);

@@ -22,7 +22,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
   for (const [kind, expected] of [
     ['advisory', 'success'], ['real blocker', 'failure'], ['missing inspection', 'neutral'],
     ['runner failure', 'neutral'], ['provider refusal', 'failure'], ['judge unavailable', 'neutral'],
-    ['legacy full', 'failure'], ['legacy delta', 'failure'],
+    ['legacy full', 'failure'], ['legacy delta', 'failure'], ['capped P0', 'failure'], ['capped advisory', 'success'],
   ]) await t.test(kind, async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'calibration-'));
     const store = new Store(':memory:');
@@ -51,8 +51,9 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
         ...(delta && { file: 'untouched.mjs', category: 'data_integrity', p0_scope_exception: 'data-loss' }) }] : [
         finding,
         { ...finding, severity: 'P3', title: 'Rename helper' },
-        ...(kind === 'real blocker' ? [{ ...finding, title: 'Cancellation discards the receipt', confidence: 'high',
-          counterargument_checked: 'The transaction commits deletion before checking cancellation.' }] : []),
+        ...(['real blocker', 'capped P0'].includes(kind) ? [{ ...finding, title: 'Cancellation discards the receipt', confidence: 'high',
+          counterargument_checked: 'The transaction commits deletion before checking cancellation.',
+          ...(kind === 'capped P0' && { p0_scope_exception: 'data-loss', introduced_by_pr: true }) }] : []),
       ] };
     const events = [
       { type: 'model_change', model }, { type: 'thinking_level_change', thinkingLevel: 'medium' },
@@ -72,7 +73,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     await Promise.all([
       writeFile(join(work, 'metadata.json'), JSON.stringify({ base_sha: mainSha, priorFindingIds: [],
         policy: { revision: mainSha }, review_route: { scope: delta ? 'delta' : 'full', model, thinking: 'medium' },
-        ...(!legacy && { finding_calibration: 1 }) })),
+        ...(!legacy && { finding_calibration: 1 }), ...(kind.startsWith('capped') && { verifyPriorOnly: true }) })),
       writeFile(join(work, 'repo', 'review', 'inspection.json'), JSON.stringify({
         inspectionPatch: patch, inspectionTargets: { [file]: [source] }, exportedEntries: [patch, source],
       })),
@@ -88,7 +89,8 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     const verdict = new VerdictService({ mirror: { thresholds: async () => thresholds }, judgeToken: 'fixture-token',
       log: () => {}, judgeImpl: async ({ body }) => {
         if (kind === 'judge unavailable') throw new Error('test outage');
-        const effective = legacy ? ['blocking'] : kind === 'real blocker' ? ['P2', 'blocking'] : ['P2'];
+        const effective = kind === 'capped advisory' ? [] : legacy || kind === 'capped P0' ? ['blocking']
+          : kind === 'real blocker' ? ['P2', 'blocking'] : ['P2'];
         assert.deepEqual(body.state.finding_resolutions.map(({ severity }) => severity), effective);
         const wireReport = body.state.review_report.replace(/^```json\n|\n```$/gu, '');
         assert.deepEqual(JSON.parse(wireReport).findings.map(({ severity }) => severity), effective);
@@ -98,7 +100,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
             most_severe: { probabilities: { blocking, non_blocking: 1 - blocking, none: 0 } } } };
       } });
     review.verdict = await verdict.evaluate(review);
-    if (kind === 'real blocker' || legacy) assert.equal(review.verdict.decision, 'block');
+    if (kind === 'real blocker' || kind === 'capped P0' || legacy) assert.equal(review.verdict.decision, 'block');
     store.recordVerdict(row, review);
     const publisher = new Publisher({ github, store });
     const conclusion = await publisher.completed(row, review, review.diff);
@@ -110,7 +112,11 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     assert.deepEqual(writes.filter(({ body }) => body.event === 'APPROVE').map(({ body }) => body.commit_id),
       expected === 'success' ? [headSha] : []);
     assert.deepEqual(store.findings(row.pr, true).map(({ title }) => title),
-      kind === 'real blocker' ? ['Cancellation discards the receipt'] : legacy ? [finding.title] : []);
+      ['real blocker', 'capped P0'].includes(kind) ? ['Cancellation discards the receipt'] : legacy ? [finding.title] : []);
+    if (kind.startsWith('capped')) {
+      assert.deepEqual(store.findings(row.pr).map(({ severity }) => severity), kind === 'capped P0' ? ['blocking'] : []);
+      assert.doesNotMatch(check.output.text, /Rename helper|Retry loses saved position/u);
+    }
     if (kind === 'advisory') {
       const comment = writes.find(({ body }) => body.event === 'COMMENT').body;
       assert.deepEqual(comment.comments.map(({ body }) => body.split('\n')[1]), ['P2: Retry loses saved position']);
@@ -333,11 +339,21 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
 
   await writeFile(join(source, 'feature.txt'), 'second review\n');
   const followup = commit('Follow-up to reviewed head');
-  const prepareUpdate = (id, prior, { context = pr, allowDelta = true } = {}) => mirror.prepare(
-    { ...sameHead, head_sha: followup, run_id: id }, context, [], prior, null, null, allowDelta);
+  const prepareUpdate = (id, prior, { context = pr, allowDelta = true, verifyPriorOnly } = {}) => mirror.prepare(
+    { ...sameHead, head_sha: followup, run_id: id }, context, [], prior, null, null, allowDelta, false, { verifyPriorOnly });
   const delta = await prepareUpdate('delta', original);
   assert.equal(delta.review_route.scope, 'delta');
   assert.deepEqual(delta.review_route.full_review, { head_sha: current, thinking: 'high' });
+  for (const allowDelta of [false, true]) {
+    const run = `capped-${allowDelta}`;
+    await prepareUpdate(run, original, { allowDelta, verifyPriorOnly: true });
+    const metadata = JSON.parse(await readFile(join(root, 'work', run, 'metadata.json'), 'utf8'));
+    const prompt = await readFile(join(root, 'work', run, 'repo', 'review', 'prompt.md'), 'utf8');
+    assert.equal(metadata.verifyPriorOnly, true);
+    assert.match(prompt, allowDelta ? /Read review\/delta\.patch first/u : /Read review\/diff\.patch first/u);
+    assert.match(prompt, /Verify every supplied prior blocker; do not start a fresh audit/u);
+    assert.doesNotMatch(prompt, /audit the full current PR|On round 1/u);
+  }
   await t.test('a published origin mismatch forces full review after replay', async (t) => {
     const ledger = new Store(':memory:');
     t.after(() => ledger.close());

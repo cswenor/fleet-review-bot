@@ -16,7 +16,8 @@ import { invalidateInformational } from './informational-cache.mjs';
 import { prepareInOrder } from './read-preparation.mjs';
 import { withGitHubPriority, withGitHubReplayBudget } from './github-budget.mjs';
 import { githubRequestRejected } from './github-app.mjs';
-import { matchesReviewRoute } from './transcript.mjs';
+import { findingKey, matchesReviewRoute } from './transcript.mjs';
+import { ROUND_CAP, substantiveHeads } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
 import { SHADOW_REVIEW } from './identity.mjs';
 
@@ -1108,11 +1109,15 @@ export class Scheduler {
           && !this.pendingCancels.has(row.id) && !this.pendingCommentRereview(row);
       };
       if (!currentPreparation()) return;
+      const verifyPriorOnly = !SHADOW_REVIEW && substantiveHeads(this.store, row.pr).length >= ROUND_CAP;
       const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince,
         sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
         reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
-          && ledgerMatches(previousReport), settledBaseline);
+          && ledgerMatches(previousReport), settledBaseline, verifyPriorOnly ? {
+          verifyPriorOnly, knownFindingKeys: this.store.all(
+            'SELECT file,category,title,scenario FROM findings WHERE pr=?', row.pr).map(findingKey),
+        } : undefined);
       workspacePrepared = true;
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
@@ -1382,6 +1387,9 @@ export class Scheduler {
         return false;
       });
     }
+    if (this.#uncappedResultAfterCap(row, review)) {
+      return this.serialize(() => this.fail(row, 'review_policy_changed', true));
+    }
     this.store.publicationIntent(row, review);
     // Full intent is durable independently of the serialized publisher backlog.
     await this.releaseRun(row);
@@ -1633,9 +1641,14 @@ export class Scheduler {
       if (this.shepherd) this.statusDue.add(row.pr);
     });
   }
+  #uncappedResultAfterCap(row, review) {
+    return !SHADOW_REVIEW && review.result.pass && !review.verifyPriorOnly && !review.carried_forward_from
+      && substantiveHeads(this.store, row.pr).length >= ROUND_CAP;
+  }
   async #publishNow(row, review) {
     const guard = () => this.checkpoint(row, review);
     await guard();
+    if (this.#uncappedResultAfterCap(row, review)) return this.fail(row, 'review_policy_changed', true);
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();
     if (review.carry?.kind === 'deferral_settlement') return this.fail(row, 'review_policy_changed', true);
@@ -1836,15 +1849,34 @@ export class Scheduler {
           cause: sanitize(error.message, { secrets: this.publisher?.secrets ?? [], limit: 1000 }) });
       }
     }
-    if (!this.mergeLaneEnabled) return;
-    // Scheduling hints only; the lane still re-reads every native safety fence.
-    this.laneCandidates = open.filter((pr) => {
-      if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main'
-        || pr.head?.repo?.full_name !== this.github.repo || !mergeGate(pr).pass) return false;
-      const row = this.store.latest(pr.number, pr.head.sha);
-      return row?.status === 'completed' && this.store.approvalForReview(row.id)?.outcome === 'approved';
-    });
-    if (!hadActiveLane && unresolved.size === 0) await withRequestPhase('lane', null, () => this.advanceMergeLane(open));
+    if (this.mergeLaneEnabled) {
+      // Scheduling hints only; the lane still re-reads every native safety fence.
+      this.laneCandidates = open.filter((pr) => {
+        if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main'
+          || pr.head?.repo?.full_name !== this.github.repo || !mergeGate(pr).pass) return false;
+        const row = this.store.latest(pr.number, pr.head.sha);
+        return row?.status === 'completed' && this.store.approvalForReview(row.id)?.outcome === 'approved';
+      });
+      if (!hadActiveLane && unresolved.size === 0) await withRequestPhase('lane', null, () => this.advanceMergeLane(open));
+    }
+    if (!SHADOW_REVIEW) await withGitHubPriority('presentation', () => this.#reconcileRoundCaps(open));
+  }
+  async #reconcileRoundCaps(open) {
+    for (const pr of open) {
+      if (this.mode === 'off' || this.now() < this.github?.retryAt) return;
+      if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main' || pr.head?.repo?.full_name !== this.github.repo
+        || this.frozenCarrier(pr.number)) continue;
+      if (this.store.get('SELECT comment_id FROM round_cap_notices WHERE pr=?', pr.number)?.comment_id
+        || substantiveHeads(this.store, pr.number).length < ROUND_CAP) continue;
+      try {
+        const sent = await withRequestPhase('round_cap', pr.number, () =>
+          this.publisher.publishRoundCap(pr.number, this.presentationGuard(pr)));
+        if (!sent) this.log({ event: 'round_cap_notice_unresolved', pr: pr.number });
+      } catch (error) {
+        if (this.deferBudget(error, pr.number, 'round_cap')) return;
+        if (error.message !== 'publication_cancelled') this.log({ event: 'round_cap_notice_failed', pr: pr.number });
+      }
+    }
   }
   deferBudget(error, pr, step) {
     if (error?.code !== 'github_budget_deferred') return false;
