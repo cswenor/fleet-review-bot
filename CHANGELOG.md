@@ -2,7 +2,17 @@
 
 ## Unreleased
 
-- When the bot records a runner loss, including when it finds the runner already missing at startup, `codex-review` marks the original check failed so that attempt cannot satisfy branch protection. If GitHub cannot accept the update, the bot retries it even after a restart. The single automatic same-head retry uses its own check. Other interrupted reviews recovered at startup also fail the original check rather than marking it neutral.
+## 0.2.12
+
+- **Before upgrading, let all pending legacy review carries finish publishing.** For any head whose carry was still pending at upgrade, post `/rereview` after the carry finishes and wait for a fresh passing review of the current head before merging. Do not rely on the recovered success (#77).
+- When the bot records a runner loss, including when it finds the runner already missing at startup, `codex-review` marks the original check failed so that attempt cannot satisfy branch protection. If GitHub cannot accept the update, the bot retries it even after a restart. The single automatic same-head retry uses its own check. Other interrupted reviews recovered at startup also fail the original check rather than marking it neutral (#112, #113).
+- After two runner losses on the same head, automatic reviews and GitHub check reruns no longer restart that head. Use an authorized `/rereview` or push a new head (#114).
+- Delayed push notifications for an older head no longer cancel or block approval for a different head. The bot checks which head is current before acting on the notification (#115).
+- If GitHub does not confirm creation of a replacement review check, the bot looks for the original check instead of posting another one. The lookup window survives restarts. After five minutes, a successful lookup that still finds no check fails the attempt and stops automatic same-head retries. Push a new head or use an authorized `/rereview` (#117).
+- A temporary failure to read the PR before starting a replacement review defers the review instead of canceling it. The retry can reuse its queued check; a live read that confirms the PR is no longer eligible can still cancel it (#118, #119, #120).
+- If a replacement cannot start after attaching a check, the bot fails that check rather than leaving it pending or marking it neutral (#121).
+- If a runner is lost on the second attempt after a retry for changed PR context, an eligible push notification for that same PR and head waits for the failed check update without using a delivery attempt. It then goes through the normal live approval path. Other webhook paths and periodic approval reconciliation do not wait (#122, #124).
+- A push notification for the already queued head no longer reschedules an explicit review request, including one waiting after a failed attempt (#123).
 
 ## 0.2.11
 
