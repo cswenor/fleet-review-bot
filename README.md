@@ -54,6 +54,9 @@ PR comments or reviews, `app-approval`, or merge-group checks. Do not make the
 shadow check required or switch an existing reviewer with populated state to
 shadow mode. Confirm any aggregate gate ignores the new check and producer
 before enabling it on a live repository.
+If a shadow check submission remains unconfirmed after reconciliation, that
+head is not reviewed again: a late check may still appear. A new head can
+be reviewed normally.
 
 If GitHub rejects the update to a historical cancellation check with HTTP 422,
 the bot starts and processes other checks. `/health` returns 503 and lists the

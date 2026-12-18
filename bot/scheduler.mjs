@@ -486,12 +486,12 @@ export class Scheduler {
     return this.store.get(`SELECT 1 FROM reviews AS lost
       LEFT JOIN reviews AS prior ON prior.id=(SELECT id FROM reviews WHERE pr=lost.pr AND id<lost.id ORDER BY id DESC LIMIT 1)
       WHERE lost.pr=? AND lost.head_sha=? AND lost.base_ref='main' AND lost.id>?
-        AND lost.status='failed' AND lost.attempt=2
-        AND (lost.reason='queued_check_unconfirmed' OR (
-          lost.reason IN ('runner_lost', 'runner_lost_terminal_pending')
+        AND lost.status='failed'
+        AND ((lost.reason='queued_check_unconfirmed' AND (lost.attempt=2 OR ?)) OR (
+          lost.attempt=2 AND lost.reason IN ('runner_lost', 'runner_lost_terminal_pending')
           AND prior.head_sha=lost.head_sha AND prior.base_ref=lost.base_ref
           AND prior.status='failed' AND prior.attempt=1 AND prior.reason IN ('runner_lost', 'runner_lost_terminal_pending')))
-      LIMIT 1`, pr, head, afterReviewId);
+      LIMIT 1`, pr, head, afterReviewId, Number(SHADOW_REVIEW));
   }
   #mootBoundRerequests(row, now) {
     this.store.run(`UPDATE rerequests SET moot_at=? WHERE pr=? AND head_sha=?
@@ -620,7 +620,11 @@ export class Scheduler {
     if (this.frozenCarrier(pr)) return;
     const row = this.store.active(pr);
     if (row) this.store.update(row.id, { status: 'cancelled', reason, conclusion: 'cancelled', finished_at: this.now(),
-      result_json: JSON.stringify({ ...JSON.parse(row.result_json ?? '{}'), cancellation_terminal_pending: { retry_at: 0 } }) });
+      // A shadow check is born terminal. Its own create guard can cancel this
+      // review; cancellation must not join that create to perform a check write.
+      ...(SHADOW_REVIEW ? {} : {
+        result_json: JSON.stringify({ ...JSON.parse(row.result_json ?? '{}'), cancellation_terminal_pending: { retry_at: 0 } }),
+      }) });
     try {
       if (!row) { await this.resumeCancellationTerminals(pr); return; }
       if (['running', 'publishing'].includes(row.status) && row.run_id) {
@@ -1955,7 +1959,8 @@ export class Scheduler {
       if (active) await this.cancel(pr.number, 'superseded');
       step = 'inspection';
       const stored = this.store.get(`SELECT * FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
-        AND (status='completed' OR (status='failed' AND attempt>=2)) ORDER BY id DESC LIMIT 1`, pr.number, pr.head.sha);
+        AND (status='completed' OR (status='failed' AND (attempt>=2 OR (? AND reason='queued_check_unconfirmed'))))
+        ORDER BY id DESC LIMIT 1`, pr.number, pr.head.sha, Number(SHADOW_REVIEW));
       const review = stored?.status === 'completed' && stored.result_json ? JSON.parse(stored.result_json) : null;
       if (!stored) {
         step = 'enqueue';

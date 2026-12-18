@@ -11,6 +11,7 @@ delete process.env.BUILDER_BOT_USER_ID;
 delete process.env.REVIEW_APPROVERS;
 const { Publisher } = await import('./publish.mjs');
 const { Store } = await import('./store.mjs');
+const { Scheduler } = await import('./scheduler.mjs');
 const { createWebhookServer } = await import('./server.mjs');
 const { REPOSITORY, REVIEW_APP_ID } = await import('./identity.mjs');
 
@@ -23,6 +24,63 @@ function fixture(t) {
     priorFindingIds: [], findings: [{ id: 'F1', status: 'new', severity: 'blocking' }] };
   return { store, row, review };
 }
+
+function schedulerFixture(t) {
+  const { store, row, review } = fixture(t);
+  let now = 1000000;
+  const pr = { number: row.pr, state: 'open', draft: false, head: { sha: head, repo: { full_name: REPOSITORY } },
+    base: { ref: 'main' } };
+  const writes = [];
+  const github = { repo: REPOSITORY, appId: REVIEW_APP_ID, paginate: async () => [],
+    request: async (method, path, body, guard, options) => {
+      if (method === 'GET') return pr;
+      await guard();
+      options.onDispatch();
+      writes.push(body);
+      throw new Error('github_timeout');
+    } };
+  const publisher = new Publisher({ github, store, now: () => now });
+  const scheduler = new Scheduler({ github, publisher, store, now: () => now, mode: 'shadow',
+    mergeLaneEnabled: false, mergeBatchEnabled: false });
+  store.update(row.id, { status: 'publishing', result_json: JSON.stringify(review) });
+  return { store, row, review, pr, github, writes, scheduler, advance: (elapsed) => { now += elapsed; } };
+}
+
+test('closing a PR during shadow check lookup cancels without stalling serialized work', { timeout: 1000 }, async t => {
+  const f = schedulerFixture(t);
+  f.github.paginate = async () => {
+    f.pr.state = 'closed';
+    return [];
+  };
+  const completion = f.scheduler.serialize(() => f.scheduler.publishNow(f.store.review(f.row.id), f.review));
+  const next = f.scheduler.serialize(() => f.store.review(f.row.id));
+  await assert.rejects(completion, /publication_cancelled/u);
+  const cancelled = await next;
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.reason, 'closed');
+  assert.deepEqual(f.writes, []);
+});
+
+test('expired attempt-one shadow POST cannot trigger a new review on the same head', async t => {
+  const f = schedulerFixture(t);
+  const publish = () => f.scheduler.publishNow(f.store.review(f.row.id), f.review);
+  await assert.rejects(publish(), /queued_check_reconciliation_pending/u);
+  f.advance(3600000);
+  await publish();
+  const failed = f.store.review(f.row.id);
+  assert.deepEqual([failed.attempt, failed.status, failed.reason], [1, 'failed', 'queued_check_unconfirmed']);
+  await f.scheduler.reconcileReview(f.pr);
+  assert.equal(f.store.active(f.row.pr), undefined);
+  assert.equal(await f.scheduler.enqueue({ pr: f.row.pr, head_sha: head, base_ref: 'main', due: 0,
+    reason: 'synchronize' }), null);
+  const replay = f.store.recordRerequest('late-shadow-rerequest', head, 0);
+  assert.equal(await f.scheduler.queueRerequest(f.store.bindRerequest(replay.id, f.row.pr, { verified: true })), false);
+  const newHead = 'b'.repeat(40);
+  f.pr.head.sha = newHead;
+  await f.scheduler.reconcileReview(f.pr);
+  assert.equal(f.store.active(f.row.pr).head_sha, newHead);
+  assert.equal(f.writes.length, 1);
+});
 
 test('publishes the measured blocker only as one final neutral shadow check', async t => {
   const { store, row, review } = fixture(t);
