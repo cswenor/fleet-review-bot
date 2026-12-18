@@ -5689,7 +5689,7 @@ for (const [phase, outcome] of [
       assert.equal(failed.status, 'failed');
       assert.equal(failed.check_run_id, check.id);
       assert.equal(check.status, 'completed');
-      assert.equal(check.conclusion, 'neutral');
+      assert.equal(check.conclusion, 'failure');
       assert.deepEqual(f.calls, []);
       return;
     }
