@@ -17,7 +17,7 @@ const { REPOSITORY, REVIEW_APP_ID } = await import('./identity.mjs');
 const { scoreVerdict } = await import('./verdict.mjs');
 
 const head = 'a'.repeat(40);
-const measurement = ({ output }) => JSON.parse(output.summary.split('\n\nshadow-measurement-v1: ')[1]);
+const measurement = ({ output }) => JSON.parse(output.summary.split('\n\nshadow-measurement-v2: ')[1]);
 function fixture(t, attempt = 1) {
   const store = new Store(':memory:');
   t.after(() => store.close());
@@ -85,9 +85,11 @@ test('shadow close/reopen writes only neutral measurements with distinct attempt
   assert.equal(newer.conclusion, 'neutral');
   assert.notEqual(newer.external_id, older.external_id);
   assert.deepEqual(measurement(older), { pr: 1, head_sha: head, attempt_nonce: older.external_id,
-    verdict: 'block', blocking_finding_count: 1, round_index: 1 });
+    verdict: 'block', blocking_finding_count: 1, round_index: 1,
+    blocking_findings: [{ id: 'F1', severity: 'blocking', title: 'Other' }], blocking_findings_truncated: false });
   assert.deepEqual(measurement(newer), { pr: 1, head_sha: head, attempt_nonce: newer.external_id,
-    verdict: 'approve', blocking_finding_count: 0, round_index: 2 });
+    verdict: 'approve', blocking_finding_count: 0, round_index: 2,
+    blocking_findings: [], blocking_findings_truncated: false });
 });
 
 test('expired lookup republishes the already-computed replacement verdict after a lost POST', async t => {
@@ -134,8 +136,18 @@ test('shadow distinguishes unscored judge receipts from scored ambiguity', async
   }
 });
 
-test('publishes the measured blocker only as one final neutral shadow check', async t => {
+test('publishes measured blockers only as one final neutral shadow check', async t => {
   const { store, row, review } = fixture(t);
+  const [current, omitted, rejected, resolved, advisory] = store.saveFindings(row, [
+    { severity: 'blocking', category: 'correctness', title: 'Token in ``const token = `fixture-only` ``\nprivate excerpt' },
+    { severity: 'blocking', category: 'contract', title: 'Dropped retry' },
+    { severity: 'blocking', category: 'security', title: 'Incorrect access decision' },
+    { severity: 'blocking', category: 'correctness', title: 'Fixed retry' },
+    { severity: 'P2', category: 'test', title: 'Missing coverage' },
+  ].map(finding => ({ ...finding, status: 'new', file: 'private-path.mjs', line: 7, scenario: 'private scenario' })));
+  review.findings = [current, { ...rejected, status: 'resolved', category: 'test', title: 'Rejected replacement' },
+    { ...resolved, status: 'resolved' }, advisory];
+  review.unverifiedResolvedIds = [rejected.id];
   const writes = [];
   const github = { repo: REPOSITORY, paginate: async () => [],
     async request(method, path, body, guard, options) {
@@ -157,7 +169,39 @@ test('publishes the measured blocker only as one final neutral shadow check', as
   assert.match(writes[0].body.output.summary, /Verdict: block\..*would conclude: failure\./su);
   const record = measurement(writes[0].body);
   assert.deepEqual(record, { pr: 1, head_sha: head, attempt_nonce: writes[0].body.external_id,
-    verdict: 'block', blocking_finding_count: 1, round_index: 1 });
+    verdict: 'block', blocking_finding_count: 3, round_index: 1,
+    blocking_findings: [
+      { id: current.id, severity: 'blocking', category: 'correctness', title: 'Correctness defect' },
+      { id: rejected.id, severity: 'blocking', category: 'security', title: 'Security defect' },
+      { id: omitted.id, severity: 'blocking', category: 'contract', title: 'Contract defect' },
+    ],
+    blocking_findings_truncated: false });
+  assert.doesNotMatch(writes[0].body.output.summary, /fixture-only|Rejected replacement|private (?:excerpt|scenario)|private-path/u);
+});
+
+test('shadow budgets serialized UTF-8 bytes and retains the total for truncated findings', async t => {
+  const { store, row, review } = fixture(t);
+  const writes = [];
+  const github = { repo: REPOSITORY, paginate: async () => [], async request(method, path, body, guard, options) {
+    await guard();
+    options.onDispatch();
+    writes.push(body);
+    return { id: 20 };
+  } };
+  review.findings = Array.from({ length: 1000 }, (_, i) => ({
+    id: `F${i + 1}`, severity: 'blocking', status: 'new', category: 'data_integrity',
+  }));
+  await new Publisher({ github, store }).completed(row, review, '');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].conclusion, 'neutral');
+  assert.ok(Buffer.byteLength(writes[0].output.summary) <= 65000);
+  const record = measurement(writes[0]);
+  assert.equal(record.blocking_finding_count, 1000);
+  assert.equal(record.blocking_findings_truncated, true);
+  assert.ok(record.blocking_findings.length > 0 && record.blocking_findings.length < 1000);
+  assert.deepEqual(record.blocking_findings.map(({ id }) => id),
+    review.findings.slice(0, record.blocking_findings.length).map(({ id }) => id));
+  assert.equal(record.blocking_findings[0].title, 'Data integrity defect');
 });
 
 test('lost final POST reply adopts the exact shadow receipt after restart, without reposting', async t => {

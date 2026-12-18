@@ -10,6 +10,32 @@ const CHECK_RECONCILE_INTERVAL_MS = 60000;
 const CHECK_RECONCILE_WINDOW_MS = 5 * CHECK_RECONCILE_INTERVAL_MS;
 const CHECK_CLEANUP_SCANS = 3;
 const CHECK_CLEANUP_INTERVAL_MS = 300000;
+const SHADOW_SUMMARY_MAX_BYTES = 65000;
+const SHADOW_FINDING_TITLES = new Map([
+  ['correctness', 'Correctness defect'],
+  ['security', 'Security defect'],
+  ['data_integrity', 'Data integrity defect'],
+  ['contract', 'Contract defect'],
+  ['test', 'Test defect'],
+  ['simplicity', 'Unnecessary complexity'],
+]);
+
+function shadowSummary(prose, record, blockers) {
+  const start = `${prose}\n\nshadow-measurement-v2: ${JSON.stringify(record).slice(0, -1)},"blocking_findings":[`;
+  const end = '],"blocking_findings_truncated":';
+  let remaining = SHADOW_SUMMARY_MAX_BYTES - Buffer.byteLength(start) - `${end}false}`.length;
+  const entries = [];
+  for (const { id, severity, category } of blockers.values()) {
+    // No reviewer prose or source excerpts in the public finding record.
+    const title = SHADOW_FINDING_TITLES.get(category);
+    const entry = JSON.stringify(title ? { id, severity, category, title } : { id, severity, title: 'Other' });
+    const cost = Buffer.byteLength(entry) + Number(entries.length > 0);
+    if (cost > remaining) break;
+    remaining -= cost;
+    entries.push(entry);
+  }
+  return `${start}${entries.join(',')}${end}${entries.length < blockers.size}}`;
+}
 
 export function rightSideLines(diff) {
   const lines = new Map();
@@ -332,20 +358,27 @@ export class Publisher {
       const reason = measurementReason ?? review.verdict?.reason ?? review.result.reasons?.[0];
       const summary = sanitize(`Advisory measurement only. Verdict: ${verdict}.\n`
         + `Normal review check would conclude: ${conclusion}.${reason ? `\nReason: ${reason}.` : ''}`,
-      { secrets: this.secrets });
+      { secrets: this.secrets, limit: 1024 });
       const knownIds = new Set(findings.map(({ id }) => id));
-      const blockingCount = findings.filter(({ severity, status }) => severity === 'blocking' && status !== 'resolved').length
-        + this.store.findings(row.pr, true).filter(({ id }) => !knownIds.has(id)).length;
+      const blockers = new Map();
+      for (const finding of findings) {
+        if (finding.severity === 'blocking' && finding.status !== 'resolved') blockers.set(finding.id, finding);
+      }
+      for (const finding of this.store.findings(row.pr, true)) {
+        // A rejected disposition can restore severity without restoring the
+        // original description. Prefer the open ledger entry for that ID.
+        if (blockers.has(finding.id) || !knownIds.has(finding.id)) blockers.set(finding.id, finding);
+      }
       await this.#ensureCheck(row, guard, (attempt) => {
         const { count } = this.store.get(`SELECT COUNT(*) AS count FROM reviews
           WHERE pr=? AND id<=? AND check_external_id IS NOT NULL`, attempt.pr, attempt.id);
-        const record = JSON.stringify({ pr: attempt.pr, head_sha: attempt.head_sha,
+        const record = { pr: attempt.pr, head_sha: attempt.head_sha,
           attempt_nonce: attempt.check_external_id, verdict,
-          blocking_finding_count: blockingCount, round_index: count,
-          ...(measurementReason && { reason: measurementReason }) });
+          blocking_finding_count: blockers.size, round_index: count,
+          ...(measurementReason && { reason: measurementReason }) };
         return { status: 'completed', conclusion: 'neutral', completed_at: new Date(this.now()).toISOString(),
           output: { title: `${REVIEW_CHECK_NAME} · PR #${attempt.pr} · ${attempt.head_sha.slice(0, 12)}`,
-            summary: `${summary}\n\nshadow-measurement-v1: ${record}` } };
+            summary: shadowSummary(summary, record, blockers) } };
       });
       return conclusion;
     }
