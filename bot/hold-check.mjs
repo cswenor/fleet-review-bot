@@ -6,6 +6,11 @@ const requireData = (condition, message) => {
   if (!condition) throw new Error(message);
 };
 
+class PolicyDenial extends Error {}
+const requirePolicy = (condition, message) => {
+  if (!condition) throw new PolicyDenial(message);
+};
+
 export function isUnbuiltQueueEntry(entry) {
   return entry?.state === 'QUEUED' && entry.headCommit === null;
 }
@@ -138,7 +143,7 @@ function snapshot(members) {
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
   signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, settleGroup = (resolve) => resolve(),
-  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure, onEvaluationError }) {
+  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure, onEvaluationError, onComplete }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -268,7 +273,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       if (signedVeto && number === pull.number
         && latest?.review.state === 'DISMISSED' && latest.review.commit_id === sha) confirmedVeto = true;
     }
-    requireData(approved, 'Missing configured Review App exact-head approval');
+    requirePolicy(approved, 'Missing configured Review App exact-head approval');
   };
   let stage = 'setup';
   let reason = 'evaluation_failed';
@@ -323,7 +328,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         }
       }
       // Check the page's hold metadata before rejecting its base or reading reviews.
-      requireData(!unsupportedBase, 'Shared head includes an unsupported App base branch');
+      requirePolicy(!unsupportedBase, 'Shared head includes an unsupported App base branch');
       for (let i = first; i < results.length; i++) await requireApproval(results[i].number, sharedHead);
       if (data.length < 100) return { pulls: results.sort((a, b) => a.number - b.number), bases: [...bases].sort() };
     }
@@ -342,7 +347,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       // A confirmed denial needs neither a reviewer lookup nor another PR read.
       requireData(context.eventName === 'pull_request_target' && Number.isSafeInteger(pull?.number)
         && typeof pull.base?.ref === 'string', 'Unsupported or incomplete PR event');
-      requireData(inspectAuthorityPull(pull, { number: pull.number, head: target, base: pull.base.ref }).pass,
+      requirePolicy(inspectAuthorityPull(pull, { number: pull.number, head: target, base: pull.base.ref }).pass,
         'PR is held, draft, or has an unticked Gate');
     }
     await resolveReviewer();
@@ -406,18 +411,18 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       if (reviewer && base !== 'main') {
         // Unsupported bases do not reach the authority reads below.
         observeNativeVeto(pull);
-        throw new Error('Configured App approval supports main only');
+        throw new PolicyDenial('Configured App approval supports main only');
       }
       const result = await livePull(pull.number, target, base);
-      requireData(result.pass, 'PR is held, draft, or has an unticked Gate');
-      requireData((await livePull(pull.number, target, base)).pass, 'PR changed during evaluation');
+      requirePolicy(result.pass, 'PR is held, draft, or has an unticked Gate');
+      requirePolicy((await livePull(pull.number, target, base)).pass, 'PR changed during evaluation');
     }
     // Commit statuses are SHA-scoped, not PR-scoped: another branch with this
     // head must not clear a held PR's failure. Reconcile all matching open PRs.
     reason = 'shared_head_unverified';
     const shared = await sharedHeadPulls();
     requireData(group || shared.pulls.some((candidate) => candidate.number === pull.number), 'Event PR missing from live membership');
-    requireData(shared.pulls.every((candidate) => candidate.pass), 'A PR sharing this head is held, draft, or has an unticked Gate');
+    requirePolicy(shared.pulls.every((candidate) => candidate.pass), 'A PR sharing this head is held, draft, or has an unticked Gate');
     if (!group) {
       // A PR branch may point directly at a synthetic queue commit. Its PR
       // event cannot grant that SHA authority without checking group members.
@@ -425,14 +430,17 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         const queued = await readQueue(github, repo, branch, observeQueuePage);
         if (branch === 'main') mainEntries = queued;
         syntheticAlias = queued.some((entry) => entry.headCommit?.oid === target);
-        requireData(!syntheticAlias, 'PR head aliases a synthetic queue head');
+        requirePolicy(!syntheticAlias, 'PR head aliases a synthetic queue head');
       }
     }
     // Preserve the final live read and its normal failure path, even after queue drift.
     requireData(JSON.stringify(shared) === JSON.stringify(await sharedHeadPulls()), 'Shared-head PR authority changed');
     // A missing built entry does not prove that the known queue ref is gone.
     // Only a group evaluation can grant success for a known synthetic head.
-    if (!group && isKnownSyntheticHead(target)) return false;
+    if (!group && isKnownSyntheticHead(target)) {
+      if (!headChanged) onComplete?.();
+      return false;
+    }
     if (headChanged) {
       // A drift-only denial reuses the already validated queue read.
       entries = mainEntries;
@@ -440,7 +448,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     }
     stage = 'publish';
     reason = 'evaluation_failed';
-    await status(target, 'success', 'Live hold, draft, and Gate checks passed');
+    if (await status(target, 'success', 'Live hold, draft, and Gate checks passed') !== false) onComplete?.();
     return true;
   } catch (error) {
     onEvaluationError?.(error);
@@ -449,8 +457,9 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage, reason, group_head: target,
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
-    await status(target, 'failure', 'Hold gate blocked or live membership could not be verified',
-      diagnostic, syntheticAlias, confirmedVeto);
+    const denied = await status(target, 'failure', 'Hold gate blocked or live membership could not be verified',
+      diagnostic, syntheticAlias, confirmedVeto) !== false;
+    let invalidationFailed = false;
     if (!group && (base || reviewApp)) {
       // Hold-only callers retain conservative base-wide revocation. When App
       // approvals are required, ordinary unapproved PRs are expected: revoke
@@ -479,12 +488,15 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
           await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required', undefined, true);
         }
       } catch (invalidationError) {
+        invalidationFailed = true;
         onEvaluationError?.(invalidationError);
         core.error(`Queue authority could not be fully invalidated: ${invalidationError.message}`,
           { number: pull.number, head: target });
       }
     }
     core.setFailed(error.message);
+    // A fail-closed check is not proof the authority reads completed.
+    if (error instanceof PolicyDenial && denied && !headChanged && !invalidationFailed) onComplete?.();
     return false;
   }
 }

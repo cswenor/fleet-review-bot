@@ -267,13 +267,13 @@ export class ApprovalGate {
 
   async evaluate(eventName, payload, {
     noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, onHeadVerified, onInitialListFailure,
-    onEvaluationError,
+    onEvaluationError, onComplete,
   } = {}) {
     let failed = false;
     let groupVerified = false;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
-    const pass = await runHoldCheck({ github: this.adapter, onInitialListFailure, onEvaluationError,
+    const pass = await runHoldCheck({ github: this.adapter, onInitialListFailure, onEvaluationError, onComplete,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.#protectsSyntheticHead(sha),
@@ -347,6 +347,7 @@ export class ApprovalGate {
   async delivery(event, payload, chargeRevocationAttempt, bound) {
     if (payload.repository?.full_name !== this.github.repo) return;
     let receipt;
+    let complete = false;
     let persistenceFault;
     const notePersistenceFault = bound && ((error) => {
       if (error?.code === 'ERR_SQLITE_ERROR') persistenceFault ??= error;
@@ -398,11 +399,13 @@ export class ApprovalGate {
         chargeRevocationAttempt?.();
         if (nativeAction && pr?.number !== number) throw new Error('Mismatched approval-gate PR identity');
         head = pr?.head?.sha ?? head;
-        if (bound) receipt = {
-          pr: pr?.number, head: pr?.head?.sha,
-          kind: pr?.number !== number || !SHA.test(pr?.head?.sha) ? 'incomplete'
-            : pr.number !== bound.pr || pr.head.sha !== bound.head ? 'drift' : 'complete',
-        };
+        if (bound) {
+          receipt = { pr: pr?.number, head: pr?.head?.sha, kind: 'incomplete' };
+          if (receipt.pr !== number || receipt.pr !== bound.pr || !SHA.test(receipt.head)) return receipt;
+          // The scheduler may confirm a stale event independently. A Gate
+          // evaluation of the alternate SHA says nothing about the bound SHA.
+          if (receipt.head !== bound.head) return { ...receipt, kind: 'different-head' };
+        }
         if (pr.state === 'open') {
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
             signedVeto: dismissed || held,
@@ -416,6 +419,7 @@ export class ApprovalGate {
             } } : undefined,
             onPullHeadChanged: noteChangedHead,
             onEvaluationError: notePersistenceFault,
+            onComplete: bound && (() => { complete = true; }),
           });
           if (persistenceFault) throw persistenceFault;
         }
@@ -496,8 +500,10 @@ export class ApprovalGate {
     }
     if (receiptRevocationError) throw receiptRevocationError;
     if (bound) {
-      if (receipt?.kind === 'complete' && (changedHead || lateChangedHead)) receipt.kind = 'drift';
-      return receipt ?? { kind: 'incomplete' };
+      if (!receipt) return { kind: 'incomplete' };
+      if (changedHead || lateChangedHead) receipt.kind = 'drift';
+      else if (complete) receipt.kind = 'complete';
+      return receipt;
     }
   }
 

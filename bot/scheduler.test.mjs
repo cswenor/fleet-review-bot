@@ -2646,6 +2646,7 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
   const settledBackoff = scenario === 'settled-backoff';
   const approvalReserve = scenario === 'approval-reserve', admissionReserve = scenario === 'admission-reserve';
   const evaluationReserve = scenario === 'evaluation-reserve';
+  if (evaluationReserve) Object.assign(pr, { body: '', labels: [] });
   const settledWithBudgetHold = settledBackoff || approvalReserve || admissionReserve || evaluationReserve;
   const started = Promise.withResolvers(), unavailable = Promise.withResolvers();
   const lostAt = f.scheduler.now();
@@ -2716,7 +2717,7 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
   };
   const makeGate = (store) => {
     const gate = new ApprovalGate({ github, store, now: f.scheduler.now });
-    gate.evaluate = async () => { approvalChecks++; };
+    gate.evaluate = async (_event, _payload, { onComplete }) => { approvalChecks++; onComplete?.(); };
     return gate;
   };
   const queueExplicit = async () => {
@@ -3349,11 +3350,12 @@ test('bound replay joins the in-progress PATCH without spending the owner’s re
   assert.equal(f.store.active(pr.number).check_run_id, 702);
 });
 
-test('bound Gate replay requires a matching, drift-free head before checkpoint or consumption', async (t) => {
-  for (const stage of ['held', 'settled', 'covered']) for (const driftRead of [1, 2]) {
-    await t.test(`${stage}, alternate head at PR read ${driftRead}`, async (t) => {
+test('bound Gate replay requires complete exact-head authority before checkpoint or admission', async (t) => {
+  for (const stage of ['held', 'settled', 'covered']) for (const change of ['first', 'during', 'closed', 'superseded']) {
+    await t.test(`${stage}, ${change}`, async (t) => {
       const f = await fixture(t, { mergeLaneEnabled: false });
       const { pr } = nativeApprovalFixture(f);
+      Object.assign(pr, { body: '', labels: [] });
       const now = f.scheduler.now;
       const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
         attempt: 2, reason: 'runner_lost', due: now() }, now());
@@ -3371,9 +3373,12 @@ test('bound Gate replay requires a matching, drift-free head before checkpoint o
           const path = new URL(url).pathname;
           if (method === 'GET' && path.endsWith('/pulls/1')) {
             reads++;
-            // The PR returns to H once B has been evaluated (or detected mid-evaluation).
-            wireHead = drift && (reads === driftRead || driftRead === 1 && !gateWrites.includes(other.head.sha))
-              ? other : pr;
+            wireHead = pr;
+            if (drift) {
+              if (change === 'superseded' || change === 'first' && reads === 1 || change === 'during' && reads === 2) {
+                wireHead = other;
+              } else if (change === 'closed' && reads === 2) wireHead = { ...pr, state: 'closed' };
+            }
             return Response.json(wireHead);
           }
           if (method === 'GET' && path.includes('/commits/')) return Response.json({ check_runs: [] });
@@ -3387,7 +3392,7 @@ test('bound Gate replay requires a matching, drift-free head before checkpoint o
           const id = method === 'POST' ? checks.size + 700 : Number(path.split('/').at(-1));
           const receipt = { ...checks.get(id), ...write, id, app: { id: github.appId } };
           checks.set(id, receipt);
-          if (receipt.name === 'fleet-app-approval' && receipt.status === 'completed') gateWrites.push(receipt.head_sha);
+          if (receipt.name === 'app-approval' && receipt.status === 'completed') gateWrites.push(receipt.head_sha);
           return Response.json(receipt);
         } });
       github.cachedToken = { token: 'fixture-token', expiresAt: now() + 3600000 };
@@ -3402,12 +3407,19 @@ test('bound Gate replay requires a matching, drift-free head before checkpoint o
           base_ref: 'main', reason: 'comment_rereview', due: now() + 50000 }, now());
       }
       reads = 0;
+      gateWrites.length = 0;
       drift = true;
       await f.scheduler.processDelivery('bound');
       const delivery = () => f.store.get("SELECT state,attempts,held_approval_done FROM deliveries WHERE id='bound'");
-      assert.deepEqual({ ...delivery() }, { state: 'received', attempts: 0, held_approval_done: Number(stage !== 'held') });
+      const retired = change === 'superseded' && stage !== 'held';
+      assert.deepEqual({ ...delivery() }, { state: retired ? 'processed' : 'received', attempts: 0,
+        held_approval_done: Number(stage !== 'held') });
       assert.equal(f.store.active(pr.number)?.id, covered?.id);
-      assert.ok(reads >= driftRead);
+      if (change === 'first' || change === 'superseded') {
+        assert.deepEqual(gateWrites, [], 'an alternate initial head is not evaluated');
+        assert.equal(reads, stage === 'held' ? 1 : 2);
+      } else assert.ok(reads >= 2);
+      if (retired) return;
 
       drift = false;
       f.setNow(now() + 15000);

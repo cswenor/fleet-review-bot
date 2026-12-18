@@ -397,8 +397,14 @@ export class Scheduler {
           const pr = payload.pull_request;
           const expected = { pr: pr?.number ?? payload.number, head: pr?.head?.sha };
           const approval = await this.approvalGate.delivery(delivery.event, payload, undefined, expected);
-          if (blocked || approval?.kind !== 'complete'
-            || approval.pr !== expected.pr || approval.head !== expected.head) return 'deferred';
+          if (blocked || approval?.pr !== expected.pr) return 'deferred';
+          if (approval.kind === 'different-head' && !held) {
+            const live = await withRequestPhase('deliveries', expected.pr, () => this.#readReviewPr(expected.pr));
+            // B only retires H when it is also observed by admission. Never
+            // use B's observation to admit H if the PR has since returned to H.
+            return !blocked && live.number === expected.pr && live.head?.sha === approval.head ? 'consumed' : 'deferred';
+          }
+          if (approval.kind !== 'complete' || approval.head !== expected.head) return 'deferred';
         }
         if (held) {
           this.store.run('UPDATE deliveries SET held_approval_done=1 WHERE id=?', delivery.id);
