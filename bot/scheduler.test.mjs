@@ -1447,6 +1447,52 @@ for (const canonical of [false, true]) {
     assert.equal(f.store.review(row.id).result_json.includes('durable diff'), false, 'completed evidence drops the publication-only diff');
   });
 }
+for (const refused of [true, false]) {
+  test(`${refused ? 'provider refusal' : 'empty source review'} completes its check without a verdict`, async t => {
+    const f = await fixture(t);
+    const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    const run_id = `${row.id}-cccccccccccc-12345678`;
+    const running = f.store.update(row.id, { status: 'running', run_id, check_run_id: 44, started_at: 920000 });
+    const publishing = f.store.executionExited(running, { state: 'exited', exitCode: 0 });
+    const sessionsRoot = join(f.root, 'sessions'), workRoot = join(f.root, 'work');
+    const sessionDir = join(sessionsRoot, run_id), work = join(workRoot, run_id);
+    const reviewDir = join(work, 'repo', 'review');
+    await mkdir(sessionDir);
+    await mkdir(reviewDir, { recursive: true });
+    const { policy, review_route } = verdictReport(f);
+    await Promise.all([
+      writeFile(join(work, 'metadata.json'), JSON.stringify({ policy, review_route })),
+      writeFile(join(reviewDir, 'inspection.json'), '{}'),
+      writeFile(join(reviewDir, 'pr.json'), '{"title":"Change"}'),
+      writeFile(join(reviewDir, 'prior-findings.json'), '{"findings":[],"replies":[]}'),
+      writeFile(join(reviewDir, 'diff.patch'), ''),
+      writeFile(join(sessionDir, 'fixture.jsonl'), refused ? JSON.stringify({ type: 'message', message: {
+        role: 'assistant', provider: 'openai-codex', model: 'gpt-6.2-sol', stopReason: 'error',
+        errorMessage: 'Codex response failed: scrubbed diagnostic (code=cyber_policy)', content: [],
+      } }) + '\n' : ''),
+    ]);
+    f.scheduler.mirror = new Mirror({ github: f.github, workRoot, sessionsRoot });
+    f.scheduler.publisher = new Publisher({ store: f.store, github: f.github, now: f.scheduler.now });
+    const pull = await f.github.request();
+    const writes = [];
+    f.github.request = async (method, path, body) => {
+      if (method === 'GET') return pull;
+      writes.push([method, path, body]);
+    };
+    f.scheduler.verdict.evaluate = async () => assert.fail('failed source cannot reach the judge');
+    f.scheduler.approval = { run: async () => assert.fail('failed source cannot approve') };
+    await f.scheduler.pollNow(publishing);
+    const completed = f.store.review(row.id);
+    assert.equal(completed.status, 'completed');
+    assert.equal(JSON.parse(completed.verdict_json), null);
+    assert.equal(f.store.findings(row.pr).length, 0);
+    assert.deepEqual(writes.map(([method, path]) => [method, path]),
+      [['PATCH', `/repos/${f.github.repo}/check-runs/44`]]);
+    const check = writes[0][2];
+    assert.equal(check.conclusion, refused ? 'failure' : 'neutral');
+    assert.equal(check.output.summary.startsWith('provider refused; no review performed'), refused);
+  });
+}
 test('newer head cancels running reviewer and its check', async (t) => {
   const f = await fixture(t);
   const old = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'opened' });

@@ -38,6 +38,8 @@ const inspectionFixture = (paths) => {
 };
 const classify = (session, extra = {}) => classifyRun({ session, stdout: '', exitCode: 0,
   signal: null, headSha: sha, ...inspectionFixture(['src/example.mjs']), ...extra });
+const nativeCodexPayload = (part) => ({ type: 'openaiResponsesHistory', provider: 'openai-codex', dt: true,
+  items: [{ type: 'message', role: 'assistant', status: 'completed', content: [part] }] });
 test('normal and fallback receipts derive served model from successful assistant usage', () => {
   for (const fallback of [false, true]) {
     const session = parseSession(fixture({ fallback }));
@@ -48,6 +50,38 @@ test('normal and fallback receipts derive served model from successful assistant
     assert.equal(session.id, 'review-session');
     if (fallback) assert.equal(session.modelChanges[1].role, 'fallback');
   }
+});
+test('positive provider refusals survive a later valid review on the same route', () => {
+  const assistant = (message) => ({ type: 'message', message: { role: 'assistant',
+    provider: 'openai-codex', model: 'gpt-6.2-sol', stopReason: 'error', content: [], ...message } });
+  const fixtures = [
+    { type: 'custom', customType: 'provider_refusal', data: {
+      provider: 'openai-codex', model: 'gpt-6.2-sol', stopType: 'refusal',
+    } },
+    assistant({ provider: 'anthropic', model: 'claude-opus-5-5', stopDetails: { type: 'refusal' } }),
+    assistant({ stopReason: 'stop', stopDetails: { type: 'sensitive' } }),
+    assistant({ errorMessage: 'Codex error event: request denied (code=cyber_policy, status=failed)' }),
+    assistant({ errorMessage: 'Codex response failed: This content was flagged for possible cybersecurity risk.' }),
+    assistant({ stopReason: 'stop', providerPayload: nativeCodexPayload({ type: 'refusal', refusal: 'fixture' }) }),
+  ];
+  for (const event of fixtures) {
+    const session = parseSession(rewriteFixture((entries) => entries.splice(-2, 0, event),
+      { fallback: event.message?.provider === 'anthropic' }));
+    assert.deepEqual(classify(session), { pass: false, reasons: ['provider_refused'] });
+  }
+});
+test('refusal-like prose, tool output and unrelated provider errors are not refusal evidence', () => {
+  const phrase = 'Codex response failed: This content was flagged for possible cybersecurity risk.';
+  const session = parseSession(rewriteFixture((entries) => entries.splice(-2, 0,
+    { type: 'message', message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-6.2-sol',
+      stopReason: 'error', errorMessage: 'Codex error event: rate limited (code=rate_limit_exceeded)' } },
+    { type: 'message', message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-6.2-sol',
+      stopReason: 'stop', errorMessage: phrase, content: [{ type: 'text', text: phrase }],
+      providerPayload: nativeCodexPayload({ type: 'output_text', text: phrase }) } },
+    { type: 'message', message: { role: 'assistant', provider: 'other', model: 'gpt-6.2-sol',
+      stopReason: 'error', stopDetails: { type: 'sensitive' }, errorMessage: phrase } },
+    { type: 'message', message: { role: 'toolResult', content: [{ type: 'text', text: phrase }] } })));
+  assert.equal(classify(session, { stdout: phrase, stderr: phrase }).pass, true);
 });
 test('pinned work rejects fallback and effort drift even if the last effort is restored', () => {
   const fallback = parseSession(fixture({ fallback: true }));

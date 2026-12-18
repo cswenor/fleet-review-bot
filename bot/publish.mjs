@@ -299,7 +299,7 @@ export class Publisher {
     const decision = review.result.pass ? review.verdict?.decision : undefined;
     // The check is a merge signal, not the verdict used for re-review retries.
     const findings = findingsForPublication(review);
-    const blocked = decision === 'block'
+    const blocked = decision === 'block' || review.result.reasons?.includes('provider_refused')
       || findings.some(({ severity, status }) => severity === 'blocking' && status !== 'resolved')
       // A discarded or incomplete snapshot cannot clear an open PR blocker.
       // Keep explicit dispositions (including verified fixes and policy re-ratings).
