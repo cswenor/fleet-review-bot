@@ -282,7 +282,7 @@ export class Mirror {
     return work;
   }
   prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false,
-    { waivers = [], saveWaiverScope } = {}) {
+    { waivers = [] } = {}) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -297,8 +297,6 @@ export class Mirror {
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       const active = waivers.length ? await this.#activeWaivers(row.head_sha, baseSha, waivers) : [];
       const waivedFindingIds = active.map(({ finding_id }) => finding_id);
-      // Persist the exact-attempt scope before policy, comments, or export can fail.
-      if (waivers.length) saveWaiverScope(waivedFindingIds);
       const waivedFindings = active.map(({ finding_id: id, publication_id, reason, comment_id, approver_login }) =>
         ({ id, publication_id, reason, comment_id, approver_login }));
       if (waivedFindingIds.length) findings = findings.filter(({ id }) => !waivedFindingIds.includes(id));

@@ -387,7 +387,8 @@ export class Publisher {
     if (review.waiverTargets && review.waiverCheckId === row.check_run_id) {
       const commands = Object.keys(review.waiverTargets).map((id) => `- ${id}: \`/waive ${id} P${review.waiverCheckId} <reason>\``);
       if (commands.length) {
-        output.summary = sanitize(`Waive a blocker (configured approvers only):\n${commands.join('\n')}\n\n${output.summary}`,
+        output.summary = sanitize(`Waive a blocker (configured approvers only):\n${commands.join('\n')}\n\n`
+          + `Post a new PR comment in a later second than review settlement. If posted too early, wait and post a fresh comment; editing or redelivery will not work.\n\n${output.summary}`,
           { secrets: this.secrets });
       }
     }

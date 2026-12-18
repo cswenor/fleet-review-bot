@@ -54,6 +54,7 @@ test('publication exposes a token for the displayed blocker, not advisory findin
   assert.equal(await f.publisher.completed({ id: 123, pr: 1, check_run_id: 10 }, f.review, diff), 'failure');
   const check = f.bodies.find(({ path }) => path.endsWith('/check-runs/10')).body;
   assert.match(check.output.summary, /`\/waive F2 P10 <reason>`/u);
+  assert.match(check.output.summary, /later second.*post a fresh comment/u);
   assert.match(check.output.summary, /originally original\.mjs:2/u);
   assert.doesNotMatch(check.output.summary, /\/waive F[13]/u);
   assert.doesNotMatch(f.bodies.find(({ path }) => path.endsWith('/reviews')).body.body, /\/waive/u);

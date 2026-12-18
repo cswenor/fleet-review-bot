@@ -65,16 +65,14 @@ test('literal Git tree comparison respects identical rebases, changed citations 
   git('update-ref', 'refs/heads/main', changedBase);
   assert.deepEqual(await mirror.draftWaiverScope(1, rebasedDeletion, [baseOnly]), []);
   git('update-ref', 'refs/heads/main', original);
-  let scoped;
   for (const [head, active] of [[changed, []], [identical, ['F1']]]) {
     mirror.closure = async ({ findings }) => {
-      assert.deepEqual(scoped, active);
       assert.deepEqual(findings.map(({ id }) => id), active.length ? [] : ['F1']);
       throw new Error('discussion lookup failed');
     };
     await assert.rejects(mirror.prepare({ pr: 1, head_sha: head, base_ref: 'main' }, { base: { ref: 'main' } },
       [{ id: 'F1' }], null, null, null, false, false, {
-        waivers: [waiver], saveWaiverScope: (ids) => { scoped = ids; },
+        waivers: [waiver],
       }), /discussion lookup failed/u);
   }
   const realGit = mirror.git.bind(mirror);
@@ -85,7 +83,7 @@ test('literal Git tree comparison respects identical rebases, changed citations 
   };
   await assert.rejects(mirror.prepare({ pr: 1, head_sha: changed, base_ref: 'main' }, { base: { ref: 'main' } },
     [{ id: 'F1' }], null, null, null, false, false, {
-      waivers: [waiver], saveWaiverScope: () => assert.fail('Failed Git read must not save a waiving scope'),
+      waivers: [waiver],
     }), missingEntryRead);
   assert.deepEqual(await mirror.draftWaiverScope(1, changed, [waiver]), []);
   mirror.git = realGit;
@@ -93,9 +91,7 @@ test('literal Git tree comparison respects identical rebases, changed citations 
   mirror.closure = async () => [];
   mirror.policyReceipt = async () => ({ review_policy_text: '# Review policy\nReview the proposed source changes.' });
   await mirror.prepare({ pr: 1, head_sha: identical, base_ref: 'main', run_id: 'waived' },
-    { base: { ref: 'main' } }, [{ id: 'F1' }], null, null, null, false, false, {
-      waivers: [waiver], saveWaiverScope: (ids) => { scoped = ids; },
-    });
+    { base: { ref: 'main' } }, [{ id: 'F1' }], null, null, null, false, false, { waivers: [waiver] });
   const worksheet = JSON.parse(await readFile(join(root, 'waived', 'repo', 'review', 'prior-findings.json'), 'utf8'));
   assert.deepEqual(worksheet.waivedFindings, [{ id: 'F1', paths: ['original.mjs', 'reported.mjs'], description }]);
   assert.deepEqual(worksheet.findings, []);

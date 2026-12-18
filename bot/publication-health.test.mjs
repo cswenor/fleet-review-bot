@@ -270,21 +270,24 @@ test("a terminal review clears publication-health degradation without publishing
   );
 });
 
-test("a carried-result start timeout keeps the check red and retries the original publication", async (t) => {
+test("a blocker-free carry retries the original publication after a start timeout", async (t) => {
   const oldHead = "a".repeat(40),
     f = await fixture(t, oldHead),
     scheduler = f.makeScheduler();
   const previous = {
     ...f.result(),
     head_sha: oldHead,
-    reportText: "A blocking consumer contract remains open",
+    reportText: "No blockers remain",
+    findings: [],
+    verdict: { decision: "approve" },
     publication_state: "completed",
     pr_context_sha256: prContextDigest(await scheduler.github.request("GET", "/pulls/1")),
   };
+  f.store.run("DELETE FROM findings WHERE pr=?", f.row.pr);
   f.store.update(f.row.id, {
     status: "completed",
     base_sha: previous.base_sha,
-    conclusion: "failure",
+    conclusion: "success",
     result_json: JSON.stringify(previous),
     finished_at: 1000000,
   });
@@ -307,7 +310,7 @@ test("a carried-result start timeout keeps the check red and retries the origina
   await scheduler.start(row);
   const failed = f.store.review(row.id);
   assert.equal(failed.reason, "github_timeout");
-  assert.equal(failed.conclusion, "failure", "A carried blocker remains open during the publication retry");
+  assert.equal(failed.conclusion, "neutral");
   const unhealthy = await health();
   assert.equal(unhealthy.status, 503);
   assert.equal(unhealthy.body.publicationFailures[0].review, row.id);
@@ -328,7 +331,7 @@ test("a carried-result start timeout keeps the check red and retries the origina
   await scheduler.tick();
   assert.equal((await health()).status, 200);
   assert.equal(f.store.review(row.id).status, "completed");
-  assert.equal(f.store.review(row.id).conclusion, "failure");
+  assert.equal(f.store.review(row.id).conclusion, "success");
   assert.equal(
     f.calls().reviewPosts,
     0,

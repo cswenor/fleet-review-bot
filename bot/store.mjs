@@ -229,7 +229,6 @@ export class Store {
     }
     const reviewColumns = new Set(this.all('PRAGMA table_info(reviews)').map(({ name }) => name));
     if (!reviewColumns.has('fast_ci_admission')) this.db.exec('ALTER TABLE reviews ADD COLUMN fast_ci_admission TEXT');
-    if (!reviewColumns.has('waived_findings_json')) this.db.exec('ALTER TABLE reviews ADD COLUMN waived_findings_json TEXT');
     if (!reviewColumns.has('check_external_id')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_external_id TEXT');
     if (!reviewColumns.has('check_cleanup_scans')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_cleanup_scans INTEGER');
     if (!reviewColumns.has('check_cleanup_at')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_cleanup_at INTEGER');
@@ -788,7 +787,7 @@ export class Store {
     });
   }
   update(id, values) {
-    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','fast_ci_admission','check_external_id','check_cleanup_scans','check_cleanup_at','queued_check_reconcile_until','waived_findings_json']);
+    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','fast_ci_admission','check_external_id','check_cleanup_scans','check_cleanup_at','queued_check_reconcile_until']);
     const keys = Object.keys(values);
     if (!keys.length || keys.some((key) => !allowed.has(key))) throw new Error('Invalid review update');
     return this.transaction(() => {
@@ -932,6 +931,10 @@ export class Store {
       commenter.login, commenter.id, comment_id, pr);
       return this.findingWaiver(comment_id);
     });
+  }
+  waiverReviewRequested(row) {
+    return Boolean(this.get('SELECT 1 FROM finding_waivers WHERE pr=? AND head_sha=? AND review_floor<? LIMIT 1',
+      row.pr, row.head_sha, row.id));
   }
   findingWaivers(pr) {
     return this.all(`SELECT w.* FROM finding_waivers w WHERE w.pr=? AND w.comment_id=(

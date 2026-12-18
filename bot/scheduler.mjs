@@ -593,9 +593,6 @@ export class Scheduler {
       const received_at = operation.received_at ?? this.now();
       if (publication && (['running', 'publishing'].includes(publication.status) || publication.finished_at > received_at
           || publication.finished_at >= Math.floor(operation.created_at / 1000) * 1000)) {
-        await this.github.request('POST', `/repos/${this.github.repo}/issues/${pr.number}/comments`, {
-          body: `[Waiver request](#issuecomment-${operation.comment_id}) was not accepted: the comment was not posted in a later second than the review's settlement. Copy the command from the completed check and post a new PR comment.`,
-        });
         return done('waiver_publication_unsettled');
       }
       if (!this.store.recordFindingWaiver(pr.number, pr.head.sha, { ...operation, received_at })) return done('waiver_publication_mismatch');
@@ -1075,7 +1072,7 @@ export class Scheduler {
     row = this.store.review(row.id);
     const run_id = `${row.id}-${row.head_sha.slice(0, 12)}-${randomBytes(4).toString('hex')}`;
     const needsFastCi = this.#requiresFastCi(row);
-    row = this.store.update(row.id, { status: 'running', run_id, started_at: this.now(), waived_findings_json: null,
+    row = this.store.update(row.id, { status: 'running', run_id, started_at: this.now(),
       bot_revision: this.revision, fast_ci_admission: needsFastCi ? 'preparing' : null });
     const preparation = { run_id, head_sha: row.head_sha, revoked: false, fastCiInvalidated: false };
     this.preparing.set(row.id, preparation);
@@ -1102,11 +1099,12 @@ export class Scheduler {
       const branchUpdate = CARRY_REASONS.includes(row.reason) && previous?.head_sha !== row.head_sha;
       const explicitCheckRerequest = ['rerequested', 'rerequest_recovered'].includes(row.reason);
       const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
+      const blockingBranchUpdate = !SHADOW_REVIEW && branchUpdate && this.store.findings(row.pr, true).length > 0;
       // Supersession can cancel publication after the origin check. Do not
       // bypass that rejection by reusing the older completed review.
       const reusable = previous && !waivers.length && previousReport?.carry?.kind !== 'deferral_settlement'
         && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
-      const proof = previous && reusable && (sameHead || branchUpdate)
+      const proof = previous && reusable && !blockingBranchUpdate && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
         && !explicitCheckRerequest && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr, settledBaseline) : null;
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
@@ -1153,10 +1151,7 @@ export class Scheduler {
         sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
         reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
-          && ledgerMatches(previousReport), settledBaseline, { waivers, saveWaiverScope: (waivedFindingIds) => {
-          if (!currentPreparation()) throw new Error('publication_cancelled');
-          this.store.update(row.id, { waived_findings_json: JSON.stringify(waivedFindingIds) });
-        } });
+          && ledgerMatches(previousReport), settledBaseline, { waivers });
       workspacePrepared = true;
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
@@ -1222,9 +1217,9 @@ export class Scheduler {
     this.recordPollFailure(row, error, 'review_start_deferred');
   }
   #failureConclusion(row) {
-    // Retry eligibility does not change whether the current check may pass.
-    const waivedFindingIds = row.waived_findings_json ? JSON.parse(row.waived_findings_json) : undefined;
-    return this.store.findings(row.pr, true, waivedFindingIds).length ? 'failure' : 'neutral';
+    // Only a completed fresh review may suppress a waived blocker.
+    return this.store.findings(row.pr, true).length || (!SHADOW_REVIEW && this.store.waiverReviewRequested(row))
+      ? 'failure' : 'neutral';
   }
   async fail(row, reason, retry = false) {
     if (this.frozenCarrier(row.pr)) return;

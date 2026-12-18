@@ -2016,7 +2016,7 @@ for (const timing of ['during judge call', 'after verdict checkpoint']) test(
   liveHead = sha('e');
   await start();
   assert.equal(prepared[6], true, 'a newer completed full review restores delta eligibility');
-  assert.equal(carries, 1);
+  assert.equal(carries, 0, 'a live blocker still requires a fresh verdict');
 });
 
 test('conversation evidence survives a completed non-pass review after the findings were judged', async (t) => {
@@ -2325,6 +2325,21 @@ test('proven main-merge carry publishes a new identity without runner or judge c
   assert.equal(saved.carried_forward_from, sha('a')); assert.equal(f.store.review(row.id).status, 'completed');
   assert.deepEqual(native, ['disable', row.id]);
   assert.equal(f.calls.filter(([method]) => method === 'POST').length, 0);
+});
+
+test('a live blocker on an otherwise carry-eligible new head runs a fresh reviewer', async (t) => {
+  const f = await fixture(t);
+  const { target } = sameHeadPrior(f, { previousHead: sha('a') });
+  f.scheduler.mirror.carry = () => assert.fail('Do not carry a blocking publication to a new head');
+  f.scheduler.mirror.prepare = async (_row, _pr, findings, _previous, _since, proof) => {
+    assert.deepEqual(findings.map(({ id }) => id), [target]);
+    assert.equal(proof, null);
+    return { base_sha: sha('d') };
+  };
+  const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'synchronize' });
+  await f.scheduler.start(row);
+  assert.equal(f.store.review(row.id).status, 'running');
+  assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
 });
 
 for (const scenario of ['normal', 'explicit', 'pending', 'arrives-during-export']) {
@@ -5206,9 +5221,8 @@ test('early and ambiguous signed creation times require a fresh comment, even af
   const f = await fixture(t);
   const c = commentFixture(f);
   const target = publishWaivableFixture(f.store, c.pr.head.sha);
-  const responses = [];
-  f.github.request = async (method, path, body) => {
-    if (method === 'POST') responses.push({ path, ...body });
+  f.github.request = async (method) => {
+    assert.equal(method, 'GET', 'Timing rejection must not attempt a write');
     return structuredClone(c.pr);
   };
   const secret = 'fixture-timestamp-signing-key';
@@ -5229,22 +5243,23 @@ test('early and ambiguous signed creation times require a fresh comment, even af
         'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
     assert.equal(response.status, 202);
     await f.scheduler.processDelivery(delivery);
+    assert.equal(f.store.get('SELECT state FROM deliveries WHERE id=?', delivery).state, 'processed');
   };
   await submit(500, 999000, 1001100);
   await submit(501, 1000000, 1000100);
   await f.scheduler.processDelivery('waiver-501-1000100');
   await submit(501, 1000000, 1001100);
   await submit(502, 1000000, 1001100);
-  assert.equal(responses.length, 3);
-  assert.match(responses[0].path, /\/issues\/1\/comments$/u);
-  assert.match(responses[1].body, /#issuecomment-501.*not accepted.*new PR comment/u);
+  assert.deepEqual(c.outcomes, Array(3).fill('waiver_publication_unsettled'));
   assert.deepEqual(f.store.findingWaivers(1), []);
+  assert.equal(f.store.active(1), undefined);
   await submit(503, 1001000, 1001100);
+  assert.equal(f.store.active(1).reason, 'comment_rereview');
   await submit(503, 1001000, 1002100);
   assert.equal(f.store.findingWaivers(1)[0].comment_id, 503);
 });
 
-test('an early failure on a head with a proven reopened blocker cannot pass its required check', async (t) => {
+test('fresh review preparation failures cannot pass a check for a waived or reopened blocker', async (t) => {
   const f = await fixture(t);
   const prior = publishWaivableFixture(f.store, sha('b'));
   f.store.saveFindings(prior, [{ status: 'new', severity: 'blocking', file: 'reported.mjs', line: 1,
@@ -5255,20 +5270,35 @@ test('an early failure on a head with a proven reopened blocker cannot pass its 
     commenter: { id: 1004, login: 'example-owner' }, waiver: { findingId: 'F1', publicationId: prior.check_run_id, reason: 'Guarded' } }));
   const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'synchronize' }, 12);
   for (const phase of ['Git comparison', 'discussion/export', 'runner start']) {
-    f.scheduler.mirror.prepare = async (attempt, ...args) => {
+    f.scheduler.mirror.prepare = async () => {
       if (phase === 'Git comparison') throw new Error('mirror_timeout');
-      args.at(-1).saveWaiverScope([]);
-      assert.equal(f.store.review(attempt.id).waived_findings_json, '[]');
       if (phase === 'discussion/export') throw new Error('workspace_too_large');
-      return { base_sha: sha('d') };
+      return { base_sha: sha('d'), waivedFindingIds: ['F1'] };
     };
     f.scheduler.fetch = async () => ({ status: 503, ok: false });
-    f.store.update(row.id, { status: 'queued', waived_findings_json: '["F1"]' });
+    f.store.update(row.id, { status: 'queued' });
     await f.scheduler.start(f.store.review(row.id));
     assert.equal(f.store.review(row.id).status, 'failed');
     assert.equal(f.store.review(row.id).result_json, null);
     assert.equal(f.calls.at(-1)[2], 'failure', phase);
   }
+});
+
+test('a waiver-triggered review cannot pass on startup failure even after the ledger has no blockers', async (t) => {
+  const f = await fixture(t);
+  const c = commentFixture(f);
+  const target = publishWaivableFixture(f.store, c.pr.head.sha);
+  await c.command({ comment_id: 501, created_at: 1001000, received_at: 1001100,
+    commenter: { id: 1004, login: 'example-owner' },
+    waiver: { findingId: 'F1', publicationId: target.check_run_id, reason: 'Accepted' } });
+  const queued = f.store.active(1);
+  assert.equal(queued.reason, 'comment_rereview');
+  f.store.run("UPDATE findings SET status='resolved' WHERE pr=1");
+  f.scheduler.mirror.prepare = async () => ({ base_sha: sha('d') });
+  f.scheduler.fetch = async () => ({ status: 503, ok: false });
+  await f.scheduler.start(queued);
+  assert.equal(f.store.review(queued.id).status, 'failed');
+  assert.equal(f.calls.at(-1)[2], 'failure');
 });
 
 test('an approver /rereview on another author\'s PR queues immediately', async (t) => {
