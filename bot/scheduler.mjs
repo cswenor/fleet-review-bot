@@ -626,9 +626,13 @@ export class Scheduler {
   // execution and approval that did not see the comment, across retries and restarts.
   pendingCommentRereview(row) {
     const review = this.store.review(row.review_id ?? row.id);
-    return this.store.all(`SELECT event,payload_json FROM deliveries WHERE state='received'
+    return this.store.all(`SELECT event,payload_json,pending_review_id FROM deliveries WHERE state='received'
       AND event='issue_comment' AND payload_json IS NOT NULL`)
-      .some((delivery) => routeEvent(delivery.event, JSON.parse(delivery.payload_json))
+      // A linked command already passed the active review's timing check.
+      // Let that review settle even if its intent is non-passing; only the
+      // terminal evidence can consume the command on replay.
+      .some((delivery) => !(review?.status === 'publishing' && delivery.pending_review_id === review.id)
+        && routeEvent(delivery.event, JSON.parse(delivery.payload_json))
         .some((operation) => operation.type === 'commentRereview' && operation.pr === row.pr
           && !this.commentSeen(operation, review)));
   }
@@ -706,7 +710,7 @@ export class Scheduler {
   async recover({ waitForPublications = true } = {}) {
     await this.resumeCancellationTerminals();
     if (this.mode === 'off') { await this.reconcileArmed(); return; }
-    await this.#resumeRefusals();
+    this.#startRefusalDrain();
     this.#startRunnerLossDrain();
     const rows = this.store.all("SELECT * FROM reviews WHERE status IN ('running','publishing')");
     // Fast CI still owns admission. No runner dispatch or in-progress check
@@ -741,12 +745,14 @@ export class Scheduler {
         continue;
       }
       if (row.status === 'publishing') {
-        if (row.run_id && await this.#recoverRefusal(row)) continue;
+        const refusal = await this.#probeRefusal(row);
+        if (refusal) { this.#recordRefusal(row, refusal); continue; }
         await this.fail(row, 'review_evidence_failed');
         continue;
       }
       const stopped = row.run_id ? await this.runner('DELETE', row.run_id).catch(() => null) : null;
-      if (row.run_id && await this.#recoverRefusal(row)) continue;
+      const refusal = await this.#probeRefusal(row);
+      if (refusal) { this.#recordRefusal(row, refusal); continue; }
       if (stopped?.status === 404) {
         resumes.push(this.fail(row, 'runner_lost', true).catch(error =>
           this.recordPollFailure(row, error, 'runner_loss_recovery_failed')));
@@ -759,7 +765,7 @@ export class Scheduler {
     if (waitForPublications) {
       await this.reconcileRerequests();
       await this.retryReceivedNow();
-      await Promise.all([...resumes, ...starts]);
+      await Promise.all([...resumes, ...starts, this.#startRefusalDrain()]);
     } else {
       // Startup installs HTTP intake and the execution timer after initialization,
       // not after a resumed verdict or publisher finally finishes.
@@ -1081,6 +1087,11 @@ export class Scheduler {
       const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
         && !this.store.latestRefusal(row.pr, row.head_sha)
         && this.store.latestRefusal(row.pr, previous.head_sha) < previous.id
+        // A command replacing a dispatched same-head attempt must run full
+        // even if cancellation won before that attempt's refusal was read.
+        && !(row.reason === 'comment_rereview' && this.store.get(`SELECT 1 FROM reviews
+          WHERE pr=? AND head_sha=? AND base_ref='main' AND status='cancelled' AND reason='superseded'
+          AND run_id IS NOT NULL AND id>? AND id<? LIMIT 1`, row.pr, row.head_sha, previous.id, row.id))
         && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
@@ -1358,7 +1369,8 @@ export class Scheduler {
     if (!exit) {
       const response = await this.runner('GET', row.run_id);
       if (response.status === 404) {
-        if (await this.#recoverRefusal(row)) return;
+        const refusal = await this.#probeRefusal(row);
+        if (refusal) return this.#recordRefusal(row, refusal);
         return this.serialize(() => this.fail(row, 'runner_lost', true));
       }
       if (!response.ok) throw new Error('Runner unavailable');
@@ -1369,7 +1381,11 @@ export class Scheduler {
       // Free capacity before evidence, GitHub, verdict, or publication can block.
       this.refill().catch((error) => this.recordPollFailure(row, error, 'review_refill_failed'));
     }
-    if (this.now() < this.github?.retryAt) return this.#recoverRefusal(row);
+    if (this.now() < this.github?.retryAt) {
+      const refusal = await this.#probeRefusal(row);
+      if (refusal) return this.#recordRefusal(row, refusal);
+      return;
+    }
     let review;
     try { review = await this.mirror.result(row, exit); }
     catch (error) {
@@ -1406,16 +1422,14 @@ export class Scheduler {
     await this.releaseRun(row);
     return this.serialize(() => this.publishNow(this.store.review(row.id), review));
   }
-  async #recoverRefusal(row) {
+  #probeRefusal(row) {
     // Deleting an exited runner is not evidence that no transcript survived.
     // In particular a 404 after a restart cannot authorize a same-head retry.
-    const review = await this.mirror.refusal?.(row).catch(error => {
+    if (!row.run_id) return null;
+    return this.mirror.refusal?.(row).catch(error => {
       if (error.code === 'ENOENT') return null;
       throw error;
     });
-    if (!review) return false;
-    await this.#recordRefusal(row, review);
-    return true;
   }
   #recordRefusal(row, review) {
     // Commit negative evidence before joining the publication queue. A command
@@ -1425,18 +1439,22 @@ export class Scheduler {
     if (!refused) return;
     this.dirtySweep({ pr: row.pr, headSha: row.head_sha });
     this.batchLane?.invalidateCandidates({ pr: row.pr, headSha: row.head_sha });
-    return this.serialize(() => this.#finishRefusal(refused));
+    this.reconcileSoon(0);
+    return this.#startRefusalDrain();
   }
 
   async #finishRefusal(row) {
-    if (this.mode === 'off' || this.frozenCarrier(row.pr) || this.now() < this.github?.retryAt) return;
+    const allowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off'
+      && !this.frozenCarrier(row.pr) && !(this.now() < this.github?.retryAt);
+    if (!allowed()) return;
+    const guard = () => { if (!allowed()) throw new Error('publication_cancelled'); };
     try {
       // Retry only this attempt's check, even if a newer review is active.
       await this.publisher.terminal(row, 'failure',
-        `refused_void: provider refused review of PR #${row.pr}. Request a fresh full review.`);
+        `refused_void: provider refused review of PR #${row.pr}. Request a fresh full review.`, guard);
       this.store.run('UPDATE reviews SET refusal_published_at=? WHERE id=?', this.now(), row.id);
-      this.reconcileSoon(0);
     } catch (error) {
+      if (error.message === 'publication_cancelled') return;
       this.store.update(row.id, { due_at: Math.max(this.now() + 60000, error.retryAt ?? 0) });
       this.recordPollFailure(row, error, 'refusal_publication_pending');
     } finally {
@@ -1444,9 +1462,18 @@ export class Scheduler {
       this.releasedRuns.delete(row.run_id);
     }
   }
-  async #resumeRefusals() {
-    for (const row of this.store.all(`SELECT * FROM reviews WHERE status='refused_void'
-      AND refusal_published_at IS NULL AND due_at<=? ORDER BY id`, this.now())) await this.#finishRefusal(row);
+  #startRefusalDrain() {
+    if (this.refusalDrain) return this.refusalDrain;
+    if (this.mode === 'off' || this.now() < this.github?.retryAt) return;
+    const due = this.store.all(`SELECT * FROM reviews WHERE status='refused_void'
+      AND refusal_published_at IS NULL AND due_at<=? ORDER BY id`, this.now());
+    if (!due.length) return;
+    // Keep PATCH/release latency off the webhook and approval-gate queue.
+    this.refusalDrain = (async () => {
+      for (const row of due) await this.#finishRefusal(row);
+    })().catch(error => this.log({ event: 'refusal_drain_failed', cause: safeErrorCause(error) }))
+      .finally(() => { this.refusalDrain = null; });
+    return this.refusalDrain;
   }
   async ciRuns(headSha, { requireComplete = false, informational = false, pr } = {}) {
     const options = informational ? { informational: true, headSha, pr } : {};
@@ -2353,12 +2380,13 @@ export class Scheduler {
     if (this.mode === 'off') return;
     // Do not keep hold/approval deliveries waiting behind cleanup network I/O.
     const orphanSweep = this.startOrphanSweep();
+    const refusalDrain = this.#startRefusalDrain();
     const polls = this.store.all("SELECT * FROM reviews WHERE status IN ('running','publishing')")
       .filter((row) => !this.frozenCarrier(row.pr))
       .map((row) => this.poll(row).catch((error) => {
         if (error.message !== 'publication_cancelled') this.recordPollFailure(row, error);
       }));
-    await Promise.all([...polls, this.refill().then((starts) => Promise.all(starts)), orphanSweep]);
+    await Promise.all([...polls, this.refill().then((starts) => Promise.all(starts)), orphanSweep, refusalDrain]);
   }
   tick() {
     // Every existing timer tick observes executions, even when the authority queue
@@ -2382,7 +2410,6 @@ export class Scheduler {
         return;
       }
       this.#startRunnerLossDrain();
-      await this.#resumeRefusals();
       await this.approvalGate?.reconcile();
       await this.resumeRestartTerminals();
       await this.reconcileRerequests();

@@ -1558,6 +1558,8 @@ for (const refusalFirst of [true, false]) {
   test(`same-head /rereview keeps its successor when ${refusalFirst ? 'refusal' : 'cancellation'} commits first`, async t => {
     const f = await fixture(t);
     const c = commentFixture(f);
+    const prior = f.store.enqueue({ pr: 1, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    f.store.update(prior.id, { status: 'completed', result_json: '{"result":{"pass":true},"findings":[]}' });
     const row = f.store.enqueue({ pr: 1, head_sha: c.pr.head.sha, base_ref: 'main', due: 0, reason: 'opened' }, 1);
     const run_id = `${row.id}-cccccccccccc-12345678`;
     const running = f.store.update(row.id, { status: 'running', run_id, check_run_id: 44, started_at: 1000000 });
@@ -1606,6 +1608,50 @@ for (const refusalFirst of [true, false]) {
     assert.equal(successor?.reason, 'comment_rereview');
     assert.notEqual(successor.id, row.id);
     assert.deepEqual(f.store.active(1), successor);
+    let delta;
+    f.scheduler.mirror.prepare = async (_row, _pr, _findings, _previous, _since, _proof, allowDelta) => {
+      delta = allowDelta;
+      return { base_sha: sha('d') };
+    };
+    await f.scheduler.start(successor);
+    assert.equal(f.store.review(successor.id).status, 'running');
+    assert.equal(delta, false, 'a command replacing a refused attempt runs full in either commit order');
+  });
+}
+for (const restart of [true, false]) {
+  test(`slow refusal check does not block ${restart ? 'startup or' : 'live'} unrelated delivery processing`, async t => {
+    const f = await fixture(t);
+    const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    const running = f.store.update(row.id, { status: 'running', run_id: '1-cccccccccccc-12345678', check_run_id: 44 });
+    const publishing = f.store.executionExited(running, { state: 'exited', exitCode: 0 });
+    const refusal = { model: 'anthropic/claude-opus-5-5', signal: 'stop_details', type: 'refusal' };
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const terminal = f.scheduler.publisher.terminal;
+    f.scheduler.publisher.terminal = async (...args) => {
+      if (args[0].id === row.id) { entered.resolve(); await release.promise; }
+      await terminal(...args);
+    };
+    let recovered = false;
+    let work;
+    if (restart) {
+      f.store.refuse(publishing, refusal, null, f.scheduler.now());
+      work = f.scheduler.recover({ waitForPublications: false }).then(() => { recovered = true; });
+    } else {
+      f.scheduler.mirror.result = async () => ({ result: { pass: false, refusal } });
+      work = f.scheduler.pollNow(publishing);
+    }
+    await entered.promise;
+    const unrelated = f.store.enqueue({ pr: 2, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    const cancel = f.scheduler.handle({ type: 'cancel', pr: 2, reason: 'closed' });
+    await new Promise(resolve => setImmediate(resolve));
+    const beforeRelease = { unrelated: f.store.review(unrelated.id).status, recovered };
+    const drain = f.scheduler.refusalDrain;
+    release.resolve();
+    await Promise.all([work, cancel, drain]);
+
+    assert.equal(beforeRelease.unrelated, 'cancelled');
+    if (restart) assert.equal(beforeRelease.recovered, true);
+    assert.notEqual(f.store.review(row.id).refusal_published_at, null);
   });
 }
 test('newer head cancels running reviewer and its check', async (t) => {
@@ -5301,16 +5347,29 @@ for (const outcome of ['refused', 'empty', 'substantive']) {
         role: 'assistant', provider: 'anthropic', model: 'claude-opus-5-5',
         stopReason: 'stop', stopDetails: { type: 'refusal' }, content: [],
       } }) + '\n');
+    } else if (outcome === 'empty') {
+      const publishing = store.executionExited(store.review(queued.id), { state: 'exited', exitCode: 0 });
+      store.publicationIntent(publishing, { result: { pass: false }, findings: [], diff: '' });
     } else {
-      store.update(queued.id, { status: 'completed', conclusion: outcome === 'empty' ? 'neutral' : 'success',
-        result_json: JSON.stringify({ result: { pass: outcome === 'substantive' } }) });
+      store.update(queued.id, { status: 'completed', conclusion: 'success',
+        result_json: '{"result":{"pass":true}}' });
     }
     const stopped = [];
-    const scheduler = new Scheduler({ store, github: f.github, publisher: f.scheduler.publisher, workRoot, sessionsRoot,
+    const publisher = { ...f.scheduler.publisher, completed: async (row, review) => {
+      assert.equal(row.id, queued.id);
+      assert.equal(review.result.pass, false);
+      return 'neutral';
+    } };
+    const scheduler = new Scheduler({ store, github: f.github, publisher, workRoot, sessionsRoot,
       now: f.scheduler.now, mirror: new Mirror({ github: f.github, sessionsRoot, workRoot }),
       fetchImpl: async (_url, { method }) => { stopped.push(method); return { status: 404, ok: false }; } });
     f.setNow(1020000);
     await scheduler.recover();
+    if (outcome === 'empty') {
+      assert.equal(store.review(queued.id).status, 'completed', 'the provisional command cannot block empty publication');
+      assert.equal(store.review(queued.id).conclusion, 'neutral');
+      await scheduler.retryReceivedNow();
+    }
     assert.equal(read(store).state, 'processed');
     if (outcome === 'refused') {
       assert.equal(store.review(queued.id).status, 'refused_void');
