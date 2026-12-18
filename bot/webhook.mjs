@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { REPOSITORY, REPOSITORY_OWNER, REVIEW_APP_ID } from './identity.mjs';
+import { REPOSITORY, REPOSITORY_OWNER, REVIEW_APP_ID, SHADOW_REVIEW } from './identity.mjs';
 import { builderUser } from './approval.mjs';
 import { HOLD_LABEL } from './merge-gate.mjs';
 
@@ -47,7 +47,7 @@ export function verifySignature(rawBody, header, secret) {
   return timingSafeEqual(createHmac('sha256', secret).update(rawBody).digest(), supplied);
 }
 export function routeEvent(name, payload, { appId = REVIEW_APP_ID, now = Date.now(), completed = false, fastCiChecks } = {}) {
-  if (payload.repository?.full_name !== REPOSITORY) return [];
+  if (payload.repository?.full_name !== REPOSITORY || (SHADOW_REVIEW && name !== 'pull_request')) return [];
   if (name === 'pull_request') {
     const pr = payload.pull_request;
     if (!pr || pr.head?.repo?.full_name !== REPOSITORY) return [{ type: 'ignore', reason: 'fork_refused' }];

@@ -24,6 +24,8 @@ if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(repository)) fail("GITHUB_REPOSITOR
 export const REPOSITORY = repository;
 export const REPOSITORY_OWNER = repository.split("/")[0];
 export const REVIEW_APP_ID = userId("GITHUB_APP_ID");
+export const SHADOW_REVIEW = env.REVIEW_BOT_MODE === "shadow";
+export const REVIEW_CHECK_NAME = SHADOW_REVIEW ? "codex-review-shadow" : "codex-review";
 
 const reviewId = userId("REVIEW_BOT_USER_ID");
 const reviewLogin = botLogin("REVIEW_BOT_LOGIN");
@@ -33,8 +35,9 @@ export const REVIEW_BOT = Object.freeze({
   graphqlLogin: reviewLogin.slice(0, -"[bot]".length),
 });
 
-const builderId = userId("BUILDER_BOT_USER_ID");
-export const BUILDER_BOT = Object.freeze({ id: builderId, login: botLogin("BUILDER_BOT_LOGIN") });
+export const BUILDER_BOT = SHADOW_REVIEW ? null : Object.freeze({
+  id: userId("BUILDER_BOT_USER_ID"), login: botLogin("BUILDER_BOT_LOGIN"),
+});
 
 function approvers() {
   const entries = (env.REVIEW_APPROVERS ?? "").split(",");
@@ -45,5 +48,5 @@ function approvers() {
   });
 }
 
-export const HUMAN_APPROVERS = Object.freeze(approvers());
+export const HUMAN_APPROVERS = Object.freeze(SHADOW_REVIEW ? [] : approvers());
 export const APPROVER_NAMES = HUMAN_APPROVERS.map((user) => user.login).join(", ");

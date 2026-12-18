@@ -29,9 +29,9 @@ Fleet's planned `fleet review-bot` commands will drive this contract; those comm
 | Surface | Contract |
 |---|---|
 | Identity | `GITHUB_REPOSITORY=example-org/example-project`; numeric `GITHUB_APP_ID`, `REVIEW_BOT_USER_ID`; `REVIEW_BOT_LOGIN=example-review[bot]` |
-| Builder identity | `BUILDER_BOT_LOGIN=example-builder[bot]`, numeric `BUILDER_BOT_USER_ID`; identity metadata is currently required even in review-only, but Builder credentials are not |
-| Human authority | `REVIEW_APPROVERS=example-owner:1004`; explicit nonempty comma-separated login:id pairs |
-| Mode | `REVIEW_BOT_MODE=off|advisory|approve` is required; use advisory until calibration and live protection are proved |
+| Builder identity | `BUILDER_BOT_LOGIN=example-builder[bot]`, numeric `BUILDER_BOT_USER_ID`; not needed in shadow mode |
+| Human authority | `REVIEW_APPROVERS=example-owner:1004`; explicit nonempty comma-separated login:id pairs; not needed in shadow mode |
+| Mode | `REVIEW_BOT_MODE=off\|advisory\|approve\|shadow` is required; use advisory until calibration and live protection are proved |
 | Credentials | `GITHUB_APP_PRIVATE_KEY_B64`, `GITHUB_WEBHOOK_SECRET`, `OMP_GATEWAY_TOKEN`, `TYPESAFE_API_KEY`; names only, never values in source/logs/argv |
 | Runtime | `RUNNER_URL` (default `http://runner:8081`), `GATEWAY_URL` (`http://gateway:4000`), `STATE_ROOT=/state`, `WORK_ROOT=/work`, `SESSIONS_ROOT=/sessions`, `PORT=8080` |
 | Reviewer route | `REVIEW_MODEL` defaults to `openai-codex/gpt-6.2-sol`; also supports `anthropic/claude-opus-5-5`. `REVIEW_THINKING=low\|medium\|high` sets delta-review effort (default medium). `REVIEW_ROUND1_THINKING` sets full-review effort (default high when `REVIEW_THINKING` is medium, otherwise inherits it). The runner and transcript classifier validate the dispatched route |
@@ -43,6 +43,34 @@ Fleet's planned `fleet review-bot` commands will drive this contract; those comm
 | Legacy opt-in | Builder client/key environment, `MERGE_BATCH_MAX_SIZE` (1–5), `MERGE_BATCH_COLLECT_SECONDS` (0–900); not needed by supported native mode |
 
 The current protocol targets the `main` base branch. Each instance is single-repository; webhook repository identity and installation grants must match it. Approval mode degrades to advisory if gateway/judge readiness is unavailable; inspect `/health` rather than assuming requested mode became effective. `/health` includes image revision and merge-lane state. Verify the deployed image digest separately.
+
+A `shadow` instance needs its own Review App, webhook and state, and both
+`MERGE_LANE_ENABLED` and `MERGE_BATCH_ENABLED` disabled. Omit the Builder identity,
+Builder credentials and `REVIEW_APPROVERS`. Subscribe the App to `pull_request`
+only; give it Checks write and read-only repository permissions.
+It publishes completed neutral `codex-review-shadow` checks on PR heads, with
+the measured verdict and would-be conclusion in the summary. It does not post
+PR comments or reviews, `app-approval`, or merge-group checks. Do not make the
+shadow check required or switch an existing reviewer with populated state to
+shadow mode. Confirm any aggregate gate ignores the new check and producer
+before enabling it on a live repository.
+`codex-review-shadow` cannot be re-run manually: push a new head or wait for
+the next PR update.
+
+Shadow publication is at-least-once, deduplicated at analysis time. A lost
+POST reply followed by expiry or a PR close/reopen can leave multiple completed
+neutral checks for the same PR head. On lookup expiry the bot retries publishing
+the saved result, not running the review again. Every check summary includes a
+`shadow-measurement-v1` JSON line with the PR, head SHA, attempt nonce, verdict,
+unresolved blocking-finding count, and one-based local publication attempt index
+for that PR. The attempt index is not the measured round count.
+
+For analysis, use only completed neutral records from the dedicated App that
+match an enrolled `(PR, head SHA)` pair. HEAD SHA alone does not establish
+cohort membership. For each pair, use the latest completion, breaking ties by
+check ID. `ambiguous` means a scored judgment. An outage or unusable judge
+response uses `unavailable`, with `reason` set to `verdict_unavailable` or
+`judge_receipt_unscored` respectively.
 
 If GitHub rejects the update to a historical cancellation check with HTTP 422,
 the bot starts and processes other checks. `/health` returns 503 and lists the

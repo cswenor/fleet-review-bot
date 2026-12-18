@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A dedicated `shadow` instance reports measured verdicts as completed neutral `codex-review-shadow` checks. It does not publish PR reviews, approvals, or merge-queue checks (Fleet TASK-563).
+
 ## 0.2.13
 
 - When the bot detects a provider refusal (including typed Codex refusals and other supported refusal signals), `codex-review` fails with `provider refused; no review performed` and no verdict (#128).

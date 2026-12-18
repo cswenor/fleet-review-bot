@@ -18,6 +18,7 @@ import { withGitHubPriority, withGitHubReplayBudget } from './github-budget.mjs'
 import { githubRequestRejected } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
 import { findingsForPublication } from './verdict.mjs';
+import { SHADOW_REVIEW } from './identity.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
 const FAST_CI_RECHECK_MS = 60000;
@@ -619,7 +620,11 @@ export class Scheduler {
     if (this.frozenCarrier(pr)) return;
     const row = this.store.active(pr);
     if (row) this.store.update(row.id, { status: 'cancelled', reason, conclusion: 'cancelled', finished_at: this.now(),
-      result_json: JSON.stringify({ ...JSON.parse(row.result_json ?? '{}'), cancellation_terminal_pending: { retry_at: 0 } }) });
+      // A shadow check is born terminal. Its own create guard can cancel this
+      // review; cancellation must not join that create to perform a check write.
+      ...(SHADOW_REVIEW ? {} : {
+        result_json: JSON.stringify({ ...JSON.parse(row.result_json ?? '{}'), cancellation_terminal_pending: { retry_at: 0 } }),
+      }) });
     try {
       if (!row) { await this.resumeCancellationTerminals(pr); return; }
       if (['running', 'publishing'].includes(row.status) && row.run_id) {
@@ -1325,6 +1330,8 @@ export class Scheduler {
     if (row.result_json) {
       const review = JSON.parse(row.result_json);
       if (review.result && Array.isArray(review.findings)) {
+        if (SHADOW_REVIEW && review.publication_failure?.cause?.code === 'queued_check_reconciliation_pending'
+          && this.now() < review.publication_failure.cause.retryAt) return;
         if (!await this.executionFence(row)) return;
         this.store.publicationIntent(row, review);
         this.refill().catch((error) => this.recordPollFailure(row, error, 'review_refill_failed'));
