@@ -59,17 +59,17 @@ export class ApprovalGate {
       rest: {
         pulls: {
           get: ({ pull_number }) => get(`${this.base}/pulls/${pull_number}`, pullResponse),
-          list: ({ page, per_page }, onInitialListFailure) => {
+          list: ({ page, per_page }, onInitialListFailure, validatePage = responseArray) => {
             const path = `${this.base}/pulls?state=open&per_page=${per_page}&page=${page}`;
-            const request = get(path, responseArray);
+            const request = get(path, validatePage);
             if (page !== 1 || !onInitialListFailure) return request;
             return request.catch((error) => {
               if (githubRequestNotDispatched(error, 'GET', path)) onInitialListFailure(error);
               throw error;
             });
           },
-          listReviews: ({ pull_number, page, per_page }) =>
-            get(`${this.base}/pulls/${pull_number}/reviews?per_page=${per_page}&page=${page}`, responseArray),
+          listReviews: ({ pull_number, page, per_page }, validatePage) =>
+            get(`${this.base}/pulls/${pull_number}/reviews?per_page=${per_page}&page=${page}`, validatePage),
         },
         git: { getRef: ({ ref }) => get(`${this.base}/git/ref/${ref}`) },
         users: { getByUsername: async ({ username }) => {
@@ -522,11 +522,16 @@ export class ApprovalGate {
 
   async revokeKnown(heads = this.checks.keys(), syntheticOrigin = null) {
     let failed = false;
+    let persistenceFault;
     for (const sha of [...heads]) {
       const origin = syntheticOrigin ?? (this.checks.has(sha) || this.origins.has(sha) ? null : 'ordinary');
       try { await this.publish(sha, 'failure', 'Live approval membership unavailable; prior authority revoked', undefined, origin); }
-      catch { failed = true; }
+      catch (error) {
+        if (error?.code === 'ERR_SQLITE_ERROR') persistenceFault ??= error;
+        failed = true;
+      }
     }
+    if (persistenceFault) throw persistenceFault;
     if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
   }
 

@@ -3030,6 +3030,10 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
     { name: 'D: hold evaluation live PR GET', method: 'GET', suffix: '/pulls/1', ordinal: 2, held: true, approved: true },
     { name: 'D: approval reviews GET', method: 'GET', suffix: '/pulls/1/reviews', held: true },
     { name: 'E: shared-head PR list GET', method: 'GET', suffix: '/pulls', held: true, approved: true },
+    { name: 'E: shared-head PR membership repeats across pages', method: 'GET', suffix: '/pulls',
+      ordinal: 2, duplicatePull: true, status: 200, held: true, approved: true, queue: true },
+    { name: 'B: SQLite revocation fault survives initial local refusal', method: 'GET', suffix: '/pulls/1',
+      localOnly: true, cleanupFault: true, held: true },
     { name: 'F: approval queue GraphQL execution error before successful fallback', method: 'POST',
       path: '/graphql', queue: true, status: 200, invalid: { errors: [{ message: 'Queue read failed' }] }, held: true, approved: true },
     { name: 'F: invalid GraphQL queue page', method: 'POST', path: '/graphql', queue: true,
@@ -3058,7 +3062,7 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
       suffix: '/check-runs', status: 201, truncated: true },
   ];
   const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
-  for (const step of cases) for (const wire of step.status ? [true] : [false, true]) {
+  for (const step of cases) for (const wire of step.localOnly ? [false] : step.status ? [true] : [false, true]) {
     await t.test(`${step.name}: ${wire ? `returned ${step.status ?? 429}` : 'local reserve refusal'}`, async (t) => {
       const f = await fixture(t, { mergeLaneEnabled: Boolean(step.disarm) });
       const native = nativeApprovalFixture(f);
@@ -3089,6 +3093,10 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
         WHEN NEW.dependencies_json IS NOT NULL
         BEGIN SELECT RAISE(ABORT, 'fixture provenance write failed'); END`);
 
+      if (step.cleanupFault) f.store.run(`CREATE TRIGGER fail_revocation BEFORE UPDATE OF check_run_id ON approval_gate_heads
+        WHEN NEW.check_run_id IS NULL
+        BEGIN SELECT RAISE(ABORT, 'fixture revocation write failed'); END`);
+
       const budget = new GitHubBudget({ store: f.store, scope: 'bound-steps', now });
       const target = step.path ?? `/repos/${f.github.repo}${step.suffix}`;
       let targeted = false, wireCalls = 0, wireMatches = 0, requestMatches = 0, laterGuardReads = 0, laterGraphqlReads = 0;
@@ -3102,6 +3110,10 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
               'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '1',
               'x-ratelimit-reset': String((now() + 60000) / 1000),
             } });
+            if (step.duplicatePull) {
+              assert.equal(new URL(url).searchParams.get('page'), '2');
+              return Response.json([pr]);
+            }
             if (step.invalid) {
               if (step.pageTwo) assert.equal(JSON.parse(body).variables.after, 'fixture-page-two');
               return Response.json(step.invalid, { status: step.status });
@@ -3113,7 +3125,15 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
           }
           if (path.endsWith('/installation')) return Response.json({ id: 42 });
           if (path === `/repos/${f.github.repo}/pulls/1`) return Response.json(pr);
-          if (path === `/repos/${f.github.repo}/pulls` && step.approved) return Response.json([pr]);
+          if (path === `/repos/${f.github.repo}/pulls` && step.approved) {
+            if (step.duplicatePull) {
+              assert.equal(new URL(url).searchParams.get('page'), '1');
+              return Response.json([pr, ...Array.from({ length: 99 }, (_, i) => ({
+                number: i + 2, head: { sha: sha('b') }, base: { ref: 'main' },
+              }))]);
+            }
+            return Response.json([pr]);
+          }
           if (path.endsWith('/pulls/1/reviews')) return Response.json(step.approved ? [{
             id: 1, user: { ...botUser, html_url: 'https://github.com/apps/example-review' }, state: 'APPROVED',
             commit_id: pr.head.sha, submitted_at: '2026-11-12T12:00:00Z',
@@ -3176,11 +3196,12 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
         approvalGate: step.held ? new ApprovalGate({ github, store: f.store, now,
           reviewer: { ...botUser, html_url: 'https://github.com/apps/example-review' } }) : undefined });
       f.setNow(now() + 15000);
-      if (step.persistenceFault) {
+      if (step.persistenceFault || step.cleanupFault) {
         await assert.rejects(f.scheduler.processDelivery('bound'), {
-          code: 'ERR_SQLITE_ERROR', message: 'fixture provenance write failed',
+          code: 'ERR_SQLITE_ERROR',
+          message: step.cleanupFault ? 'fixture revocation write failed' : 'fixture provenance write failed',
         });
-        assert.deepEqual(gateWrites, ['failure'], 'the original SQLite error surfaces after the denial write');
+        assert.deepEqual(gateWrites, step.cleanupFault ? [] : ['failure']);
       } else if (step.held) await Promise.allSettled([f.scheduler.processDelivery('bound')]);
       else await f.scheduler.retryReceivedNow();
 
@@ -3190,7 +3211,7 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
         assert.ok(laterGuardReads > 0, 'the POST response caused a no-wire guard GET refusal');
       }
       if (step.queue) assert.ok(laterGraphqlReads > 0, 'the GraphQL fallback succeeded');
-      if (step.pageTwo) assert.deepEqual(gateWrites, ['failure']);
+      if (step.pageTwo || step.duplicatePull) assert.deepEqual(gateWrites, ['failure']);
       if (step.supersede || step.discover) {
         assert.equal(f.store.active(pr.number), undefined, 'supersede failure cannot admit a replacement');
         assert.equal(f.store.get('SELECT count(*) AS n FROM reviews WHERE pr=? AND head_sha=?',
@@ -3205,6 +3226,65 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
       }
     });
   }
+});
+
+test('K: cancellation joins blocked queued publication without admitting or charging a replacement', async (t) => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const { pr } = nativeApprovalFixture(f);
+  const now = f.scheduler.now;
+  const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
+    attempt: 2, reason: 'runner_lost', due: now() }, now());
+  f.store.update(lost.id, { status: 'failed', reason: 'runner_lost_terminal_pending' });
+  f.store.receiveDelivery('bound', 'pull_request', minimalPayload({
+    action: 'synchronize', repository: { full_name: f.github.repo }, pull_request: pr,
+  }), now());
+  await f.scheduler.processDelivery('bound');
+  f.store.update(lost.id, { reason: 'runner_lost' });
+  const old = f.store.enqueue({ pr: pr.number, head_sha: sha('b'), base_ref: 'main',
+    reason: 'synchronize', due: now() }, now());
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const guardStarted = Promise.withResolvers();
+  const failGuard = Promise.withResolvers();
+  const cancelling = Promise.withResolvers();
+  const calls = [];
+  const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, privateKey, now,
+    fetchImpl: async (url, { method }) => {
+      const path = new URL(url).pathname;
+      calls.push(`${method} ${path}`);
+      if (path.endsWith('/owner-guard')) {
+        guardStarted.resolve();
+        await failGuard.promise;
+        throw new Error('fixture owner transport failure');
+      }
+      if (path.endsWith('/pulls/1')) return Response.json(pr);
+      if (path.includes('/commits/')) return Response.json({ check_runs: [] });
+      return Response.json({ id: 703 });
+    } });
+  github.cachedToken = { token: 'fixture-token', expiresAt: now() + 3600000 };
+  const publisher = new Publisher({ github, store: f.store, now });
+  Object.assign(f.scheduler, { github, publisher });
+  const finishCancellation = f.scheduler.finishCancellationTerminal.bind(f.scheduler);
+  t.mock.method(f.scheduler, 'finishCancellationTerminal', (...args) => {
+    cancelling.resolve();
+    return finishCancellation(...args);
+  });
+  const owner = assert.rejects(publisher.queued(old, () => github.request('GET', '/owner-guard')));
+  await guardStarted.promise;
+  f.setNow(now() + 15000);
+  const replay = f.scheduler.retryReceivedNow();
+  try {
+    await cancelling.promise;
+  } finally { failGuard.resolve(); }
+  await Promise.all([owner, replay]);
+  const delivery = () => f.store.get("SELECT state,attempts FROM deliveries WHERE id='bound'");
+  assert.deepEqual({ ...delivery() }, { state: 'received', attempts: 0 });
+  assert.equal(f.store.active(pr.number), undefined);
+  assert.equal(calls.some((call) => call.startsWith('POST')), false);
+
+  f.setNow(now() + 15000);
+  await f.scheduler.retryReceivedNow();
+  assert.deepEqual({ ...delivery() }, { state: 'processed', attempts: 0 });
+  assert.equal(f.store.active(pr.number).check_run_id, 703);
 });
 
 test('B: an accounting outage does not exhaust bound replay before recovery', async (t) => {

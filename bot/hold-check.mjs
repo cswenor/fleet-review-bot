@@ -113,6 +113,23 @@ export async function readQueue(github, repo, branch, observePage) {
   }
 }
 
+async function readRestPage(request, validate, observe) {
+  let validated = false;
+  const validatePage = (data) => {
+    validate(data);
+    validated = true;
+    return data;
+  };
+  let data;
+  try {
+    ({ data } = await request(validatePage));
+    if (!validated) validatePage(data); // Stock Actions' Octokit doesn't take a validator.
+  } finally {
+    observe?.();
+  }
+  return data;
+}
+
 function snapshot(members) {
   // groupMembers returns the prefix in position order. State transitions on
   // its built entries don't change membership.
@@ -225,20 +242,23 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     let complete = false;
     const seen = new Set();
     for (let page = 1; page <= MAX_PAGES; page++) {
-      const { data } = await github.rest.pulls.listReviews({ ...repo, pull_number: number, per_page: 100, page });
-      requireData(Array.isArray(data) && data.length <= 100, 'Unknown review page');
-      for (const review of data) {
-        requireData(Number.isSafeInteger(review?.id) && !seen.has(review.id), 'Unknown or repeated review');
-        seen.add(review.id);
-        if (review.user?.id !== reviewer.id || review.user?.login !== reviewer.login
-          || review.user?.type !== 'Bot'
-          || !['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
-        const time = Date.parse(review.submitted_at);
-        requireData(Number.isFinite(time) && SHA.test(review.commit_id), 'Unknown App review authority');
-        if (!latest || time > latest.time || (time === latest.time && review.id > latest.review.id)) {
-          latest = { time, review };
+      const data = await readRestPage((validatePage) => github.rest.pulls.listReviews({
+        ...repo, pull_number: number, per_page: 100, page,
+      }, validatePage), (data) => {
+        requireData(Array.isArray(data) && data.length <= 100, 'Unknown review page');
+        for (const review of data) {
+          requireData(Number.isSafeInteger(review?.id) && !seen.has(review.id), 'Unknown or repeated review');
+          seen.add(review.id);
+          if (review.user?.id !== reviewer.id || review.user?.login !== reviewer.login || review.user?.type !== 'Bot'
+            || !['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
+          const time = Date.parse(review.submitted_at);
+          requireData(Number.isFinite(time) && SHA.test(review.commit_id), 'Unknown App review authority');
+          if (!latest || time > latest.time || (time === latest.time && review.id > latest.review.id)) {
+            latest = { time, review };
+          }
         }
-      }
+        requireData(data.length < 100 || page < MAX_PAGES, 'Review pagination limit exceeded');
+      });
       if (data.length < 100) { complete = true; break; }
     }
     requireData(complete, 'Review pagination limit exceeded');
@@ -276,16 +296,25 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     const numbers = new Set();
     const bases = new Set();
     for (let page = 1; page <= MAX_PAGES; page++) {
-      const { data } = await github.rest.pulls.list({ ...repo, state: 'open', per_page: 100, page });
-      requireData(Array.isArray(data) && data.length <= 100, 'Unknown open PR page');
-      // Record deny-only observations before validating the membership snapshot.
-      if (onPullHeadChanged) for (const candidate of data) observeLiveHead(candidate);
+      let observedPulls;
+      const data = await readRestPage((validatePage) => github.rest.pulls.list({
+        ...repo, state: 'open', per_page: 100, page,
+      }, undefined, validatePage), (data) => {
+        requireData(Array.isArray(data) && data.length <= 100, 'Unknown open PR page');
+        if (onPullHeadChanged) observedPulls = data;
+        for (const candidate of data) {
+          requireData(Number.isSafeInteger(candidate?.number) && !numbers.has(candidate.number)
+            && SHA.test(candidate.head?.sha) && typeof candidate.base?.ref === 'string', 'Unknown open PR membership');
+          numbers.add(candidate.number);
+        }
+        requireData(data.length < 100 || page < MAX_PAGES, 'Open PR pagination limit exceeded');
+      }, onPullHeadChanged && (() => {
+        // Preserve deny-only observations even when membership is incomplete.
+        if (observedPulls) for (const candidate of observedPulls) observeLiveHead(candidate);
+      }));
       const first = results.length;
       let unsupportedBase = false;
       for (const candidate of data) {
-        requireData(Number.isSafeInteger(candidate?.number) && !numbers.has(candidate.number)
-          && SHA.test(candidate.head?.sha) && typeof candidate.base?.ref === 'string', 'Unknown open PR membership');
-        numbers.add(candidate.number);
         bases.add(candidate.base.ref);
         if (candidate.head.sha === sharedHead) {
           unsupportedBase ||= Boolean(reviewer) && candidate.base.ref !== 'main';

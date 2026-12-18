@@ -411,6 +411,7 @@ export class Scheduler {
         return blocked ? 'deferred' : outcome;
       } catch (error) {
         if (persistenceFault) throw persistenceFault;
+        if (error?.code === 'ERR_SQLITE_ERROR') throw error;
         if (blocked && !dispatchedFailure) return 'deferred';
         throw error;
       }
@@ -710,7 +711,8 @@ export class Scheduler {
     // Neither an accepted queued POST nor an in-flight in-progress PATCH may
     // land after the terminal write. Re-read only this review's canonical ID.
     await this.startStatus.get(row.id)?.catch(() => {});
-    await this.publisher.queuedPending?.get(row.id)?.catch(() => {});
+    const queued = this.publisher.queuedPending?.get(row.id);
+    if (queued) await joinSharedGitHubWork(queued).catch(() => {});
     row = this.store.review(row.id);
     let check;
     let failure;
