@@ -175,9 +175,11 @@ test('lost final POST reply adopts the exact shadow receipt after restart, witho
   assert.equal(store.review(row.id).check_run_id, 20);
 });
 
-test('signed merge-group delivery is ignored; only the shadow check can request a rerun', async t => {
+test('shadow accepts signed PR updates but ignores merge-group and all check rerequests', async t => {
   const { store } = fixture(t);
-  const server = createWebhookServer({ store, scheduler: { processDelivery() {} }, secret: 'fixture-secret', mode: 'shadow' });
+  const processed = [];
+  const server = createWebhookServer({ store, scheduler: { async processDelivery(id) { processed.push(id); } },
+    secret: 'fixture-secret', mode: 'shadow' });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
   const send = async (id, event, payload) => {
@@ -188,11 +190,16 @@ test('signed merge-group delivery is ignored; only the shadow check can request 
     return response.json();
   };
   assert.deepEqual(await send('group', 'merge_group', { action: 'checks_requested', merge_group: { head_sha: head } }), { ignored: true });
-  for (const [id, name, app] of [['ordinary', 'codex-review', REVIEW_APP_ID], ['other', 'codex-review-shadow', 999],
-    ['shadow', 'codex-review-shadow', REVIEW_APP_ID]]) {
-    await send(id, 'check_run', { action: 'rerequested', check_run: { id: 20, name, head_sha: head, app: { id: app } } });
+  for (const [checkId, name] of [[20, 'codex-review'], [21, 'codex-review-shadow'], [22, 'codex-review-shadow']]) {
+    const payload = { action: 'rerequested', check_run: { id: checkId, name, head_sha: head,
+      external_id: 'review:1:fixture', app: { id: REVIEW_APP_ID } } };
+    assert.deepEqual(await send(`check-${checkId}`, 'check_run', payload), { ignored: true });
   }
-  assert.deepEqual(store.all('SELECT delivery_id FROM rerequests').map(row => row.delivery_id), ['shadow']);
+  assert.deepEqual(store.all('SELECT delivery_id FROM rerequests'), []);
+  await send('push', 'pull_request', { action: 'synchronize', pull_request: {
+    number: 1, head: { sha: head, repo: { full_name: REPOSITORY } }, base: { ref: 'main' },
+  } });
+  assert.deepEqual(processed, ['push']);
 });
 
 test('shadow executable refuses either merge mechanism before startup', () => {

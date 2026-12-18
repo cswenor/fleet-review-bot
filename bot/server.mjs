@@ -184,7 +184,7 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
       const id = req.headers['x-github-delivery'];
       const event = req.headers['x-github-event'];
       if (typeof id !== 'string' || !id || typeof event !== 'string') return send(res, 400, { error: 'missing_delivery' });
-      if (runtime.mode === 'shadow' && !['pull_request', 'check_run'].includes(event)) {
+      if (runtime.mode === 'shadow' && event !== 'pull_request') {
         return send(res, 200, { ignored: true });
       }
       const delivery = store.receiveDelivery(id, event, minimalPayload(payload), now(), appId);

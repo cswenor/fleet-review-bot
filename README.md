@@ -47,13 +47,15 @@ The current protocol targets the `main` base branch. Each instance is single-rep
 A `shadow` instance needs its own Review App, webhook and state, and both
 `MERGE_LANE_ENABLED` and `MERGE_BATCH_ENABLED` disabled. Omit the Builder identity,
 Builder credentials and `REVIEW_APPROVERS`. Subscribe the App to `pull_request`
-and `check_run`; give it Checks write and read-only repository permissions.
+only; give it Checks write and read-only repository permissions.
 It publishes completed neutral `codex-review-shadow` checks on PR heads, with
 the measured verdict and would-be conclusion in the summary. It does not post
 PR comments or reviews, `app-approval`, or merge-group checks. Do not make the
 shadow check required or switch an existing reviewer with populated state to
 shadow mode. Confirm any aggregate gate ignores the new check and producer
 before enabling it on a live repository.
+`codex-review-shadow` cannot be re-run manually: push a new head or wait for
+the next PR update.
 
 Shadow publication is at-least-once, deduplicated at analysis time. A lost
 POST reply followed by expiry or a PR close/reopen can leave multiple completed

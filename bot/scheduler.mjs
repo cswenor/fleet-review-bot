@@ -18,7 +18,7 @@ import { withGitHubPriority, withGitHubReplayBudget } from './github-budget.mjs'
 import { githubRequestRejected } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
 import { findingsForPublication } from './verdict.mjs';
-import { REVIEW_CHECK_NAME, SHADOW_REVIEW } from './identity.mjs';
+import { SHADOW_REVIEW } from './identity.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
 const FAST_CI_RECHECK_MS = 60000;
@@ -263,7 +263,7 @@ export class Scheduler {
   }
   unchangedReviewStatus(event, payload) {
     const check = payload.check_run;
-    if (event !== 'check_run' || payload.action !== 'completed' || check?.name !== REVIEW_CHECK_NAME
+    if (event !== 'check_run' || payload.action !== 'completed' || check?.name !== 'codex-review'
       || check.status !== 'completed' || !['success', 'neutral', 'skipped'].includes(check.conclusion)
       || !Number.isSafeInteger(check.id) || check.id <= 0 || !Number.isSafeInteger(check.app?.id)
       || check.app.id !== Number(this.github.appId) || !/^[0-9a-f]{40}$/u.test(check.head_sha ?? '')) return false;
@@ -1474,7 +1474,7 @@ export class Scheduler {
             }
           }
           if (source?.id !== check.id || source.app?.id !== Number(this.github.appId)
-              || source.name !== REVIEW_CHECK_NAME || source.head_sha !== request.head_sha) return this.#parkUnattributedRerequest(request);
+              || source.name !== 'codex-review' || source.head_sha !== request.head_sha) return this.#parkUnattributedRerequest(request);
           const draft = /^draft:([1-9]\d*):([a-f0-9]{40})$/u.exec(source.external_id ?? '');
           const draftPr = Number(draft?.[1]);
           if (draft && Number.isSafeInteger(draftPr) && draft[2] === request.head_sha) number = draftPr;
