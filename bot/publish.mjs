@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { sanitize, buildCheckOutput } from './evidence.mjs';
+import { sanitize, buildCheckOutput, waiverTargets } from './evidence.mjs';
 import { REVIEW_APP_ID, REVIEW_CHECK_NAME, SHADOW_REVIEW } from './identity.mjs';
 import { ownUser } from './approval.mjs';
 import { githubRequestRetryable, githubRequestNotDispatched, githubRequestRejected } from './github-app.mjs';
@@ -258,13 +258,13 @@ export class Publisher {
       return { requestFailure: error };
     }
   }
-  async draft(pr, head_sha, guard = async () => {}) {
+  async draft(pr, head_sha, guard = async () => {}, waivedFindingIds) {
     if (SHADOW_REVIEW) return;
     const identity = { check_external_id: `draft:${pr}:${head_sha}`, head_sha };
     const existing = await this.findCheck(identity, guard);
     try {
       await this.guarded(guard, () => {
-        const blocked = this.store.findings(pr, true).length > 0;
+        const blocked = this.store.findings(pr, true, waivedFindingIds).length > 0;
         // Returning to an old draft head can reuse a previously passing marker.
         if (existing && (!blocked || !['neutral', 'skipped', 'success'].includes(existing.conclusion))) return;
         const completion = {
@@ -288,7 +288,7 @@ export class Publisher {
   }
   async postReview(review, diff, row, guard = async () => {}, output) {
     if (!review.result.pass || review.carried_forward_from) return;
-    if (!review.findings.length && !review.priorFindingIds.length
+    if (!review.findings.length && !review.priorFindingIds.length && !review.waivedFindings?.length
       && !(review.sameHeadRereview && review.suggestions?.length)) return;
     const clean = (text, limit) => sanitize(text, { secrets: this.secrets, limit });
     const prose = (text, limit) => clean(text.replaceAll('<!-- codex-review divergence', '< !- codex-review divergence'), limit);
@@ -347,7 +347,7 @@ export class Publisher {
       || findings.some(({ severity, status }) => severity === 'blocking' && status !== 'resolved')
       // A discarded or incomplete snapshot cannot clear an open PR blocker.
       // Keep explicit dispositions (including verified fixes and policy re-ratings).
-      || this.store.findings(review.pr, true).some(({ id }) => !findings.some((finding) => finding.id === id));
+      || this.store.findings(review.pr, true, review.waivedFindingIds).some(({ id }) => !findings.some((finding) => finding.id === id));
     const conclusion = blocked ? 'failure' : decision === 'approve' ? 'success' : 'neutral';
     review.outcome = conclusion;
     if (SHADOW_REVIEW) {
@@ -382,6 +382,10 @@ export class Publisher {
       });
       return conclusion;
     }
+    // Freeze the exact displayed and reported citations in the publication
+    // receipt. An unpublished attempt or a carried check never grants a token.
+    review.waiverTargets = review.result.pass && !review.carried_forward_from && row.id && row.id === review.publication_id
+      ? waiverTargets(review, findings, (id) => this.store.blockerDescription(review.pr, id)) : undefined;
     const output = this.#checkOutput(review);
     await this.guarded(guard, () => this.postReview(review, diff, row, guard, output));
     this.#forgetOutput(row);

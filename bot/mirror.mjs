@@ -221,7 +221,31 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
-  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false) {
+  async #activeWaivers(head, waivers) {
+    const active = [];
+    for (const { head_sha, paths, ...waiver } of waivers) {
+      if (head !== head_sha) {
+        const tree = (sha) => this.git('--literal-pathspecs', 'ls-tree', '-z', '--full-tree', sha, '--', ...paths);
+        try { if (await tree(head_sha) !== await tree(head)) continue; }
+        catch { /* Missing Git evidence cannot reopen a waiver. */ }
+      }
+      active.push(waiver);
+    }
+    return active;
+  }
+  draftWaiverScope(pr, head, waivers) {
+    const work = this.chain.then(async () => {
+      if (waivers.some(({ head_sha }) => head_sha !== head)) {
+        try { await this.git('cat-file', '-e', `${head}^{commit}`); }
+        catch { try { await this.fetchHead(pr, head); } catch { /* Missing Git evidence cannot reopen. */ } }
+      }
+      return (await this.#activeWaivers(head, waivers)).map(({ finding_id }) => finding_id);
+    });
+    this.chain = work.catch(() => {});
+    return work;
+  }
+  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false,
+    { waivers = [], saveWaiverScope } = {}) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -232,6 +256,13 @@ export class Mirror {
         await this.git('remote', 'add', 'origin', `https://github.com/${this.github.repo}.git`);
       }
       await this.fetchHead(row.pr, row.head_sha);
+      const active = waivers.length ? await this.#activeWaivers(row.head_sha, waivers) : [];
+      const waivedFindingIds = active.map(({ finding_id }) => finding_id);
+      // Persist the exact-attempt scope before policy, comments, or export can fail.
+      if (waivers.length) saveWaiverScope(waivedFindingIds);
+      const waivedFindings = active.map(({ finding_id: id, publication_id, reason, comment_id, approver_login }) =>
+        ({ id, publication_id, reason, comment_id, approver_login }));
+      if (waivedFindingIds.length) findings = findings.filter(({ id }) => !waivedFindingIds.includes(id));
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       const policy = await this.policyReceipt(mainSha);
@@ -241,7 +272,7 @@ export class Mirror {
       const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
         ? previous.head_sha : undefined;
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
-      const prior = { prior_head_sha: previous?.head_sha ?? null, findings };
+      const prior = { prior_head_sha: previous?.head_sha ?? null, findings, waivedFindings };
       const outDir = join(this.workRoot, row.run_id);
       const exported = await exportWorkspace({ gitDir: this.gitDir, mainRef: mainSha, baseSha,
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },
@@ -254,6 +285,7 @@ export class Mirror {
       };
       await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
+        ...(waivedFindingIds.length && { waivedFindingIds, waivedFindings }),
         originalArtifactIds: exported.originalArtifactIds,
         unknownOriginalSourceIds: exported.unknownOriginalSourceIds,
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,

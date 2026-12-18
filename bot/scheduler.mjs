@@ -440,10 +440,17 @@ export class Scheduler {
     if (operation.type === 'markDraft') {
       await this.cancel(operation.pr, 'draft');
       try {
-        return await this.publisher.draft(operation.pr, operation.head_sha, async () => {
+        const guard = async () => {
           const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
           if (pr.base?.ref !== 'main' || pr.state !== 'open' || !pr.draft || pr.head.sha !== operation.head_sha) throw new Error('publication_cancelled');
-        });
+        };
+        const waivers = this.store.findingWaivers(operation.pr);
+        let waived;
+        if (waivers.length) {
+          await guard();
+          waived = await this.mirror.draftWaiverScope(operation.pr, operation.head_sha, waivers);
+        }
+        return await this.publisher.draft(operation.pr, operation.head_sha, guard, waived);
       } catch (error) { if (error.message !== 'publication_cancelled') throw error; }
     }
     // CI completion wakes the single merge lane; it never starts another review.
@@ -567,10 +574,20 @@ export class Scheduler {
       return done('ineligible');
     }
     const commenter = operation.commenter ?? {};
-    const authorized = (commenter.id !== undefined && commenter.id === pr.user?.id)
-      || HUMAN_APPROVERS.some((user) => user.id === commenter.id && user.login === commenter.login)
-      || builderUser(commenter);
+    const approver = HUMAN_APPROVERS.some((user) => user.id === commenter.id && user.login === commenter.login);
+    const authorized = approver || (!operation.waiver &&
+      ((commenter.id !== undefined && commenter.id === pr.user?.id) || builderUser(commenter)));
     if (!authorized) return done('unauthorized');
+    if (operation.waiver) {
+      if (!this.store.recordFindingWaiver(pr.number, pr.head.sha, operation)) return done('waiver_publication_mismatch');
+      const active = this.store.active(pr.number);
+      if (this.commentSeen(operation, active ?? this.store.latest(pr.number, pr.head.sha))) return done('covered');
+      if (active) await this.cancel(pr.number, 'superseded');
+      this.fastCiRetry.delete(pr.head.sha);
+      await this.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main', due: operation.due, reason: 'comment_rereview' });
+      if (this.shepherd) this.statusDue.add(pr.number);
+      return done('waived');
+    }
     this.fastCiRetry.delete(pr.head.sha);
     const head = pr.head.sha;
     let active = this.store.active(pr.number);
@@ -598,6 +615,10 @@ export class Scheduler {
   }
   // Merge-main carry does not read comments.
   commentSeen(operation, row) {
+    if (operation.waiver) {
+      const waiver = this.store.findingWaiver(operation.comment_id);
+      return Boolean(waiver && row?.head_sha === waiver.head_sha && row.id > waiver.review_floor);
+    }
     if (!Number.isFinite(operation.created_at) || row?.started_at == null
       || operation.created_at >= row.started_at - COMMENT_COVERAGE_MARGIN_MS) return false;
     if (row.result_json) {
@@ -1055,6 +1076,7 @@ export class Scheduler {
       if (!needsFastCi && !row.allow_draft) await markStarted();
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const previous = this.store.latest(row.pr);
+      const waivers = this.store.findingWaivers(row.pr);
       const settledBaseline = this.store.hasSettledBaseline(row.pr);
       const needsRerequestReview = () => this.#unsatisfiedRerequest(row, previous?.rerequest_watermark);
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
@@ -1063,7 +1085,7 @@ export class Scheduler {
       const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
       // Supersession can cancel publication after the origin check. Do not
       // bypass that rejection by reusing the older completed review.
-      const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
+      const reusable = previous && !waivers.length && previousReport?.carry?.kind !== 'deferral_settlement'
         && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
@@ -1112,7 +1134,10 @@ export class Scheduler {
         sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
         reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
-          && ledgerMatches(previousReport), settledBaseline);
+          && ledgerMatches(previousReport), settledBaseline, { waivers, saveWaiverScope: (waivedFindingIds) => {
+          if (!currentPreparation()) throw new Error('publication_cancelled');
+          this.store.update(row.id, { waived_findings_json: JSON.stringify(waivedFindingIds) });
+        } });
       workspacePrepared = true;
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
@@ -1179,7 +1204,8 @@ export class Scheduler {
   }
   #failureConclusion(row) {
     // Retry eligibility does not change whether the current check may pass.
-    return this.store.findings(row.pr, true).length ? 'failure' : 'neutral';
+    const waivedFindingIds = row.waived_findings_json ? JSON.parse(row.waived_findings_json) : undefined;
+    return this.store.findings(row.pr, true, waivedFindingIds).length ? 'failure' : 'neutral';
   }
   async fail(row, reason, retry = false) {
     if (this.frozenCarrier(row.pr)) return;
@@ -1198,7 +1224,7 @@ export class Scheduler {
     // A check attached during start was still blocking when the final guard failed.
     // Completing it as neutral would let the failed attempt satisfy branch protection.
     const attachedDuringStart = !row.check_run_id && current.check_run_id;
-    const conclusion = reason === 'runner_lost' || attachedDuringStart ? 'failure' : this.#failureConclusion(row);
+    const conclusion = reason === 'runner_lost' || attachedDuringStart ? 'failure' : this.#failureConclusion(current);
     if ((current.result_json || current.execution_exit_json) && ['github_timeout', 'mirror_timeout'].includes(reason)) {
       // An unavailable publisher does not erase its durable identity or rerun the reviewer.
       this.store.update(row.id, { reason, conclusion });
@@ -1646,7 +1672,7 @@ export class Scheduler {
       const proposals = new Set(review.result.policyReclassifiedIds);
       const covered = new Set(review.findings.filter(({ id, severity }) => priorBlockers.has(id)
         && (severity === 'blocking' || proposals.has(id))).map(({ id }) => id));
-      if (this.store.findings(row.pr, true).some(({ id }) => !covered.has(id))) {
+      if (this.store.findings(row.pr, true, review.waivedFindingIds).some(({ id }) => !covered.has(id))) {
         return this.fail(row, 'review_policy_changed', true);
       }
     }

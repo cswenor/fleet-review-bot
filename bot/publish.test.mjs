@@ -42,6 +42,37 @@ test('new advisory hunk findings are sanitized exact-head RIGHT-side COMMENT rev
   assert.ok(f.updates.some((args) => args.includes(30)));
 });
 
+test('publication exposes a token for the displayed blocker, not advisory findings', async () => {
+  const f = fixture();
+  f.review.publication_id = 123;
+  f.review.priorFindingIds = ['F2'];
+  f.review.findings = [finding, { ...finding, id: 'F2', severity: 'blocking', status: 'still_open', file: 'reported.mjs' }];
+  f.publisher.store.blockerDescription = () => ({ ...finding, file: 'original.mjs' });
+  assert.equal(await f.publisher.completed({ id: 123, pr: 1, check_run_id: 10 }, f.review, diff), 'failure');
+  assert.deepEqual(f.review.waiverTargets, { F2: ['original.mjs', 'reported.mjs'] });
+  const check = f.bodies.find(({ path }) => path.endsWith('/check-runs/10')).body;
+  assert.match(check.output.summary, /`\/waive F2 P123 <reason>`/u);
+  assert.match(check.output.summary, /originally original\.mjs:2/u);
+  assert.doesNotMatch(check.output.summary, /\/waive F1/u);
+  assert.ok(f.bodies.some(({ path, body }) => path.endsWith('/reviews') && body.body.includes('/waive F2 P123')));
+});
+
+test('a closure-only review names the waiver in both outputs without activating user markup', async () => {
+  const f = fixture();
+  f.review.findings = [];
+  f.review.waivedFindingIds = ['F1'];
+  f.review.waivedFindings = [{ id: 'F1', publication_id: 123, comment_id: 501, approver_login: 'example-owner',
+    reason: '@person [link](https://example.invalid) <tag>' }];
+  assert.equal(await f.publisher.completed({ id: 124, check_run_id: 10 }, f.review, diff), 'success');
+  const check = f.bodies.find(({ path }) => path.endsWith('/check-runs/10')).body;
+  const post = f.bodies.find(({ path }) => path.endsWith('/reviews')).body;
+  for (const text of [check.output.summary, post.body]) {
+    assert.match(text, /F1 waived by example-owner.*issuecomment-501/u);
+    assert.match(text, /&#64;person &#91;link&#93;/u);
+    assert.doesNotMatch(text, /@person|\[link\]|<tag>/u);
+  }
+});
+
 function churnFixture(t) {
   const f = fixture();
   const store = new Store(':memory:');

@@ -187,7 +187,15 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
       if (runtime.mode === 'shadow' && event !== 'pull_request') {
         return send(res, 200, { ignored: true });
       }
-      const delivery = store.receiveDelivery(id, event, minimalPayload(payload), now(), appId);
+      const minimal = minimalPayload(payload);
+      if (minimal.comment?.body.startsWith('/waive ')) {
+        const prefix = /^\/waive F\d+ P\d+ /u.exec(minimal.comment.body)[0];
+        const reason = sanitize(minimal.comment.body.slice(prefix.length), {
+          secrets: [secret, ...secrets, ...(scheduler.publisher?.secrets ?? [])], neutralizeMentions: false,
+        });
+        minimal.comment.body = prefix + reason;
+      }
+      const delivery = store.receiveDelivery(id, event, minimal, now(), appId);
       if (delivery.state === 'processed') return send(res, 200, { duplicate: true });
       lastWebhookAt = now();
       if (mode === 'off') store.processedDelivery(id, now());
