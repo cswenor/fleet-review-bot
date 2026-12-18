@@ -10,9 +10,9 @@
 - When a live PR read confirms that a delayed push notification is for an older head, the bot ignores it rather than replacing the current review or blocking its approval (#115).
 - If GitHub does not confirm creation of a replacement review check, the bot looks for the original check instead of posting another one. The lookup window survives restarts. After five minutes, a successful lookup that still finds no check fails the attempt and stops automatic same-head retries. Push a new head or use an authorized `/rereview` (#117).
 - If an initial PR read is unavailable while preparing or starting a replacement review, the bot defers it so the retry can reuse its queued check. A live read that confirms the PR is no longer eligible can still cancel the review (#118, #119, #120).
-- If the final PR read times out or hits a network error after the bot attaches a check during replacement startup, the bot marks that check failed rather than leaving it pending or marking it neutral. A rate limit at that step keeps the review queued (#121).
+- If the final PR read times out or hits a network error after the bot attaches a replacement check during startup, the bot tries to mark that check failed. A rate limit at that step keeps the review queued (#121).
 - If a runner is lost on the second attempt after a retry for changed PR context, an eligible push notification for that same PR and head waits for the failed check update without using a delivery attempt. It then goes through the normal live approval path. Other webhook paths and periodic approval reconciliation do not wait (#122, #124).
-- A push notification for the already queued head no longer reschedules an explicit review request, including one waiting after a failed attempt (#123).
+- A push notification for the same head no longer reschedules an already queued explicit review request, including one waiting in retry backoff (#123).
 
 ## 0.2.11
 
