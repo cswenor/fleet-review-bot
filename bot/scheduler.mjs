@@ -2201,10 +2201,11 @@ export class Scheduler {
         if (info.isDirectory() && !info.isSymbolicLink() && info.mtimeMs < cutoff) await rm(path, { recursive: true });
       }
     }
-    // Keep approval-fencing comments and unresolved check identities needed for
-    // correlation. Once a rerun is bound, the durable PR number suffices.
+    // Keep approval-fencing comments, unattempted synchronize receipts (the
+    // terminal PATCH may just have settled), and unresolved check identities.
     this.store.run(`DELETE FROM deliveries WHERE received_at<?
-      AND NOT (state='received' AND event='issue_comment')
+      AND NOT (state='received' AND (event='issue_comment' OR
+        (attempts=0 AND event='pull_request' AND json_extract(payload_json,'$.action') IS 'synchronize')))
       AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id
         AND pr IS NULL AND parked=0 AND satisfied_by_review_id IS NULL AND moot_at IS NULL)`, this.now() - 7 * 86400000);
   }

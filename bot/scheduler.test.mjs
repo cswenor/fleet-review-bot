@@ -2592,14 +2592,15 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
         await f.scheduler.start(retry);
         const pending = scenario.endsWith('-pending');
         const patch = Promise.withResolvers();
+        const retryPatch = Promise.withResolvers();
         let patches = 0;
         let approvals = 0;
         if (pending) {
           f.scheduler.publisher.terminal = async () => {
-            if (++patches === 1) return patch.promise;
+            return ++patches === 1 ? patch.promise : retryPatch.promise;
           };
           f.scheduler.approvalGate = {
-            isSignedRevocation: () => false, delivery: async () => { approvals++; }, reconcile: async () => {},
+            isSignedRevocation: () => false, delivery: async () => { approvals++; }, reconcile: async () => {}, prune: () => {},
           };
         }
         await f.scheduler.poll(f.store.review(retry.id));
@@ -2626,14 +2627,20 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
           assert.equal(f.store.active(1), undefined);
           assert.equal(approvals, 0);
 
-          f.setNow(f.store.review(retry.id).due_at);
+          f.setNow(f.scheduler.now() + 8 * 86400000);
           f.scheduler.lastReconcileAt = f.scheduler.now();
           await f.scheduler.tickNow();
-          await f.scheduler.runnerLossDrain;
-          await f.scheduler.retryReceivedNow();
           assert.equal(patches, 2);
+          assert.deepEqual({ ...receipt() }, { state: 'received', attempts: 0 }, 'prune while PATCH is pending');
+          retryPatch.resolve();
+          await f.scheduler.runnerLossDrain;
+          await f.scheduler.prune();
+          assert.deepEqual({ ...receipt() }, { state: 'received', attempts: 0 }, 'prune after settlement, before replay');
+          await f.scheduler.retryReceivedNow();
           assert.equal(receipt().state, 'processed');
           assert.equal(approvals, 1);
+          await f.scheduler.prune();
+          assert.equal(receipt(), undefined, 'settled receipts still expire');
         } else await receive();
         assert.equal(f.store.review(retry.id).reason, 'runner_lost');
         const fresh = f.store.active(1);
