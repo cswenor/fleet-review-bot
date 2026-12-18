@@ -503,7 +503,11 @@ export class Scheduler {
     if (active && active.base_ref === 'main' && active.head_sha === operation.head_sha
       && operation.reason !== 'rerequested' && operation.reason !== 'rerequest_recovered'
       && !(operation.reason === 'comment_rereview' && ['running', 'publishing'].includes(active.status))) {
-      if (active.status === 'queued') this.store.update(active.id, { due_at: operation.due });
+      // A same-head push can debounce automatic work, not an explicit review or its retry.
+      if (active.status === 'queued' && !(operation.reason === 'synchronize'
+        && (active.reason === 'comment_rereview' || active.reason === 'rerequested' || active.reason === 'rerequest_recovered'))) {
+        this.store.update(active.id, { due_at: operation.due });
+      }
       return active;
     }
     if (active) await this.cancel(operation.pr, 'superseded');
