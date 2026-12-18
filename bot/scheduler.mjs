@@ -1176,7 +1176,7 @@ export class Scheduler {
     if ((current.result_json || current.execution_exit_json) && ['github_timeout', 'mirror_timeout'].includes(reason)) {
       // An unavailable publisher does not erase its durable identity or rerun the reviewer.
       this.store.update(row.id, { reason, conclusion });
-      try { await this.publisher.terminal(row, conclusion, reason); }
+      try { await this.publisher.terminal(current, conclusion, reason); }
       catch { this.log({ event: 'publication_timeout_check_unavailable', review: row.id }); }
       return;
     }
@@ -1212,7 +1212,8 @@ export class Scheduler {
       return;
     }
     this.store.update(row.id, { status: 'failed', reason, conclusion, finished_at: this.now() });
-    await this.publisher.terminal(row, conclusion, reason);
+    // Queued publication can attach the check before its last guard throws.
+    await this.publisher.terminal(current, conclusion, reason);
     if (retry && row.attempt < 2) await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(),
       reason, attempt: row.attempt + 1, ambiguousRereviews: row.ambiguous_rereviews, allowDraft: Boolean(row.allow_draft) });
   }

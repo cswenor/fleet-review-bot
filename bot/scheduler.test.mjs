@@ -5632,8 +5632,11 @@ test('cold orphan cleanup cannot consume the auth refresh of a concurrent approv
   assert.equal(late.conclusion, 'cancelled');
 });
 
-for (const [phase, outcome] of ['preflight', 'first publisher guard'].flatMap(phase =>
-  ['timeout', 'network', 503, 429, 404, 'closed', 'moved'].map(outcome => [phase, outcome]))) {
+for (const [phase, outcome] of [
+  ...['preflight', 'first publisher guard'].flatMap(phase =>
+    ['timeout', 'network', 503, 429, 404, 'closed', 'moved'].map(outcome => [phase, outcome])),
+  ...['timeout', 'network', 429, 'closed', 'moved'].map(outcome => ['final publisher guard', outcome]),
+]) {
   test(`queued replacement PR ${phase}: ${outcome}`, async t => {
     const f = await fixture(t);
     const head = sha('c');
@@ -5645,7 +5648,8 @@ for (const [phase, outcome] of ['preflight', 'first publisher guard'].flatMap(ph
     f.store.update(row.id, { check_external_id: check.external_id, check_cleanup_scans: 3, check_cleanup_at: 0 });
     const pr = { state: 'open', base: { ref: 'main' }, head: { sha: head, repo: { full_name: f.github.repo } } };
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-    let preflights = 0;
+    let reads = 0;
+    let attachedOnFault = false;
     let unavailable = true;
     const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
       privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }), sleep: async () => {},
@@ -5657,8 +5661,10 @@ for (const [phase, outcome] of ['preflight', 'first publisher guard'].flatMap(ph
         });
         if (path.endsWith('/pulls')) return Response.json([]);
         if (path.endsWith('/pulls/1')) {
-          preflights++;
-          if (!unavailable || (phase === 'first publisher guard' && preflights === 1)) return Response.json(pr);
+          reads++;
+          if (!unavailable || (phase === 'first publisher guard' && reads === 1)
+            || (phase === 'final publisher guard' && f.store.review(row.id).check_run_id !== check.id)) return Response.json(pr);
+          attachedOnFault = f.store.review(row.id).check_run_id === check.id;
           if (outcome === 'timeout') throw new Error('github_timeout');
           if (outcome === 'network') throw new TypeError('fetch failed');
           if (outcome === 'closed') return Response.json({ ...pr, state: 'closed' });
@@ -5675,6 +5681,18 @@ for (const [phase, outcome] of ['preflight', 'first publisher guard'].flatMap(ph
     Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store, now: f.scheduler.now }) });
     const refill = async () => Promise.all(await f.scheduler.refill());
     await refill();
+    const finalGuard = phase === 'final publisher guard';
+    assert.equal(attachedOnFault, finalGuard);
+
+    if (finalGuard && ['timeout', 'network'].includes(outcome)) {
+      const failed = f.store.review(row.id);
+      assert.equal(failed.status, 'failed');
+      assert.equal(failed.check_run_id, check.id);
+      assert.equal(check.status, 'completed');
+      assert.equal(check.conclusion, 'neutral');
+      assert.deepEqual(f.calls, []);
+      return;
+    }
 
     if ([404, 'closed', 'moved'].includes(outcome)) {
       assert.equal(f.store.review(row.id).status, 'cancelled');
@@ -5688,14 +5706,14 @@ for (const [phase, outcome] of ['preflight', 'first publisher guard'].flatMap(ph
     const deferred = f.store.review(row.id);
     assert.equal(deferred.status, 'queued');
     assert.equal(deferred.due_at, retryAt);
-    assert.equal(deferred.check_run_id, null);
+    assert.equal(deferred.check_run_id, finalGuard ? check.id : null);
     assert.equal(check.status, 'queued');
     assert.deepEqual(f.calls, []);
     unavailable = false;
     f.setNow(retryAt - 1);
-    const failedPreflights = preflights;
+    const failedReads = reads;
     await refill();
-    assert.equal(preflights, failedPreflights, 'backoff prevents another GET until due');
+    assert.equal(reads, failedReads, 'backoff prevents another GET until due');
 
     f.setNow(retryAt);
     await Promise.all([refill(), refill()]);
