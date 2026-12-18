@@ -3034,6 +3034,12 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
       path: '/graphql', queue: true, status: 200, invalid: { errors: [{ message: 'Queue read failed' }] }, held: true, approved: true },
     { name: 'F: invalid GraphQL queue page', method: 'POST', path: '/graphql', queue: true,
       status: 200, invalid: { data: {} }, held: true, approved: true },
+    { name: 'F: queue disappeared on page two before a successful fallback', method: 'POST', path: '/graphql',
+      ordinal: 2, queue: true, pageTwo: true, status: 200, held: true, approved: true,
+      invalid: { data: { repository: { mergeQueue: null } } } },
+    { name: 'local SQLite provenance fault surfaces after successful denial', method: 'POST', path: '/graphql',
+      status: 200, held: true, approved: true, persistenceFault: true,
+      invalid: { data: { repository: { mergeQueue: null } } } },
     { name: 'G: approval check discovery GET', method: 'GET', suffix: `/commits/${sha('c')}/check-runs`, held: true, coldGate: true },
     { name: 'H: approval check POST', method: 'POST', suffix: '/check-runs', held: true, coldGate: true },
     { name: 'H: approval denial PATCH', method: 'PATCH', suffix: '/check-runs/700', held: true },
@@ -3079,10 +3085,14 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
       }
       if (step.held && !step.coldGate) f.store.run(`INSERT INTO approval_gate_heads(app_id,repo,head_sha,check_run_id,conclusion,origin)
         VALUES(?,?,?,700,'success','ordinary')`, f.github.appId, f.github.repo, pr.head.sha);
+      if (step.persistenceFault) f.store.run(`CREATE TRIGGER fail_provenance BEFORE INSERT ON approval_gate_heads
+        WHEN NEW.dependencies_json IS NOT NULL
+        BEGIN SELECT RAISE(ABORT, 'fixture provenance write failed'); END`);
 
       const budget = new GitHubBudget({ store: f.store, scope: 'bound-steps', now });
       const target = step.path ?? `/repos/${f.github.repo}${step.suffix}`;
       let targeted = false, wireCalls = 0, wireMatches = 0, requestMatches = 0, laterGuardReads = 0, laterGraphqlReads = 0;
+      const gateWrites = [];
       const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, privateKey, now, budget,
         fetchImpl: async (url, { method, body }) => {
           const path = new URL(url).pathname;
@@ -3092,7 +3102,10 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
               'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '1',
               'x-ratelimit-reset': String((now() + 60000) / 1000),
             } });
-            if (step.invalid) return Response.json(step.invalid, { status: step.status });
+            if (step.invalid) {
+              if (step.pageTwo) assert.equal(JSON.parse(body).variables.after, 'fixture-page-two');
+              return Response.json(step.invalid, { status: step.status });
+            }
             return Response.json({}, { status: step.status ?? 429, headers: { 'Retry-After': '60' } });
           }
           if ((step.status === 503 || step.truncated) && wireCalls && path.endsWith('/pulls/1')) {
@@ -3110,13 +3123,25 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
               pr.auto_merge = null;
               return Response.json({ data: { disablePullRequestAutoMerge: { pullRequest: { id: pr.node_id } } } });
             }
-            if (step.queue) laterGraphqlReads++;
+            if (step.pageTwo && !wireCalls) {
+              assert.equal(JSON.parse(body).variables.after, null);
+              return Response.json({ data: { repository: { mergeQueue: { entries: {
+                totalCount: 2, pageInfo: { hasNextPage: true, endCursor: 'fixture-page-two' },
+                nodes: [{ position: 1, state: 'QUEUED', pullRequest: { number: 2, headRefOid: sha('b') } }],
+              } } } } });
+            }
+            if (step.queue && wireCalls) {
+              assert.equal(JSON.parse(body).variables.after, null, 'fallback starts a fresh complete scan');
+              laterGraphqlReads++;
+            }
             return Response.json({ data: { repository: { mergeQueue: null } } });
           }
           if (path.startsWith('/users/')) return Response.json({ ...botUser, html_url: 'https://github.com/apps/example-review' });
           if (method === 'GET' && path.includes('/commits/') && path.endsWith('/check-runs')) return Response.json({ check_runs: [] });
           if (path === `/repos/${f.github.repo}/check-runs/700`) {
-            return Response.json({ ...JSON.parse(body), id: 700, head_sha: pr.head.sha, app: { id: github.appId } });
+            const update = JSON.parse(body);
+            gateWrites.push(update.conclusion);
+            return Response.json({ ...update, id: 700, head_sha: pr.head.sha, app: { id: github.appId } });
           }
           throw new Error(`Unexpected fixture request: ${method} ${path}`);
         }, sleep: async () => {} });
@@ -3151,7 +3176,12 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
         approvalGate: step.held ? new ApprovalGate({ github, store: f.store, now,
           reviewer: { ...botUser, html_url: 'https://github.com/apps/example-review' } }) : undefined });
       f.setNow(now() + 15000);
-      if (step.held) await Promise.allSettled([f.scheduler.processDelivery('bound')]);
+      if (step.persistenceFault) {
+        await assert.rejects(f.scheduler.processDelivery('bound'), {
+          code: 'ERR_SQLITE_ERROR', message: 'fixture provenance write failed',
+        });
+        assert.deepEqual(gateWrites, ['failure'], 'the original SQLite error surfaces after the denial write');
+      } else if (step.held) await Promise.allSettled([f.scheduler.processDelivery('bound')]);
       else await f.scheduler.retryReceivedNow();
 
       assert.equal(step.cold ? wireCalls > 0 : targeted, true, 'the selected production call was reached');
@@ -3160,8 +3190,15 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
         assert.ok(laterGuardReads > 0, 'the POST response caused a no-wire guard GET refusal');
       }
       if (step.queue) assert.ok(laterGraphqlReads > 0, 'the GraphQL fallback succeeded');
+      if (step.pageTwo) assert.deepEqual(gateWrites, ['failure']);
+      if (step.supersede || step.discover) {
+        assert.equal(f.store.active(pr.number), undefined, 'supersede failure cannot admit a replacement');
+        assert.equal(f.store.get('SELECT count(*) AS n FROM reviews WHERE pr=? AND head_sha=?',
+          pr.number, pr.head.sha).n, 1, 'no second review row for the bound head');
+      }
       const delivery = f.store.get("SELECT state,attempts,terminal_review_id,held_approval_done FROM deliveries WHERE id='bound'");
-      assert.deepEqual([delivery.state, delivery.attempts, delivery.terminal_review_id], ['received', Number(wire), lost.id]);
+      assert.deepEqual([delivery.state, delivery.attempts, delivery.terminal_review_id],
+        ['received', Number(wire && !step.persistenceFault), lost.id]);
       if (step.held) {
         assert.equal(delivery.held_approval_done, 0);
         assert.equal(f.store.active(pr.number), undefined);

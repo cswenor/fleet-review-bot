@@ -1,7 +1,7 @@
 import { REVIEW_BOT } from './identity.mjs';
 import { githubPriority, withGitHubPriority } from './github-budget.mjs';
 import { githubRequestNotDispatched, pullResponse, responseArray, responseObject } from './github-app.mjs';
-import { inspectPull, isUnbuiltQueueEntry, readQueue, runHoldCheck, validateQueuePage } from './hold-check.mjs';
+import { inspectPull, isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const APPROVAL_GATE = 'app-approval';
@@ -55,7 +55,7 @@ export class ApprovalGate {
     const get = async (path, validateResponse = responseObject) =>
       ({ data: await github.request('GET', path, undefined, undefined, { validateResponse }) });
     this.adapter = {
-      graphql: (query, variables) => github.graphql(query, variables, undefined, validateQueuePage),
+      graphql: (query, variables, validatePage) => github.graphql(query, variables, undefined, validatePage),
       rest: {
         pulls: {
           get: ({ pull_number }) => get(`${this.base}/pulls/${pull_number}`, pullResponse),
@@ -267,12 +267,13 @@ export class ApprovalGate {
 
   async evaluate(eventName, payload, {
     noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, onHeadVerified, onInitialListFailure,
+    onEvaluationError,
   } = {}) {
     let failed = false;
     let groupVerified = false;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
-    const pass = await runHoldCheck({ github: this.adapter, onInitialListFailure,
+    const pass = await runHoldCheck({ github: this.adapter, onInitialListFailure, onEvaluationError,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.#protectsSyntheticHead(sha),
@@ -340,8 +341,15 @@ export class ApprovalGate {
       && (isDismissal(event, payload) || isHoldAddition(event, payload));
   }
 
-  async delivery(event, payload, chargeRevocationAttempt) {
+  async delivery(event, payload, chargeRevocationAttempt, onPersistenceFault) {
     if (payload.repository?.full_name !== this.github.repo) return;
+    let persistenceFault;
+    const notePersistenceFault = onPersistenceFault && ((error) => {
+      if (!persistenceFault && error?.code === 'ERR_SQLITE_ERROR') {
+        persistenceFault = error;
+        onPersistenceFault(error);
+      }
+    });
     let number;
     let head = payload.pull_request?.head?.sha;
     let blockedPull = false;
@@ -399,10 +407,13 @@ export class ApprovalGate {
               blockedPull = true;
             } } : undefined,
             onPullHeadChanged: noteChangedHead,
+            onEvaluationError: notePersistenceFault,
           });
+          if (persistenceFault) throw persistenceFault;
         }
       }
     } catch (error) {
+      notePersistenceFault?.(error);
       chargeRevocationAttempt?.(); // Ordinary failures still count before fallback runs.
       if (event === 'merge_group') {
         await this.revokeKnown([payload.merge_group?.head_sha].filter((sha) => SHA.test(sha)), 'unverified_synthetic');

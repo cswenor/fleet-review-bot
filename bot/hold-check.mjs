@@ -63,42 +63,54 @@ const QUEUE_QUERY = `query($owner:String!,$repo:String!,$branch:String!,$after:S
   }
 }`;
 
-export function validateQueuePage(data) {
-  if (data?.repository?.mergeQueue === null) return data;
-  const connection = data?.repository?.mergeQueue?.entries;
-  requireData(connection && Number.isSafeInteger(connection.totalCount) && connection.totalCount >= 0
-    && Array.isArray(connection.nodes) && typeof connection.pageInfo?.hasNextPage === 'boolean', 'Unknown queue page');
-  requireData(connection.nodes.every(Boolean), 'Queue changed or partial page');
-  return data;
-}
-
 export async function readQueue(github, repo, branch, observePage) {
   const entries = [];
   const cursors = new Set();
   let after = null;
   let count;
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const data = validateQueuePage(await github.graphql(QUEUE_QUERY, { ...repo, branch, after }));
-    if (data?.repository?.mergeQueue === null) {
-      requireData(page === 0, 'Queue disappeared during pagination');
-      return [];
+  for (let page = 0; ; page++) {
+    let observedNodes;
+    let validated = false;
+    const validate = (data) => {
+      if (data?.repository?.mergeQueue === null) {
+        requireData(page === 0, 'Queue disappeared during pagination');
+      } else {
+        const connection = data?.repository?.mergeQueue?.entries;
+        requireData(connection && Number.isSafeInteger(connection.totalCount) && connection.totalCount >= 0
+          && Array.isArray(connection.nodes) && typeof connection.pageInfo?.hasNextPage === 'boolean', 'Unknown queue page');
+        requireData(connection.nodes.every(Boolean), 'Queue changed or partial page');
+        observedNodes = connection.nodes;
+        requireData(count === undefined || count === connection.totalCount, 'Queue changed or partial page');
+        const size = entries.length + observedNodes.length;
+        requireData(size <= connection.totalCount, 'Inconsistent queue count');
+        const { hasNextPage, endCursor } = connection.pageInfo;
+        if (hasNextPage) {
+          requireData(observedNodes.length > 0 && typeof endCursor === 'string' && endCursor && !cursors.has(endCursor),
+            'Invalid queue pagination');
+          requireData(page + 1 < MAX_PAGES, 'Queue pagination limit exceeded');
+        } else {
+          requireData(size === connection.totalCount, 'Truncated queue membership');
+        }
+      }
+      validated = true;
+      return data;
+    };
+    let data;
+    try {
+      data = await github.graphql(QUEUE_QUERY, { ...repo, branch, after }, validate);
+      if (!validated) validate(data); // Stock Actions' Octokit doesn't take a validator.
+    } finally {
+      // Structurally valid nodes are deny-only evidence even if the scan fails.
+      if (observedNodes) observePage?.(observedNodes);
     }
+    if (data.repository.mergeQueue === null) return entries;
     const connection = data.repository.mergeQueue.entries;
-    // A valid page can give deny-only evidence even if the full queue cannot be verified.
-    observePage?.(connection.nodes);
     count ??= connection.totalCount;
-    requireData(count === connection.totalCount, 'Queue changed or partial page');
     entries.push(...connection.nodes);
-    requireData(entries.length <= count, 'Inconsistent queue count');
-    if (!connection.pageInfo.hasNextPage) {
-      requireData(entries.length === count, 'Truncated queue membership');
-      return entries;
-    }
+    if (!connection.pageInfo.hasNextPage) return entries;
     after = connection.pageInfo.endCursor;
-    requireData(connection.nodes.length > 0 && typeof after === 'string' && after && !cursors.has(after), 'Invalid queue pagination');
     cursors.add(after);
   }
-  throw new Error('Queue pagination limit exceeded');
 }
 
 function snapshot(members) {
@@ -109,7 +121,7 @@ function snapshot(members) {
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
   signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, settleGroup = (resolve) => resolve(),
-  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure }) {
+  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure, onEvaluationError }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -402,6 +414,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     await status(target, 'success', 'Live hold, draft, and Gate checks passed');
     return true;
   } catch (error) {
+    onEvaluationError?.(error);
     // No errors, ref names, PR content, or other unchecked data cross this boundary.
     const diagnostic = group && typeof target === 'string' ? {
       stage, reason, group_head: target,
@@ -437,6 +450,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
           await status(sha, 'failure', 'PR hold or approval invalidated queue authority; re-evaluation required', undefined, true);
         }
       } catch (invalidationError) {
+        onEvaluationError?.(invalidationError);
         core.error(`Queue authority could not be fully invalidated: ${invalidationError.message}`,
           { number: pull.number, head: target });
       }

@@ -384,6 +384,7 @@ export class Scheduler {
     this.store.run('UPDATE deliveries SET updated_at=? WHERE id=?', this.now(), delivery.id);
     let blocked = false;
     let dispatchedFailure = false;
+    let persistenceFault;
     const observe = (outcome) => {
       if (outcome.kind === 'local_refusal' || outcome.result !== 'ok') blocked = true;
       if (outcome.kind === 'dispatched' && outcome.result === 'failed') {
@@ -394,7 +395,8 @@ export class Scheduler {
     return withGitHubRequestOutcomes(observe, async () => {
       try {
         this.dirtyDelivery(delivery.event, payload);
-        const approval = await this.approvalGate?.delivery(delivery.event, payload);
+        const approval = await this.approvalGate?.delivery(delivery.event, payload, undefined,
+          (error) => { persistenceFault ??= error; });
         if (blocked || approval === false) return 'deferred';
         if (held) {
           this.store.run('UPDATE deliveries SET held_approval_done=1 WHERE id=?', delivery.id);
@@ -404,9 +406,11 @@ export class Scheduler {
           .find(item => item.reason === 'synchronize');
         if (!operation) return 'consumed';
         operation.afterTerminalReviewId = terminalReviewId;
+        operation.replayBlocked = () => blocked;
         const outcome = await withRequestPhase('deliveries', operation.pr, () => this.apply(operation));
         return blocked ? 'deferred' : outcome;
       } catch (error) {
+        if (persistenceFault) throw persistenceFault;
         if (blocked && !dispatchedFailure) return 'deferred';
         throw error;
       }
@@ -585,6 +589,7 @@ export class Scheduler {
     else await this.disarm(operation.pr);
     const finalRefusal = check();
     if (finalRefusal) return bound ? finalRefusal : null;
+    if (bound && operation.replayBlocked()) return 'deferred';
     const publication = this.#publishQueuedCheck(this.store.enqueue(operation, this.now()));
     if (!bound) return publication;
     await publication;
