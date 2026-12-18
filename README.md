@@ -287,6 +287,13 @@ A review that uses this opt-in cannot be carried forward or become the baseline
 for a partial review.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
+If the bot cannot confirm creation of a replacement review's check, it retries
+the check lookup without posting a second check for that attempt. The lookup
+window survives restarts. After five minutes, a successful lookup that still
+cannot find the check fails the attempt (`queued_check_unconfirmed`). Automatic
+same-head retries stop. Push a new head or use an authorized `/rereview` to
+request a fresh review after that failure.
+
 **Use a distinct head commit for each open PR.** GitHub's `codex-review` check
 belongs to the commit, not the PR. If two open PRs share a head SHA, a newer
 check from either PR can supersede the other PR's result. A green check alone

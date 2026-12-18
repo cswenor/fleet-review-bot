@@ -463,16 +463,22 @@ export class Scheduler {
       AND NOT EXISTS (SELECT 1 FROM reviews AS newer WHERE newer.pr=pending.pr AND newer.id>pending.id)
       ORDER BY id DESC LIMIT 1`, pr, head, Number(runnerLoss));
   }
-  #runnerLossExhausted(pr, head, afterReviewId = 0) {
-    // A non-runner failure can also spend attempt 1. Only a second loss
-    // in the same retry chain closes native and synchronize admission.
+  #sameHeadRetryExhausted(pr, head, afterReviewId = 0) {
+    // An expired create cannot authorize a new automatic same-head check.
+    // For ordinary runner failures, retain the two-loss chain requirement.
     return this.store.get(`SELECT 1 FROM reviews AS lost
-      JOIN reviews AS prior ON prior.id=(SELECT id FROM reviews WHERE pr=lost.pr AND id<lost.id ORDER BY id DESC LIMIT 1)
+      LEFT JOIN reviews AS prior ON prior.id=(SELECT id FROM reviews WHERE pr=lost.pr AND id<lost.id ORDER BY id DESC LIMIT 1)
       WHERE lost.pr=? AND lost.head_sha=? AND lost.base_ref='main' AND lost.id>?
-        AND lost.status='failed' AND lost.attempt=2 AND lost.reason IN ('runner_lost', 'runner_lost_terminal_pending')
-        AND prior.head_sha=lost.head_sha AND prior.base_ref=lost.base_ref
-        AND prior.status='failed' AND prior.attempt=1 AND prior.reason IN ('runner_lost', 'runner_lost_terminal_pending')
+        AND lost.status='failed' AND lost.attempt=2
+        AND (lost.reason='queued_check_unconfirmed' OR (
+          lost.reason IN ('runner_lost', 'runner_lost_terminal_pending')
+          AND prior.head_sha=lost.head_sha AND prior.base_ref=lost.base_ref
+          AND prior.status='failed' AND prior.attempt=1 AND prior.reason IN ('runner_lost', 'runner_lost_terminal_pending')))
       LIMIT 1`, pr, head, afterReviewId);
+  }
+  #mootBoundRerequests(row, now) {
+    this.store.run(`UPDATE rerequests SET moot_at=? WHERE pr=? AND head_sha=?
+      AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, now, row.pr, row.head_sha);
   }
   async enqueue(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return null;
@@ -486,7 +492,7 @@ export class Scheduler {
     // A successful explicit review can restore normal maintenance, but cannot
     // re-enable synchronize for the exhausted head (including delayed events).
     const blocked = () => (operation.reason !== 'comment_rereview' && operation.attempt !== 2
-      && this.#runnerLossExhausted(operation.pr, operation.head_sha, operation.reason === 'synchronize'
+      && this.#sameHeadRetryExhausted(operation.pr, operation.head_sha, operation.reason === 'synchronize'
         ? 0 : this.store.latest(operation.pr, operation.head_sha)?.id ?? 0))
       || (['reconcile', 'upgrade_rereview', 'reuse_verdict', 'synchronize', 'ambiguous_rereview'].includes(operation.reason)
         && this.pendingRestart(operation.pr, operation.head_sha, { runnerLoss: true }));
@@ -508,8 +514,10 @@ export class Scheduler {
       if (!await this.executionFence(row)) throw new Error('publication_cancelled');
     }); }
     catch (error) {
-      if (error.message === 'publication_cancelled') return this.store.review(row.id);
-      throw error;
+      if (error.code === 'queued_check_reconciliation_pending') this.deferStart(row, error);
+      else if (error.message === 'queued_check_unconfirmed') await this.fail(row, error.message);
+      else if (error.message !== 'publication_cancelled') throw error;
+      return this.store.review(row.id);
     }
   }
   async commentRereview(operation) {
@@ -1126,6 +1134,15 @@ export class Scheduler {
     const current = this.store.review(row.id);
     if (!['queued', 'running', 'publishing'].includes(current.status)) return;
     if (this.pendingCancels.has(row.id)) return this.cancel(row.pr, this.pendingCancels.get(row.id));
+    if (reason === 'queued_check_unconfirmed') {
+      const now = this.now();
+      this.store.transaction(() => {
+        this.store.update(row.id, { status: 'failed', reason, conclusion: 'failure', finished_at: now });
+        this.#mootBoundRerequests(current, now);
+      });
+      // No canonical check is known; late-orphan cleanup still owns the nonce.
+      return;
+    }
     const conclusion = reason === 'runner_lost' ? 'failure' : this.#failureConclusion(row);
     if ((current.result_json || current.execution_exit_json) && ['github_timeout', 'mirror_timeout'].includes(reason)) {
       // An unavailable publisher does not erase its durable identity or rerun the reviewer.
@@ -1144,8 +1161,7 @@ export class Scheduler {
         if (current.base_ref === 'main' && this.#runnerLossRetry(current)) {
           // Retire already-bound requests in the same commit as exhaustion
           // so they cannot keep fencing approval of a later explicit review.
-          this.store.run(`UPDATE rerequests SET moot_at=? WHERE pr=? AND head_sha=?
-            AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, now, current.pr, current.head_sha);
+          this.#mootBoundRerequests(current, now);
         }
         // The queued replacement has no check identity. Its normal execution
         // fence must verify this exact PR/head before any GitHub check is created.
@@ -1435,7 +1451,7 @@ export class Scheduler {
     }
     request = this.store.bindRerequest(request.id, number, { verified });
     if (request.satisfied_by_review_id !== null || request.parked) return false;
-    if (this.#runnerLossExhausted(number, request.head_sha)) {
+    if (this.#sameHeadRetryExhausted(number, request.head_sha)) {
       const now = this.now();
       this.store.run('UPDATE rerequests SET moot_at=? WHERE id=?', now, request.id);
       this.store.processedDelivery(request.delivery_id, now);
@@ -2200,7 +2216,7 @@ export class Scheduler {
         if (this.starting.has(row.id) || this.#deferRunnerLossRevocation(row) || !this.queuedDue(row)) continue;
         this.starting.set(row.id, null);
         const start = this.start(row).catch((error) => error.retryAt ? this.deferStart(row, error) : this.serialize(() =>
-          this.fail(row, error.message === 'github_timeout' ? 'github_timeout' : 'review_start_failed')))
+          this.fail(row, ['github_timeout', 'queued_check_unconfirmed'].includes(error.message) ? error.message : 'review_start_failed')))
           .finally(() => this.starting.delete(row.id));
         this.starting.set(row.id, start);
         starts.push(start);

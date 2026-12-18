@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, mkdir, writeFile, readdir } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from './store.mjs';
@@ -5729,6 +5730,134 @@ for (const attempt of [1, 2]) {
     assert.deepEqual([f.store.review(row.id).reason, f.store.review(row.id).conclusion], ['runner_lost', 'failure']);
     assert.equal(f.store.active(1)?.id, retry?.id);
     assert.equal(f.store.all('SELECT id FROM reviews WHERE pr=1').length, attempt === 1 ? 2 : 1);
+  });
+}
+
+for (const outcome of ['accepted POST with a lost reply', 'rejected POST', 'uncertain legacy POST']) {
+  test(`startup replacement check recovery across restart: ${outcome}`, async t => {
+    const accepted = outcome.startsWith('accepted'), legacy = outcome.startsWith('uncertain');
+    const f = await fixture(t, { mergeLaneEnabled: false });
+    const first = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    f.store.update(first.id, { status: 'running', run_id: '1-cccccccccccc-12345678', check_run_id: 91 });
+    const pr = { ...await f.github.request(), number: 1, user: { id: 501, login: 'author' } };
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    let check, nativeRequestId, visible = false, listingUnavailable = false, posts = 0, starts = 0;
+    const patches = [];
+    const makeScheduler = store => {
+      const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
+        privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }), timeoutMs: 20, sleep: async () => {},
+        fetchImpl: async (url, { method, body, signal }) => {
+          const { pathname, searchParams } = new URL(url);
+          if (method === 'GET') {
+            if (pathname.endsWith('/pulls/1')) return Response.json(pr);
+            if (pathname.endsWith('/pulls')) return Response.json([pr]);
+            if (pathname.endsWith('/check-runs')) {
+              if (listingUnavailable) return new Response('unavailable', { status: 503 });
+              return Response.json({ check_runs: visible && searchParams.get('filter') === 'all'
+                ? [{ ...check, id: 90, name: 'other-check' }, check] : [] });
+            }
+          } else if (method === 'POST' && pathname.endsWith('/check-runs')) {
+            posts++;
+            if (!accepted && !legacy && posts === 1) return new Response('rate limit', { status: 429, headers: { 'Retry-After': '60' } });
+            check = { id: 91 + posts, ...JSON.parse(body), app: { id: f.github.appId } };
+            if (accepted && posts === 1) await delay(60000, undefined, { signal });
+            return Response.json(check, { status: 201 });
+          } else if (method === 'PATCH') {
+            patches.push([Number(pathname.split('/').at(-1)), JSON.parse(body).status]);
+            return Response.json({});
+          }
+          throw new Error(`unexpected fixture request ${method} ${url}`);
+        } });
+      github.cachedToken = { token: 'fixture-token', expiresAt: f.scheduler.now() + 3600000 };
+      return new Scheduler({ store, github, now: f.scheduler.now, mergeLaneEnabled: false,
+        publisher: new Publisher({ github, store, now: f.scheduler.now }), mirror: f.scheduler.mirror,
+        workRoot: join(f.root, 'work'), sessionsRoot: join(f.root, 'sessions'),
+        fetchImpl: async (_url, { method }) => {
+          if (method === 'POST') starts++;
+          return new Response(null, { status: method === 'DELETE' ? 404 : 202 });
+        } });
+    };
+    if (legacy) {
+      // State written by the old publisher before an ambiguous or rejected POST.
+      const external_id = 'review:1:legacy';
+      f.store.update(first.id, { status: 'failed', reason: 'runner_lost', conclusion: 'failure' });
+      nativeRequestId = f.store.recordRerequest('spent-native-request', first.head_sha, f.scheduler.now()).id;
+      f.store.bindRerequest(nativeRequestId, 1, { verified: true });
+      const row = f.store.enqueue({ pr: 1, head_sha: first.head_sha, base_ref: 'main', due: 0,
+        reason: 'runner_lost', attempt: 2, allowDraft: true }, f.scheduler.now());
+      f.store.update(row.id, { check_external_id: external_id, check_cleanup_scans: 3, check_cleanup_at: 0 });
+      check = { id: 98, name: 'codex-review', head_sha: row.head_sha, external_id,
+        app: { id: f.github.appId }, status: 'queued' };
+    }
+    const initial = makeScheduler(f.store);
+    await initial.recover();
+    await initial.runnerLossDrain;
+    const replacement = f.store.active(1);
+    assert.equal(replacement.attempt, 2);
+    assert.equal(replacement.check_run_id, null);
+    assert.equal(posts, legacy ? 0 : 1);
+
+    const reopened = new Store(join(f.root, 'state.sqlite'));
+    t.after(() => reopened.close());
+    const restarted = makeScheduler(reopened);
+    f.setNow(f.scheduler.now() + 60000);
+    await restarted.recover();
+    if (legacy) {
+      assert.equal(reopened.active(1).id, replacement.id);
+      f.setNow(1300000);
+      listingUnavailable = true;
+      await restarted.executionPump();
+      assert.equal(reopened.active(1).id, replacement.id, 'an unavailable lookup cannot establish a miss');
+      listingUnavailable = false;
+      f.setNow(1360000);
+      await restarted.executionPump();
+      const failed = reopened.review(replacement.id);
+      assert.deepEqual([failed.status, failed.reason, failed.conclusion], ['failed', 'queued_check_unconfirmed', 'failure']);
+      // Also exercise a replay whose origin was verified after the expiry commit.
+      const replay = reopened.recordRerequest('late-native-replay', replacement.head_sha, f.scheduler.now());
+      const boundReplay = reopened.bindRerequest(replay.id, 1, { verified: true });
+      assert.equal(await restarted.queueRerequest(boundReplay), false, 'native replay cannot renew exhausted same-head work');
+      assert.equal(await restarted.enqueue({ pr: 1, head_sha: replacement.head_sha, base_ref: 'main',
+        due: f.scheduler.now(), reason: 'synchronize' }), null, 'delayed synchronize cannot renew exhausted same-head work');
+      assert.equal(reopened.get('SELECT moot_at FROM rerequests WHERE id=?', nativeRequestId).moot_at, failed.finished_at);
+      assert.equal(reopened.get('SELECT moot_at FROM rerequests WHERE id=?', replay.id).moot_at, failed.finished_at);
+      await restarted.reconcileReview(pr);
+      assert.equal(reopened.active(1), undefined);
+      assert.equal(posts, 0, 'expiry must not create a sibling');
+      assert.equal(starts, 0);
+      visible = true;
+      await restarted.reconcileOrphanedChecks();
+      assert.deepEqual(patches, [[98, 'completed']], 'late orphan cleanup still owns the missed check');
+      await restarted.commentRereview({ pr: 1, commenter: pr.user, due: f.scheduler.now() });
+      assert.notEqual(reopened.active(1)?.id, replacement.id);
+      assert.equal(reopened.active(1)?.reason, 'comment_rereview');
+      assert.equal(posts, 1, 'a new authorized review can create its own check');
+      assert.notEqual(check.external_id, failed.check_external_id);
+      pr.head.sha = sha('e');
+      const newHead = await restarted.enqueue({ pr: 1, head_sha: pr.head.sha, base_ref: 'main',
+        due: f.scheduler.now(), reason: 'synchronize' });
+      assert.equal(newHead.head_sha, pr.head.sha, 'the exhaustion fence does not hold a new head');
+      assert.equal(posts, 2);
+      return;
+    }
+    if (accepted) {
+      assert.equal(posts, 1, 'a successful but empty lookup must not create another check');
+      assert.equal(starts, 0);
+      assert.equal(reopened.active(1).id, replacement.id);
+      assert.equal(reopened.active(1).status, 'queued');
+      visible = true;
+      await restarted.executionPump();
+      assert.equal(starts, 0, 'a miss defers lookup until the next deadline');
+      f.setNow(reopened.active(1).due_at);
+      await restarted.executionPump();
+    }
+    const checkId = accepted ? 92 : 93;
+    assert.equal(posts, accepted ? 1 : 2);
+    assert.equal(starts, 1);
+    assert.equal(reopened.active(1).id, replacement.id);
+    assert.equal(reopened.active(1).check_run_id, checkId);
+    assert.equal(reopened.all('SELECT id FROM reviews WHERE pr=1').length, 2);
+    assert.deepEqual(patches, [[91, 'completed'], [checkId, 'in_progress']]);
   });
 }
 
