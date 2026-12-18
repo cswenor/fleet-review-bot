@@ -1356,7 +1356,10 @@ export class Scheduler {
     let exit = row.execution_exit_json ? JSON.parse(row.execution_exit_json) : null;
     if (!exit) {
       const response = await this.runner('GET', row.run_id);
-      if (response.status === 404) return this.serialize(() => this.fail(row, 'runner_lost', true));
+      if (response.status === 404) {
+        if (await this.#recoverRefusal(row)) return;
+        return this.serialize(() => this.fail(row, 'runner_lost', true));
+      }
       if (!response.ok) throw new Error('Runner unavailable');
       exit = await response.json();
       if (exit.state !== 'exited') return;

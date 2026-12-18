@@ -1531,6 +1531,31 @@ test('provider refusal is durable under GitHub backoff, parks only spent request
   assert.equal(Boolean(prepared[6]), false, 'explicit recovery cannot narrow the review');
   assert.equal(f.store.review(recovery.id).status, 'running');
 });
+test('a live runner 404 cannot authorize a replacement if the refusal transcript survived', async t => {
+  const f = await fixture(t);
+  const head_sha = sha('c');
+  const input = { pr: 1, head_sha, base_ref: 'main', due: 0, reason: 'opened' };
+  const old = f.store.enqueue(input, 1);
+  f.store.update(old.id, { status: 'completed', result_json: '{"result":{"pass":true}}' });
+  assert.equal(f.store.nativeApprovalSurvivesRefusal(1, head_sha, 42), true);
+  const queued = f.store.enqueue(input, 2);
+  const run_id = `${queued.id}-cccccccccccc-12345678`;
+  const running = f.store.update(queued.id, { status: 'running', run_id, check_run_id: 44 });
+  const sessionsRoot = join(f.root, 'sessions'), workRoot = join(f.root, 'work');
+  const sessionDir = join(sessionsRoot, run_id);
+  await mkdir(sessionDir);
+  await writeFile(join(sessionDir, 'fixture.jsonl'), JSON.stringify({ type: 'custom',
+    customType: 'provider_refusal', data: { provider: 'openai-codex', model: 'gpt-6.2-sol', stopType: 'refusal' },
+  }) + '\n');
+  f.scheduler.mirror = new Mirror({ github: f.github, sessionsRoot, workRoot });
+  f.scheduler.fetch = async () => ({ status: 404, ok: false });
+  await f.scheduler.pollNow(running);
+  assert.equal(f.store.review(queued.id).status, 'refused_void');
+  assert.ok(f.calls.some(([kind, id, result]) => kind === 'check' && id === queued.id && result === 'failure'));
+  assert.equal(f.store.nativeApprovalSurvivesRefusal(1, head_sha, 42), false);
+  assert.equal(f.store.active(1), undefined);
+  assert.equal(f.store.all('SELECT id FROM reviews').length, 2);
+});
 test('newer head cancels running reviewer and its check', async (t) => {
   const f = await fixture(t);
   const old = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'opened' });

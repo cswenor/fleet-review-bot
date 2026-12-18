@@ -504,11 +504,9 @@ export class ApprovalGate {
   }
 
   async revokeRefusedHead(head) {
-    const affected = new Set([head]);
-    for (const [sha, members] of this.dependencies) {
-      if (members.some((member) => member.head === head)) affected.add(sha);
-    }
-    await this.revokeKnown(affected);
+    // No PR-number match: use the exact source SHA and fail closed for checks
+    // whose dependency membership is still unknown after restart.
+    await this.revokeKnown(this.affectedPull(null, head));
   }
 
   async revokeKnown(heads = this.checks.keys(), syntheticOrigin = null) {

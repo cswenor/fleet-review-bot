@@ -144,7 +144,7 @@ test('a refused shared head fails native App and queue gates until a fresh exact
   const path = join(dir, 'state.sqlite');
   let store = new Store(path);
   t.after(async () => { store.close(); await rm(dir, { recursive: true }); });
-  const pulls = [pr(1), pr(2, sha('b')), pr(3, sha('b'))];
+  const pulls = [pr(1), pr(2, sha('b')), pr(3, sha('b')), pr(4, sha('f'))];
   const queue = [
     { position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: sha('d') }, pullRequest: { number: 1, headRefOid: sha('a') } },
     { position: 2, baseCommit: { oid: sha('d') }, headCommit: { oid: sha('e') }, pullRequest: { number: 2, headRefOid: sha('b') } },
@@ -152,8 +152,11 @@ test('a refused shared head fails native App and queue gates until a fresh exact
   const refs = queue.map((entry, i) => ({ ref: `refs/heads/gh-readonly-queue/main/pr-${i + 1}-fixture`, object: { sha: entry.headCommit.oid } }));
   const f = fixture({ pulls, queue, refs });
   const input = { pr: 3, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'comment_rereview' };
+  f.reviews.set(4, []);
   await new ApprovalGate({ github: f.github, store }).reconcile();
   assert.equal(result(f, sha('e')).conclusion, 'success');
+  assert.equal(store.get('SELECT dependencies_json FROM approval_gate_heads WHERE head_sha=?',
+    sha('f')).dependencies_json, null);
   const row = store.enqueue(input, 1);
   const running = store.update(row.id, { status: 'running', run_id: 'refused' });
   store.refuse(store.executionExited(running, { state: 'exited' }),
@@ -162,7 +165,7 @@ test('a refused shared head fails native App and queue gates until a fresh exact
   store.close(); store = new Store(path);
   let clock = 500000;
   const gate = new ApprovalGate({ github: f.github, store, now: () => clock });
-  await gate.reconcile();
+  await gate.revokeRefusedHead(input.head_sha);
   assert.equal(result(f, sha('b')).conclusion, 'failure');
   assert.equal(result(f, sha('e')).conclusion, 'failure');
   assert.equal(result(f, sha('d')).conclusion, 'success');
