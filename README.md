@@ -373,6 +373,14 @@ grant authority. A PR cannot suppress this service's webhook subscriptions by
 editing its workflow files. No Actions-write or repository-dispatch permission
 is needed.
 
+One exception to webhook timing: if the runner is lost on attempt 2 after a
+retry for changed PR context, an eligible `pull_request: synchronize` for that
+same PR and head stays `received` without using a delivery attempt while the
+terminal `codex-review` failure PATCH is pending. After the PATCH settles, the
+scheduler retries the delivery through the ordinary live approval path.
+Periodic approval reconciliation and other webhook paths are not delayed by
+this wait.
+
 The gate resolves the App's canonical Bot identity and requires its latest
 decisive review to be `APPROVED` on the exact live head, for every queue member
 and every open PR sharing a check head. Stale, dismissed, wrong-App or human
