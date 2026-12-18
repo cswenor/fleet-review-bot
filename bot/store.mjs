@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { rollbackRemovedPaths } from './carry-forward.mjs';
+import { waiverTargets } from './evidence.mjs';
 
 const MAX_LEGACY_ROLLBACK_RECEIPTS = 100;
 
@@ -144,6 +145,11 @@ export class Store {
         head_sha TEXT NOT NULL,check_run_id INTEGER,conclusion TEXT,PRIMARY KEY(app_id,repo,head_sha));
       CREATE TABLE IF NOT EXISTS findings(pr INTEGER,finding_id TEXT,first_review_id INTEGER,last_review_id INTEGER,
         severity TEXT,file TEXT,line INTEGER,title TEXT,scenario TEXT,status TEXT,comment_id INTEGER,PRIMARY KEY(pr,finding_id));
+      CREATE TABLE IF NOT EXISTS finding_waivers(comment_id INTEGER PRIMARY KEY,
+        pr INTEGER NOT NULL, finding_id TEXT NOT NULL, publication_id INTEGER NOT NULL, head_sha TEXT NOT NULL,
+        evidence_json TEXT NOT NULL, reason TEXT NOT NULL, approver_login TEXT NOT NULL, approver_id INTEGER NOT NULL,
+        review_floor INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS finding_waivers_pr ON finding_waivers(pr, finding_id, comment_id);
       CREATE TABLE IF NOT EXISTS shepherd(pr INTEGER PRIMARY KEY,comment_id INTEGER,status_sha256 TEXT,updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS update_attempts(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,main_sha TEXT NOT NULL,
         outcome TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(pr,head_sha,main_sha));
@@ -223,6 +229,7 @@ export class Store {
     }
     const reviewColumns = new Set(this.all('PRAGMA table_info(reviews)').map(({ name }) => name));
     if (!reviewColumns.has('fast_ci_admission')) this.db.exec('ALTER TABLE reviews ADD COLUMN fast_ci_admission TEXT');
+    if (!reviewColumns.has('waived_findings_json')) this.db.exec('ALTER TABLE reviews ADD COLUMN waived_findings_json TEXT');
     if (!reviewColumns.has('check_external_id')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_external_id TEXT');
     if (!reviewColumns.has('check_cleanup_scans')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_cleanup_scans INTEGER');
     if (!reviewColumns.has('check_cleanup_at')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_cleanup_at INTEGER');
@@ -351,9 +358,10 @@ export class Store {
         return;
       }
       const intent = JSON.parse(JSON.stringify(review));
+      delete intent.waiverTargets;
       if (intent.result.pass && !intent.findingsAssigned && !intent.carried_forward_from) {
         const proposed = new Set(intent.result.policyReclassifiedIds);
-        const blockers = new Set(this.findings(current.pr, true).map(({ id }) => id));
+        const blockers = new Set(this.findings(current.pr, true, intent.waivedFindingIds).map(({ id }) => id));
         const requiresVerdict = (finding) => proposed.has(finding.id) || (blockers.has(finding.id)
           && (finding.status === 'resolved' || finding.severity !== 'blocking'));
         const assigned = this.saveFindings(current, intent.findings.filter((finding) => !requiresVerdict(finding)));
@@ -363,7 +371,7 @@ export class Store {
         intent.findingsAssigned = true;
       }
       if (intent.result.pass && !intent.carried_forward_from && intent.result.baselineIds?.length) {
-        const blockers = new Map(this.findings(current.pr, true).map((blocker) => [blocker.id, blocker]));
+        const blockers = new Map(this.findings(current.pr, true, intent.waivedFindingIds).map((blocker) => [blocker.id, blocker]));
         const rejected = new Set(intent.baseline_origin_rejected_ids);
         for (const id of intent.result.baselineIds) {
           const claim = intent.findings.find((finding) => finding.id === id);
@@ -394,7 +402,7 @@ export class Store {
     const candidates = review.findings.filter(({ id, status }) =>
       (status === 'resolved' || proposed.has(id)) && !result.freshPolicyReclassifiedIds?.includes(id));
     if (!candidates.length) return { accepted, unverified };
-    const blockers = new Map(this.findings(pr, true).map((blocker) => [blocker.id, blocker]));
+    const blockers = new Map(this.findings(pr, true, review.waivedFindingIds).map((blocker) => [blocker.id, blocker]));
     const validated = new Set(verdict?.reason ? undefined : verdict?.validatedPolicyReclassifiedIds);
     const baselines = new Set(result.baselineIds);
     for (const finding of candidates) {
@@ -416,7 +424,7 @@ export class Store {
     }
     return { accepted, unverified };
   }
-  recordVerdict(row, review) {
+  recordVerdict(row, review, provenWaiverPaths) {
     const current = this.#publishingReview(row);
     if (review.verdict?.temporaryPolicyIds?.length) {
       review.result.freshPolicyReclassifiedIds = [...new Set([
@@ -453,6 +461,12 @@ export class Store {
     if (review.result.pass) {
       review.waitingForHuman = review.verdict?.decision === 'ambiguous'
         && !review.verdict.reason && current.ambiguous_rereviews >= 1;
+    }
+    if (provenWaiverPaths) {
+      // pollNow already supplies the frozen targets from result_json on retry.
+      // Write even an empty set before any token can reach the check.
+      const frozen = JSON.parse(current.result_json)?.waiverTargets;
+      review.waiverTargets = frozen ?? waiverTargets(review, (id) => this.blockerDescription(row.pr, id), provenWaiverPaths);
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }
@@ -772,7 +786,7 @@ export class Store {
     });
   }
   update(id, values) {
-    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','fast_ci_admission','check_external_id','check_cleanup_scans','check_cleanup_at','queued_check_reconcile_until']);
+    const allowed = new Set(['base_sha','status','reason','check_run_id','run_id','conclusion','result_json','verdict_json','started_at','finished_at','due_at','allow_draft','bot_revision','fast_ci_admission','check_external_id','check_cleanup_scans','check_cleanup_at','queued_check_reconcile_until','waived_findings_json']);
     const keys = Object.keys(values);
     if (!keys.length || keys.some((key) => !allowed.has(key))) throw new Error('Invalid review update');
     return this.transaction(() => {
@@ -813,7 +827,7 @@ export class Store {
       AND status='completed' AND conclusion IN ('success','failure') ORDER BY id DESC LIMIT 1`, pr, head);
     if (!effective?.result_json) return false;
     const review = JSON.parse(effective.result_json);
-    if (review.verdict?.decision === 'approve') return this.findings(pr, true).length > 0;
+    if (review.verdict?.decision === 'approve') return this.findings(pr, true, review.waivedFindingIds).length > 0;
     if (review.verdict?.decision !== 'block') return false;
     const open = review.findings?.filter(({ status }) => status !== 'resolved');
     return open?.length > 0 && open.every(({ severity }) => severity === 'P2' || severity === 'P3')
@@ -878,10 +892,51 @@ export class Store {
       matches_current: original.file === row.file && original.category === row.category
         && original.title === row.title && original.scenario === row.scenario };
   }
-  findings(pr, blockersOnly = false) {
+  findingWaiver(commentId) {
+    return this.get('SELECT * FROM finding_waivers WHERE comment_id=?', commentId);
+  }
+  firstWaiverDelivery(pr, commentId) {
+    return this.get(`SELECT state, received_at FROM deliveries WHERE event='issue_comment'
+      AND json_extract(payload_json,'$.issue.number')=? AND json_extract(payload_json,'$.comment.id')=?
+      ORDER BY received_at, rowid LIMIT 1`, pr, commentId);
+  }
+  waiverLifecyclePending(pr) {
+    return Boolean(this.get(`SELECT 1 FROM deliveries WHERE state='received' AND event='pull_request'
+      AND coalesce(json_extract(payload_json,'$.pull_request.number'),json_extract(payload_json,'$.number'))=?
+      AND (json_extract(payload_json,'$.action') IN ('synchronize','converted_to_draft','ready_for_review','closed','reopened')
+        OR (json_extract(payload_json,'$.action')='edited' AND json_type(payload_json,'$.changes.base') IS NOT NULL))
+      LIMIT 1`, pr));
+  }
+  recordFindingWaiver(pr, head, { comment_id, created_at, received_at, commenter, waiver }) {
+    return this.transaction(() => {
+      const existing = this.findingWaiver(comment_id);
+      if (existing) return existing.pr === pr && existing.head_sha === head ? existing : null;
+      // GitHub rounds creation to seconds. No authority for ambiguous ordering.
+      const commentSecond = Math.floor(created_at / 1000) * 1000;
+      const publication = this.get(`SELECT result_json FROM reviews WHERE id=? AND pr=? AND head_sha=?
+        AND base_ref='main' AND status='completed' AND finished_at<? AND finished_at<=?`,
+      waiver.publicationId, pr, head, commentSecond, received_at);
+      if (!publication?.result_json) return null;
+      const review = JSON.parse(publication.result_json);
+      const evidence = review.waiverTargets?.[waiver.findingId];
+      if (review.publication_state !== 'completed' || !evidence?.paths?.length) return null;
+      this.run(`INSERT INTO finding_waivers(pr,finding_id,publication_id,head_sha,evidence_json,reason,approver_login,approver_id,comment_id,review_floor)
+        VALUES(?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(id),0) FROM reviews WHERE pr=?))`,
+      pr, waiver.findingId, waiver.publicationId, head, JSON.stringify(evidence), waiver.reason,
+      commenter.login, commenter.id, comment_id, pr);
+      return this.findingWaiver(comment_id);
+    });
+  }
+  findingWaivers(pr) {
+    return this.all(`SELECT w.* FROM finding_waivers w WHERE w.pr=? AND w.comment_id=(
+      SELECT max(comment_id) FROM finding_waivers WHERE pr=w.pr AND finding_id=w.finding_id) ORDER BY w.comment_id`, pr)
+      .map(({ evidence_json, ...waiver }) => ({ ...waiver, ...JSON.parse(evidence_json) }));
+  }
+  findings(pr, blockersOnly = false, waivedFindingIds = []) {
     return this.all('SELECT * FROM findings WHERE pr=? ORDER BY first_review_id,finding_id', pr)
       .map((row) => this.restoreOpenBlocker(row))
-      .filter((row) => !blockersOnly || (row.severity === 'blocking' && row.status !== 'resolved'))
+      .filter((row) => !blockersOnly || (row.severity === 'blocking' && row.status !== 'resolved'
+        && !waivedFindingIds.includes(row.finding_id)))
       .map((row) => ({ ...row, id: row.finding_id,
         ...(blockersOnly && { blocker_policy: row.blocker_policy
           ?? this.blockerPolicyReceipt(row.last_review_id, row.finding_id),

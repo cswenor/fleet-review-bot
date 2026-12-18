@@ -20,6 +20,23 @@ export function sanitize(text, { secrets = [], limit = 65000, neutralizeMentions
   const suffix = '\n…[truncated]';
   return result.length > limit ? result.slice(0, Math.max(0, limit - suffix.length)) + suffix : result;
 }
+function showsOriginal(review, { id, status }) {
+  return review.priorFindingIds?.includes(id) && (status === 'still_open'
+    || (status === 'resolved' && !review.result?.baselineIds?.includes(id)));
+}
+
+export function waiverTargets(review, blockerDescription, provenPaths) {
+  const findings = findingsForPublication(review);
+  return Object.fromEntries(findings.flatMap((finding) => {
+    if (finding.severity !== 'blocking' || !['new', 'still_open'].includes(finding.status) || !finding.file) return [];
+    const displayed = showsOriginal(review, finding) ? blockerDescription(finding.id) : finding;
+    if (!provenPaths.has(displayed?.file) || !provenPaths.has(finding.file)) return [];
+    const { file, line, title, scenario, category, stock_replacement, introduced_by_pr } = displayed;
+    return [[finding.id, { paths: file === finding.file ? [file] : [file, finding.file],
+      description: { file, line, title, scenario, category, stock_replacement, introduced_by_pr } }]];
+  }));
+}
+
 export function buildCheckOutput(review, { secrets = [], blockerDescription } = {}) {
   const evidence = review.result?.evidence ?? {};
   const clean = (value) => sanitize(typeof value === 'string' ? value : JSON.stringify(value ?? 'none'), { secrets });
@@ -56,9 +73,8 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
   const details = [];
   for (const finding of findings) {
     const { id, severity, status, resolution_reason } = finding;
-    const useOrigin = review.priorFindingIds?.includes(id) && (status === 'still_open'
-      || (status === 'resolved' && !review.result?.baselineIds?.includes(id)));
-    const description = useOrigin ? blockerDescription?.(id) : finding;
+    const useOrigin = showsOriginal(review, finding);
+    const description = review.waiverTargets?.[id]?.description ?? (useOrigin ? blockerDescription?.(id) : finding);
     const location = description ? `${useOrigin ? 'originally ' : ''}${description.file}:${description.line}` : '';
     const title = description?.title ?? `finding ${id}`;
     table.push(`| ${id} | ${severity} | ${status} | ${location} | ${title} |`);
@@ -68,6 +84,11 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
       + (description?.category === 'simplicity'
         ? `\nStock replacement: ${description.stock_replacement}\nIntroduced by PR: ${description.introduced_by_pr}` : ''));
   }
+  const waived = (review.waivedFindings ?? []).map(({ id, publication_id, reason, comment_id, approver_login }) => {
+    const plainReason = sanitize(reason, { secrets, neutralizeMentions: false })
+      .replace(/[^\p{L}\p{N} ]/gu, (char) => `&#${char.codePointAt(0)};`);
+    return `- ${id} waived by ${approver_login} ([comment](https://github.com/${review.repo}/pull/${review.pr}#issuecomment-${comment_id}), P${publication_id}): ${plainReason}`;
+  });
   const manifest = findings.map(({ id, severity, status, file, line }) => ({
     id, severity, status, path: clean(file), line,
   }));
@@ -82,6 +103,7 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
       + (review.waitingForHuman ? `\nverdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})` : '')
       + (findings.some(({ severity }) => severity === 'P2' || severity === 'P3')
         ? '\nP2/P3 are advisory; no fix, deferral, or reply is required.' : '')
+      + (waived.length ? '\n\nActive waivers:\n' + waived.join('\n') : '')
       + '\n\n' + table.join('\n'), { secrets }),
     text: sanitize(details.join('\n\n')
       + '\n\nSuggestions:\n' + (review.suggestions ?? []).map((suggestion) => `${suggestion.file}:${suggestion.line} ${suggestion.text}`).join('\n'),

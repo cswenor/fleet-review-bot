@@ -30,7 +30,8 @@ async function fixture(t, options = {}) {
   const publisher = { queued: async (row) => store.update(row.id, { check_run_id: row.id + 10 }),
     terminal: async (row, conclusion, reason) => calls.push(['check', row.id, conclusion, reason]), started: async () => {} };
   const mirror = { reviewModel: 'openai-codex/gpt-6.2-sol', reviewThinking: 'medium',
-    prepare: async () => ({ base_sha: sha('d') }), carry: async () => null };
+    prepare: async () => ({ base_sha: sha('d') }), carry: async () => null,
+    provenWaiverPaths: async () => new Set() };
   const verdict = { evaluate: async (review) => ({
     decision: review.findings?.some((finding) => finding.status !== 'resolved') ? 'block' : 'approve',
     validatedCodeFixIds: review.findings?.filter(({ id, status }) => id && status === 'resolved').map(({ id }) => id) ?? [],
@@ -5084,6 +5085,173 @@ function commentFixture(f) {
     created_at: 1000000, commenter: { id: 42, login: 'author' }, due: 1000000, ...overrides });
   return { pr, outcomes, command };
 }
+function publishWaivableFixture(store, head, pr = 1) {
+  const row = store.enqueue({ pr, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 0);
+  store.update(row.id, { status: 'completed', finished_at: 1000200, result_json: JSON.stringify({
+    publication_state: 'completed', waiverTargets: { F1: { paths: ['original.mjs', 'reported.mjs'],
+      description: { file: 'original.mjs', line: 2, title: 'Pinned blocker', scenario: 'Original defect' } } },
+  }) });
+  return row;
+}
+
+test('signed waiver is bound to the named completed publication when an older reviewed head is restored', async (t) => {
+  const f = await fixture(t);
+  const c = commentFixture(f);
+  const otherHead = publishWaivableFixture(f.store, sha('b'));
+  const wanted = publishWaivableFixture(f.store, sha('c'));
+  const anotherPr = publishWaivableFixture(f.store, sha('c'), 2);
+  const inFlight = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'comment_rereview' }, 0);
+  f.store.update(inFlight.id, { status: 'publishing' });
+  f.store.run("UPDATE findings SET severity='blocking',file='unpublished.mjs',last_review_id=? WHERE pr=1", inFlight.id);
+  const secret = 'fixture-waiver-secret';
+  // Defer handling until after opening the on-disk database again.
+  const server = createWebhookServer({ store: f.store, secret, scheduler: { processDelivery: async () => {} } });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const deliver = (delivery, publication, id) => {
+    const body = JSON.stringify({ action: 'created', repository: { full_name: f.github.repo },
+      issue: { number: 1, pull_request: {} }, comment: { id, body: `/waive F1 P${publication} Already ${secret}`,
+        created_at: new Date(1001000).toISOString(), user: { id: 1004, login: 'example-owner', type: 'User' } } });
+    return fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+      headers: { 'x-github-event': 'issue_comment', 'x-github-delivery': delivery,
+        'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
+  };
+  const reopened = new Store(join(f.root, 'state.sqlite'));
+  t.after(() => reopened.close());
+  const scheduler = new Scheduler({ ...f.scheduler, store: reopened });
+
+  c.pr.head.sha = otherHead.head_sha;
+  assert.equal((await deliver('wrong-head', wanted.id, 501)).status, 202);
+  await scheduler.processDelivery('wrong-head');
+  assert.deepEqual(reopened.findingWaivers(1), []);
+  c.pr.head.sha = wanted.head_sha;
+  assert.equal((await deliver('other-pr', anotherPr.id, 504)).status, 202);
+  await scheduler.processDelivery('other-pr');
+  assert.equal((await deliver('publishing-token', inFlight.id, 502)).status, 202);
+  await scheduler.processDelivery('publishing-token');
+  assert.deepEqual(reopened.findingWaivers(1), []);
+
+  assert.equal((await deliver('valid', wanted.id, 503)).status, 202);
+  await scheduler.processDelivery('valid');
+  const next = reopened.active(1);
+  assert.equal(next.status, 'queued');
+  assert.equal(reopened.review(inFlight.id).status, 'cancelled');
+  assert.equal(reopened.approvalForReview(next.id), undefined);
+  const [waiver] = reopened.findingWaivers(1);
+  assert.deepEqual(waiver.paths, ['original.mjs', 'reported.mjs']);
+  assert.equal(waiver.description.scenario, 'Original defect');
+  assert.equal(waiver.reason, 'Already [redacted]');
+  assert.equal((await deliver('redelivered', wanted.id, 503)).status, 202);
+  await scheduler.processDelivery('redelivered');
+  assert.equal(reopened.active(1).id, next.id);
+});
+
+test('a synchronize received during the waiver lookup invalidates the first head snapshot', async (t) => {
+  const f = await fixture(t);
+  const c = commentFixture(f);
+  const target = publishWaivableFixture(f.store, c.pr.head.sha);
+  let reread = false;
+  f.github.request = async () => {
+    const snapshot = structuredClone(c.pr);
+    if (!reread) {
+      reread = true;
+      c.pr.head.sha = sha('d');
+      f.scheduler.pendingEnqueues.add({ type: 'enqueue', pr: 1, reason: 'synchronize', head_sha: c.pr.head.sha });
+    }
+    return snapshot;
+  };
+  await c.command({ comment_id: 501, commenter: { id: 1004, login: 'example-owner' },
+    waiver: { findingId: 'F1', publicationId: target.id, reason: 'Accepted for this PR' } });
+  assert.deepEqual(c.outcomes, ['waiver_publication_mismatch']);
+  assert.deepEqual(f.store.findingWaivers(1), []);
+  assert.equal(f.store.active(1), undefined);
+});
+
+test('durable lifecycle deliveries fence waiver acceptance during a stale GET', async (t) => {
+  for (const action of ['synchronize', 'converted_to_draft', 'ready_for_review', 'edited', 'closed']) {
+    const f = await fixture(t);
+    const c = commentFixture(f);
+    const target = publishWaivableFixture(f.store, c.pr.head.sha);
+    f.github.request = async () => {
+      f.store.receiveDelivery(action, 'pull_request', { action, repository: { full_name: f.github.repo },
+        pull_request: c.pr, ...(action === 'edited' && { changes: { base: { ref: { from: 'main' } } } }) }, 1000400);
+      return structuredClone(c.pr);
+    };
+    await c.command({ comment_id: 501, received_at: 1000400, commenter: { id: 1004, login: 'example-owner' },
+      waiver: { findingId: 'F1', publicationId: target.id, reason: 'Accepted' } });
+    assert.deepEqual(c.outcomes, ['waiver_lifecycle_pending'], action);
+    assert.deepEqual(f.store.findingWaivers(1), [], action);
+  }
+});
+
+test('early and ambiguous signed creation times require a fresh comment, even after delayed delivery or replay', async (t) => {
+  const f = await fixture(t);
+  const c = commentFixture(f);
+  const target = publishWaivableFixture(f.store, c.pr.head.sha);
+  const responses = [];
+  f.github.request = async (method, path, body) => {
+    if (method === 'POST') responses.push({ path, ...body });
+    return structuredClone(c.pr);
+  };
+  const secret = 'fixture-timestamp-signing-key';
+  let receiptTime;
+  const server = createWebhookServer({ store: f.store, secret, now: () => receiptTime,
+    scheduler: { processDelivery: async () => {} } });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const submit = async (id, created_at, received_at) => {
+    const payload = { action: 'created', repository: { full_name: f.github.repo },
+      issue: { number: 1, pull_request: true }, comment: { id, created_at: new Date(created_at).toISOString(),
+        body: `/waive F1 P${target.id} Accepted`, user: { type: 'User', id: 1004, login: 'example-owner' } } };
+    const body = JSON.stringify(payload);
+    const delivery = `waiver-${id}-${received_at}`;
+    receiptTime = received_at;
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+      headers: { 'x-github-event': 'issue_comment', 'x-github-delivery': delivery,
+        'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
+    assert.equal(response.status, 202);
+    await f.scheduler.processDelivery(delivery);
+  };
+  await submit(500, 999000, 1001100);
+  await submit(501, 1000000, 1000100);
+  await f.scheduler.processDelivery('waiver-501-1000100');
+  await submit(501, 1000000, 1001100);
+  await submit(502, 1000000, 1001100);
+  assert.equal(responses.length, 3);
+  assert.match(responses[0].path, /\/issues\/1\/comments$/u);
+  assert.match(responses[1].body, /#issuecomment-501.*not accepted.*new PR comment/u);
+  assert.deepEqual(f.store.findingWaivers(1), []);
+  await submit(503, 1001000, 1001100);
+  await submit(503, 1001000, 1002100);
+  assert.equal(f.store.findingWaivers(1)[0].comment_id, 503);
+});
+
+test('an early failure on a head with a proven reopened blocker cannot pass its required check', async (t) => {
+  const f = await fixture(t);
+  const prior = publishWaivableFixture(f.store, sha('b'));
+  f.store.saveFindings(prior, [{ status: 'new', severity: 'blocking', file: 'reported.mjs', line: 1,
+    title: 'Missing guard', scenario: 'Caller can bypass guard' }]);
+  assert.equal(f.store.recordFindingWaiver(1, prior.head_sha, { comment_id: 500, created_at: 999000, received_at: 1000400,
+    commenter: { id: 1004, login: 'example-owner' }, waiver: { findingId: 'F1', publicationId: prior.id, reason: 'Too early' } }), null);
+  assert.ok(f.store.recordFindingWaiver(1, prior.head_sha, { comment_id: 501, created_at: 1001000, received_at: 1001100,
+    commenter: { id: 1004, login: 'example-owner' }, waiver: { findingId: 'F1', publicationId: prior.id, reason: 'Guarded' } }));
+  const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'synchronize' }, 12);
+  for (const phase of ['discussion/export', 'runner start']) {
+    f.scheduler.mirror.prepare = async (attempt, ...args) => {
+      args.at(-1).saveWaiverScope([]);
+      assert.equal(f.store.review(attempt.id).waived_findings_json, '[]');
+      if (phase === 'discussion/export') throw new Error('workspace_too_large');
+      return { base_sha: sha('d') };
+    };
+    f.scheduler.fetch = async () => ({ status: 503, ok: false });
+    f.store.update(row.id, { status: 'queued' });
+    await f.scheduler.start(f.store.review(row.id));
+    assert.equal(f.store.review(row.id).status, 'failed');
+    assert.equal(f.store.review(row.id).result_json, null);
+    assert.equal(f.calls.at(-1)[2], 'failure', phase);
+  }
+});
+
 test('an approver /rereview on another author\'s PR queues immediately', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
   await c.command({ commenter: { id: 1004, login: 'example-owner' } });

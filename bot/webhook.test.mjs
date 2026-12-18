@@ -108,6 +108,30 @@ test('only explicit PR comment commands route to a comment re-review', () => {
   assert.equal(isRereviewCommand('/rereview'), true);
 });
 
+test('only an exact configured human can waive with a standalone explicit publication token', () => {
+  const valid = '/waive F1 P123 Already guarded';
+  const event = (body, user = { id: 1004, login: 'example-owner', type: 'User' }) => {
+    const payload = issueComment(body);
+    payload.comment.user = user;
+    return payload;
+  };
+  const authorized = event(valid);
+  assert.deepEqual(routeEvent('issue_comment', minimalPayload(authorized))[0].waiver,
+    { findingId: 'F1', publicationId: 123, reason: 'Already guarded' });
+  assert.equal(routeEvent('issue_comment', event(`/waive F1 P123 ${'x'.repeat(200)}`))[0].waiver.reason.length, 200);
+  for (const body of ['/waive F1 Already guarded', '/waive F1 P0 No', '/waive F0 P123 No',
+    '/waive F1 P9007199254740992 No', '> ' + valid, '    ' + valid, valid + '\nextra',
+    '/waive F1 P123 ', `/waive F1 P123 ${'x'.repeat(201)}`]) {
+    assert.deepEqual(routeEvent('issue_comment', minimalPayload(event(body))), [], body);
+  }
+  for (const user of [{ id: 42, login: 'example-owner', type: 'User' }, { id: 1004, login: 'impostor', type: 'User' },
+    { id: 1004, login: 'example-owner', type: 'Bot' }]) {
+    assert.deepEqual(routeEvent('issue_comment', minimalPayload(event(valid, user))), []);
+  }
+  assert.deepEqual(routeEvent('issue_comment', { ...authorized, action: 'edited' }), []);
+  assert.deepEqual(routeEvent('issue_comment', { ...authorized, issue: { number: 7 } }), []);
+});
+
 test('builder-bot commands route, but inline replies and impostor commands do not', () => {
   const user = { id: 1003, login: 'builder[bot]', type: 'Bot' };
   const created = Date.parse('2026-10-10T20:00:00Z');

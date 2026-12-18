@@ -1,10 +1,22 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { REPOSITORY, REPOSITORY_OWNER, REVIEW_APP_ID, SHADOW_REVIEW } from './identity.mjs';
+import { HUMAN_APPROVERS, REPOSITORY, REPOSITORY_OWNER, REVIEW_APP_ID, SHADOW_REVIEW } from './identity.mjs';
 import { builderUser } from './approval.mjs';
 import { HOLD_LABEL } from './merge-gate.mjs';
 
 export function isRereviewCommand(body) {
   return typeof body === 'string' && body.split(/\r?\n/u).some((line) => line.trim() === '/rereview');
+}
+
+function waiverCommand(comment) {
+  if (comment?.user?.type !== 'User' || !HUMAN_APPROVERS.some(({ id, login }) =>
+    id === comment.user.id && login === comment.user.login) || !Number.isSafeInteger(comment.id) || comment.id < 1
+    || typeof comment.body !== 'string') return null;
+  const match = /^\/waive (F[1-9]\d*) P([1-9]\d*) ([^\r\n]+)\r?\n?$/u.exec(comment.body);
+  if (!match) return null;
+  const publicationId = Number(match[2]), reason = match[3].trim();
+  if (!Number.isSafeInteger(publicationId) || !reason || [...reason].length > 200
+    || /[\p{Cc}\p{Cf}]/u.test(reason)) return null;
+  return { findingId: match[1], publicationId, reason };
 }
 
 export function minimalPayload(payload) {
@@ -33,10 +45,12 @@ export function minimalPayload(payload) {
   if (payload.workflow_run) result.workflow_run = Object.fromEntries(
     ['name', 'head_sha', 'head_branch', 'conclusion', 'id', 'html_url'].map((key) => [key, payload.workflow_run[key]]));
   // Persist only explicit PR commands, never discussion text or finding replies.
-  if (payload.issue && isRereviewCommand(payload.comment?.body)) result.comment = { id: payload.comment.id,
-    created_at: payload.comment.created_at,
+  const waiver = payload.issue?.pull_request && payload.action === 'created' && waiverCommand(payload.comment);
+  const command = waiver ? `/waive ${waiver.findingId} P${waiver.publicationId} ${waiver.reason}`
+    : isRereviewCommand(payload.comment?.body) ? '/rereview' : null;
+  if (payload.issue && command) result.comment = { id: payload.comment.id, created_at: payload.comment.created_at,
     user: { id: payload.comment.user?.id, login: payload.comment.user?.login, type: payload.comment.user?.type },
-    body: '/rereview' };
+    body: command };
   if (payload.issue) result.issue = { number: payload.issue.number, pull_request: Boolean(payload.issue.pull_request) };
   return result;
 }
@@ -86,10 +100,13 @@ export function routeEvent(name, payload, { appId = REVIEW_APP_ID, now = Date.no
   }
   if (name === 'issue_comment' && payload.action === 'created') {
     const comment = payload.comment;
-    if (!payload.issue?.pull_request || !isRereviewCommand(comment?.body)
-      || (comment.user?.type === 'Bot' && !builderUser(comment.user))) return [];
+    if (!payload.issue?.pull_request) return [];
+    const waiver = waiverCommand(comment);
+    const created_at = Date.parse(comment?.created_at);
+    if (waiver ? !Number.isFinite(created_at)
+      : !isRereviewCommand(comment?.body) || (comment.user?.type === 'Bot' && !builderUser(comment.user))) return [];
     return [{ type: 'commentRereview', pr: payload.issue.number, comment_id: comment.id, trigger: 'command', due: now,
-      created_at: Date.parse(comment.created_at), commenter: { id: comment.user?.id, login: comment.user?.login } }];
+      created_at, commenter: { id: comment.user?.id, login: comment.user?.login }, ...(waiver && { waiver }) }];
   }
   return [];
 }

@@ -352,7 +352,14 @@ export class Scheduler {
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
       appId: this.github.appId, now: this.now(), completed,
-    })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+    })) {
+      if (operation.waiver) {
+        const first = this.store.firstWaiverDelivery(operation.pr, operation.comment_id);
+        if (first?.state === 'processed') continue;
+        operation.received_at = first?.received_at ?? delivery.received_at;
+      }
+      await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+    }
     this.store.processedDelivery(id, this.now());
   }
   #waitForSynchronizeTerminal(event, payload) {
@@ -440,10 +447,17 @@ export class Scheduler {
     if (operation.type === 'markDraft') {
       await this.cancel(operation.pr, 'draft');
       try {
-        return await this.publisher.draft(operation.pr, operation.head_sha, async () => {
+        const guard = async () => {
           const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
           if (pr.base?.ref !== 'main' || pr.state !== 'open' || !pr.draft || pr.head.sha !== operation.head_sha) throw new Error('publication_cancelled');
-        });
+        };
+        const waivers = this.store.findingWaivers(operation.pr);
+        let waived;
+        if (waivers.length) {
+          await guard();
+          waived = await this.mirror.draftWaiverScope(operation.pr, operation.head_sha, waivers);
+        }
+        return await this.publisher.draft(operation.pr, operation.head_sha, guard, waived);
       } catch (error) { if (error.message !== 'publication_cancelled') throw error; }
     }
     // CI completion wakes the single merge lane; it never starts another review.
@@ -562,15 +576,38 @@ export class Scheduler {
   async commentRereview(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
     const done = (outcome) => { this.log({ event: 'comment_rereview', pr: operation.pr, trigger: operation.trigger, outcome }); };
-    const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
-    if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main' || pr.head?.repo?.full_name !== this.github.repo) {
+    const pr = operation.waiver ? await this.#readReviewPr(operation.pr)
+      : await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
+    if ((operation.waiver && pr.number !== operation.pr) || pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main'
+      || pr.head?.repo?.full_name !== this.github.repo) {
       return done('ineligible');
     }
     const commenter = operation.commenter ?? {};
-    const authorized = (commenter.id !== undefined && commenter.id === pr.user?.id)
-      || HUMAN_APPROVERS.some((user) => user.id === commenter.id && user.login === commenter.login)
-      || builderUser(commenter);
+    const approver = HUMAN_APPROVERS.some((user) => user.id === commenter.id && user.login === commenter.login);
+    const authorized = approver || (!operation.waiver &&
+      ((commenter.id !== undefined && commenter.id === pr.user?.id) || builderUser(commenter)));
     if (!authorized) return done('unauthorized');
+    if (operation.waiver) {
+      if (this.store.waiverLifecyclePending(pr.number)) return done('waiver_lifecycle_pending');
+      const publication = this.store.review(operation.waiver.publicationId);
+      const received_at = operation.received_at ?? this.now();
+      if (publication?.pr === pr.number && publication.head_sha === pr.head.sha && publication.base_ref === 'main'
+        && (['running', 'publishing'].includes(publication.status) || publication.finished_at > received_at
+          || publication.finished_at >= Math.floor(operation.created_at / 1000) * 1000)) {
+        await this.github.request('POST', `/repos/${this.github.repo}/issues/${pr.number}/comments`, {
+          body: `[Waiver request](#issuecomment-${operation.comment_id}) was not accepted: the comment was not posted in a later second than the review's settlement. Copy the command from the completed check and post a new PR comment.`,
+        });
+        return done('waiver_publication_unsettled');
+      }
+      if (!this.store.recordFindingWaiver(pr.number, pr.head.sha, { ...operation, received_at })) return done('waiver_publication_mismatch');
+      const active = this.store.active(pr.number);
+      if (this.commentSeen(operation, active ?? this.store.latest(pr.number, pr.head.sha))) return done('covered');
+      if (active) await this.cancel(pr.number, 'superseded');
+      this.fastCiRetry.delete(pr.head.sha);
+      await this.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main', due: operation.due, reason: 'comment_rereview' });
+      if (this.shepherd) this.statusDue.add(pr.number);
+      return done('waived');
+    }
     this.fastCiRetry.delete(pr.head.sha);
     const head = pr.head.sha;
     let active = this.store.active(pr.number);
@@ -598,6 +635,10 @@ export class Scheduler {
   }
   // Merge-main carry does not read comments.
   commentSeen(operation, row) {
+    if (operation.waiver) {
+      const waiver = this.store.findingWaiver(operation.comment_id);
+      return Boolean(waiver && row?.head_sha === waiver.head_sha && row.id > waiver.review_floor);
+    }
     if (!Number.isFinite(operation.created_at) || row?.started_at == null
       || operation.created_at >= row.started_at - COMMENT_COVERAGE_MARGIN_MS) return false;
     if (row.result_json) {
@@ -1055,6 +1096,7 @@ export class Scheduler {
       if (!needsFastCi && !row.allow_draft) await markStarted();
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const previous = this.store.latest(row.pr);
+      const waivers = this.store.findingWaivers(row.pr);
       const settledBaseline = this.store.hasSettledBaseline(row.pr);
       const needsRerequestReview = () => this.#unsatisfiedRerequest(row, previous?.rerequest_watermark);
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
@@ -1063,7 +1105,7 @@ export class Scheduler {
       const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
       // Supersession can cancel publication after the origin check. Do not
       // bypass that rejection by reusing the older completed review.
-      const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
+      const reusable = previous && !waivers.length && previousReport?.carry?.kind !== 'deferral_settlement'
         && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
@@ -1112,7 +1154,10 @@ export class Scheduler {
         sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
         reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
-          && ledgerMatches(previousReport), settledBaseline);
+          && ledgerMatches(previousReport), settledBaseline, { waivers, saveWaiverScope: (waivedFindingIds) => {
+          if (!currentPreparation()) throw new Error('publication_cancelled');
+          this.store.update(row.id, { waived_findings_json: JSON.stringify(waivedFindingIds) });
+        } });
       workspacePrepared = true;
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
@@ -1179,7 +1224,8 @@ export class Scheduler {
   }
   #failureConclusion(row) {
     // Retry eligibility does not change whether the current check may pass.
-    return this.store.findings(row.pr, true).length ? 'failure' : 'neutral';
+    const waivedFindingIds = row.waived_findings_json ? JSON.parse(row.waived_findings_json) : undefined;
+    return this.store.findings(row.pr, true, waivedFindingIds).length ? 'failure' : 'neutral';
   }
   async fail(row, reason, retry = false) {
     if (this.frozenCarrier(row.pr)) return;
@@ -1198,7 +1244,7 @@ export class Scheduler {
     // A check attached during start was still blocking when the final guard failed.
     // Completing it as neutral would let the failed attempt satisfy branch protection.
     const attachedDuringStart = !row.check_run_id && current.check_run_id;
-    const conclusion = reason === 'runner_lost' || attachedDuringStart ? 'failure' : this.#failureConclusion(row);
+    const conclusion = reason === 'runner_lost' || attachedDuringStart ? 'failure' : this.#failureConclusion(current);
     if ((current.result_json || current.execution_exit_json) && ['github_timeout', 'mirror_timeout'].includes(reason)) {
       // An unavailable publisher does not erase its durable identity or rerun the reviewer.
       this.store.update(row.id, { reason, conclusion });
@@ -1646,7 +1692,7 @@ export class Scheduler {
       const proposals = new Set(review.result.policyReclassifiedIds);
       const covered = new Set(review.findings.filter(({ id, severity }) => priorBlockers.has(id)
         && (severity === 'blocking' || proposals.has(id))).map(({ id }) => id));
-      if (this.store.findings(row.pr, true).some(({ id }) => !covered.has(id))) {
+      if (this.store.findings(row.pr, true, review.waivedFindingIds).some(({ id }) => !covered.has(id))) {
         return this.fail(row, 'review_policy_changed', true);
       }
     }
@@ -1657,8 +1703,23 @@ export class Scheduler {
       } else if (!review.verdict) review.verdict = await this.verdict.evaluate(review);
       if (review.verdict?.reason === 'verdict_unavailable') review.result.reasons = ['verdict_unavailable'];
     }
+    let provenWaiverPaths;
+    if (!SHADOW_REVIEW && !review.carried_forward_from && review.result.pass && !Object.hasOwn(review, 'waiverTargets')) {
+      // Include paths of prior dispositions that recordVerdict can leave blocking.
+      const paths = new Set();
+      const priors = new Set(review.priorFindingIds);
+      for (const { id, file, severity } of review.findings) {
+        if (priors.has(id)) {
+          const original = this.store.blockerDescription(row.pr, id)?.file;
+          if (original) paths.add(original);
+        } else if (severity !== 'blocking') continue;
+        if (file) paths.add(file);
+      }
+      provenWaiverPaths = paths.size
+        ? await this.mirror.provenWaiverPaths(review.head_sha, review.base_sha, [...paths]) : paths;
+    }
     await guard();
-    this.store.recordVerdict(row, review);
+    this.store.recordVerdict(row, review, provenWaiverPaths);
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
     await guard();
     if (this.pendingCancels.has(row.id)) {

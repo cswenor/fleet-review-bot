@@ -14,6 +14,68 @@ const mainSha = 'a'.repeat(40);
 const headSha = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
   approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 };
+test('literal Git tree comparison respects identical rebases, changed citations and missing evidence', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'waiver-trees-'));
+  t.after(() => rm(root, { recursive: true }));
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid');
+  const commit = (subject) => { git('add', '.'); git('commit', '-qm', subject); return git('rev-parse', 'HEAD'); };
+  await mkdir(join(root, '.omp'));
+  for (const name of ['config.yml', 'unadvised-review.yml']) await writeFile(join(root, '.omp', name), '{}\n');
+  const base = commit('Base');
+  await writeFile(join(root, 'original.mjs'), 'original source\n');
+  await writeFile(join(root, 'reported.mjs'), 'reported source\n');
+  const original = commit('Original');
+  await writeFile(join(root, 'unrelated.md'), 'unrelated\n');
+  const unrelated = commit('Unrelated change');
+  const identical = git('commit-tree', git('rev-parse', `${original}^{tree}`), '-p', base, '-m', 'Different commit, same tree');
+  await writeFile(join(root, 'original.mjs'), 'changed original source\n');
+  const changed = commit('Original citation changed');
+  await rm(join(root, 'reported.mjs'));
+  const deleted = commit('Reported citation removed');
+  const mirror = new Mirror({ github: {} }); mirror.gitDir = join(root, '.git');
+  const description = { file: 'original.mjs', line: 1, title: 'Pinned defect', scenario: 'Original scenario' };
+  const waiver = { finding_id: 'F1', head_sha: original, paths: ['original.mjs', 'reported.mjs'],
+    description, reason: 'Accepted for this PR' };
+  const citations = ['reported.mjs', 'original.mjs', 'review/head/reported.mjs', '*.mjs', '.omp'];
+  const proven = await mirror.provenWaiverPaths(deleted, original, citations);
+  assert.deepEqual([...proven].sort(), ['original.mjs', 'reported.mjs']);
+  assert.deepEqual([...await mirror.provenWaiverPaths(deleted, mainSha, citations)], []);
+  for (const head of [original, unrelated, identical, mainSha]) {
+    assert.deepEqual(await mirror.draftWaiverScope(1, head, [waiver]), ['F1']);
+  }
+  for (const head of [changed, deleted]) assert.deepEqual(await mirror.draftWaiverScope(1, head, [waiver]), []);
+  assert.deepEqual(await mirror.draftWaiverScope(1, changed, [{ ...waiver, paths: ['*.mjs'] }]), ['F1']);
+
+  mirror.fetchHead = async () => {}; // Both exact commits already exist.
+  mirror.stateRoot = root;
+  mirror.policyReceipt = async () => ({ revision: original });
+  git('update-ref', 'refs/heads/main', original);
+  let scoped;
+  for (const [head, active] of [[changed, []], [identical, ['F1']]]) {
+    mirror.closure = async ({ findings }) => {
+      assert.deepEqual(scoped, active);
+      assert.deepEqual(findings.map(({ id }) => id), active.length ? [] : ['F1']);
+      throw new Error('discussion lookup failed');
+    };
+    await assert.rejects(mirror.prepare({ pr: 1, head_sha: head, base_ref: 'main' }, { base: { ref: 'main' } },
+      [{ id: 'F1' }], null, null, null, false, false, {
+        waivers: [waiver], saveWaiverScope: (ids) => { scoped = ids; },
+      }), /discussion lookup failed/u);
+  }
+  mirror.workRoot = root;
+  mirror.closure = async () => [];
+  mirror.policyReceipt = async () => ({ review_policy_text: '# Review policy\nReview the proposed source changes.' });
+  await mirror.prepare({ pr: 1, head_sha: identical, base_ref: 'main', run_id: 'waived' },
+    { base: { ref: 'main' } }, [{ id: 'F1' }], null, null, null, false, false, {
+      waivers: [waiver], saveWaiverScope: (ids) => { scoped = ids; },
+    });
+  const worksheet = JSON.parse(await readFile(join(root, 'waived', 'repo', 'review', 'prior-findings.json'), 'utf8'));
+  assert.deepEqual(worksheet.waivedFindings, [{ id: 'F1', paths: waiver.paths, description }]);
+  assert.deepEqual(worksheet.findings, []);
+});
+
 test('mirror defaults to Sol/medium and validates instance review configuration', () => {
   const defaults = new Mirror({ github: {} });
   assert.equal(defaults.reviewModel, 'openai-codex/gpt-6.2-sol');

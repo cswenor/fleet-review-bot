@@ -9,7 +9,7 @@ import { Publisher } from "./publish.mjs";
 import { createWebhookServer } from "./server.mjs";
 import { prContextDigest } from "./evidence.mjs";
 
-async function fixture(t, initialHead = "c".repeat(40)) {
+async function fixture(t, initialHead = "c".repeat(40), initialProof = new Set()) {
   const root = await mkdtemp(join(tmpdir(), "publication-health-"));
   let store = new Store(join(root, "state.sqlite"));
   t.after(async () => {
@@ -22,6 +22,8 @@ async function fixture(t, initialHead = "c".repeat(40)) {
     checkPosts = 0;
   const secret = "fixture-private-publication-value";
   const events = [];
+  const reviewBodies = [], checkBodies = [];
+  let proofReads = 0;
   const head = "c".repeat(40);
   let rejectionMessage = `${secret} ${"x".repeat(4000)}`;
   const github = {
@@ -39,11 +41,14 @@ async function fixture(t, initialHead = "c".repeat(40)) {
       }
       if (method === "POST" && path.endsWith("/reviews")) {
         reviewPosts++;
+        reviewBodies.push(body.body);
         return { id: 42 };
       }
       if (method === "PATCH" && path.includes("/check-runs/")) {
         if (body.status !== "completed") return {};
         checkPosts++;
+        const local = store.get("SELECT result_json FROM reviews WHERE check_run_id=?", Number(path.split("/").at(-1)));
+        checkBodies.push({ path, ...body, frozen: JSON.parse(local?.result_json ?? "null")?.waiverTargets });
         if (rejectPublication) {
           // The historical first HTTP error is unknown. Inject a transport failure,
           // not a claim that this was its status, text or cause.
@@ -64,7 +69,13 @@ async function fixture(t, initialHead = "c".repeat(40)) {
       now: () => now,
       log: (event) => events.push(event),
       publisher: new Publisher({ github, store, secrets: [secret] }),
-      mirror: { result: () => assert.fail("A durable completed result must not rerun its model") },
+      mirror: {
+        result: () => assert.fail("A durable completed result must not rerun its model"),
+        provenWaiverPaths: async () => {
+          assert.equal(proofReads++, 0, "Retry must reuse the durable frozen path proof");
+          return initialProof;
+        },
+      },
       verdict: { evaluate: () => assert.fail("The frozen blocking verdict must not be replaced") },
       fetchImpl: () => assert.fail("A durable completed result must not poll or restart a runner"),
     });
@@ -122,6 +133,9 @@ async function fixture(t, initialHead = "c".repeat(40)) {
     row,
     events,
     secret,
+    reviewBodies,
+    checkBodies,
+    proofReads: () => proofReads,
     makeScheduler,
     serve,
     reopenStore: () => {
@@ -140,6 +154,38 @@ async function fixture(t, initialHead = "c".repeat(40)) {
     calls: () => ({ reviewPosts, checkPosts }),
     result: () => JSON.parse(store.review(row.id).result_json),
   };
+}
+
+for (const proven of [true, false]) {
+  test(`publication restart reuses the ${proven ? "proven" : "empty"} waiver set and the same check`, async (t) => {
+    const f = await fixture(t, undefined, new Set(proven ? ["src/file.mjs"] : []));
+    await f.makeScheduler().tick();
+    const first = f.result();
+    const target = first.waiverTargets.F1;
+    assert.equal(Boolean(target), proven);
+    assert.deepEqual(Object.keys(first.waiverTargets), proven ? ["F1"] : []);
+    if (proven) {
+      assert.deepEqual(target.paths, ["src/file.mjs"]);
+      assert.equal(target.description.scenario, "A shipped consumer fails");
+    }
+    assert.equal(f.reviewBodies.length, 1);
+    assert.doesNotMatch(f.reviewBodies[0], /\/waive/u);
+    assert.equal(f.checkBodies[0].status, "completed");
+    assert.deepEqual(f.checkBodies[0].frozen, first.waiverTargets, "Freeze must precede the check write");
+    assert.equal(f.checkBodies[0].output.summary.includes(`/waive F1 P${first.publication_id}`), proven);
+    f.reopenStore();
+    f.allowPublication();
+    f.advance();
+    await f.makeScheduler().tick();
+    const final = f.result();
+    assert.equal(f.proofReads(), 1);
+    assert.deepEqual(final.waiverTargets, first.waiverTargets);
+    assert.equal(final.publication_id, first.publication_id);
+    assert.equal(f.checkBodies[1].path, f.checkBodies[0].path);
+    assert.equal(f.checkBodies[1].output.summary, f.checkBodies[0].output.summary);
+    assert.equal(f.calls().reviewPosts, 1);
+    assert.equal(f.store.review(f.row.id).status, "completed");
+  });
 }
 
 test("completed publication failures degrade HTTP health across restart and retry without losing the posted receipt", async (t) => {

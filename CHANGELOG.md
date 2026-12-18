@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Configured approvers can waive a blocking finding using the publication-bound command shown in the review. The waiver is not approval; Git-proven changes to a cited file bring the blocker back under the same ID (Fleet TASK-556).
+
 ## 0.2.15
 
 - Neutral `codex-review-shadow` checks now report blocking finding IDs, severities, categories, and fixed category-based titles in `shadow-measurement-v2`. The full count remains available when finding details exceed the summary limit (Fleet TASK-576).

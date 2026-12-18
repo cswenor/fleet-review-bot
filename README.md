@@ -107,6 +107,20 @@ blocker, push a fix or post an explicit `/rereview` PR comment. You can also
 re-run a `codex-review` check whose receipt identifies the PR. Only the check
 rerun bypasses the fast CI gate for a model run.
 
+A configured `REVIEW_APPROVERS` human can waive an open blocker by copying its
+`/waive F1 P123 <reason>` command from the completed `codex-review` check.
+Replace `<reason>` with a plain-text reason of at most 200 characters and post
+the command as the only line of a new PR comment. The `P123` token identifies
+one completed publication on the current head of that open, ready PR; a token
+from another PR, head, or advisory finding is not accepted. Only blockers with
+verified Git file citations get a token. Post in a later second than the review
+settled: commands in the same second are rejected because GitHub comment times
+are only precise to the second. If rejected for timing, post a fresh comment;
+the earlier one will not take effect. An accepted waiver requests
+a fresh review but does not approve the PR. Later reviews show the waiver and
+bring the same blocker ID back if Git proves a change to a cited file. Shadow
+instances do not accept waivers.
+
 If the bot loses the first runner for a review, it automatically queues a
 second attempt on the same PR and head, with a new check. If GitHub cannot
 complete the lost attempt's check, the bot retries that update on the
