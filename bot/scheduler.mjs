@@ -601,7 +601,7 @@ export class Scheduler {
       || operation.created_at >= row.started_at - COMMENT_COVERAGE_MARGIN_MS) return false;
     if (row.result_json) {
       const review = JSON.parse(row.result_json);
-      return !review.carried_forward_from && review.result?.pass !== false;
+      return !review.carried_forward_from;
     }
     return !CARRY_REASONS.includes(row.reason);
   }

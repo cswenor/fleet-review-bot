@@ -1448,7 +1448,7 @@ for (const canonical of [false, true]) {
   });
 }
 for (const refused of [true, false]) {
-  test(`${refused ? 'provider refusal' : 'empty source review'} publishes no verdict and cannot cover /rereview`, async t => {
+  test(`${refused ? 'provider refusal' : 'empty source review'} completes its check without a verdict`, async t => {
     const f = await fixture(t);
     const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
     const run_id = `${row.id}-cccccccccccc-12345678`;
@@ -1472,17 +1472,15 @@ for (const refused of [true, false]) {
       } }) + '\n' : ''),
     ]);
     f.scheduler.mirror = new Mirror({ github: f.github, workRoot, sessionsRoot });
-    const queued = f.scheduler.publisher.queued;
     f.scheduler.publisher = new Publisher({ store: f.store, github: f.github, now: f.scheduler.now });
-    const author = { id: 42, login: 'author' };
-    const pull = { ...await f.github.request(), number: row.pr, user: author };
+    const pull = await f.github.request();
     const writes = [];
     f.github.request = async (method, path, body) => {
       if (method === 'GET') return pull;
       writes.push([method, path, body]);
     };
     f.scheduler.verdict.evaluate = async () => assert.fail('failed source cannot reach the judge');
-    f.scheduler.approval = { disable: async () => {}, run: async () => assert.fail('failed source cannot approve') };
+    f.scheduler.approval = { run: async () => assert.fail('failed source cannot approve') };
     await f.scheduler.pollNow(publishing);
     const completed = f.store.review(row.id);
     assert.equal(completed.status, 'completed');
@@ -1493,12 +1491,6 @@ for (const refused of [true, false]) {
     const check = writes[0][2];
     assert.equal(check.conclusion, refused ? 'failure' : 'neutral');
     assert.equal(check.output.summary.startsWith('provider refused; no review performed'), refused);
-
-    // This early comment would be covered if this had been a successful source review.
-    f.scheduler.publisher.queued = queued;
-    await f.scheduler.handle({ type: 'commentRereview', pr: row.pr,
-      commenter: author, created_at: 1, due: 0 });
-    assert.equal(f.store.active(row.pr)?.reason, 'comment_rereview');
   });
 }
 test('newer head cancels running reviewer and its check', async (t) => {

@@ -38,6 +38,8 @@ const inspectionFixture = (paths) => {
 };
 const classify = (session, extra = {}) => classifyRun({ session, stdout: '', exitCode: 0,
   signal: null, headSha: sha, ...inspectionFixture(['src/example.mjs']), ...extra });
+const nativeCodexPayload = (part) => ({ type: 'openaiResponsesHistory', provider: 'openai-codex', dt: true,
+  items: [{ type: 'message', role: 'assistant', status: 'completed', content: [part] }] });
 test('normal and fallback receipts derive served model from successful assistant usage', () => {
   for (const fallback of [false, true]) {
     const session = parseSession(fixture({ fallback }));
@@ -60,6 +62,7 @@ test('positive provider refusals survive a later valid review on the same route'
     assistant({ stopReason: 'stop', stopDetails: { type: 'sensitive' } }),
     assistant({ errorMessage: 'Codex error event: request denied (code=cyber_policy, status=failed)' }),
     assistant({ errorMessage: 'Codex response failed: This content was flagged for possible cybersecurity risk.' }),
+    assistant({ stopReason: 'stop', providerPayload: nativeCodexPayload({ type: 'refusal', refusal: 'fixture' }) }),
   ];
   for (const event of fixtures) {
     const session = parseSession(rewriteFixture((entries) => entries.splice(-2, 0, event),
@@ -73,7 +76,8 @@ test('refusal-like prose, tool output and unrelated provider errors are not refu
     { type: 'message', message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-6.2-sol',
       stopReason: 'error', errorMessage: 'Codex error event: rate limited (code=rate_limit_exceeded)' } },
     { type: 'message', message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-6.2-sol',
-      stopReason: 'stop', errorMessage: phrase, content: [{ type: 'text', text: phrase }] } },
+      stopReason: 'stop', errorMessage: phrase, content: [{ type: 'text', text: phrase }],
+      providerPayload: nativeCodexPayload({ type: 'output_text', text: phrase }) } },
     { type: 'message', message: { role: 'assistant', provider: 'other', model: 'gpt-6.2-sol',
       stopReason: 'error', stopDetails: { type: 'sensitive' }, errorMessage: phrase } },
     { type: 'message', message: { role: 'toolResult', content: [{ type: 'text', text: phrase }] } })));

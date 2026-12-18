@@ -6,14 +6,20 @@ const FALLBACK_MODEL = 'anthropic/claude-opus-5-5';
 const authorizedFallback = (change) => change.model === FALLBACK_MODEL
   && change.role === 'fallback' && change.resolvedModelIsFallback === true;
 
-function isProviderRefusal({ provider, model, stopType, stopDetails, stopReason, errorMessage }, journal = false) {
+function isProviderRefusal({ provider, model, stopType, stopDetails, stopReason, errorMessage, providerPayload }, journal = false) {
   const codex = provider === 'openai-codex' && model === 'gpt-6.2-sol';
   if (!codex && !(provider === 'anthropic' && model === 'claude-opus-5-5')) return false;
   const type = journal ? stopType : stopDetails?.type;
   if (type === 'refusal' || type === 'sensitive') return true;
+  if (journal || !codex) return false;
+  // A completed Codex response can include a refusal without an error stop.
+  if (providerPayload?.type === 'openaiResponsesHistory' && providerPayload.provider === provider
+    && Array.isArray(providerPayload.items) && providerPayload.items.some((item) =>
+      item?.type === 'message' && item.role === 'assistant' && Array.isArray(item.content)
+      && item.content.some((part) => part?.type === 'refusal'))) return true;
   // OMP 18.22.2 puts the Codex provider diagnostic in the assistant error,
   // not in model prose, the runner streams, or a tool result.
-  return !journal && codex && stopReason === 'error' && typeof errorMessage === 'string'
+  return stopReason === 'error' && typeof errorMessage === 'string'
     && /^Codex (?:error event|response failed)(?=[: ]|$)/u.test(errorMessage)
     && (/^Codex (?:error event|response failed): This content was flagged for possible cybersecurity risk\b/u.test(errorMessage)
       || / \(code=cyber_policy(?:, status=[^)\r\n]*)?\)$/u.test(errorMessage));
