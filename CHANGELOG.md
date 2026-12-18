@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.2.13
+
+- When the bot detects a provider refusal (including typed Codex refusals and other supported refusal signals), `codex-review` fails with `provider refused; no review performed` and no verdict (#128).
+- Anthropic classifier refusals that the pinned OMP version drops still appear as generic non-passing results (Fleet TASK-570). `/rereview` coverage is unchanged (Fleet TASK-571).
+
 ## 0.2.12
 
 - **Before upgrading, let all pending legacy review carries finish publishing.** For any head whose carry was still pending at upgrade, post `/rereview` after the carry finishes and wait for a fresh passing review of the current head before merging. Do not rely on the recovered success (#77).
