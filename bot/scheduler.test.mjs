@@ -115,6 +115,74 @@ test('signed check completion wakes a red review only after every latest run on 
   assert.equal(f.posts().length, 1);
 });
 
+for (const reason of ['comment_rereview', 'rerequested', 'rerequest_recovered']) {
+  test(`synchronize received before terminal settlement preserves a queued ${reason} deadline`, { timeout: 5000 }, async t => {
+    const f = await fastCiFixture(t);
+    const [pr] = f.prs;
+    const terminalEntered = Promise.withResolvers();
+    const releaseTerminal = Promise.withResolvers();
+    const releaseDelivery = Promise.withResolvers();
+    f.scheduler.publisher.terminal = async () => {
+      terminalEntered.resolve();
+      await releaseTerminal.promise;
+    };
+    const secret = 'fixture-synchronize-secret';
+    const server = createWebhookServer({ store: f.store, scheduler: f.scheduler, secret, now: () => f.scheduler.now() });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => server.close(resolve)));
+
+    try {
+      const first = await f.push();
+      f.store.update(first.id, { status: 'failed', reason: 'pr_context_changed', finished_at: f.scheduler.now() });
+      const retry = await f.scheduler.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
+        due: f.scheduler.now(), reason: 'pr_context_changed', attempt: 2 });
+      await f.scheduler.fail(retry, 'runner_lost');
+      await terminalEntered.promise;
+      const drain = f.scheduler.runnerLossDrain;
+
+      if (reason === 'comment_rereview') {
+        f.store.receiveDelivery('manual', 'issue_comment', minimalPayload({
+          action: 'created', repository: { full_name: f.github.repo }, issue: { number: pr.number, pull_request: {} },
+          comment: { id: 1, body: '/rereview', user: { ...builder, type: 'Bot' } },
+        }), f.scheduler.now());
+      } else {
+        const check = { id: retry.check_run_id, app: { id: f.github.appId }, name: 'codex-review', head_sha: retry.head_sha };
+        f.store.receiveDelivery('manual', 'check_run', minimalPayload(f.webhook('rerequested', check)), f.scheduler.now());
+      }
+      if (reason === 'rerequest_recovered') await f.scheduler.reconcileRerequests();
+      else await f.scheduler.processDelivery('manual');
+      const explicit = f.store.active(pr.number);
+      assert.equal(explicit?.reason, reason);
+      const due = reason === 'rerequest_recovered' ? f.scheduler.now() + 120000 : f.scheduler.now();
+      if (due > f.scheduler.now()) f.scheduler.deferStart(explicit, new Error('test retry backoff'), due);
+
+      f.scheduler.serialize(() => releaseDelivery.promise);
+      const body = JSON.stringify({ action: 'synchronize', repository: { full_name: f.github.repo }, pull_request: pr });
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+        headers: { 'x-github-event': 'pull_request', 'x-github-delivery': 'push',
+          'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
+      assert.equal(response.status, 202);
+      assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='push'").state, 'received');
+      assert.equal(f.store.review(retry.id).reason, 'runner_lost_terminal_pending');
+      f.setNow(f.scheduler.now() + 10);
+      releaseTerminal.resolve();
+      await drain;
+      assert.equal(f.store.review(retry.id).reason, 'runner_lost');
+      releaseDelivery.resolve();
+      await f.scheduler.operations;
+
+      assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='push'").state, 'processed');
+      const active = f.store.active(pr.number);
+      assert.deepEqual([active?.id, active?.due_at], [explicit.id, due]);
+    } finally {
+      releaseTerminal.resolve();
+      releaseDelivery.resolve();
+      await f.scheduler.runnerLossDrain;
+      await f.scheduler.operations;
+    }
+  });
+}
+
 test('periodic reconciliation releases a held review after a missed webhook; unrelated work can start meanwhile', async t => {
   const f = await fastCiFixture(t, ['Fast / lint']);
   f.scheduler.concurrency = 1;
