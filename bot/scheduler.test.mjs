@@ -6173,6 +6173,93 @@ for (const [phase, outcome] of ['preflight', 'first publisher guard'].flatMap(ph
   });
 }
 
+for (const moved of [false, true]) {
+  test(`refill joins a replacement lease whose first PR read fails (moved on retry: ${moved})`, { timeout: 5000 }, async t => {
+    const { scheduler, store, github, calls, setNow } = await fixture(t);
+    const due = scheduler.now(), head = sha('c');
+    const first = store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due, reason: 'opened' }, due);
+    const lost = store.update(first.id, { status: 'running', run_id: 'lost', check_run_id: 90 });
+    const check = { id: 91, name: 'codex-review', head_sha: head, external_id: 'review:1:replacement',
+      app: { id: github.appId }, status: 'queued' };
+    const entered = Promise.withResolvers(), release = Promise.withResolvers(), joined = Promise.withResolvers();
+    const pr = await github.request();
+    let reads = 0;
+    scheduler.fetch = async (url, { method }) => {
+      calls.push([method, url]);
+      return { status: method === 'GET' ? 404 : 202 };
+    };
+    github.request = async (method, path, body) => {
+      if (method === 'GET' && path.endsWith('/pulls/1')) {
+        if (++reads === 1) {
+          entered.resolve(true);
+          await release.promise;
+          throw new TypeError('fetch failed');
+        }
+        return reads > 2 && moved ? { ...pr, head: { ...pr.head, sha: sha('d') } } : pr;
+      }
+      assert.equal(method, 'PATCH', 'the already accepted replacement check must not be recreated');
+      if (path.endsWith('/check-runs/90')) return { id: 90 };
+      assert.equal(path, `/repos/${github.repo}/check-runs/${check.id}`);
+      return Object.assign(check, body);
+    };
+    github.paginate = async path => path.includes('/check-runs?') ? [check] : [];
+    const publisher = new Publisher({ github, store, now: scheduler.now });
+    scheduler.publisher = publisher;
+    const queued = publisher.queued.bind(publisher);
+    publisher.queued = (row, guard) => {
+      const joining = publisher.queuedPending.has(row.id);
+      const work = queued(row, guard);
+      if (joining) joined.resolve(true);
+      return work;
+    };
+
+    const refill = async () => Promise.all(await scheduler.refill());
+    const poll = scheduler.poll(lost);
+    let joinedRefill, replacement, outcomes;
+    try {
+      assert.equal(await Promise.race([entered.promise, poll.then(() => false)]), true);
+      replacement = store.active(1);
+      // Model a check GitHub accepted without a recorded canonical ID.
+      store.update(replacement.id, { check_external_id: check.external_id, check_cleanup_scans: 3, check_cleanup_at: 0 });
+      joinedRefill = refill();
+      assert.equal(await Promise.race([joined.promise, joinedRefill.then(() => false)]), true);
+      assert.equal(reads, 2, 'refill passed its own PR preflight before joining');
+    } finally {
+      release.resolve();
+      outcomes = await Promise.allSettled([poll, joinedRefill]);
+    }
+    await scheduler.runnerLossDrain;
+
+    const retryAt = due + 60000;
+    assert.equal(store.active(1)?.id, replacement.id, 'the joined refill must not terminalize the replacement');
+    for (const outcome of outcomes) if (outcome.status === 'rejected') throw outcome.reason;
+    assert.equal(store.review(replacement.id).due_at, retryAt);
+    assert.equal(store.review(replacement.id).check_run_id, null);
+    assert.equal(check.status, 'queued');
+    assert.deepEqual(calls, [['GET', 'http://runner:8081/runs/lost']]);
+    setNow(retryAt - 1);
+    await refill();
+    assert.equal(reads, 2, 'no preflight before the retry is due');
+
+    setNow(retryAt);
+    await Promise.all([refill(), refill()]);
+    const current = store.review(replacement.id);
+    assert.equal(current.attempt, 2);
+    assert.equal(store.all('SELECT id FROM reviews').length, 2);
+    if (moved) {
+      assert.equal(current.status, 'cancelled');
+      assert.equal(current.reason, 'superseded');
+      assert.equal(check.conclusion, 'cancelled');
+      assert.deepEqual(calls, [['GET', 'http://runner:8081/runs/lost']]);
+    } else {
+      assert.equal(current.status, 'running');
+      assert.equal(current.check_run_id, check.id);
+      assert.equal(check.status, 'in_progress');
+      assert.deepEqual(calls, [['GET', 'http://runner:8081/runs/lost'], ['POST', `http://runner:8081/runs/${current.run_id}`]]);
+    }
+  });
+}
+
 test('failed queued creation releases its lease and restart adopts only the exact external identity', async t => {
   const f = await fixture(t);
   const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
