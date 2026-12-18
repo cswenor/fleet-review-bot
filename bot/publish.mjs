@@ -339,7 +339,7 @@ export class Publisher {
       }
     }
   }
-  async completed(row, review, diff, guard = async () => {}) {
+  async completed(row, review, diff, guard = async () => {}, proveWaiverPaths) {
     const decision = review.result.pass ? review.verdict?.decision : undefined;
     // The check is a merge signal, not the verdict used for re-review retries.
     const findings = findingsForPublication(review);
@@ -384,8 +384,16 @@ export class Publisher {
     }
     // Freeze the exact displayed and reported citations in the publication
     // receipt. An unpublished attempt or a carried check never grants a token.
-    review.waiverTargets = review.result.pass && !review.carried_forward_from && row.id && row.id === review.publication_id
-      ? waiverTargets(review, findings, (id) => this.store.blockerDescription(review.pr, id)) : undefined;
+    delete review.waiverTargets;
+    if (proveWaiverPaths && review.result.pass && !review.carried_forward_from && row.id === review.publication_id) {
+      const targets = waiverTargets(review, findings, (id) => this.store.blockerDescription(review.pr, id));
+      const paths = [...new Set(Object.values(targets).flatMap((target) => target.paths))];
+      if (paths.length) {
+        const proven = await proveWaiverPaths(review.head_sha, review.base_sha, paths);
+        review.waiverTargets = Object.fromEntries(Object.entries(targets)
+          .filter(([, target]) => target.paths.every((path) => proven.has(path))));
+      }
+    }
     const output = this.#checkOutput(review);
     await this.guarded(guard, () => this.postReview(review, diff, row, guard, output));
     this.#forgetOutput(row);

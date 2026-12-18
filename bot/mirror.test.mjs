@@ -38,6 +38,10 @@ test('literal Git tree comparison respects identical rebases, changed citations 
   const description = { file: 'original.mjs', line: 1, title: 'Pinned defect', scenario: 'Original scenario' };
   const waiver = { finding_id: 'F1', head_sha: original, paths: ['original.mjs', 'reported.mjs'],
     description, reason: 'Accepted for this PR' };
+  const citations = ['reported.mjs', 'original.mjs', 'review/head/reported.mjs', '*.mjs', '.omp'];
+  const proven = await mirror.provenWaiverPaths(deleted, original, citations);
+  assert.deepEqual([...proven].sort(), ['original.mjs', 'reported.mjs']);
+  assert.deepEqual([...await mirror.provenWaiverPaths(deleted, mainSha, citations)], []);
   for (const head of [original, unrelated, identical, mainSha]) {
     assert.deepEqual(await mirror.draftWaiverScope(1, head, [waiver]), ['F1']);
   }

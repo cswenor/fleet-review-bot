@@ -30,7 +30,8 @@ async function fixture(t, options = {}) {
   const publisher = { queued: async (row) => store.update(row.id, { check_run_id: row.id + 10 }),
     terminal: async (row, conclusion, reason) => calls.push(['check', row.id, conclusion, reason]), started: async () => {} };
   const mirror = { reviewModel: 'openai-codex/gpt-6.2-sol', reviewThinking: 'medium',
-    prepare: async () => ({ base_sha: sha('d') }), carry: async () => null };
+    prepare: async () => ({ base_sha: sha('d') }), carry: async () => null,
+    provenWaiverPaths: async () => new Set() };
   const verdict = { evaluate: async (review) => ({
     decision: review.findings?.some((finding) => finding.status !== 'resolved') ? 'block' : 'approve',
     validatedCodeFixIds: review.findings?.filter(({ id, status }) => id && status === 'resolved').map(({ id }) => id) ?? [],
@@ -5166,14 +5167,58 @@ test('a synchronize received during the waiver lookup invalidates the first head
   assert.equal(f.store.active(1), undefined);
 });
 
+test('durable draft, ready and retarget deliveries fence waiver acceptance during a stale GET', async (t) => {
+  for (const action of ['converted_to_draft', 'ready_for_review', 'edited']) {
+    const f = await fixture(t);
+    const c = commentFixture(f);
+    const target = publishWaivableFixture(f.store, c.pr.head.sha);
+    f.github.request = async () => {
+      f.store.receiveDelivery(action, 'pull_request', { action, repository: { full_name: f.github.repo },
+        pull_request: c.pr, ...(action === 'edited' && { changes: { base: { ref: { from: 'main' } } } }) }, 1000400);
+      return structuredClone(c.pr);
+    };
+    await c.command({ comment_id: 501, received_at: 1000400, commenter: { id: 1004, login: 'example-owner' },
+      waiver: { findingId: 'F1', publicationId: target.id, reason: 'Accepted' } });
+    assert.deepEqual(c.outcomes, ['waiver_lifecycle_pending'], action);
+    assert.deepEqual(f.store.findingWaivers(1), [], action);
+  }
+});
+
+test('a command received before settlement gets a fresh-comment response and never acquires authority on replay', async (t) => {
+  const f = await fixture(t);
+  const c = commentFixture(f);
+  const target = publishWaivableFixture(f.store, c.pr.head.sha);
+  const responses = [];
+  f.github.request = async (method, path, body) => {
+    if (method === 'POST') responses.push({ path, ...body });
+    return structuredClone(c.pr);
+  };
+  const submit = (id, received_at) => {
+    const payload = { action: 'created', repository: { full_name: f.github.repo },
+      issue: { number: 1, pull_request: true }, comment: { id, created_at: new Date(1000000).toISOString(),
+        body: `/waive F1 P${target.id} Accepted`, user: { type: 'User', id: 1004, login: 'example-owner' } } };
+    f.store.receiveDelivery(`waiver-${id}-${received_at}`, 'issue_comment', payload, received_at);
+    return f.scheduler.processDelivery(`waiver-${id}-${received_at}`);
+  };
+  await submit(501, 1000100);
+  await f.scheduler.processDelivery('waiver-501-1000100');
+  await submit(501, 1000400);
+  assert.equal(responses.length, 1);
+  assert.match(responses[0].path, /\/issues\/1\/comments$/u);
+  assert.match(responses[0].body, /#issuecomment-501.*not accepted.*new PR comment/u);
+  assert.deepEqual(f.store.findingWaivers(1), []);
+  await submit(502, 1000400);
+  assert.equal(f.store.findingWaivers(1)[0].comment_id, 502);
+});
+
 test('an early failure on a head with a proven reopened blocker cannot pass its required check', async (t) => {
   const f = await fixture(t);
   const prior = publishWaivableFixture(f.store, sha('b'));
   f.store.saveFindings(prior, [{ status: 'new', severity: 'blocking', file: 'reported.mjs', line: 1,
     title: 'Missing guard', scenario: 'Caller can bypass guard' }]);
-  assert.equal(f.store.recordFindingWaiver(1, prior.head_sha, { comment_id: 500, created_at: 999000,
+  assert.equal(f.store.recordFindingWaiver(1, prior.head_sha, { comment_id: 500, created_at: 999000, received_at: 1000400,
     commenter: { id: 1004, login: 'example-owner' }, waiver: { findingId: 'F1', publicationId: prior.id, reason: 'Too early' } }), null);
-  assert.ok(f.store.recordFindingWaiver(1, prior.head_sha, { comment_id: 501, created_at: 1000000,
+  assert.ok(f.store.recordFindingWaiver(1, prior.head_sha, { comment_id: 501, created_at: 1000000, received_at: 1000400,
     commenter: { id: 1004, login: 'example-owner' }, waiver: { findingId: 'F1', publicationId: prior.id, reason: 'Guarded' } }));
   const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'synchronize' }, 12);
   for (const phase of ['discussion/export', 'runner start']) {

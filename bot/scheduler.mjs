@@ -352,7 +352,14 @@ export class Scheduler {
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
       appId: this.github.appId, now: this.now(), completed,
-    })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+    })) {
+      if (operation.waiver) {
+        const first = this.store.firstWaiverDelivery(operation.pr, operation.comment_id);
+        if (first?.state === 'processed') continue;
+        operation.received_at = first?.received_at ?? delivery.received_at;
+      }
+      await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+    }
     this.store.processedDelivery(id, this.now());
   }
   #waitForSynchronizeTerminal(event, payload) {
@@ -571,7 +578,8 @@ export class Scheduler {
     const done = (outcome) => { this.log({ event: 'comment_rereview', pr: operation.pr, trigger: operation.trigger, outcome }); };
     const pr = operation.waiver ? await this.#readReviewPr(operation.pr)
       : await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
-    if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main' || pr.head?.repo?.full_name !== this.github.repo) {
+    if ((operation.waiver && pr.number !== operation.pr) || pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main'
+      || pr.head?.repo?.full_name !== this.github.repo) {
       return done('ineligible');
     }
     const commenter = operation.commenter ?? {};
@@ -580,7 +588,18 @@ export class Scheduler {
       ((commenter.id !== undefined && commenter.id === pr.user?.id) || builderUser(commenter)));
     if (!authorized) return done('unauthorized');
     if (operation.waiver) {
-      if (!this.store.recordFindingWaiver(pr.number, pr.head.sha, operation)) return done('waiver_publication_mismatch');
+      if (this.store.waiverLifecyclePending(pr.number)) return done('waiver_lifecycle_pending');
+      const publication = this.store.review(operation.waiver.publicationId);
+      const received_at = operation.received_at ?? this.now();
+      if (publication?.pr === pr.number && publication.head_sha === pr.head.sha && publication.base_ref === 'main'
+        && (['running', 'publishing'].includes(publication.status) || publication.finished_at > received_at
+          || publication.finished_at >= Math.floor(operation.created_at / 1000) * 1000 + 1000)) {
+        await this.github.request('POST', `/repos/${this.github.repo}/issues/${pr.number}/comments`, {
+          body: `[Waiver request](#issuecomment-${operation.comment_id}) was not accepted: the review was not settled when the request arrived. Once settled, copy the command from the current check and post a new PR comment.`,
+        });
+        return done('waiver_publication_unsettled');
+      }
+      if (!this.store.recordFindingWaiver(pr.number, pr.head.sha, { ...operation, received_at })) return done('waiver_publication_mismatch');
       const active = this.store.active(pr.number);
       if (this.commentSeen(operation, active ?? this.store.latest(pr.number, pr.head.sha))) return done('covered');
       if (active) await this.cancel(pr.number, 'superseded');
@@ -1686,7 +1705,8 @@ export class Scheduler {
     }
     await guard();
     this.store.recordVerdict(row, review);
-    const conclusion = await this.publisher.completed(row, review, review.diff, guard);
+    const conclusion = await this.publisher.completed(row, review, review.diff, guard,
+      (head, base, paths) => this.mirror.provenWaiverPaths(head, base, paths));
     await guard();
     if (this.pendingCancels.has(row.id)) {
       await this.cancel(row.pr, this.pendingCancels.get(row.id));

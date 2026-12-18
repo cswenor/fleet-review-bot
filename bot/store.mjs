@@ -887,7 +887,19 @@ export class Store {
   findingWaiver(commentId) {
     return this.get('SELECT * FROM finding_waivers WHERE comment_id=?', commentId);
   }
-  recordFindingWaiver(pr, head, { comment_id, created_at, commenter, waiver }) {
+  firstWaiverDelivery(pr, commentId) {
+    return this.get(`SELECT state, received_at FROM deliveries WHERE event='issue_comment'
+      AND json_extract(payload_json,'$.issue.number')=? AND json_extract(payload_json,'$.comment.id')=?
+      ORDER BY received_at, rowid LIMIT 1`, pr, commentId);
+  }
+  waiverLifecyclePending(pr) {
+    return Boolean(this.get(`SELECT 1 FROM deliveries WHERE state='received' AND event='pull_request'
+      AND coalesce(json_extract(payload_json,'$.pull_request.number'),json_extract(payload_json,'$.number'))=?
+      AND (json_extract(payload_json,'$.action') IN ('synchronize','converted_to_draft','ready_for_review','closed','reopened')
+        OR (json_extract(payload_json,'$.action')='edited' AND json_type(payload_json,'$.changes.base') IS NOT NULL))
+      LIMIT 1`, pr));
+  }
+  recordFindingWaiver(pr, head, { comment_id, created_at, received_at, commenter, waiver }) {
     return this.transaction(() => {
       const existing = this.findingWaiver(comment_id);
       if (existing) return existing.pr === pr && existing.head_sha === head ? existing : null;
@@ -895,7 +907,8 @@ export class Store {
       // publication in the same second is eligible, not a later publication.
       const endOfCommentSecond = Math.floor(created_at / 1000) * 1000 + 1000;
       const publication = this.get(`SELECT result_json FROM reviews WHERE id=? AND pr=? AND head_sha=?
-        AND base_ref='main' AND status='completed' AND finished_at<?`, waiver.publicationId, pr, head, endOfCommentSecond);
+        AND base_ref='main' AND status='completed' AND finished_at<? AND finished_at<=?`,
+      waiver.publicationId, pr, head, endOfCommentSecond, received_at);
       if (!publication?.result_json) return null;
       const review = JSON.parse(publication.result_json);
       const evidence = review.waiverTargets?.[waiver.findingId];

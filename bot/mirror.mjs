@@ -221,6 +221,21 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
+  async provenWaiverPaths(head, base, paths) {
+    if (!paths.length || !/^[a-f0-9]{40}$/u.test(head) || !/^[a-f0-9]{40}$/u.test(base)) return new Set();
+    const proven = new Set();
+    try {
+      for (const sha of head === base ? [head] : [head, base]) {
+        const output = await this.git('--literal-pathspecs', 'ls-tree', '-z', '--full-tree',
+          '--format=%(objectmode)%x09%(path)', sha, '--', ...paths);
+        for (const entry of output.split('\0')) {
+          if (entry.startsWith('100644\t') || entry.startsWith('100755\t')) proven.add(entry.slice(7));
+        }
+      }
+    } catch { return new Set(); }
+    return proven;
+  }
+
   async #activeWaivers(head, waivers) {
     const active = [];
     for (const waiver of waivers) {
