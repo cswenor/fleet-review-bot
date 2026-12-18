@@ -5632,6 +5632,82 @@ test('cold orphan cleanup cannot consume the auth refresh of a concurrent approv
   assert.equal(late.conclusion, 'cancelled');
 });
 
+for (const outcome of ['timeout', 'network', 503, 429, 404, 'closed', 'moved']) {
+  test(`queued replacement PR preflight: ${outcome}`, async t => {
+    const f = await fixture(t);
+    const head = sha('c');
+    const due = f.scheduler.now();
+    const row = f.store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due,
+      reason: 'runner_lost', attempt: 2 }, due);
+    const check = { id: 91, name: 'codex-review', head_sha: head, external_id: `review:1:fixture-${row.id}`,
+      app: { id: f.github.appId }, status: 'queued' };
+    f.store.update(row.id, { check_external_id: check.external_id, check_cleanup_scans: 3, check_cleanup_at: 0 });
+    const pr = { state: 'open', base: { ref: 'main' }, head: { sha: head, repo: { full_name: f.github.repo } } };
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    let preflights = 0;
+    let unavailable = true;
+    const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
+      privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }), sleep: async () => {},
+      fetchImpl: async (url, { method, body }) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/installation')) return Response.json({ id: 1 });
+        if (path.endsWith('/access_tokens')) return Response.json({
+          token: 'fixture-token', expires_at: new Date(due + 3600000).toISOString(),
+        });
+        if (path.endsWith('/pulls')) return Response.json([]);
+        if (path.endsWith('/pulls/1')) {
+          preflights++;
+          if (!unavailable) return Response.json(pr);
+          if (outcome === 'timeout') throw new Error('github_timeout');
+          if (outcome === 'network') throw new TypeError('fetch failed');
+          if (outcome === 'closed') return Response.json({ ...pr, state: 'closed' });
+          if (outcome === 'moved') return Response.json({ ...pr, head: { ...pr.head, sha: sha('d') } });
+          return new Response('', { status: outcome, headers: outcome === 429 ? { 'retry-after': '5' } : {} });
+        }
+        if (method === 'GET' && path.includes('/commits/') && path.endsWith('/check-runs')) {
+          return Response.json({ check_runs: [check] });
+        }
+        assert.equal(method, 'PATCH', 'the already accepted check must not be recreated');
+        assert.equal(path, `/repos/${github.repo}/check-runs/${check.id}`);
+        return Response.json(Object.assign(check, JSON.parse(body)));
+      } });
+    Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store, now: f.scheduler.now }) });
+    const refill = async () => Promise.all(await f.scheduler.refill());
+    await refill();
+
+    if ([404, 'closed', 'moved'].includes(outcome)) {
+      assert.equal(f.store.review(row.id).status, 'cancelled');
+      assert.equal(f.store.review(row.id).reason, outcome === 'moved' ? 'superseded' : 'closed');
+      assert.equal(check.conclusion, 'cancelled');
+      assert.deepEqual(f.calls, []);
+      return;
+    }
+
+    const retryAt = due + (outcome === 429 ? 5000 : 60000);
+    const deferred = f.store.review(row.id);
+    assert.equal(deferred.status, 'queued');
+    assert.equal(deferred.due_at, retryAt);
+    assert.equal(check.status, 'queued');
+    assert.deepEqual(f.calls, []);
+    unavailable = false;
+    f.setNow(retryAt - 1);
+    const failedPreflights = preflights;
+    await refill();
+    assert.equal(preflights, failedPreflights, 'backoff prevents another GET until due');
+
+    f.setNow(retryAt);
+    await Promise.all([refill(), refill()]);
+    await refill();
+    const started = f.store.review(row.id);
+    assert.equal(started.status, 'running');
+    assert.equal(started.attempt, 2);
+    assert.equal(started.check_run_id, check.id);
+    assert.equal(check.status, 'in_progress');
+    assert.equal(f.store.all('SELECT id FROM reviews').length, 1);
+    assert.deepEqual(f.calls, [['POST', `http://runner:8081/runs/${started.run_id}`]]);
+  });
+}
+
 test('failed queued creation releases its lease and restart adopts only the exact external identity', async t => {
   const f = await fixture(t);
   const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
