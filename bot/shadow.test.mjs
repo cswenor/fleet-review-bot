@@ -17,17 +17,17 @@ const { REPOSITORY, REVIEW_APP_ID } = await import('./identity.mjs');
 const { collectShadowMeasurements } = await import('./shadow-measurements.mjs');
 
 const head = 'a'.repeat(40);
-function fixture(t) {
+function fixture(t, attempt = 1) {
   const store = new Store(':memory:');
   t.after(() => store.close());
-  const row = store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 0);
+  const row = store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'opened', attempt }, 0);
   const review = { pr: 1, head_sha: head, result: { pass: true }, verdict: { decision: 'block' },
     priorFindingIds: [], findings: [{ id: 'F1', status: 'new', severity: 'blocking' }] };
   return { store, row, review };
 }
 
-function schedulerFixture(t) {
-  const { store, row, review } = fixture(t);
+function schedulerFixture(t, attempt) {
+  const { store, row, review } = fixture(t, attempt);
   let now = 1000000;
   const pr = { number: row.pr, state: 'open', draft: false, head: { sha: head, repo: { full_name: REPOSITORY } },
     base: { ref: 'main' } };
@@ -64,46 +64,66 @@ test('closing a PR during shadow check lookup cancels without stalling serialize
   assert.deepEqual(f.writes, []);
 });
 
-for (const interruption of ['close/reopen', 'lookup expiry']) {
-  test(`shadow duplicate after ${interruption} is neutral and counts only the latest measurement`, async t => {
-    const f = schedulerFixture(t);
-    const publish = () => f.scheduler.publishNow(f.store.review(f.row.id), f.review);
-    await assert.rejects(publish(), /queued_check_reconciliation_pending/u);
-    f.advance(3600000);
-    if (interruption === 'close/reopen') {
-      f.pr.state = 'closed';
-      await assert.rejects(publish(), /publication_cancelled/u);
-      assert.equal(f.store.review(f.row.id).reason, 'closed');
-      f.pr.state = 'open';
-    } else {
-      await publish();
-      assert.equal(f.store.review(f.row.id).reason, 'queued_check_unconfirmed');
-    }
-    await f.scheduler.reconcileReview(f.pr);
-    const retry = f.store.active(f.row.pr);
-    f.store.update(retry.id, { status: 'publishing' });
-    await f.scheduler.publishNow(f.store.review(retry.id), {
-      ...f.review, verdict: { decision: 'approve' }, findings: [],
-    });
-    const [older, newer] = f.writes;
-    assert.equal(older.conclusion, 'neutral');
-    assert.equal(newer.conclusion, 'neutral');
-    assert.notEqual(newer.external_id, older.external_id);
-    const data = collectShadowMeasurements([
-      newer,
-      { ...newer, id: 3, completed_at: new Date(f.scheduler.now() + 1).toISOString(), app: { id: REVIEW_APP_ID + 1 } },
-      { ...newer, id: 4, completed_at: new Date(f.scheduler.now() + 1).toISOString(), head_sha: 'b'.repeat(40) },
-      older,
-    ], REVIEW_APP_ID);
-    assert.deepEqual(data.counts, { approve: 1, block: 0, ambiguous: 0, unavailable: 0 });
-    assert.equal(data.judged_block_rate, 0);
-    assert.deepEqual(data.rounds_per_pr, { 1: 1 });
-    assert.deepEqual(data.records, [{
-      pr: 1, head_sha: head, attempt_nonce: newer.external_id, verdict: 'approve',
-      blocking_finding_count: 0, round_index: 2, check_id: newer.id, completed_at: newer.completed_at,
-    }]);
+test('shadow duplicate after close/reopen is neutral and counts only the latest measurement', async t => {
+  const f = schedulerFixture(t);
+  const publish = () => f.scheduler.publishNow(f.store.review(f.row.id), f.review);
+  await assert.rejects(publish(), /queued_check_reconciliation_pending/u);
+  f.advance(3600000);
+  f.pr.state = 'closed';
+  await assert.rejects(publish(), /publication_cancelled/u);
+  assert.equal(f.store.review(f.row.id).reason, 'closed');
+  f.pr.state = 'open';
+  await f.scheduler.reconcileReview(f.pr);
+  const retry = f.store.active(f.row.pr);
+  f.store.update(retry.id, { status: 'publishing' });
+  await f.scheduler.publishNow(f.store.review(retry.id), {
+    ...f.review, verdict: { decision: 'approve' }, findings: [],
   });
-}
+  const [older, newer] = f.writes;
+  assert.equal(older.conclusion, 'neutral');
+  assert.equal(newer.conclusion, 'neutral');
+  assert.notEqual(newer.external_id, older.external_id);
+  const data = collectShadowMeasurements([
+    newer,
+    { ...newer, id: 3, completed_at: new Date(f.scheduler.now() + 1).toISOString(), app: { id: REVIEW_APP_ID + 1 } },
+    { ...newer, id: 4, completed_at: new Date(f.scheduler.now() + 1).toISOString(), head_sha: 'b'.repeat(40) },
+    older,
+  ], REVIEW_APP_ID);
+  assert.deepEqual(data.counts, { approve: 1, block: 0, ambiguous: 0, unavailable: 0 });
+  assert.equal(data.judged_block_rate, 0);
+  assert.deepEqual(data.rounds_per_pr, { 1: 1 });
+  assert.deepEqual(data.records, [{
+    pr: 1, head_sha: head, attempt_nonce: newer.external_id, verdict: 'approve',
+    blocking_finding_count: 0, round_index: 2, check_id: newer.id, completed_at: newer.completed_at,
+  }]);
+});
+
+test('expired lookup republishes the already-computed replacement verdict after a lost POST', async t => {
+  const f = schedulerFixture(t, 2);
+  const publish = () => f.scheduler.publishNow(f.store.review(f.row.id), f.review);
+  await assert.rejects(publish(), /queued_check_reconciliation_pending/u);
+  f.advance(3600000);
+  await publish();
+  const completed = f.store.review(f.row.id);
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.check_run_id, f.writes[1].id);
+  assert.equal(f.writes[0].external_id, f.writes[1].external_id);
+  assert.equal(f.writes[1].conclusion, 'neutral');
+  const data = collectShadowMeasurements(f.writes, REVIEW_APP_ID);
+  assert.equal(data.counts.block, 1);
+  assert.equal(data.records[0].round_index, 1);
+  assert.equal(data.records[0].check_id, f.writes[1].id);
+});
+
+test('unavailable judge is not a measured ambiguous verdict', async t => {
+  const f = schedulerFixture(t);
+  f.review.verdict = { decision: 'ambiguous', reason: 'verdict_unavailable' };
+  const publish = () => f.scheduler.publishNow(f.store.review(f.row.id), f.review);
+  await assert.rejects(publish(), /queued_check_reconciliation_pending/u);
+  const data = collectShadowMeasurements(f.writes, REVIEW_APP_ID);
+  assert.deepEqual(data.counts, { approve: 0, block: 0, ambiguous: 0, unavailable: 1 });
+  assert.equal(data.judged_block_rate, null);
+});
 
 test('publishes the measured blocker only as one final neutral shadow check', async t => {
   const { store, row, review } = fixture(t);

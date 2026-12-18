@@ -57,7 +57,8 @@ before enabling it on a live repository.
 
 Shadow publication is at-least-once, deduplicated at analysis time. A lost
 POST reply followed by expiry or a PR close/reopen can leave multiple completed
-neutral checks for the same PR head. Every check summary includes a
+neutral checks for the same PR head. On lookup expiry the bot retries publishing
+the saved result, not running the review again. Every check summary includes a
 `shadow-measurement-v1` JSON line with the PR, head SHA, attempt nonce, verdict,
 unresolved blocking-finding count, and one-based local publication attempt index
 for that PR. The attempt index is not the measured round count.

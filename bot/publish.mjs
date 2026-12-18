@@ -65,7 +65,13 @@ export class Publisher {
       if (error.message === 'publication_cancelled') throw error;
       readError = error;
     }
-    if (!readError && this.now() >= until) throw new Error('queued_check_unconfirmed');
+    if (!readError && this.now() >= until) {
+      // Retry the same computed shadow result at the next create, not the
+      // review. A late prior check is neutral and the collector deduplicates it.
+      if (SHADOW_REVIEW) {
+        if (!cause) return undefined;
+      } else throw new Error('queued_check_unconfirmed');
+    }
     // A listing miss (or read failure) doesn't prove a dispatched POST failed.
     throw Object.assign(new Error('queued_check_reconciliation_pending', { cause: readError ?? cause }), {
       code: 'queued_check_reconciliation_pending',
@@ -151,7 +157,10 @@ export class Publisher {
       const path = `/repos/${this.github.repo}/check-runs`;
       let dispatched = false;
       const markDispatch = () => {
-        if (firstUncertainPost) this.store.update(row.id, { check_cleanup_scans: CHECK_CLEANUP_SCANS, check_cleanup_at: 0 });
+        if (firstUncertainPost || SHADOW_REVIEW) this.store.update(row.id, {
+          check_cleanup_scans: CHECK_CLEANUP_SCANS, check_cleanup_at: 0,
+          ...(SHADOW_REVIEW ? { queued_check_reconcile_until: this.now() + CHECK_RECONCILE_WINDOW_MS } : {}),
+        });
         dispatched = true;
       };
       // For replacements and shadow checks, record intent at the wire boundary.
@@ -318,7 +327,8 @@ export class Publisher {
     review.outcome = conclusion;
     if (SHADOW_REVIEW) {
       const reason = review.verdict?.reason ?? review.result.reasons?.[0];
-      const summary = sanitize(`Advisory measurement only. Verdict: ${decision ?? 'unavailable'}.\n`
+      const verdict = reason === 'verdict_unavailable' ? 'unavailable' : decision ?? 'unavailable';
+      const summary = sanitize(`Advisory measurement only. Verdict: ${verdict}.\n`
         + `Normal review check would conclude: ${conclusion}.${reason ? `\nReason: ${reason}.` : ''}`,
       { secrets: this.secrets });
       const knownIds = new Set(findings.map(({ id }) => id));
@@ -328,7 +338,7 @@ export class Publisher {
         const { count } = this.store.get(`SELECT COUNT(*) AS count FROM reviews
           WHERE pr=? AND id<=? AND check_external_id IS NOT NULL`, attempt.pr, attempt.id);
         const record = shadowMeasurementLine({ pr: attempt.pr, head_sha: attempt.head_sha,
-          attempt_nonce: attempt.check_external_id, verdict: decision ?? 'unavailable',
+          attempt_nonce: attempt.check_external_id, verdict,
           blocking_finding_count: blockingCount, round_index: count });
         return { status: 'completed', conclusion: 'neutral', completed_at: new Date(this.now()).toISOString(),
           output: { title: `${REVIEW_CHECK_NAME} · PR #${attempt.pr} · ${attempt.head_sha.slice(0, 12)}`,

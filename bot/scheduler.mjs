@@ -1612,7 +1612,6 @@ export class Scheduler {
       let completed;
       try { completed = await this.#publishNow(row, review); }
       catch (error) {
-        if (SHADOW_REVIEW && error.message === 'queued_check_unconfirmed') return this.fail(row, error.message);
         if (error.message !== 'pr_context_changed') throw error;
         return this.fail(row, 'pr_context_changed', true);
       }
