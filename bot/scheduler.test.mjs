@@ -2745,6 +2745,10 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
     unavailable.resolve();
     await drain;
   }
+  if (!backoff) {
+    const delivery = f.store.get("SELECT attempts FROM deliveries WHERE id='during-terminal'");
+    assert.equal(delivery.attempts, 0, 'O: the independent terminal PATCH never spends a delivery retry');
+  }
   if (settledWithBudgetHold) {
     assert.equal(f.store.review(lost.id).reason, 'runner_lost', 'the dispatched PATCH settled');
     let gate;
@@ -2973,7 +2977,7 @@ for (const wireRefusal of [false, true]) {
     }
     const delivery = f.store.get("SELECT state,attempts FROM deliveries WHERE id='bound'");
     assert.deepEqual([delivery.state, delivery.attempts, boundRequests],
-      wireRefusal ? ['received', 3, 3] : ['processed', 1, 1]);
+      wireRefusal ? ['received', 3, 3] : ['processed', 0, 1]);
     const replacement = f.store.active(pr.number);
     assert.deepEqual(replacement && [replacement.reason, replacement.attempt],
       wireRefusal ? undefined : ['synchronize', 1]);
@@ -3017,23 +3021,45 @@ test('bound synchronize caps dispatched approval 429s while its terminal check i
 
 test('bound replay accounts for wire and no-wire failures at each GitHub step', async (t) => {
   const cases = [
-    { name: 'approval PR GET', method: 'GET', suffix: '/pulls/1', held: true },
-    { name: 'approval reviews GET', method: 'GET', suffix: '/pulls/1/reviews', held: true },
-    { name: 'approval denial PATCH', method: 'PATCH', suffix: '/check-runs/700', held: true },
-    { name: 'admission PR GET', method: 'GET', suffix: '/pulls/1' },
-    { name: 'superseded review terminal PATCH', method: 'PATCH', suffix: '/check-runs/701', supersede: true },
-    { name: 'queued check POST', method: 'POST', suffix: '/check-runs' },
-    { name: 'queued check POST before a locally refused guard GET', method: 'POST', suffix: '/check-runs', status: 503 },
-    { name: 'cold installation GET before locally refused re-admission', method: 'GET', suffix: '/installation', status: 503, held: true, cold: true },
-    { name: 'approval queue GraphQL execution error before successful fallback', method: 'POST', graphql: true, status: 200, held: true },
+    { name: 'A: cold installation GET before locally refused re-admission', method: 'GET',
+      suffix: '/installation', status: 503, held: true, cold: true },
+    { name: 'A: invalid access-token receipt', method: 'POST', path: '/app/installations/42/access_tokens',
+      status: 201, invalid: {}, held: true, cold: true },
+    { name: 'B: approval PR GET', method: 'GET', suffix: '/pulls/1', held: true },
+    { name: 'C: approval reviewer identity GET', method: 'GET', path: '/users/example-review%5Bbot%5D', held: true },
+    { name: 'D: hold evaluation live PR GET', method: 'GET', suffix: '/pulls/1', ordinal: 2, held: true, approved: true },
+    { name: 'D: approval reviews GET', method: 'GET', suffix: '/pulls/1/reviews', held: true },
+    { name: 'E: shared-head PR list GET', method: 'GET', suffix: '/pulls', held: true, approved: true },
+    { name: 'F: approval queue GraphQL execution error before successful fallback', method: 'POST',
+      path: '/graphql', queue: true, status: 200, invalid: { errors: [{ message: 'Queue read failed' }] }, held: true, approved: true },
+    { name: 'F: invalid GraphQL queue page', method: 'POST', path: '/graphql', queue: true,
+      status: 200, invalid: { data: {} }, held: true, approved: true },
+    { name: 'G: approval check discovery GET', method: 'GET', suffix: `/commits/${sha('c')}/check-runs`, held: true, coldGate: true },
+    { name: 'H: approval check POST', method: 'POST', suffix: '/check-runs', held: true, coldGate: true },
+    { name: 'H: approval denial PATCH', method: 'PATCH', suffix: '/check-runs/700', held: true },
+    { name: 'I: admission PR GET', method: 'GET', suffix: '/pulls/1' },
+    { name: 'I: invalid admission PR response', method: 'GET', suffix: '/pulls/1', status: 200, invalid: {} },
+    { name: 'J: disarm PR GET', method: 'GET', suffix: '/pulls/1', ordinal: 2, disarm: true },
+    { name: 'J: disarm GraphQL mutation', method: 'POST', path: '/graphql', disarm: true },
+    { name: 'J: disarm confirming PR GET', method: 'GET', suffix: '/pulls/1', ordinal: 3, disarm: true },
+    { name: 'K: superseded review terminal PATCH', method: 'PATCH', suffix: '/check-runs/701', supersede: true },
+    { name: 'K: superseded check discovery GET', method: 'GET', suffix: `/commits/${sha('b')}/check-runs`, discover: true },
+    { name: 'L: guarded publication PR GET', method: 'GET', suffix: '/pulls/1', ordinal: 2 },
+    { name: 'M: queued check discovery GET', method: 'GET', suffix: `/commits/${sha('c')}/check-runs` },
+    { name: 'N: queued check POST', method: 'POST', suffix: '/check-runs' },
+    { name: 'N: queued check POST before a locally refused guard GET', method: 'POST', suffix: '/check-runs', status: 503 },
+    { name: 'N: truncated queued POST before a locally refused guard GET', method: 'POST',
+      suffix: '/check-runs', status: 201, truncated: true },
   ];
   const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
   for (const step of cases) for (const wire of step.status ? [true] : [false, true]) {
     await t.test(`${step.name}: ${wire ? `returned ${step.status ?? 429}` : 'local reserve refusal'}`, async (t) => {
-      const f = await fixture(t, { mergeLaneEnabled: false });
-      const { pr } = nativeApprovalFixture(f);
-      Object.assign(pr, { body: step.graphql ? '- [x] Gate: owner sign-off' : '', labels: [] });
+      const f = await fixture(t, { mergeLaneEnabled: Boolean(step.disarm) });
+      const native = nativeApprovalFixture(f);
+      const { pr } = native;
+      Object.assign(pr, { body: step.approved ? '- [x] Gate: owner sign-off' : '', labels: [] });
       const now = f.scheduler.now;
+      if (step.disarm) armReceipt(f, native);
       const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
         attempt: 2, reason: 'runner_lost', due: now() }, now());
       f.store.update(lost.id, { status: 'failed', reason: 'runner_lost_terminal_pending' });
@@ -3045,38 +3071,50 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
         await f.scheduler.processDelivery('bound');
         f.store.update(lost.id, { reason: 'runner_lost' });
       }
-      if (step.supersede) {
+      if (step.supersede || step.discover) {
         const old = f.store.enqueue({ pr: pr.number, head_sha: sha('b'), base_ref: 'main',
           reason: 'synchronize', due: now() }, now());
-        f.store.update(old.id, { check_run_id: 701 });
+        if (step.discover) f.store.update(old.id, { check_external_id: 'check:previous-head' });
+        else f.store.update(old.id, { check_run_id: 701 });
       }
-      if (step.held) f.store.run(`INSERT INTO approval_gate_heads(app_id,repo,head_sha,check_run_id,conclusion,origin)
+      if (step.held && !step.coldGate) f.store.run(`INSERT INTO approval_gate_heads(app_id,repo,head_sha,check_run_id,conclusion,origin)
         VALUES(?,?,?,700,'success','ordinary')`, f.github.appId, f.github.repo, pr.head.sha);
 
       const budget = new GitHubBudget({ store: f.store, scope: 'bound-steps', now });
-      const target = step.graphql ? '/graphql' : `/repos/${f.github.repo}${step.suffix}`;
-      let targeted = false, wireCalls = 0, laterGuardReads = 0, laterGraphqlReads = 0;
+      const target = step.path ?? `/repos/${f.github.repo}${step.suffix}`;
+      let targeted = false, wireCalls = 0, wireMatches = 0, requestMatches = 0, laterGuardReads = 0, laterGraphqlReads = 0;
       const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, privateKey, now, budget,
         fetchImpl: async (url, { method, body }) => {
           const path = new URL(url).pathname;
-          if (method === step.method && path === target && (!step.graphql || wireCalls === 0)) {
+          if (method === step.method && path === target && ++wireMatches === (step.ordinal ?? 1)) {
             wireCalls++;
-            if (step.graphql) return Response.json({ errors: [{ message: 'Queue read failed' }] });
+            if (step.truncated) return new Response('{"id":', { status: 201, headers: {
+              'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '1',
+              'x-ratelimit-reset': String((now() + 60000) / 1000),
+            } });
+            if (step.invalid) return Response.json(step.invalid, { status: step.status });
             return Response.json({}, { status: step.status ?? 429, headers: { 'Retry-After': '60' } });
           }
-          if (step.status === 503 && wireCalls && path.endsWith('/pulls/1')) assert.fail('PR GET escaped shared Retry-After');
+          if ((step.status === 503 || step.truncated) && wireCalls && path.endsWith('/pulls/1')) {
+            assert.fail('PR guard GET escaped shared budget');
+          }
+          if (path.endsWith('/installation')) return Response.json({ id: 42 });
           if (path === `/repos/${f.github.repo}/pulls/1`) return Response.json(pr);
-          if (path === `/repos/${f.github.repo}/pulls` && step.graphql) return Response.json([pr]);
-          if (path.endsWith('/pulls/1/reviews')) return Response.json(step.graphql ? [{
+          if (path === `/repos/${f.github.repo}/pulls` && step.approved) return Response.json([pr]);
+          if (path.endsWith('/pulls/1/reviews')) return Response.json(step.approved ? [{
             id: 1, user: { ...botUser, html_url: 'https://github.com/apps/example-review' }, state: 'APPROVED',
             commit_id: pr.head.sha, submitted_at: '2026-11-12T12:00:00Z',
           }] : []);
           if (path === '/graphql') {
-            if (step.graphql) laterGraphqlReads++;
+            if (step.disarm) {
+              pr.auto_merge = null;
+              return Response.json({ data: { disablePullRequestAutoMerge: { pullRequest: { id: pr.node_id } } } });
+            }
+            if (step.queue) laterGraphqlReads++;
             return Response.json({ data: { repository: { mergeQueue: null } } });
           }
           if (path.startsWith('/users/')) return Response.json({ ...botUser, html_url: 'https://github.com/apps/example-review' });
-          if (path.endsWith(`/commits/${pr.head.sha}/check-runs`)) return Response.json({ check_runs: [] });
+          if (method === 'GET' && path.includes('/commits/') && path.endsWith('/check-runs')) return Response.json({ check_runs: [] });
           if (path === `/repos/${f.github.repo}/check-runs/700`) {
             return Response.json({ ...JSON.parse(body), id: 700, head_sha: pr.head.sha, app: { id: github.appId } });
           }
@@ -3085,13 +3123,19 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
       if (!step.cold) github.cachedToken = { token: 'fixture-token', expiresAt: now() + 3600000 };
       const request = github.request.bind(github);
       github.request = (method, path, body, guard, options) => {
-        if (!step.cold && step.status === 503 && wireCalls && method === 'GET' && path.endsWith('/pulls/1')) {
+        if (!step.cold && (step.status === 503 || step.truncated) && wireCalls && method === 'GET' && path.endsWith('/pulls/1')) {
           return request(method, path, body, guard, options).catch(error => {
-            if (error.serverBackoff) laterGuardReads++;
+            if (error.serverBackoff || error.reason === 'github_core_reserve') {
+              assert.equal(f.store.get("SELECT attempts FROM deliveries WHERE id='bound'").attempts, 1,
+                'the POST failure charged before the fallback guard');
+              laterGuardReads++;
+            }
             throw error;
           });
         }
-        if (method !== step.method || path.split('?')[0] !== target) return request(method, path, body, guard, options);
+        if (method !== step.method || path.split('?')[0] !== target || ++requestMatches !== (step.ordinal ?? 1)) {
+          return request(method, path, body, guard, options);
+        }
         targeted = true;
         if (wire) return request(method, path, body, guard, options);
         return request(method, path, body, async (phase) => {
@@ -3103,6 +3147,7 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
         }, options);
       };
       Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store, now }),
+        approval: step.disarm ? new Approval({ github, store: f.store, now, mode: 'approve', mergeLaneEnabled: true }) : undefined,
         approvalGate: step.held ? new ApprovalGate({ github, store: f.store, now,
           reviewer: { ...botUser, html_url: 'https://github.com/apps/example-review' } }) : undefined });
       f.setNow(now() + 15000);
@@ -3111,8 +3156,10 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
 
       assert.equal(step.cold ? wireCalls > 0 : targeted, true, 'the selected production call was reached');
       assert.equal(wireCalls, Number(wire));
-      if (!step.cold && step.status === 503) assert.ok(laterGuardReads > 0, 'the POST response caused a no-wire guard GET refusal');
-      if (step.graphql) assert.ok(laterGraphqlReads > 0, 'the GraphQL fallback succeeded');
+      if (!step.cold && (step.status === 503 || step.truncated)) {
+        assert.ok(laterGuardReads > 0, 'the POST response caused a no-wire guard GET refusal');
+      }
+      if (step.queue) assert.ok(laterGraphqlReads > 0, 'the GraphQL fallback succeeded');
       const delivery = f.store.get("SELECT state,attempts,terminal_review_id,held_approval_done FROM deliveries WHERE id='bound'");
       assert.deepEqual([delivery.state, delivery.attempts, delivery.terminal_review_id], ['received', Number(wire), lost.id]);
       if (step.held) {
@@ -3121,6 +3168,134 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
       }
     });
   }
+});
+
+test('B: an accounting outage does not exhaust bound replay before recovery', async (t) => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const { pr } = nativeApprovalFixture(f);
+  const now = f.scheduler.now;
+  const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
+    attempt: 2, reason: 'runner_lost', due: now() }, now());
+  f.store.update(lost.id, { status: 'failed', reason: 'runner_lost_terminal_pending' });
+  f.store.receiveDelivery('bound', 'pull_request', minimalPayload({
+    action: 'synchronize', repository: { full_name: f.github.repo }, pull_request: pr,
+  }), now());
+  await f.scheduler.processDelivery('bound');
+  f.store.update(lost.id, { reason: 'runner_lost' });
+
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const ledger = new GitHubBudget({ store: f.store, scope: 'bound-outage', now });
+  const calls = [];
+  const makeClient = (budget) => {
+    const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, privateKey, now, budget,
+      fetchImpl: async (url) => {
+        calls.push(new URL(url).pathname);
+        return Response.json({ ...pr, state: 'closed' });
+      } });
+    github.cachedToken = { token: 'fixture-token', expiresAt: now() + 3600000 };
+    return github;
+  };
+  const broken = makeClient({
+    reserve: (...args) => ledger.reserve(...args),
+    settle() { throw new Error('test settlement fault'); },
+  });
+  await broken.request('GET', '/preflight');
+  f.scheduler.github = broken;
+  for (let retry = 0; retry < 4; retry++) {
+    f.setNow(now() + 15000);
+    await f.scheduler.retryReceivedNow();
+  }
+  const delivery = () => f.store.get("SELECT state,attempts,terminal_review_id FROM deliveries WHERE id='bound'");
+  assert.deepEqual({ ...delivery() }, { state: 'received', attempts: 0, terminal_review_id: lost.id });
+  assert.deepEqual(calls, ['/preflight']);
+
+  f.scheduler.github = makeClient(ledger);
+  f.setNow(now() + 15000);
+  await f.scheduler.retryReceivedNow();
+  assert.deepEqual({ ...delivery() }, { state: 'processed', attempts: 0, terminal_review_id: lost.id });
+  assert.deepEqual(calls, ['/preflight', `/repos/${f.github.repo}/pulls/1`]);
+  assert.equal(f.store.active(pr.number), undefined);
+});
+
+test('J: cached disarm refusal from a reconcile sweep does not charge a bound join after reset', async (t) => {
+  const f = await fixture(t, { mergeLaneEnabled: true });
+  const native = nativeApprovalFixture(f);
+  const { pr } = native;
+  armReceipt(f, native);
+  const now = f.scheduler.now;
+  const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
+    attempt: 2, reason: 'runner_lost', due: now() }, now());
+  f.store.update(lost.id, { status: 'failed', reason: 'runner_lost_terminal_pending' });
+  f.store.receiveDelivery('bound', 'pull_request', minimalPayload({
+    action: 'synchronize', repository: { full_name: f.github.repo }, pull_request: pr,
+  }), now());
+  await f.scheduler.processDelivery('bound');
+  f.store.update(lost.id, { reason: 'runner_lost' });
+  f.setNow(now() + 15000);
+  const reset = now() + 1000;
+  const ledger = new GitHubBudget({ store: f.store, scope: 'bound-disarm', now });
+  ledger.settle(ledger.reserve('review'), { status: 200, headers: new Headers({
+    'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '1', 'x-ratelimit-reset': String(reset / 1000),
+  }) });
+  let refused = 0, reads = 0, disarms = 0;
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, privateKey, now, budget: {
+    reserve(...args) {
+      try { return ledger.reserve(...args); }
+      catch (error) {
+        assert.equal(error.reason, 'github_core_reserve');
+        refused++;
+        f.setNow(reset);
+        throw error;
+      }
+    },
+    settle: (...args) => ledger.settle(...args),
+  }, fetchImpl: async (url, { method }) => {
+    const path = new URL(url).pathname;
+    if (method === 'GET' && path.endsWith('/pulls/1')) { reads++; return Response.json(pr); }
+    if (method === 'GET' && path.endsWith('/pulls')) return Response.json([]);
+    if (method === 'GET' && path.includes('/commits/')) return Response.json({ check_runs: [] });
+    if (method === 'POST' && path.endsWith('/check-runs')) return Response.json({ id: 702 });
+    assert.equal(path, '/graphql');
+    disarms++;
+    pr.auto_merge = null;
+    return Response.json({ data: { disablePullRequestAutoMerge: { pullRequest: { id: pr.node_id } } } });
+  } });
+  github.cachedToken = { token: 'fixture-token', expiresAt: now() + 3600000 };
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store, now }),
+    approval: new Approval({ github, store: f.store, now, mode: 'approve', mergeLaneEnabled: true }) });
+  await f.scheduler.reconcile();
+  const delivery = () => f.store.get("SELECT state,attempts FROM deliveries WHERE id='bound'");
+  assert.deepEqual({ ...delivery() }, { state: 'received', attempts: 0 });
+  assert.deepEqual([refused, reads, disarms], [1, 1, 0], 'admission passed but disarm joined the earlier refusal');
+  assert.equal(f.store.active(pr.number), undefined);
+  assert.ok(f.store.armedApproval(pr.number));
+
+  f.setNow(now() + 15000);
+  await f.scheduler.retryReceivedNow();
+  assert.deepEqual({ ...delivery() }, { state: 'processed', attempts: 0 });
+  assert.equal(disarms, 1);
+  assert.equal(f.store.armedApproval(pr.number), undefined);
+  assert.equal(f.store.active(pr.number).check_run_id, 702);
+});
+
+test('a non-GitHub replay fault surfaces without finalizing or spending a request retry', async (t) => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const { pr } = nativeApprovalFixture(f);
+  const now = f.scheduler.now();
+  const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
+    attempt: 2, reason: 'runner_lost', due: now }, now);
+  f.store.update(lost.id, { status: 'failed', reason: 'runner_lost_terminal_pending' });
+  f.store.receiveDelivery('bound', 'pull_request', minimalPayload({
+    action: 'synchronize', repository: { full_name: f.github.repo }, pull_request: pr,
+  }), now);
+  const failure = new Error('local fixture store fault');
+  const gate = new ApprovalGate({ github: f.github, store: f.store, now: f.scheduler.now });
+  t.mock.method(gate, 'delivery', async () => { throw failure; });
+  f.scheduler.approvalGate = gate;
+  await assert.rejects(f.scheduler.processDelivery('bound'), (error) => error === failure);
+  const row = f.store.get("SELECT state,attempts,held_approval_done FROM deliveries WHERE id='bound'");
+  assert.deepEqual({ ...row }, { state: 'received', attempts: 0, held_approval_done: 0 });
 });
 
 test('a restarted scheduler sees the retry charged before approval fallback returns', async (t) => {

@@ -63,21 +63,27 @@ const QUEUE_QUERY = `query($owner:String!,$repo:String!,$branch:String!,$after:S
   }
 }`;
 
+export function validateQueuePage(data) {
+  if (data?.repository?.mergeQueue === null) return data;
+  const connection = data?.repository?.mergeQueue?.entries;
+  requireData(connection && Number.isSafeInteger(connection.totalCount) && connection.totalCount >= 0
+    && Array.isArray(connection.nodes) && typeof connection.pageInfo?.hasNextPage === 'boolean', 'Unknown queue page');
+  requireData(connection.nodes.every(Boolean), 'Queue changed or partial page');
+  return data;
+}
+
 export async function readQueue(github, repo, branch, observePage) {
   const entries = [];
   const cursors = new Set();
   let after = null;
   let count;
   for (let page = 0; page < MAX_PAGES; page++) {
-    const data = await github.graphql(QUEUE_QUERY, { ...repo, branch, after });
+    const data = validateQueuePage(await github.graphql(QUEUE_QUERY, { ...repo, branch, after }));
     if (data?.repository?.mergeQueue === null) {
       requireData(page === 0, 'Queue disappeared during pagination');
       return [];
     }
-    const connection = data?.repository?.mergeQueue?.entries;
-    requireData(connection && Number.isSafeInteger(connection.totalCount) && connection.totalCount >= 0
-      && Array.isArray(connection.nodes) && typeof connection.pageInfo?.hasNextPage === 'boolean', 'Unknown queue page');
-    requireData(connection.nodes.every(Boolean), 'Queue changed or partial page');
+    const connection = data.repository.mergeQueue.entries;
     // A valid page can give deny-only evidence even if the full queue cannot be verified.
     observePage?.(connection.nodes);
     count ??= connection.totalCount;

@@ -1,5 +1,5 @@
 import { BUILDER_BOT, REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
-import { githubRequestNotDispatched } from './github-app.mjs';
+import { githubRequestNotDispatched, responseObject } from './github-app.mjs';
 import { prContextDigest, requiresCurrentPrContext } from './evidence.mjs';
 
 const DISABLE = `mutation($input: DisablePullRequestAutoMergeInput!) {
@@ -73,15 +73,22 @@ export class Approval {
       this.store.clearArmed(prNumber, this.now());
       return false;
     }
-    const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${prNumber}`);
+    const path = `/repos/${this.github.repo}/pulls/${prNumber}`;
+    const read = () => this.github.request('GET', path, undefined, undefined, { validateResponse: responseObject });
+    const pr = await read();
     if (pr.node_id !== receipt.pull_request_id) throw new Error('approval_identity_missing');
     if (pr.state !== 'open' || pr.merged) {
       this.store.clearArmed(prNumber, this.now());
       return true;
     }
     if (pr.auto_merge && ownUser(pr.auto_merge.enabled_by)) {
-      await this.github.graphql(DISABLE, { input: { pullRequestId: pr.node_id } });
-      const current = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${prNumber}`);
+      await this.github.graphql(DISABLE, { input: { pullRequestId: pr.node_id } }, undefined, (data) => {
+        if (typeof data.disablePullRequestAutoMerge?.pullRequest?.id !== 'string') {
+          throw new Error('Invalid GitHub disarm response');
+        }
+        return data;
+      });
+      const current = await read();
       if (current.node_id !== receipt.pull_request_id || (current.state === 'open' && !current.merged
         && current.auto_merge && ownUser(current.auto_merge.enabled_by))) throw new Error('approval_disarm_unconfirmed');
     }

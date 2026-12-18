@@ -352,7 +352,7 @@ test('shared failed auth refresh charges only the dispatch owner and leaves both
   const now = () => 1000000;
   const budget = new GitHubBudget({ store, scope: '7:owner/repo', now });
   const installationStarted = Promise.withResolvers(), completeInstallation = Promise.withResolvers();
-  const calls = [], failures = [];
+  const calls = [], failures = [], blocked = [];
   const app = new GitHubApp({ appId: 7, privateKey, repo: 'owner/repo', budget, now, sleep: async () => {},
     fetchImpl: async (url) => {
       calls.push(new URL(url).pathname);
@@ -361,7 +361,8 @@ test('shared failed auth refresh charges only the dispatch owner and leaves both
       return Response.json({}, { status: 503, headers: { 'Retry-After': '60' } });
     } });
   const start = (path) => withGitHubRequestOutcomes(outcome => {
-    if (outcome === 'dispatched_failure') failures.push(path);
+    if (outcome.kind === 'dispatched' && outcome.result === 'failed') failures.push(path);
+    if (outcome.kind === 'shared' && outcome.result === 'blocked') blocked.push(path);
   }, () => app.request('PATCH', path, {})).catch(error => error);
   const ownerPath = '/repos/owner/repo/check-runs/9', joinerPath = '/repos/owner/repo/check-runs/10';
   const owner = start(ownerPath);
@@ -372,6 +373,7 @@ test('shared failed auth refresh charges only the dispatch owner and leaves both
   const [ownerError, joinerError] = await Promise.all([owner, joiner]);
   assert.deepEqual(calls, ['/repos/owner/repo/installation']);
   assert.deepEqual(failures, [ownerPath], 'the single dispatch belongs to the refresh initiator');
+  assert.deepEqual(blocked, [joinerPath], 'the waiting target is blocked without acquiring the failed dispatch');
   assert.equal(githubRequestNotDispatched(ownerError, 'PATCH', ownerPath), true);
   assert.equal(githubRequestNotDispatched(joinerError, 'PATCH', joinerPath), true);
   assert.equal(ownerError.cause, joinerError.cause, 'the auth refusal can be shared without mutating its provenance');

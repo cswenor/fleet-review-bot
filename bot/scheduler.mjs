@@ -15,7 +15,8 @@ import { withReconcileMetrics, withRequestPhase, withoutRequestMetrics } from '.
 import { invalidateInformational } from './informational-cache.mjs';
 import { prepareInOrder } from './read-preparation.mjs';
 import { withGitHubPriority, withGitHubReplayBudget } from './github-budget.mjs';
-import { githubRequestRejected, withGitHubRequestOutcomes } from './github-app.mjs';
+import { githubRequestRejected, joinSharedGitHubWork, pullResponse, startSharedGitHubWork,
+  withGitHubRequestOutcomes, withoutGitHubRequestOutcomes } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
@@ -379,15 +380,13 @@ export class Scheduler {
     const held = this.store.get(`SELECT 1 FROM reviews WHERE id=? AND reason='runner_lost_terminal_pending'`, terminalReviewId);
     if (held && delivery.held_approval_done) return 'deferred';
     // Age retries independently of the attempt counter. A local deferral or
-    // terminal wait is free; a failed approval evaluation still spends a retry.
+    // terminal wait is free; a failed dispatched operation spends a retry.
     this.store.run('UPDATE deliveries SET updated_at=? WHERE id=?', this.now(), delivery.id);
-    let locallyDeferred = false;
+    let blocked = false;
     let dispatchedFailure = false;
     const observe = (outcome) => {
-      // Each request is an accounting step, including fallback calls. A
-      // locally refused fallback cannot make an earlier wire failure free.
-      if (outcome === 'locally_deferred') locallyDeferred = true;
-      if (outcome === 'dispatched_failure') {
+      if (outcome.kind === 'local_refusal' || outcome.result !== 'ok') blocked = true;
+      if (outcome.kind === 'dispatched' && outcome.result === 'failed') {
         charge();
         dispatchedFailure = true;
       }
@@ -396,7 +395,7 @@ export class Scheduler {
       try {
         this.dirtyDelivery(delivery.event, payload);
         const approval = await this.approvalGate?.delivery(delivery.event, payload);
-        if (dispatchedFailure || locallyDeferred || approval === false) return 'deferred';
+        if (blocked || approval === false) return 'deferred';
         if (held) {
           this.store.run('UPDATE deliveries SET held_approval_done=1 WHERE id=?', delivery.id);
           return 'deferred';
@@ -406,12 +405,9 @@ export class Scheduler {
         if (!operation) return 'consumed';
         operation.afterTerminalReviewId = terminalReviewId;
         const outcome = await withRequestPhase('deliveries', operation.pr, () => this.apply(operation));
-        if (dispatchedFailure || locallyDeferred) return 'deferred';
-        if (outcome !== 'deferred') charge();
-        return outcome;
+        return blocked ? 'deferred' : outcome;
       } catch (error) {
-        if (!dispatchedFailure && locallyDeferred) return 'deferred';
-        charge();
+        if (blocked && !dispatchedFailure) return 'deferred';
         throw error;
       }
     });
@@ -522,10 +518,12 @@ export class Scheduler {
   disarm(pr) {
     if (!this.mergeLaneEnabled || !this.approval) return;
     const pending = this.#runnerLossRevocations.get(pr);
-    if (pending) return pending;
+    if (pending) return joinSharedGitHubWork(pending);
     if (!this.disarmSweep) return this.approval.disable(pr);
-    if (!this.disarmSweep.has(pr)) this.disarmSweep.set(pr, this.approval.disable(pr));
-    return this.disarmSweep.get(pr);
+    if (this.disarmSweep.has(pr)) return joinSharedGitHubWork(this.disarmSweep.get(pr));
+    const work = startSharedGitHubWork(() => this.approval.disable(pr));
+    this.disarmSweep.set(pr, work);
+    return work;
   }
   pendingRestart(pr, head, { runnerLoss = false } = {}) {
     return this.store.get(`SELECT * FROM reviews AS pending WHERE pr=? AND head_sha=?
@@ -829,7 +827,7 @@ export class Scheduler {
   #startRunnerLossDrain() {
     if (this.runnerLossDrain) return;
     // A stalled PATCH cannot hold up intake, maintenance or retry admission.
-    this.runnerLossDrain = this.#drainRunnerLossTerminals()
+    this.runnerLossDrain = withoutGitHubRequestOutcomes(() => this.#drainRunnerLossTerminals())
       .catch(error => this.log({ event: 'runner_loss_drain_failed', cause: safeErrorCause(error) }))
       .finally(() => {
         this.runnerLossDrain = null;
@@ -1035,10 +1033,13 @@ export class Scheduler {
     if (!this.#armedRunnerLossRetry(row)) return false;
     const { pr, id } = row;
     if (row.due_at <= this.now() && !this.#runnerLossAdmissionPending(pr) && !this.#runnerLossRevocations.has(pr)) {
-      const work = Promise.resolve().then(() => {
+      const work = withoutGitHubRequestOutcomes(() => startSharedGitHubWork(async () => {
+        // Publish the shared work before checking the live row.
+        await Promise.resolve();
         if (this.#runnerLossAdmissionPending(pr) || !this.#armedRunnerLossRetry(this.store.review(id))) return;
-        return this.disarmSweep?.get(pr) ?? this.approval.disable(pr);
-      });
+        const pending = this.disarmSweep?.get(pr);
+        return pending ? joinSharedGitHubWork(pending) : this.approval.disable(pr);
+      }));
       this.#runnerLossRevocations.set(pr, work);
       void work.catch(error => {
         const current = this.store.review(id);
@@ -1328,7 +1329,7 @@ export class Scheduler {
     let push, pr;
     do {
       push = this.#latestPendingPush(number);
-      pr = await this.github.request('GET', path);
+      pr = await this.github.request('GET', path, undefined, undefined, { validateResponse: pullResponse });
     } while (push !== this.#latestPendingPush(number));
     return pr;
   }
@@ -1349,9 +1350,9 @@ export class Scheduler {
       && pr.head.repo?.full_name === this.github.repo) return pr;
     const reason = pr.state !== 'open' ? 'closed' : 'superseded';
     this.pendingCancels.set(row.id, reason);
-    this.serialize(() => {
+    withoutGitHubRequestOutcomes(() => this.serialize(() => {
       if (this.store.active(row.pr)?.id === row.id) return this.cancel(row.pr, reason);
-    }).catch((error) => this.recordPollFailure(row, error))
+    })).catch((error) => this.recordPollFailure(row, error))
       .finally(() => { if (this.pendingCancels.get(row.id) === reason) this.pendingCancels.delete(row.id); });
     return false;
   }

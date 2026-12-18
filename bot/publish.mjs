@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
-import { githubRequestRetryable, githubRequestNotDispatched, githubRequestRejected } from './github-app.mjs';
+import { githubRequestRetryable, githubRequestNotDispatched, githubRequestRejected,
+  joinSharedGitHubWork, startSharedGitHubWork } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
@@ -104,13 +105,14 @@ export class Publisher {
   }
   async queued(row, guard = async () => {}) {
     let work = this.queuedPending.get(row.id);
-    if (!work) {
-      work = this.createQueued(row, guard).finally(() => {
+    const joining = work !== undefined;
+    if (!joining) {
+      work = startSharedGitHubWork(() => this.createQueued(row, guard).finally(() => {
         if (this.queuedPending.get(row.id) === work) this.queuedPending.delete(row.id);
-      });
+      }));
       this.queuedPending.set(row.id, work);
     }
-    const current = await work;
+    const current = await (joining ? joinSharedGitHubWork(work) : work);
     await guard();
     if (current.head_sha !== row.head_sha || current.pr !== row.pr
       || current.publication_id !== row.publication_id) throw new Error('publication_cancelled');
@@ -153,7 +155,10 @@ export class Publisher {
         check = await this.guarded(guard, () => this.github.request('POST', path, {
           name: 'codex-review', head_sha: row.head_sha, status: 'queued', external_id: row.check_external_id,
           output: { title: `codex-review queued · ${row.head_sha.slice(0, 12)}`, summary: 'Review queued.' } },
-        guard, replacement ? { onDispatch: markDispatch } : undefined));
+        guard, { ...(replacement ? { onDispatch: markDispatch } : {}), validateResponse: (value) => {
+          if (!Number.isSafeInteger(value?.id) || value.id < 1) throw new Error('Invalid queued check response');
+          return value;
+        } }));
         firstPostConfirmed = firstUncertainPost;
       } catch (error) {
         if (!dispatched) throw error;

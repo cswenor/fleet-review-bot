@@ -16,14 +16,69 @@ export function githubRequestNotDispatched(error, method, path) {
   return Boolean(request && request.method === method && request.path === path && request.notDispatched === true);
 }
 
+/** @typedef {{kind:'dispatched', result:'ok'|'failed'} |
+ * {kind:'local_refusal'} | {kind:'shared', result:'ok'|'blocked'}} GitHubOutcome */
 const requestOutcomes = new AsyncLocalStorage();
+const sharedOutcomes = new WeakMap();
+const dispatchedOk = Object.freeze({ kind: 'dispatched', result: 'ok' });
+const dispatchedFailed = Object.freeze({ kind: 'dispatched', result: 'failed' });
+const localRefusal = Object.freeze({ kind: 'local_refusal' });
+const sharedOk = Object.freeze({ kind: 'shared', result: 'ok' });
+const sharedBlocked = Object.freeze({ kind: 'shared', result: 'blocked' });
+
+/** @param {(outcome: GitHubOutcome) => void} observe */
 export function withGitHubRequestOutcomes(observe, run) {
   return requestOutcomes.run(observe, run);
 }
 
-function retryableAdmissionRefusal(error) {
-  return error?.code === 'github_rate_limited' || (error?.code === 'github_budget_deferred'
-    && error.reason !== 'github_budget_accounting_unavailable');
+export function withoutGitHubRequestOutcomes(run) {
+  return requestOutcomes.exit(run);
+}
+
+export function startSharedGitHubWork(run) {
+  const owner = requestOutcomes.getStore();
+  const outcome = { blocked: false };
+  const work = requestOutcomes.run((event) => {
+    if (event.kind === 'local_refusal' || event.result !== 'ok') outcome.blocked = true;
+    owner?.(event);
+  }, run);
+  sharedOutcomes.set(work, outcome);
+  return work;
+}
+
+export async function joinSharedGitHubWork(work) {
+  const observer = requestOutcomes.getStore();
+  if (!observer) return work;
+  const outcome = sharedOutcomes.get(work);
+  let value;
+  try { value = await work; }
+  catch (error) {
+    // Application errors still propagate as such; they aren't request refusals.
+    if (outcome.blocked) observer(sharedBlocked);
+    throw error;
+  }
+  observer(outcome.blocked ? sharedBlocked : sharedOk);
+  return value;
+}
+
+function reportLocalRefusal(error, observe = requestOutcomes.getStore()) {
+  if (error?.code === 'github_rate_limited' || error?.code === 'github_budget_deferred') observe?.(localRefusal);
+}
+
+export function responseObject(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid GitHub object response');
+  return value;
+}
+
+export function responseArray(value) {
+  if (!Array.isArray(value)) throw new Error('Invalid GitHub list response');
+  return value;
+}
+
+export function pullResponse(value) {
+  if (value?.state !== 'closed' && (value?.state !== 'open' || typeof value.head?.sha !== 'string'
+    || typeof value.base?.ref !== 'string')) throw new Error('Invalid GitHub pull request response');
+  return value;
 }
 
 export function githubRequestRejected(error, method, path, status) {
@@ -73,12 +128,12 @@ async function requestGuard(guard, phase, method, path) {
 }
 
 function graphqlData(response) {
-  if (response?.errors?.length) {
+  if (response?.errors !== undefined && (!Array.isArray(response.errors) || response.errors.length)) {
     const clean = Array.isArray(response.errors)
       && response.errors.every((error) => typeof error?.message === 'string' && error.message.includes('Pull request is in clean status'));
     throw new Error(clean ? 'pull_request_clean_status' : 'github_graphql_failed');
   }
-  if (!response?.data || typeof response.data !== 'object') throw new Error('github_graphql_failed');
+  if (!response?.data || typeof response.data !== 'object' || Array.isArray(response.data)) throw new Error('github_graphql_failed');
   return response.data;
 }
 
@@ -174,8 +229,9 @@ export class GitHubApp {
       this.log({ event: 'github_budget_accounting_failed', reason: 'settlement_failed' });
     }
   }
-  async send(method, path, body, token, guard = async () => {}, logicalRecorded = false, informational = null, onDispatch,
-    receiptRevocation = false, retryServerErrors = true, validateResponse) {
+  async send(method, path, body, token, guard = async () => {}, {
+    logicalRecorded = false, informational, onDispatch, receiptRevocation = false, retryServerErrors = true, validateResponse,
+  } = {}) {
     const observe = requestOutcomes.getStore();
     if (!logicalRecorded) recordLogicalRequest({ appId: this.appId, method });
     if (!path.startsWith('/') || path.startsWith('//')) throw new Error('GitHub path must be relative');
@@ -185,13 +241,14 @@ export class GitHubApp {
         try { return localAdmission(callback, method, path, attempt > 0); }
         catch (error) {
           // A refused re-admission makes the previous wire failure final.
-          if (attempt > 0) observe?.('dispatched_failure');
+          if (attempt > 0) observe?.(dispatchedFailed);
+          reportLocalRefusal(error, observe);
           throw error;
         }
       };
       try { await requestGuard(guard, 'before_send', method, path); }
       catch (error) {
-        if (attempt > 0) observe?.('dispatched_failure');
+        if (attempt > 0) observe?.(dispatchedFailed);
         throw error;
       }
       admit(() => this.available());
@@ -217,7 +274,7 @@ export class GitHubApp {
         this.settleBudget(receipt);
         finish({ latencyMs: Math.max(0, metricTime() - started), outcome: signal.aborted ? 'timeout' : 'transport_error' });
         if (dispatched) {
-          observe?.('dispatched_failure');
+          observe?.(dispatchedFailed);
           throw transportFailure(error, method, path, signal);
         }
         throw error;
@@ -227,45 +284,41 @@ export class GitHubApp {
       // consume one charge and one wire attempt, including failed retries.
       this.settleBudget(receipt, receiptRevocation && response.status === 304 ? { headers: response.headers } : response);
       if (response.ok || (response.status === 304 && informational)) {
-        let outcome = 'guard_refused';
+        // Settle the dispatched call before a post-response guard can make
+        // another request or replace a missing/malformed receipt with its error.
+        started = metricTime();
+        let result;
         try {
-          if (!validateResponse) await requestGuard(guard, undefined, method, path);
-          outcome = 'body_error';
-          started = metricTime();
-          let result;
-          try {
-            if (response.status === 304) {
-              if (!etag) throw new Error('github_informational_304_without_representation');
-              result = informational.representation();
-            } else {
-              try { result = response.status === 204 ? null : await response.json(); }
-              catch (error) {
-                observe?.('dispatched_failure');
-                throw transportFailure(error, method, path, signal);
-              }
-            }
-          }
-          finally { latencyMs += Math.max(0, metricTime() - started); }
-          if (validateResponse) {
-            try { result = validateResponse(result); }
-            catch (error) {
-              observe?.('dispatched_failure');
-              throw error;
-            }
-            outcome = 'guard_refused';
-            await requestGuard(guard, undefined, method, path);
-          }
-          finish({ status: response.status, latencyMs, outcome: 'success' });
-          await requestGuard(guard, undefined, method, path);
-          if (response.status === 304) result = informational.representation();
-          if (this.now() >= this.retryAt) this.rateFailures = 0;
-          if (response.status === 200) informational?.store(response.headers.get('etag'), result);
-          return result;
+          if (response.status === 304) {
+            if (!etag) throw new Error('github_informational_304_without_representation');
+            result = informational.representation();
+          } else if (method !== 'HEAD' && response.status !== 204) {
+            try { result = await response.json(); }
+            catch (error) { throw transportFailure(error, method, path, signal); }
+          } else result = null;
+          if (validateResponse) result = validateResponse(result);
         } catch (error) {
-          finish({ status: response.status, latencyMs, outcome: signal.aborted ? 'timeout' : outcome });
-          if (signal.aborted && !remoteFailure(requestDispatch.get(error))) throw new Error('github_timeout');
+          finish({ status: response.status, latencyMs: latencyMs + Math.max(0, metricTime() - started),
+            outcome: signal.aborted ? 'timeout' : 'body_error' });
+          observe?.(dispatchedFailed);
+          await requestGuard(guard, undefined, method, path);
           throw error;
         }
+        latencyMs += Math.max(0, metricTime() - started);
+        observe?.(dispatchedOk);
+        try { await requestGuard(guard, undefined, method, path); }
+        catch (error) {
+          finish({ status: response.status, latencyMs, outcome: 'guard_refused' });
+          throw error;
+        }
+        finish({ status: response.status, latencyMs, outcome: 'success' });
+        await requestGuard(guard, undefined, method, path);
+        if (response.status === 304 && informational.etag() !== etag) {
+          throw new Error('github_informational_304_without_representation');
+        }
+        if (this.now() >= this.retryAt) this.rateFailures = 0;
+        if (response.status === 200) informational?.store(response.headers.get('etag'), result);
+        return result;
       }
       let detail;
       started = metricTime();
@@ -277,7 +330,7 @@ export class GitHubApp {
         else {
           // A received PATCH 422 is proven even without its diagnostic body.
           const status = method === 'PATCH' && response.status === 422 ? 422 : undefined;
-          observe?.('dispatched_failure');
+          observe?.(dispatchedFailed);
           throw transportFailure(error, method, path, signal, status);
         }
       }
@@ -289,7 +342,7 @@ export class GitHubApp {
       if (!retries) {
         // Record the terminal wire outcome before a downstream guard can
         // reject with its own local error or start asynchronous fallback.
-        observe?.('dispatched_failure');
+        observe?.(dispatchedFailed);
         if (['GET', 'PATCH'].includes(method) || response.status < 400 || response.status >= 500) {
           await requestGuard(guard, undefined, method, path);
         }
@@ -301,7 +354,7 @@ export class GitHubApp {
         await requestGuard(guard, undefined, method, path);
       } catch (error) {
         // A guard aborted the internal retry, making the last wire failure final.
-        observe?.('dispatched_failure');
+        observe?.(dispatchedFailed);
         throw error;
       }
     }
@@ -313,47 +366,49 @@ export class GitHubApp {
   async token() {
     const cached = this.cachedInstallationToken();
     if (cached) return cached;
-    if (!this.tokenPromise) this.tokenPromise = withRequestPhase('auth', null, async () => {
-      const installation = await this.send('GET', `/repos/${this.repo}/installation`, undefined, this.jwt());
+    if (this.tokenPromise) return joinSharedGitHubWork(this.tokenPromise);
+    this.tokenPromise = startSharedGitHubWork(() => withRequestPhase('auth', null, async () => {
+      const installation = await this.send('GET', `/repos/${this.repo}/installation`, undefined, this.jwt(),
+        undefined, { validateResponse: (value) => {
+          if (!Number.isSafeInteger(value?.id) || value.id < 1) throw new Error('Invalid GitHub installation response');
+          return value;
+        } });
       const receipt = await this.send('POST', `/app/installations/${installation.id}/access_tokens`,
-        { repositories: [this.repo.split('/')[1]] }, this.jwt());
+        { repositories: [this.repo.split('/')[1]] }, this.jwt(), undefined, { validateResponse: (value) => {
+          if (typeof value?.token !== 'string' || !value.token || !Number.isFinite(Date.parse(value.expires_at))) {
+            throw new Error('Invalid GitHub token response');
+          }
+          return value;
+        } });
       this.cachedToken = { token: receipt.token, expiresAt: Date.parse(receipt.expires_at), installationId: installation.id };
       return receipt.token;
-    }).finally(() => { this.tokenPromise = null; });
+    }).finally(() => { this.tokenPromise = null; }));
     return this.tokenPromise;
   }
   async request(method, path, body, guard = async () => {}, options = {}) {
-    const observe = requestOutcomes.getStore();
-    const pending = this.#request(method, path, body, guard, options);
-    if (!observe) return pending;
-
-    try { return await pending; }
-    catch (error) {
-      if (requestDispatch.get(error)?.notDispatched === true && retryableAdmissionRefusal(error)) observe('locally_deferred');
-      throw error;
-    }
-  }
-
-  #request(method, path, body, guard, options) {
     const priority = githubPriority() ?? (options.informational === true ? 'presentation' : 'review');
     return withGitHubPriority(priority, async () => {
       recordLogicalRequest({ appId: this.appId, method });
       await requestGuard(guard, undefined, method, path);
-      localAdmission(() => this.available(), method, path);
+      try { localAdmission(() => this.available(), method, path); }
+      catch (error) {
+        reportLocalRefusal(error);
+        throw error;
+      }
       let token;
       try {
         if (options.cachedTokenOnly) {
           token = this.cachedInstallationToken();
-          if (!token) throw new Error('github_cached_token_unavailable');
+          if (!token) {
+            requestOutcomes.getStore()?.(localRefusal);
+            throw new Error('github_cached_token_unavailable');
+          }
         } else token = await this.token();
       } catch (error) {
         // A terminal local refusal during an auth retry is independent of
         // whether an earlier auth call ran. The target has not reached send().
         const authRequest = requestDispatch.get(error);
         const localBackoff = authRequest?.localBackoff === true;
-        // The refresh dispatch belongs to the scope that created tokenPromise.
-        // Every waiter’s target is unsent, even when the shared auth call was not.
-        if (remoteFailure(authRequest) || retryableAdmissionRefusal(error)) requestOutcomes.getStore()?.('locally_deferred');
         const localRateLimit = options.onDispatch && localBackoff && error.code === 'github_rate_limited';
         if (error.code !== 'github_budget_deferred' && !localRateLimit) throw error;
         // The shared auth failure may be reused by several outer requests.
@@ -374,21 +429,27 @@ export class GitHubApp {
           repo: this.repo, method, path, accept: ACCEPT, apiVersion: API_VERSION,
           headSha: options.headSha, pr: options.pr }) : null;
       try {
-        return await this.send(method, path, body, token, guard, true, informational, options.onDispatch,
-          options.receiptRevocation === true && method === 'PATCH', options.retryServerErrors !== false, options.validateResponse);
+        return await this.send(method, path, body, token, guard, {
+          ...options, logicalRecorded: true, informational, receiptRevocation: options.receiptRevocation === true && method === 'PATCH',
+        });
       }
       finally { informational?.release(); }
     });
   }
-  graphql(query, variables, guard = async () => {}) {
-    return this.request('POST', '/graphql', { query, variables }, guard, { validateResponse: graphqlData });
+  graphql(query, variables, guard = async () => {}, validateData) {
+    return this.request('POST', '/graphql', { query, variables }, guard, {
+      validateResponse: validateData ? (value) => validateData(graphqlData(value)) : graphqlData,
+    });
   }
   async paginate(path, key = null, guard = async () => {}, options = {}) {
     const rows = [];
+    const validated = { ...options, validateResponse: (value) => {
+      if (!Array.isArray(key ? value?.[key] : value)) throw new Error('Invalid GitHub pagination response');
+      return value;
+    } };
     for (let page = 1; ; page++) {
-      const receipt = await this.request('GET', `${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`, undefined, guard, options);
+      const receipt = await this.request('GET', `${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`, undefined, guard, validated);
       const batch = key ? receipt[key] : receipt;
-      if (!Array.isArray(batch)) throw new Error('Invalid GitHub pagination response');
       rows.push(...batch);
       if (batch.length < 100) return rows;
     }

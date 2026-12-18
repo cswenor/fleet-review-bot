@@ -1,7 +1,7 @@
 import { REVIEW_BOT } from './identity.mjs';
 import { githubPriority, withGitHubPriority } from './github-budget.mjs';
-import { githubRequestNotDispatched } from './github-app.mjs';
-import { inspectPull, isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
+import { githubRequestNotDispatched, pullResponse, responseArray, responseObject } from './github-app.mjs';
+import { inspectPull, isUnbuiltQueueEntry, readQueue, runHoldCheck, validateQueuePage } from './hold-check.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const APPROVAL_GATE = 'app-approval';
@@ -52,22 +52,24 @@ export class ApprovalGate {
     const [owner, repo] = github.repo.split('/');
     this.repo = { owner, repo };
     this.base = `/repos/${github.repo}`;
-    const get = async (path) => ({ data: await github.request('GET', path) });
+    const get = async (path, validateResponse = responseObject) =>
+      ({ data: await github.request('GET', path, undefined, undefined, { validateResponse }) });
     this.adapter = {
-      graphql: (query, variables) => github.graphql(query, variables),
+      graphql: (query, variables) => github.graphql(query, variables, undefined, validateQueuePage),
       rest: {
         pulls: {
-          get: ({ pull_number }) => get(`${this.base}/pulls/${pull_number}`),
+          get: ({ pull_number }) => get(`${this.base}/pulls/${pull_number}`, pullResponse),
           list: ({ page, per_page }, onInitialListFailure) => {
             const path = `${this.base}/pulls?state=open&per_page=${per_page}&page=${page}`;
-            const request = get(path);
+            const request = get(path, responseArray);
             if (page !== 1 || !onInitialListFailure) return request;
             return request.catch((error) => {
               if (githubRequestNotDispatched(error, 'GET', path)) onInitialListFailure(error);
               throw error;
             });
           },
-          listReviews: ({ pull_number, page, per_page }) => get(`${this.base}/pulls/${pull_number}/reviews?per_page=${per_page}&page=${page}`),
+          listReviews: ({ pull_number, page, per_page }) =>
+            get(`${this.base}/pulls/${pull_number}/reviews?per_page=${per_page}&page=${page}`, responseArray),
         },
         git: { getRef: ({ ref }) => get(`${this.base}/git/ref/${ref}`) },
         users: { getByUsername: async ({ username }) => {
@@ -203,13 +205,16 @@ export class ApprovalGate {
       // A restart must read GitHub, never trust the previous local conclusion.
       this.store?.run('UPDATE approval_gate_heads SET check_run_id=NULL,conclusion=NULL WHERE app_id=? AND repo=? AND head_sha=?',
         this.github.appId, this.github.repo, sha);
+      const validateResponse = (receipt) => {
+        if (!Number.isSafeInteger(receipt?.id) || receipt.head_sha !== sha
+          || receipt.app?.id !== Number(this.github.appId) || receipt.name !== APPROVAL_GATE
+          || receipt.status !== body.status || (!pending && receipt.conclusion !== conclusion)) {
+          throw new Error('Approval-gate publication unconfirmed');
+        }
+        return receipt;
+      };
       const receipt = await this.github.request(method, path, body, undefined,
-        receiptOnly && method === 'PATCH' ? { receiptRevocation: true } : undefined);
-      if (!Number.isSafeInteger(receipt?.id) || receipt.head_sha !== sha
-        || receipt.app?.id !== Number(this.github.appId) || receipt.name !== APPROVAL_GATE
-        || receipt.status !== body.status || (!pending && receipt.conclusion !== conclusion)) {
-        throw new Error('Approval-gate publication unconfirmed');
-      }
+        { receiptRevocation: receiptOnly && method === 'PATCH', validateResponse });
       this.checks.set(sha, receipt);
       this.store?.run('UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
         receipt.id, pending ? null : conclusion, this.github.appId, this.github.repo, sha);
@@ -371,7 +376,8 @@ export class ApprovalGate {
         const path = `${this.base}/pulls/${number}`;
         let pr;
         try {
-          pr = await this.github.request('GET', path, undefined, undefined, { onDispatch: chargeRevocationAttempt });
+          pr = await this.github.request('GET', path, undefined, undefined,
+            { onDispatch: chargeRevocationAttempt, validateResponse: pullResponse });
         } catch (error) {
           // Classify only the first live lookup, before fallback can replace its error.
           if (chargeRevocationAttempt && githubRequestNotDispatched(error, 'GET', path)
@@ -468,7 +474,8 @@ export class ApprovalGate {
   async confirmReceiptPull(reviewedPull, number, head, observeDrift) {
     try {
       // A complete review list does not prove that the PR still shares this head.
-      const current = await this.github.request('GET', `${this.base}/pulls/${reviewedPull}`);
+      const current = await this.github.request('GET', `${this.base}/pulls/${reviewedPull}`, undefined, undefined,
+        { validateResponse: pullResponse });
       if (current?.number === reviewedPull && SHA.test(current.head?.sha)) {
         if (reviewedPull === number && current.head.sha !== head
           && (current.state === 'open' || current.state === 'closed')) observeDrift?.(current.head.sha);
