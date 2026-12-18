@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.16
+
 - The first review asks for all evidenced instances of the same problem in one round (Fleet TASK-558).
 
 ## 0.2.15
