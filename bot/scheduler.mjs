@@ -376,8 +376,8 @@ export class Scheduler {
   async #replayBoundSynchronize(delivery, payload, terminalReviewId, charge) {
     const held = this.store.get(`SELECT 1 FROM reviews WHERE id=? AND reason='runner_lost_terminal_pending'`, terminalReviewId);
     if (held && delivery.held_approval_done) return 'deferred';
-    // Age retries independently of the attempt counter. A locally refused
-    // approval GET, or a terminal hold, is not a failed admission attempt.
+    // Age retries independently of the attempt counter. A local deferral or
+    // terminal wait is free; a failed approval evaluation still spends a retry.
     this.store.run('UPDATE deliveries SET updated_at=? WHERE id=?', this.now(), delivery.id);
     try {
       this.dirtyDelivery(delivery.event, payload);
@@ -394,7 +394,7 @@ export class Scheduler {
       if (outcome !== 'deferred') charge();
       return outcome;
     } catch (error) {
-      if (!held) charge();
+      charge();
       throw error;
     }
   }

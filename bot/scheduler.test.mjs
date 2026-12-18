@@ -2980,6 +2980,41 @@ for (const wireRefusal of [false, true]) {
   });
 }
 
+test('bound synchronize caps dispatched approval 429s while its terminal check is pending', async (t) => {
+  const f = await fixture(t);
+  const { pr } = nativeApprovalFixture(f);
+  const start = f.scheduler.now();
+  const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
+    attempt: 2, reason: 'runner_lost', due: start }, start);
+  f.store.update(lost.id, { status: 'failed', reason: 'runner_lost_terminal_pending' });
+
+  const dispatchedAt = [];
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const budget = new GitHubBudget({ store: f.store, scope: 'held-approval', now: f.scheduler.now });
+  const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, now: f.scheduler.now, privateKey, budget,
+    fetchImpl: async (url, { method }) => {
+      assert.equal(method, 'GET');
+      assert.equal(new URL(url).pathname, `/repos/${f.github.repo}/pulls/${pr.number}`);
+      dispatchedAt.push(f.scheduler.now() - start);
+      return Response.json({}, { status: 429, headers: { 'Retry-After': '60' } });
+    } });
+  github.cachedToken = { token: 'fixture-token', expiresAt: start + 3600000 };
+  Object.assign(f.scheduler, { github, approvalGate: new ApprovalGate({ github, store: f.store, now: f.scheduler.now }) });
+  f.store.receiveDelivery('bound', 'pull_request', minimalPayload({
+    action: 'synchronize', repository: { full_name: github.repo }, pull_request: pr,
+  }), start);
+  await assert.rejects(f.scheduler.processDelivery('bound'));
+  for (let elapsed = 15000; elapsed <= 240000; elapsed += 15000) {
+    f.setNow(start + elapsed);
+    await f.scheduler.retryReceivedNow();
+  }
+  assert.deepEqual(dispatchedAt, [0, 60000, 120000]);
+  const delivery = f.store.get("SELECT state,attempts,terminal_review_id FROM deliveries WHERE id='bound'");
+  assert.deepEqual([delivery.state, delivery.attempts, delivery.terminal_review_id], ['received', 3, lost.id]);
+  assert.equal(f.store.review(lost.id).reason, 'runner_lost_terminal_pending');
+  assert.equal(f.store.active(pr.number), undefined);
+});
+
 const botUser = { id: 1002, login: 'example-review[bot]', type: 'Bot' };
 function nativeApprovalFixture(f) {
   const calls = [], reviews = [];
