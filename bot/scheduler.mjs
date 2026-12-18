@@ -509,6 +509,7 @@ export class Scheduler {
     }); }
     catch (error) {
       if (error.code === 'queued_check_reconciliation_pending') this.deferStart(row, error);
+      else if (error.message === 'queued_check_unconfirmed') await this.fail(row, error.message);
       else if (error.message !== 'publication_cancelled') throw error;
       return this.store.review(row.id);
     }
@@ -1127,7 +1128,7 @@ export class Scheduler {
     const current = this.store.review(row.id);
     if (!['queued', 'running', 'publishing'].includes(current.status)) return;
     if (this.pendingCancels.has(row.id)) return this.cancel(row.pr, this.pendingCancels.get(row.id));
-    const conclusion = reason === 'runner_lost' ? 'failure' : this.#failureConclusion(row);
+    const conclusion = ['runner_lost', 'queued_check_unconfirmed'].includes(reason) ? 'failure' : this.#failureConclusion(row);
     if ((current.result_json || current.execution_exit_json) && ['github_timeout', 'mirror_timeout'].includes(reason)) {
       // An unavailable publisher does not erase its durable identity or rerun the reviewer.
       this.store.update(row.id, { reason, conclusion });
@@ -2201,7 +2202,7 @@ export class Scheduler {
         if (this.starting.has(row.id) || this.#deferRunnerLossRevocation(row) || !this.queuedDue(row)) continue;
         this.starting.set(row.id, null);
         const start = this.start(row).catch((error) => error.retryAt ? this.deferStart(row, error) : this.serialize(() =>
-          this.fail(row, error.message === 'github_timeout' ? 'github_timeout' : 'review_start_failed')))
+          this.fail(row, ['github_timeout', 'queued_check_unconfirmed'].includes(error.message) ? error.message : 'review_start_failed')))
           .finally(() => this.starting.delete(row.id));
         this.starting.set(row.id, start);
         starts.push(start);

@@ -7,6 +7,7 @@ import { divergenceMarker } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
 const CHECK_RECONCILE_INTERVAL_MS = 60000;
+const CHECK_RECONCILE_WINDOW_MS = 5 * CHECK_RECONCILE_INTERVAL_MS;
 const CHECK_CLEANUP_SCANS = 3;
 const CHECK_CLEANUP_INTERVAL_MS = 300000;
 
@@ -51,17 +52,23 @@ export class Publisher {
       && check.head_sha === row.head_sha && check.external_id === row.check_external_id);
   }
   async #reconcileQueued(row, guard, cause) {
+    // Older rows recorded the cleanup marker, but not when reconciliation began.
+    // Start the same durable window on their first reconciliation under this build.
+    const until = row.queued_check_reconcile_until ?? this.now() + CHECK_RECONCILE_WINDOW_MS;
+    if (row.queued_check_reconcile_until == null) this.store.update(row.id, { queued_check_reconcile_until: until });
+    let readError;
     try {
       const check = await this.findCheck(row, guard, true);
       if (check) return check;
     } catch (error) {
       if (error.message === 'publication_cancelled') throw error;
-      cause = error;
+      readError = error;
     }
+    if (!readError && this.now() >= until) throw new Error('queued_check_unconfirmed');
     // A listing miss (or read failure) doesn't prove a dispatched POST failed.
-    throw Object.assign(new Error('queued_check_reconciliation_pending', { cause }), {
+    throw Object.assign(new Error('queued_check_reconciliation_pending', { cause: readError ?? cause }), {
       code: 'queued_check_reconciliation_pending',
-      retryAt: Math.max(this.now() + CHECK_RECONCILE_INTERVAL_MS, cause?.retryAt ?? 0),
+      retryAt: Math.max(this.now() + CHECK_RECONCILE_INTERVAL_MS, readError?.retryAt ?? 0, cause?.retryAt ?? 0),
     });
   }
   async settleOrphanedChecks(row, allowed) {
