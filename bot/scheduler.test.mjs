@@ -5741,7 +5741,7 @@ for (const outcome of ['accepted POST with a lost reply', 'rejected POST', 'unce
     f.store.update(first.id, { status: 'running', run_id: '1-cccccccccccc-12345678', check_run_id: 91 });
     const pr = { ...await f.github.request(), number: 1, user: { id: 501, login: 'author' } };
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-    let check, visible = false, listingUnavailable = false, posts = 0, starts = 0;
+    let check, nativeRequestId, visible = false, listingUnavailable = false, posts = 0, starts = 0;
     const patches = [];
     const makeScheduler = store => {
       const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now,
@@ -5781,8 +5781,10 @@ for (const outcome of ['accepted POST with a lost reply', 'rejected POST', 'unce
       // State written by the old publisher before an ambiguous or rejected POST.
       const external_id = 'review:1:legacy';
       f.store.update(first.id, { status: 'failed', reason: 'runner_lost', conclusion: 'failure' });
+      nativeRequestId = f.store.recordRerequest('spent-native-request', first.head_sha, f.scheduler.now()).id;
+      f.store.bindRerequest(nativeRequestId, 1, { verified: true });
       const row = f.store.enqueue({ pr: 1, head_sha: first.head_sha, base_ref: 'main', due: 0,
-        reason: 'runner_lost', attempt: 2 }, f.scheduler.now());
+        reason: 'runner_lost', attempt: 2, allowDraft: true }, f.scheduler.now());
       f.store.update(row.id, { check_external_id: external_id, check_cleanup_scans: 3, check_cleanup_at: 0 });
       check = { id: 98, name: 'codex-review', head_sha: row.head_sha, external_id,
         app: { id: f.github.appId }, status: 'queued' };
@@ -5811,6 +5813,14 @@ for (const outcome of ['accepted POST with a lost reply', 'rejected POST', 'unce
       await restarted.executionPump();
       const failed = reopened.review(replacement.id);
       assert.deepEqual([failed.status, failed.reason, failed.conclusion], ['failed', 'queued_check_unconfirmed', 'failure']);
+      // Also exercise a replay whose origin was verified after the expiry commit.
+      const replay = reopened.recordRerequest('late-native-replay', replacement.head_sha, f.scheduler.now());
+      const boundReplay = reopened.bindRerequest(replay.id, 1, { verified: true });
+      assert.equal(await restarted.queueRerequest(boundReplay), false, 'native replay cannot renew exhausted same-head work');
+      assert.equal(await restarted.enqueue({ pr: 1, head_sha: replacement.head_sha, base_ref: 'main',
+        due: f.scheduler.now(), reason: 'synchronize' }), null, 'delayed synchronize cannot renew exhausted same-head work');
+      assert.equal(reopened.get('SELECT moot_at FROM rerequests WHERE id=?', nativeRequestId).moot_at, failed.finished_at);
+      assert.equal(reopened.get('SELECT moot_at FROM rerequests WHERE id=?', replay.id).moot_at, failed.finished_at);
       await restarted.reconcileReview(pr);
       assert.equal(reopened.active(1), undefined);
       assert.equal(posts, 0, 'expiry must not create a sibling');
@@ -5823,6 +5833,11 @@ for (const outcome of ['accepted POST with a lost reply', 'rejected POST', 'unce
       assert.equal(reopened.active(1)?.reason, 'comment_rereview');
       assert.equal(posts, 1, 'a new authorized review can create its own check');
       assert.notEqual(check.external_id, failed.check_external_id);
+      pr.head.sha = sha('e');
+      const newHead = await restarted.enqueue({ pr: 1, head_sha: pr.head.sha, base_ref: 'main',
+        due: f.scheduler.now(), reason: 'synchronize' });
+      assert.equal(newHead.head_sha, pr.head.sha, 'the exhaustion fence does not hold a new head');
+      assert.equal(posts, 2);
       return;
     }
     if (accepted) {
