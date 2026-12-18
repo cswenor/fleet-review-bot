@@ -100,16 +100,24 @@ test('a delta admits changed findings, known prior IDs and only the explicit blo
     finding,
     { ...finding, title: 'Changed', file: 'src/example.mjs' },
     { ...finding, title: 'Open prior', status: 'still_open', id: 'F1' },
-    { ...finding, title: 'P1 on changed path', severity: 'blocking', file: 'src/example.mjs' },
-    { ...finding, title: 'P1', severity: 'blocking' },
-    { ...finding, title: 'P0', severity: 'blocking', category: 'data_integrity', p0_scope_exception: 'data-loss' },
+    { ...finding, title: 'P1 on changed path', severity: 'blocking', file: 'src/example.mjs',
+      confidence: 'high', counterargument_checked: 'The transaction does not cover the retry.' },
+    { ...finding, title: 'P1', severity: 'blocking',
+      confidence: 'high', counterargument_checked: 'The transaction does not cover the retry.' },
+    { ...finding, title: 'P0', severity: 'blocking', category: 'data_integrity', p0_scope_exception: 'data-loss',
+      confidence: 'high', counterargument_checked: 'The backup omits these records.' },
+    { ...finding, title: 'Uncertain P0', severity: 'blocking', category: 'data_integrity', p0_scope_exception: 'data-loss',
+      confidence: 'medium', counterargument_checked: 'The backup may have these records.' },
+    { ...finding, title: 'Out-of-delta P3', severity: 'P3' },
   ] };
   const session = parseSession(fixture({ result }).replace('review/diff.patch', 'review/delta.patch'));
   const { inspectionTargets, exportedEntries } = inspectionFixture(['src/example.mjs']);
   const classified = classify(session, { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch'],
     priorFindings: [{ id: 'F1', severity: 'P2' }] });
   assert.equal(classified.pass, true);
-  assert.deepEqual(classified.scopedFindings.map(({ title }) => title), ['Changed', 'Open prior', 'P1 on changed path', 'P0']);
+  assert.deepEqual(classified.findings.map(({ title, severity }) => [title, severity]),
+    [['Changed', 'P2'], ['Open prior', 'P2'], ['P1 on changed path', 'blocking'], ['P0', 'blocking']]);
+  assert.deepEqual(classified.suggestions, []);
   const invalidSession = { ...session, json: { ...result, findings: result.findings.map((item) =>
     item.title === 'P1 on changed path' ? { ...item, id: 'F2' } : item) } };
   assert.ok(classify(invalidSession, { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch'],
@@ -119,7 +127,29 @@ test('a delta admits changed findings, known prior IDs and only the explicit blo
   assert.ok(classify(session, full).reasons.includes('no_source_inspection'), 'context patch does not prove full inspection');
   const fullReview = classify(parseSession(fixture({ result })), full);
   assert.equal(fullReview.pass, true);
-  assert.equal(fullReview.scopedFindings, undefined, 'full review does not discard findings outside the delta');
+  assert.deepEqual(fullReview.findings.map(({ title, severity }) => [title, severity]), [
+    ['Finding', 'P2'], ['Changed', 'P2'], ['Open prior', 'P2'], ['P1 on changed path', 'blocking'],
+    ['P1', 'blocking'], ['P0', 'blocking'], ['Uncertain P0', 'P2'],
+  ]);
+  assert.match(fullReview.suggestions[0].text, /^P3: Out-of-delta P3/u);
+});
+
+test('new blocking authority needs high confidence and a nonblank counterargument, without re-rating priors', () => {
+  const finding = { id: null, status: 'new', severity: 'blocking', category: 'correctness',
+    file: 'src/example.mjs', line: 12, title: 'A cancelled retry advances cursor', scenario: 'The retry drops the record.',
+    confidence: 'high', counterargument_checked: 'Cancellation happens after the cursor advances.' };
+  for (const [patch, expected] of [
+    [{}, 'blocking'], [{ confidence: 'medium' }, 'P2'], [{ confidence: undefined }, 'P2'],
+    [{ confidence: 'HIGH' }, 'P2'], [{ counterargument_checked: undefined }, 'P2'],
+    [{ counterargument_checked: '  ' }, 'P2'], [{ counterargument_checked: true }, 'P2'],
+  ]) {
+    const prior = { ...finding, id: 'F1', status: 'still_open', confidence: patch.confidence,
+      counterargument_checked: undefined };
+    const session = parseSession(fixture({ result: { ...report, findings: [{ ...finding, ...patch }, prior] } }));
+    const classified = classify(session, { priorFindings: [{ id: 'F1', severity: 'blocking' }] });
+    assert.deepEqual(classified.findings.map(({ severity }) => severity), [expected, 'blocking']);
+    assert.equal(classified.evidence.json.findings[0].severity, 'blocking');
+  }
 });
 test('configured primary model and effort must match every successful turn and model change', () => {
   for (const reviewModel of ['openai-codex/gpt-6.2-sol', 'anthropic/claude-opus-5-5']) {

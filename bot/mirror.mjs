@@ -328,7 +328,7 @@ export class Mirror {
     const prefix = `${work}/repo/`;
     session.toolReads = session.toolReads.map((read) => typeof read.path === 'string' && read.path.startsWith(prefix)
       ? { ...read, path: read.path.slice(prefix.length) } : read);
-    const { scopedFindings, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
+    const { findings = [], suggestions = [], ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
       reviewPolicyHash: metadata.policy.review_policy_sha256,
       reviewCriteriaHash: metadata.policy.review_policy_criteria_sha256, priorPolicies: metadata.priorPolicies,
@@ -337,13 +337,11 @@ export class Mirror {
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
       allowModelFallback: false,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });
-    const findings = result.pass ? scopedFindings ?? session.json.findings : [];
-    // The judge sees only findings admitted by the delta scope. The raw report
-    // remains in the transcript.
-    const reportText = scopedFindings ? JSON.stringify({ findings }) : session.finalText;
+    // Give the judge the same scoped, calibrated severities the ledger receives.
+    // The transcript and result evidence retain the raw report.
+    const reportText = result.pass ? JSON.stringify({ findings, suggestions }) : session.finalText;
     return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript,
-      prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings,
-      suggestions: result.pass ? session.json.suggestions : [], exit,
+      prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings, suggestions, exit,
       diff: await readFile(join(work, 'repo', 'review', 'diff.patch'), 'utf8') };
   }
 }

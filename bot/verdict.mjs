@@ -6,11 +6,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const JEV_QUESTIONS = Object.freeze({
   blocking_defect: {
     type: 'noul',
-    instructions: 'Does finding_resolutions contain an unresolved policy P0/P1 defect (severity blocking) supported by the review evidence? P2/P3 and suggestions are advisory. Do not infer blocking findings from prose alone or count resolved findings.',
+    instructions: 'Does finding_resolutions contain an unresolved policy P0/P1 defect (effective severity blocking) supported by the review evidence? Use the structured effective severity as supplied: do not promote P2/P3 or suggestions based on prose or confidence. Ignore resolved findings.',
     criteria: { true: 'At least one such unresolved defect is identified', false: 'No such unresolved defect is identified' },
   },
   most_severe: {
-    type: 'choice', instructions: 'Classify the most severe unresolved finding in finding_resolutions. Use the validated severity and status; ignore resolved findings.',
+    type: 'choice', instructions: 'Classify the most severe unresolved finding in finding_resolutions. Use the structured effective severity and status; never promote an advisory or count a resolved finding.',
     criteria: { blocking: 'an open policy P0/P1 finding (severity blocking)',
       non_blocking: 'an open P2 or P3 advisory finding', none: 'no unresolved findings' },
   },
@@ -132,8 +132,8 @@ export function scoreVerdict({ model, answers, thresholds, structuredFindings, f
     // A neutral result can leave an earlier exact-head approval in force.
     return { decision: 'block', ...evidence };
   }
-  // Severity probabilities cannot invent a finding the validated review did
-  // not identify. Retain the separate prior-fix evidence requirement.
+  // Severity probabilities cannot promote a finding that was admitted as advisory.
+  // Retain the separate prior-fix evidence requirement.
   return { decision: evidence.validatedCodeFixIds.length === fixIds.length ? 'approve' : 'ambiguous', ...evidence };
 }
 

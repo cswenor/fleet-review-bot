@@ -10,10 +10,106 @@ import { buildCheckOutput, prContextDigest } from './evidence.mjs';
 import { Store } from './store.mjs';
 import { Publisher } from './publish.mjs';
 import { findingsForPublication, scoreVerdict } from './verdict.mjs';
+import { VerdictService } from './verdict-service.mjs';
+import { Approval } from './approval.mjs';
+import { REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
 const mainSha = 'a'.repeat(40);
 const headSha = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
   approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 };
+
+test('calibrated runner evidence controls the ledger, check and exact-head approval', async (t) => {
+  for (const [kind, expected] of [
+    ['advisory', 'success'], ['real blocker', 'failure'], ['missing inspection', 'neutral'],
+    ['runner failure', 'neutral'], ['provider refusal', 'failure'], ['judge unavailable', 'neutral'],
+  ]) await t.test(kind, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'calibration-'));
+    const store = new Store(':memory:');
+    t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+    const row = store.update(store.enqueue({ pr: 1, head_sha: headSha, base_ref: 'main', due: 0, reason: 'opened' }, 0).id,
+      { status: 'running', run_id: 'fixture', check_run_id: 7 });
+    const file = 'retry.mjs', patch = 'review/diff.patch', source = `review/head/${file}`;
+    const workRoot = join(root, 'work'), sessionsRoot = join(root, 'sessions'), writes = [];
+    const github = { repo: REPOSITORY, appId: REVIEW_APP_ID, paginate: async () => [],
+      async request(method, path, body, fence) {
+        await fence('before_send');
+        if (method === 'GET') return { state: 'open', node_id: 'PR1',
+          head: { sha: headSha, repo: { full_name: this.repo } }, base: { ref: 'main', repo: { full_name: this.repo } } };
+        writes.push({ path, body });
+        return body.event === 'APPROVE'
+          ? { id: 8, user: REVIEW_BOT, state: 'APPROVED', commit_id: body.commit_id } : { id: 7 };
+      } };
+    const mirror = new Mirror({ github, workRoot, sessionsRoot });
+    const model = 'openai-codex/gpt-6.2-sol';
+    const finding = { id: null, status: 'new', file, line: 1, category: 'correctness', severity: 'blocking',
+      title: 'Retry loses saved position', scenario: 'The next attempt skips committed work.',
+      confidence: 'medium', counterargument_checked: 'The receipt may already preserve the old position.' };
+    const report = { reviewed_sha: headSha, inputs_sufficient: true, prior_findings_checked: true, suggestions: [],
+      findings: [
+        finding,
+        { ...finding, severity: 'P3', title: 'Rename helper' },
+        ...(kind === 'real blocker' ? [{ ...finding, title: 'Cancellation discards the receipt', confidence: 'high',
+          counterargument_checked: 'The transaction commits deletion before checking cancellation.' }] : []),
+      ] };
+    const events = [
+      { type: 'model_change', model }, { type: 'thinking_level_change', thinkingLevel: 'medium' },
+      ...(kind === 'missing inspection' ? [patch] : [patch, source]).flatMap((path, i) => [
+        { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: `${i}`, toolName: 'read', args: { path } } },
+        { type: 'message', message: { role: 'toolResult', toolCallId: `${i}`, toolName: 'read', isError: false } },
+      ]),
+      ...(kind === 'provider refusal' ? [{ type: 'custom', customType: 'provider_refusal',
+        data: { provider: 'openai-codex', model: 'gpt-6.2-sol', stopType: 'refusal' } }] : []),
+      { type: 'message', message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-6.2-sol', stopReason: 'stop',
+        usage: { totalTokens: 10 }, content: [{ type: 'text', text: `\`\`\`json\n${JSON.stringify(report)}\n\`\`\`` }] } },
+      { type: 'custom', customType: 'session_exit', data: { kind: 'normal' } },
+    ];
+    const work = join(workRoot, row.run_id), sessionDir = join(sessionsRoot, row.run_id);
+    await mkdir(join(work, 'repo', 'review'), { recursive: true });
+    await mkdir(sessionDir, { recursive: true });
+    await Promise.all([
+      writeFile(join(work, 'metadata.json'), JSON.stringify({ base_sha: mainSha, priorFindingIds: [],
+        policy: { revision: mainSha }, review_route: { scope: 'full', model, thinking: 'medium' } })),
+      writeFile(join(work, 'repo', 'review', 'inspection.json'), JSON.stringify({
+        inspectionPatch: patch, inspectionTargets: { [file]: [source] }, exportedEntries: [patch, source],
+      })),
+      writeFile(join(work, 'repo', 'review', 'pr.json'), JSON.stringify({ title: 'Fix retry' })),
+      writeFile(join(work, 'repo', 'review', 'prior-findings.json'), JSON.stringify({ findings: [], replies: [] })),
+      writeFile(join(work, 'repo', patch), `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-old\n+new\n`),
+      writeFile(join(sessionDir, 'run.jsonl'), events.map((entry) => JSON.stringify(entry)).join('\n')),
+    ]);
+    const review = await mirror.result(row, { exitCode: kind === 'runner failure' ? 1 : 0, durationMs: 1 });
+    store.publicationIntent(row, review);
+    const verdict = new VerdictService({ mirror: { thresholds: async () => thresholds }, judgeToken: 'fixture-token',
+      log: () => {}, judgeImpl: async ({ body }) => {
+        if (kind === 'judge unavailable') throw new Error('test outage');
+        const effective = kind === 'real blocker' ? ['P2', 'blocking'] : ['P2'];
+        assert.deepEqual(body.state.finding_resolutions.map(({ severity }) => severity), effective);
+        assert.deepEqual(JSON.parse(body.state.review_report).findings.map(({ severity }) => severity), effective);
+        return { model: thresholds.model, requestId: 'fixture',
+          answers: { blocking_defect: { noul: 1 }, most_severe: { probabilities: { blocking: 1, non_blocking: 0, none: 0 } } } };
+      } });
+    review.verdict = await verdict.evaluate(review);
+    store.recordVerdict(row, review);
+    const publisher = new Publisher({ github, store });
+    const conclusion = await publisher.completed(row, review, review.diff);
+    store.completePublication(row, review, conclusion, 1);
+    const approval = new Approval({ github, store, mode: 'approve', admit: async () => true });
+    await approval.run({ ...store.review(row.id), publication_id: review.publication_id }, review);
+    const check = writes.find(({ path }) => path.endsWith('/check-runs/7')).body;
+    assert.equal(check.conclusion, expected);
+    assert.deepEqual(writes.filter(({ body }) => body.event === 'APPROVE').map(({ body }) => body.commit_id),
+      expected === 'success' ? [headSha] : []);
+    assert.deepEqual(store.findings(row.pr, true).map(({ title }) => title),
+      kind === 'real blocker' ? ['Cancellation discards the receipt'] : []);
+    if (kind === 'advisory') {
+      const comment = writes.find(({ body }) => body.event === 'COMMENT').body;
+      assert.deepEqual(comment.comments.map(({ body }) => body.split('\n')[1]), ['P2: Retry loses saved position']);
+      assert.match(check.output.text, /P3: Rename helper/u);
+      assert.deepEqual(store.findings(row.pr).map(({ severity }) => severity), ['P2']);
+      assert.equal(JSON.parse(store.review(row.id).result_json).result.evidence.json.findings[0].severity, 'blocking');
+    }
+  });
+});
 test('mirror defaults to Sol/medium and validates instance review configuration', () => {
   const defaults = new Mirror({ github: {} });
   assert.equal(defaults.reviewModel, 'openai-codex/gpt-6.2-sol');
