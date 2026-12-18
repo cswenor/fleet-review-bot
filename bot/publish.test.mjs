@@ -29,6 +29,22 @@ test('sanitizer breaks all mentions, redacts gateway bearer and credential forms
   assert.equal(output.includes('fixture-gateway-token'), false); assert.match(output, /\[redacted\]/u);
   assert.equal(sanitize('x'.repeat(200), { limit: 40 }).length, 40);
 });
+test('a closure-only review shows attribution and escaped waiver text on the PR and check', async () => {
+  const f = fixture();
+  f.review.findings = [];
+  f.review.closedFindings = [{ id: 'F1', comment_id: 501, approver_login: 'example-owner',
+    reason: '[link](https://example.invalid) @review <tag> fixture-gateway-token' }];
+  assert.equal(await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff), 'success');
+  const post = f.bodies.find((call) => call.path.endsWith('/reviews'));
+  const check = f.bodies.find((call) => call.path.endsWith('/check-runs/10'));
+  for (const body of [post.body.body, check.body.output.summary]) {
+    assert.match(body, /F1 waived by example-owner.*#issuecomment-501/u);
+    assert.match(body, /&#91;link&#93;.*&#64;review &#60;tag&#62; &#91;redacted&#93;/u);
+    assert.doesNotMatch(body, /@review|<tag>|fixture-gateway-token|\[link\]/u);
+  }
+  assert.deepEqual(post.body.comments, []);
+});
+
 test('new advisory hunk findings are sanitized exact-head RIGHT-side COMMENT reviews on a passing check', async () => {
   const f = fixture();
   assert.equal(await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff), 'success');

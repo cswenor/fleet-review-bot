@@ -6,6 +6,31 @@ import { join } from 'node:path';
 import { Store } from './store.mjs';
 import { DatabaseSync } from 'node:sqlite';
 
+test('finding closures upgrade an existing ledger and preserve waiver identity across restarts', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'finding-closure-')), path = join(root, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(root, { recursive: true }); });
+  const a = 'a'.repeat(40), b = 'b'.repeat(40);
+  const review = store.enqueue({ pr: 1, base_ref: 'main', head_sha: a, due: 0, reason: 'opened' }, 1);
+  const [original] = store.saveFindings(review, [{ status: 'new', severity: 'blocking', file: 'a.mjs', line: 2,
+    title: 'Missing guard', scenario: 'Caller can bypass guard' }]);
+  store.db.exec('DROP TABLE finding_closures');
+  store.close(); store = new Store(path);
+  assert.deepEqual(store.findings(1, true).map(({ id }) => id), [original.id]);
+  const command = { comment_id: 501, commenter: { id: 1004, login: 'example-owner' },
+    waive: { id: 'F1', reason: 'Accepted tradeoff' } };
+  assert.equal(store.recordWaiver(2, a, command), null);
+  const first = store.recordWaiver(1, a, command);
+  assert.deepEqual(store.findings(1, true), []);
+  assert.deepEqual(store.findings(1, true, [first.id]).map(({ id }) => id), ['F1']);
+  store.close(); store = new Store(path);
+  assert.deepEqual(store.recordWaiver(1, b, command), first);
+  const second = store.recordWaiver(1, b, { ...command, comment_id: 502 });
+  assert.deepEqual(store.findings(1, true, [first.id]), [], 'old reopen proof cannot override a fresh waiver');
+  assert.equal(store.findingClosures(1)[0].id, second.id);
+  assert.equal(store.findings(1)[0].title, original.title);
+});
+
 test('rollback receipt backfill fails closed when legacy history is missing or exceeds the scan budget', (t) => {
   const store = new Store(':memory:');
   t.after(() => store.close());

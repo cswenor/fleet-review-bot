@@ -110,15 +110,15 @@ function validReport(report) {
       && ['correctness', 'security', 'data_integrity', 'contract', 'test', 'simplicity'].includes(finding.category)
       && (finding.category !== 'simplicity' || (typeof finding.stock_replacement === 'string'
         && finding.stock_replacement.trim().length > 0 && typeof finding.introduced_by_pr === 'boolean'
-        && (finding.introduced_by_pr || finding.severity === 'P3' || finding.status === 'resolved')))
-      && ['new', 'still_open', 'resolved'].includes(finding.status)
+        && (finding.introduced_by_pr || finding.severity === 'P3' || ['resolved', 'withdrawn'].includes(finding.status))))
+      && ['new', 'still_open', 'resolved', 'withdrawn'].includes(finding.status)
       && (finding.baseline_base_line == null || (finding.status === 'resolved'
         && finding.severity === 'blocking' && finding.introduced_by_pr === false
         && Number.isSafeInteger(finding.baseline_base_line) && finding.baseline_base_line > 0))
       && typeof finding.file === 'string' && Number.isInteger(finding.line) && finding.line >= 1
       && typeof finding.title === 'string' && typeof finding.scenario === 'string'
       && (typeof finding.resolution_reason === 'string'
-        || (finding.status !== 'resolved' && finding.resolution_reason == null)))
+        || (!['resolved', 'withdrawn'].includes(finding.status) && finding.resolution_reason == null)))
     && Array.isArray(report.suggestions) && report.suggestions.every((suggestion) =>
       typeof suggestion?.file === 'string' && Number.isInteger(suggestion.line) && suggestion.line >= 0
       && typeof suggestion.text === 'string');
@@ -163,7 +163,7 @@ function citesPolicyCriterion(text, directiveLine) {
 }
 
 function completePriorFindings(report, priors, entries, inspected, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies,
-  policyReclassifiedIds, baselineIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds, freshPolicyFallbackIds) {
+  policyReclassifiedIds, baselineIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawalPaths) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
   for (const entry of entries) {
@@ -188,6 +188,14 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
         || !inspected(`review/base/${finding.file}`) || !inspected(`review/head/${finding.file}`)
         || !citesPolicyCriterion(finding.resolution_reason, policyDirectiveLine)) return false;
       baselineIds.push(id);
+      return true;
+    }
+    if (finding?.status === 'withdrawn') {
+      if (severity !== 'blocking' || finding.severity !== 'blocking') return false;
+      const paths = [...resolutionCitations(finding.resolution_reason)].map(({ path }) => path.replace(/^review\/head\//u, ''));
+      if (!paths.length || paths.some((path) => path.startsWith('review/')
+        || ![path, `review/head/${path}`].some((target) => files.has(target) && inspected(target)))) return false;
+      withdrawalPaths[id] = [...new Set(paths)];
       return true;
     }
     if (finding?.status === 'resolved') {
@@ -218,7 +226,7 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
 }
 
 export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = false, exitCode, signal,
-  headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
+  headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], closedFindings = [], reviewPolicyHash,
   reviewCriteriaHash, trustedFullReviewPolicy, policyDirectiveLine = freshDowngradeDirectiveLine(trustedFullReviewPolicy), priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true }) {
   if (session.providerRefused) return { pass: false, reasons: ['provider_refused'] };
@@ -245,12 +253,15 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   if (!session.exitKind) reasons.push('no_session_exit');
   else if (session.exitKind !== 'normal') reasons.push('abnormal_exit');
   if (session.stopReason !== 'stop') reasons.push('stop_reason_not_stop');
+  const closed = new Set(closedFindings.map(({ id }) => id));
+  const report = closed.size && Array.isArray(session.json?.findings) ? { ...session.json,
+    findings: session.json.findings.filter((finding) => !closed.has(finding?.id)) } : session.json;
   if (session.jsonState === 'missing') reasons.push('json_missing');
-  else if (session.malformed || !validReport(session.json) || session.json.findings.some((finding) =>
+  else if (session.malformed || !validReport(report) || report.findings.some((finding) =>
     finding.status !== 'new' && !priorFindings.some(({ id }) => id === finding.id))) {
     reasons.push('json_invalid');
   } else {
-    for (const finding of session.json.findings) {
+    for (const finding of report.findings) {
       finding.resolution_reason ??= '';
       if (finding.baseline_base_line === null) delete finding.baseline_base_line;
     }
@@ -266,11 +277,12 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   // Workspaces staged before the scope receipt used patch presence to select it.
   const patch = inspectionPatch ?? (entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch');
   const policyReclassifiedIds = [], baselineIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [];
-  if (session.json?.prior_findings_checked === false
-      || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries, inspected,
+  const withdrawalPaths = {};
+  if (report?.prior_findings_checked === false
+      || (priorFindings.length > 0 && !completePriorFindings(report, priorFindings, entries, inspected,
         reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies, policyReclassifiedIds, baselineIds,
         inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined,
-        freshPolicyReclassifiedIds, freshPolicyFallbackIds))) {
+        freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawalPaths))) {
     reasons.push('prior_findings_incomplete');
   }
   if (!inspected(patch) || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
@@ -291,12 +303,13 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   }
   const pass = reasons.length === 0;
   const scopedFindings = pass && patch === 'review/delta.patch'
-    ? session.json.findings.filter((finding) => finding.status === 'new'
+    ? report.findings.filter((finding) => finding.status === 'new'
       ? Object.hasOwn(inspectionTargets, finding.file)
         || (finding.severity === 'blocking' && ['security', 'data-loss', 'outage'].includes(finding.p0_scope_exception))
       : true)
-    : undefined;
+    : pass && report !== session.json ? report.findings : undefined;
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings,
+    ...(pass && Object.keys(withdrawalPaths).length && { withdrawalPaths }),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),
     ...(pass && freshPolicyFallbackIds.length > 0 && { freshPolicyFallbackIds }),

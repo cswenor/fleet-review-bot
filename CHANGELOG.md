@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Authorized approvers can waive individual PR findings with `/waive F1 <reason>`. Reviewers can withdraw prior findings with judge-verified counter-evidence. Later reviews show closures and reconsider the same finding only after a cited file changes (Fleet TASK-556).
+
 ## 0.2.15
 
 - Neutral `codex-review-shadow` checks now report blocking finding IDs, severities, categories, and fixed category-based titles in `shadow-measurement-v2`. The full count remains available when finding details exceed the summary limit (Fleet TASK-576).

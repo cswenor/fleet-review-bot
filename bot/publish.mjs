@@ -288,7 +288,7 @@ export class Publisher {
   }
   async postReview(review, diff, row, guard = async () => {}, output) {
     if (!review.result.pass || review.carried_forward_from) return;
-    if (!review.findings.length && !review.priorFindingIds.length
+    if (!review.findings.length && !review.priorFindingIds.length && !review.closedFindings?.length
       && !(review.sameHeadRereview && review.suggestions?.length)) return;
     const clean = (text, limit) => sanitize(text, { secrets: this.secrets, limit });
     const prose = (text, limit) => clean(text.replaceAll('<!-- codex-review divergence', '< !- codex-review divergence'), limit);
@@ -344,10 +344,10 @@ export class Publisher {
     // The check is a merge signal, not the verdict used for re-review retries.
     const findings = findingsForPublication(review);
     const blocked = decision === 'block' || review.result.reasons?.includes('provider_refused')
-      || findings.some(({ severity, status }) => severity === 'blocking' && status !== 'resolved')
+      || findings.some(({ severity, status }) => severity === 'blocking' && status !== 'resolved' && status !== 'withdrawn')
       // A discarded or incomplete snapshot cannot clear an open PR blocker.
       // Keep explicit dispositions (including verified fixes and policy re-ratings).
-      || this.store.findings(review.pr, true).some(({ id }) => !findings.some((finding) => finding.id === id));
+      || this.store.findings(review.pr, true, review.reopenedClosureIds).some(({ id }) => !findings.some((finding) => finding.id === id));
     const conclusion = blocked ? 'failure' : decision === 'approve' ? 'success' : 'neutral';
     review.outcome = conclusion;
     if (SHADOW_REVIEW) {
@@ -362,9 +362,9 @@ export class Publisher {
       const knownIds = new Set(findings.map(({ id }) => id));
       const blockers = new Map();
       for (const finding of findings) {
-        if (finding.severity === 'blocking' && finding.status !== 'resolved') blockers.set(finding.id, finding);
+        if (finding.severity === 'blocking' && finding.status !== 'resolved' && finding.status !== 'withdrawn') blockers.set(finding.id, finding);
       }
-      for (const finding of this.store.findings(row.pr, true)) {
+      for (const finding of this.store.findings(row.pr, true, review.reopenedClosureIds)) {
         // A rejected disposition can restore severity without restoring the
         // original description. Prefer the open ledger entry for that ID.
         if (blockers.has(finding.id) || !knownIds.has(finding.id)) blockers.set(finding.id, finding);

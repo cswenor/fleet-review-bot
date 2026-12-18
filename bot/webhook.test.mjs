@@ -108,6 +108,30 @@ test('only explicit PR comment commands route to a comment re-review', () => {
   assert.equal(isRereviewCommand('/rereview'), true);
 });
 
+test('only an exact configured approver can waive a finding in a standalone new PR comment', () => {
+  const approver = { id: 1004, login: 'example-owner', type: 'User' };
+  const waiver = (body, user = approver) => {
+    const payload = issueComment(body);
+    payload.comment.user = user;
+    return payload;
+  };
+  const authorized = waiver('/waive F1 Already covered');
+  assert.deepEqual(routeEvent('issue_comment', minimalPayload(authorized))[0].waive, { id: 'F1', reason: 'Already covered' });
+  assert.deepEqual(routeEvent('issue_comment', { ...authorized, action: 'edited' }), []);
+  assert.deepEqual(routeEvent('issue_comment', { ...authorized, issue: { number: 7 } }), []);
+  for (const user of [{ ...approver, id: 42 }, { ...approver, login: 'impostor' }, { ...approver, type: 'Bot' }]) {
+    const payload = minimalPayload(waiver(authorized.comment.body, user));
+    assert.equal(payload.comment, undefined);
+    assert.deepEqual(routeEvent('issue_comment', payload), []);
+  }
+  for (const body of ['/waive F0 invalid', '/waive F1 ', '    /waive F1 code block',
+    '> /waive F1 quote', '/waive F1 reason\n/rereview', '/rereview\n/waive F1 reason',
+    '/waive F1 reason\n/waive F2 another', `/waive F1 ${'x'.repeat(201)}`]) {
+    assert.deepEqual(routeEvent('issue_comment', minimalPayload(waiver(body))), [], body);
+  }
+  assert.equal(routeEvent('issue_comment', waiver(`/waive F1 ${'x'.repeat(200)}`))[0].waive.reason.length, 200);
+});
+
 test('builder-bot commands route, but inline replies and impostor commands do not', () => {
   const user = { id: 1003, login: 'builder[bot]', type: 'Bot' };
   const created = Date.parse('2026-10-10T20:00:00Z');

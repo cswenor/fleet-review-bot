@@ -107,6 +107,15 @@ blocker, push a fix or post an explicit `/rereview` PR comment. You can also
 re-run a `codex-review` check whose receipt identifies the PR. Only the check
 rerun bypasses the fast CI gate for a model run.
 
+A configured `REVIEW_APPROVERS` human can post `/waive F1 <reason>` as the only
+line of a new PR comment on an open, ready PR. Use the actual finding ID and a
+plain-text reason of at most 200 characters. The bot records the waiver and
+requests a fresh review; the comment does not approve the PR. A reviewer can
+also withdraw a prior finding by citing counter-evidence that the judge
+verifies. Later reviews show the closure and do not re-block that finding
+unless Git proves a change to a cited file. The finding then returns for
+verification under the same ID. Shadow instances do not accept waivers.
+
 If the bot loses the first runner for a review, it automatically queues a
 second attempt on the same PR and head, with a new check. If GitHub cannot
 complete the lost attempt's check, the bot retries that update on the

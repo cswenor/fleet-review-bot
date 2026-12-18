@@ -187,7 +187,9 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
       if (runtime.mode === 'shadow' && event !== 'pull_request') {
         return send(res, 200, { ignored: true });
       }
-      const delivery = store.receiveDelivery(id, event, minimalPayload(payload), now(), appId);
+      const delivery = store.receiveDelivery(id, event, minimalPayload(payload, (reason) =>
+        sanitize(reason, { secrets: [secret, ...secrets, ...(scheduler.publisher?.secrets ?? [])],
+          neutralizeMentions: false, limit: 200 }).replaceAll('\n', ' ')), now(), appId);
       if (delivery.state === 'processed') return send(res, 200, { duplicate: true });
       lastWebhookAt = now();
       if (mode === 'off') store.processedDelivery(id, now());

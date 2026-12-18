@@ -21,6 +21,37 @@ function fixture({ model = 'jev-1.13.0', failure = false } = {}) {
     prTitle: 'Change', findings: [], priorFindings: [], replies: [] };
   return { service, calls, review, logs };
 }
+test('only judge-verified withdrawals close the original finding at publication completion', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  for (const [pr, score] of [[1, 0.8], [2, 0.79]]) {
+    const f = fixture();
+    f.service.judgeImpl = async ({ body }) => {
+      assert.match(body.questions.prior_resolved_F1.instructions, /disprove the original finding/u);
+      return { model: thresholds.model, answers: { ...answers, prior_resolved_F1: { noul: score } } };
+    };
+    const previous = store.enqueue({ pr, base_ref: 'main', head_sha: sha, due: 0, reason: 'opened' }, 0);
+    const [prior] = store.saveFindings(previous, [{ id: null, status: 'new', severity: 'blocking', file: 'guard.mjs',
+      line: 2, title: 'Missing guard', scenario: 'Caller can bypass guard' }]);
+    store.update(previous.id, { status: 'completed' });
+    const row = store.enqueue({ pr, base_ref: 'main', head_sha: revision, due: 0, reason: 'synchronize' }, 0);
+    store.update(row.id, { status: 'running' });
+    Object.assign(f.review, { priorFindings: [prior], findings: [{ ...prior, status: 'withdrawn',
+      resolution_reason: 'Entry point always calls the guard; see caller.mjs:5.' }] });
+    f.review.result.withdrawalPaths = { F1: ['caller.mjs'] };
+    store.publicationIntent(row, f.review);
+    f.review.verdict = await f.service.evaluate(f.review);
+    store.recordVerdict(row, f.review);
+    assert.deepEqual(store.findings(pr, true).map(({ id }) => id), ['F1'], 'a proposal and judge alone do not close');
+    const accepted = score >= thresholds.priorResolvedMin;
+    assert.equal(f.review.verdict.decision, accepted ? 'approve' : 'ambiguous');
+    assert.equal(findingsForPublication(f.review)[0].status, accepted ? 'withdrawn' : 'still_open');
+    store.completePublication(row, f.review, accepted ? 'success' : 'failure', 1);
+    assert.deepEqual(store.findings(pr, true).map(({ id }) => id), accepted ? [] : ['F1']);
+    assert.deepEqual(store.findingClosures(pr).map(({ paths }) => paths), accepted ? [['guard.mjs', 'caller.mjs']] : []);
+  }
+});
+
 test('pass review uses trusted model and records all verdict evidence', async () => {
   const f = fixture(); const receipt = await f.service.evaluate(f.review);
   assert.equal(receipt.decision, 'approve'); assert.deepEqual(receipt.request_ids, ['receipt']);

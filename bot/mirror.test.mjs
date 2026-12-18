@@ -14,6 +14,35 @@ const mainSha = 'a'.repeat(40);
 const headSha = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
   approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 };
+test('only a proven change of a cited Git path reopens the existing finding', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'closure-trees-'));
+  t.after(() => rm(root, { recursive: true }));
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid');
+  const commit = (subject) => { git('add', '.'); git('commit', '-qm', subject); return git('rev-parse', 'HEAD'); };
+  await writeFile(join(root, 'code.mjs'), 'original source\n');
+  await writeFile(join(root, 'counter.md'), 'counter-evidence\n');
+  const original = commit('Original');
+  await writeFile(join(root, 'unrelated.md'), 'unrelated\n');
+  const unrelated = commit('Unrelated change');
+  const identical = git('commit-tree', git('rev-parse', `${original}^{tree}`), '-m', 'Different ancestry, same tree');
+  await writeFile(join(root, 'counter.md'), 'changed counter-evidence\n');
+  const changed = commit('Cited file changed');
+  await rm(join(root, 'code.mjs'));
+  const deleted = commit('Cited file removed');
+  const mirror = new Mirror({ github: {} }); mirror.gitDir = join(root, '.git');
+  const closure = { id: 23, finding_id: 'F2', head_sha: original, paths: ['code.mjs', 'counter.md'] };
+  for (const head of [original, unrelated, identical, mainSha]) {
+    assert.deepEqual(await mirror.closureScope(head, [closure]), { active: [closure], reopened: [] });
+  }
+  for (const head of [changed, deleted]) {
+    assert.deepEqual(await mirror.closureScope(head, [closure]), { active: [], reopened: [closure.id] });
+  }
+  const literal = { ...closure, paths: ['*.md'] };
+  assert.deepEqual(await mirror.closureScope(changed, [literal]), { active: [literal], reopened: [] });
+});
+
 test('mirror defaults to Sol/medium and validates instance review configuration', () => {
   const defaults = new Mirror({ github: {} });
   assert.equal(defaults.reviewModel, 'openai-codex/gpt-6.2-sol');

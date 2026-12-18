@@ -56,7 +56,7 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
   const details = [];
   for (const finding of findings) {
     const { id, severity, status, resolution_reason } = finding;
-    const useOrigin = review.priorFindingIds?.includes(id) && (status === 'still_open'
+    const useOrigin = review.priorFindingIds?.includes(id) && (status === 'still_open' || status === 'withdrawn'
       || (status === 'resolved' && !review.result?.baselineIds?.includes(id)));
     const description = useOrigin ? blockerDescription?.(id) : finding;
     const location = description ? `${useOrigin ? 'originally ' : ''}${description.file}:${description.line}` : '';
@@ -68,6 +68,15 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
       + (description?.category === 'simplicity'
         ? `\nStock replacement: ${description.stock_replacement}\nIntroduced by PR: ${description.introduced_by_pr}` : ''));
   }
+  // Numeric entities display literally in GitHub Markdown, including punctuation
+  // that could otherwise create links, markup, mentions, or issue references.
+  const closed = (review.closedFindings ?? []).map(({ id, reason, comment_id, approver_login, review_id }) => {
+    const plainReason = sanitize(reason, { secrets, neutralizeMentions: false, limit: 500 })
+      .replace(/[^\p{L}\p{N} ]/gu, (char) => `&#${char.codePointAt(0)};`);
+    return comment_id
+      ? `- ${id} waived by ${approver_login} ([comment](https://github.com/${review.repo}/pull/${review.pr}#issuecomment-${comment_id})): ${plainReason}`
+      : `- ${id} withdrawn (review attempt ${review_id}): ${plainReason}`;
+  });
   const manifest = findings.map(({ id, severity, status, file, line }) => ({
     id, severity, status, path: clean(file), line,
   }));
@@ -82,6 +91,7 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
       + (review.waitingForHuman ? `\nverdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})` : '')
       + (findings.some(({ severity }) => severity === 'P2' || severity === 'P3')
         ? '\nP2/P3 are advisory; no fix, deferral, or reply is required.' : '')
+      + (closed.length ? `\n\nFinding closures:\n${closed.join('\n')}` : '')
       + '\n\n' + table.join('\n'), { secrets }),
     text: sanitize(details.join('\n\n')
       + '\n\nSuggestions:\n' + (review.suggestions ?? []).map((suggestion) => `${suggestion.file}:${suggestion.line} ${suggestion.text}`).join('\n'),

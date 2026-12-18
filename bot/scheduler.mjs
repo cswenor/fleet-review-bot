@@ -567,10 +567,20 @@ export class Scheduler {
       return done('ineligible');
     }
     const commenter = operation.commenter ?? {};
-    const authorized = (commenter.id !== undefined && commenter.id === pr.user?.id)
-      || HUMAN_APPROVERS.some((user) => user.id === commenter.id && user.login === commenter.login)
-      || builderUser(commenter);
-    if (!authorized) return done('unauthorized');
+    const approver = HUMAN_APPROVERS.some(({ id, login }) => id === commenter.id && login === commenter.login);
+    if (!approver && (operation.waive || (commenter.id !== pr.user?.id || commenter.id === undefined)
+      && !builderUser(commenter))) return done('unauthorized');
+    if (operation.waive) {
+      const receipt = this.store.recordWaiver(pr.number, pr.head.sha, operation);
+      if (!receipt) return done('unknown_or_resolved_finding');
+      const active = this.store.active(pr.number);
+      if (this.commentSeen(operation, active ?? this.store.latest(pr.number, pr.head.sha))) return done('covered');
+      if (active) await this.cancel(pr.number, 'superseded');
+      this.fastCiRetry.delete(pr.head.sha);
+      await this.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main', due: operation.due, reason: 'comment_rereview' });
+      if (this.shepherd) this.statusDue.add(pr.number);
+      return done('waived');
+    }
     this.fastCiRetry.delete(pr.head.sha);
     const head = pr.head.sha;
     let active = this.store.active(pr.number);
@@ -598,6 +608,10 @@ export class Scheduler {
   }
   // Merge-main carry does not read comments.
   commentSeen(operation, row) {
+    if (operation.waive) {
+      const receipt = this.store.waiver(operation.comment_id);
+      return Boolean(receipt && row?.id > receipt.review_floor);
+    }
     if (!Number.isFinite(operation.created_at) || row?.started_at == null
       || operation.created_at >= row.started_at - COMMENT_COVERAGE_MARGIN_MS) return false;
     if (row.result_json) {
@@ -608,13 +622,14 @@ export class Scheduler {
   }
   // A comment request is decided only when its delivery is processed; until then it fences
   // execution and approval that did not see the comment, across retries and restarts.
-  pendingCommentRereview(row) {
+  pendingCommentRereview(row, waiversOnly = false) {
     const review = this.store.review(row.review_id ?? row.id);
     return this.store.all(`SELECT event,payload_json FROM deliveries WHERE state='received'
-      AND event='issue_comment' AND payload_json IS NOT NULL`)
+      AND event='issue_comment' AND payload_json IS NOT NULL
+      ${waiversOnly ? "AND json_extract(payload_json,'$.comment.body') LIKE '/waive %'" : ''}`)
       .some((delivery) => routeEvent(delivery.event, JSON.parse(delivery.payload_json))
         .some((operation) => operation.type === 'commentRereview' && operation.pr === row.pr
-          && !this.commentSeen(operation, review)));
+          && (!waiversOnly || operation.waive) && !this.commentSeen(operation, review)));
   }
   async cancel(pr, reason) {
     if (this.frozenCarrier(pr)) return;
@@ -1055,6 +1070,7 @@ export class Scheduler {
       if (!needsFastCi && !row.allow_draft) await markStarted();
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const previous = this.store.latest(row.pr);
+      const closures = this.store.findingClosures(row.pr);
       const settledBaseline = this.store.hasSettledBaseline(row.pr);
       const needsRerequestReview = () => this.#unsatisfiedRerequest(row, previous?.rerequest_watermark);
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
@@ -1063,13 +1079,13 @@ export class Scheduler {
       const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
       // Supersession can cancel publication after the origin check. Do not
       // bypass that rejection by reusing the older completed review.
-      const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
+      const reusable = previous && !closures.length && previousReport?.carry?.kind !== 'deferral_settlement'
         && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
         && !explicitCheckRerequest && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr, settledBaseline) : null;
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
-      const findings = this.store.findings(row.pr, true);
+      const findings = this.store.findings(row.pr, true, closures.map(({ id }) => id));
       // Show every comment since the review that last judged the open findings started.
       const judged = findings.map((finding) => this.store.review(finding.last_review_id)?.started_at).filter(Number.isFinite);
       const commentsSince = judged.length ? Math.min(...judged) : previous?.finished_at ?? null;
@@ -1112,7 +1128,7 @@ export class Scheduler {
         sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
         reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
-          && ledgerMatches(previousReport), settledBaseline);
+          && ledgerMatches(previousReport), settledBaseline, closures);
       workspacePrepared = true;
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
@@ -1178,8 +1194,10 @@ export class Scheduler {
     this.recordPollFailure(row, error, 'review_start_deferred');
   }
   #failureConclusion(row) {
-    // Retry eligibility does not change whether the current check may pass.
-    return this.store.findings(row.pr, true).length ? 'failure' : 'neutral';
+    // A previous exact-head proof can still identify a reopened blocker if this
+    // attempt failed before reaching the mirror. Different heads need new proof.
+    const scope = JSON.parse(row.result_json ?? this.store.latest(row.pr, row.head_sha)?.result_json ?? '{}');
+    return this.store.findings(row.pr, true, scope.reopenedClosureIds).length ? 'failure' : 'neutral';
   }
   async fail(row, reason, retry = false) {
     if (this.frozenCarrier(row.pr)) return;
@@ -1305,7 +1323,9 @@ export class Scheduler {
       await this.cancel(row.pr, this.pendingCancels.get(row.id));
       return false;
     }
+    if (this.pendingCommentRereview(row, true)) return false;
     const pr = await this.#readReviewPr(row.pr);
+    if (this.pendingCommentRereview(row, true)) return false;
     if (this.mode === 'off' || this.admission?.state?.mode === 'off'
       || !['queued', 'running', 'publishing'].includes(this.store.review(row.id).status)) return false;
     if (this.pendingCancels.has(row.id)) {
@@ -1555,7 +1575,7 @@ export class Scheduler {
     // Older evidence could claim approval while silently downgrading an open
     // blocker. Don't create fresh approval authority from it during migration.
     if (!this.mergeLaneEnabled && this.revision !== null && row.bot_revision !== this.revision
-      && this.store.findings(row.pr, true).length) return;
+      && this.store.findings(row.pr, true, review.reopenedClosureIds).length) return;
     if (!this.reviewRouteMatches(review)) {
       if (this.store.review(row.id)?.status === 'completed' && this.store.latest(row.pr)?.id === row.id
         && !this.store.active(row.pr)) {
@@ -1646,7 +1666,7 @@ export class Scheduler {
       const proposals = new Set(review.result.policyReclassifiedIds);
       const covered = new Set(review.findings.filter(({ id, severity }) => priorBlockers.has(id)
         && (severity === 'blocking' || proposals.has(id))).map(({ id }) => id));
-      if (this.store.findings(row.pr, true).some(({ id }) => !covered.has(id))) {
+      if (this.store.findings(row.pr, true, review.reopenedClosureIds).some(({ id }) => !covered.has(id))) {
         return this.fail(row, 'review_policy_changed', true);
       }
     }

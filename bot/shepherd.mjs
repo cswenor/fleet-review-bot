@@ -39,7 +39,7 @@ export function statusLines({ number, conflicting, behindBy, update, active, rev
   else if (review?.result?.pass === false || review?.verdict?.reason || (!review && failedReason)) lines.push(`**codex-review could not complete** (\`${review?.result?.reasons?.[0] ?? review?.verdict?.reason ?? failedReason}\`). Comment \`/rereview\` or re-run the codex-review check.`);
   else if (review?.verdict?.decision === 'block') {
     const blockers = findingsForPublication(review)
-      .filter(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
+      .filter(({ severity, status }) => severity === 'blocking' && status !== 'resolved' && status !== 'withdrawn');
     const rereview = 'Comment `/rereview` or re-run the codex-review check.';
     lines.push(blockers.length
       ? `**${blockers.length} codex-review finding(s) to fix or answer:** ${blockers.map(({ id }) => id).join(', ')}. Push a fix or reply with fixing-code file:line evidence. ${rereview}`

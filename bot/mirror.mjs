@@ -221,7 +221,25 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
-  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false) {
+  async closureScope(head, closures) {
+    const active = [], reopened = [];
+    for (const closure of closures) {
+      if (head !== closure.head_sha && closure.paths.length
+        && closure.paths.every((path) => typeof path === 'string' && path.length)) {
+        const tree = (sha) => this.git('--literal-pathspecs', 'ls-tree', '-z', '--full-tree', sha, '--', ...closure.paths);
+        try {
+          if (await tree(closure.head_sha) !== await tree(head)) {
+            reopened.push(closure.id);
+            continue;
+          }
+        } catch { /* Missing Git evidence cannot reopen a closure. */ }
+      }
+      active.push(closure);
+    }
+    return { active, reopened };
+  }
+  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false,
+    closures = []) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -240,8 +258,13 @@ export class Mirror {
         ? this.#matchingPrior(row, previous, pr) : null;
       const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
         ? previous.head_sha : undefined;
+      const { active, reopened } = await this.closureScope(row.head_sha, closures);
+      const closed = new Set(active.map(({ finding_id }) => finding_id));
+      findings = findings.filter(({ id }) => !closed.has(id));
+      const closedFindings = active.map(({ finding_id: id, reason, comment_id, approver_login, review_id }) =>
+        ({ id, reason, ...(comment_id ? { comment_id, approver_login } : { review_id }) }));
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
-      const prior = { prior_head_sha: previous?.head_sha ?? null, findings };
+      const prior = { prior_head_sha: previous?.head_sha ?? null, findings, closedFindings };
       const outDir = join(this.workRoot, row.run_id);
       const exported = await exportWorkspace({ gitDir: this.gitDir, mainRef: mainSha, baseSha,
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },
@@ -254,6 +277,7 @@ export class Mirror {
       };
       await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
+        ...(closedFindings.length && { closedFindings }), ...(reopened.length && { reopenedClosureIds: reopened }),
         originalArtifactIds: exported.originalArtifactIds,
         unknownOriginalSourceIds: exported.unknownOriginalSourceIds,
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
@@ -330,6 +354,7 @@ export class Mirror {
       ? { ...read, path: read.path.slice(prefix.length) } : read);
     const { scopedFindings, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
+      closedFindings: metadata.closedFindings,
       reviewPolicyHash: metadata.policy.review_policy_sha256,
       reviewCriteriaHash: metadata.policy.review_policy_criteria_sha256, priorPolicies: metadata.priorPolicies,
       policyDirectiveLine: freshDowngradeDirectiveLine(metadata.policy.review_policy_text),

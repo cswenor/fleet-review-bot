@@ -8,12 +8,13 @@ function settlementInputs(review) {
   const resolved = new Set(review.findings.filter(({ status }) => status === 'resolved').map(({ id }) => id));
   const fixIds = priors.filter(({ id }) => resolved.has(id) && !baselineIds.includes(id) && !policyIds.includes(id))
     .map(({ id }) => id);
-  return { priors, fixIds, policyIds, baselineIds };
+  const withdrawalIds = priors.filter(({ id }) => review.result.withdrawalPaths?.[id]?.length).map(({ id }) => id);
+  return { priors, fixIds, withdrawalIds, policyIds, baselineIds };
 }
 
-function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines, carry }) {
+function score(review, response, thresholds, { fixIds, withdrawalIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines, carry }) {
   return scoreVerdict({ answers: response.answers, thresholds, model: response.model, structuredFindings: review.findings,
-    fixIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines,
+    fixIds, withdrawalIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines,
     freshPolicyReclassifiedIds: carry ? undefined : review.result.freshPolicyReclassifiedIds,
     freshPolicyFallbackIds: carry ? undefined : review.result.freshPolicyFallbackIds });
 }
@@ -57,7 +58,7 @@ export class VerdictService {
       if (typeof this.judgeToken !== 'string' || !this.judgeToken || /\s/u.test(this.judgeToken)) throw new Error('Missing hosted judge credential');
       const thresholds = await this.mirror.thresholds(review.policy.revision);
       const inputs = settlementInputs(review);
-      const { priors, fixIds, policyIds, baselineIds } = inputs;
+      const { priors, fixIds, withdrawalIds, policyIds, baselineIds } = inputs;
       const judgePolicyIds = policyIds.filter((id) => !review.result.freshPolicyReclassifiedIds?.includes(id));
       const policyChanges = judgePolicyIds.length ? await this.mirror.policyChanges(review, judgePolicyIds) : {};
       const options = { secrets: [this.token, this.judgeToken, ...this.secrets], limit: Infinity };
@@ -65,7 +66,7 @@ export class VerdictService {
         trustedPolicy: baselineIds.length ? substantivePolicy(review.policy.review_policy_text) : undefined },
       { ...options, neutralizeMentions: false });
       const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText,
-        priorFindings: priors.filter(({ id }) => fixIds.includes(id)),
+        priorFindings: priors.filter(({ id }) => fixIds.includes(id) || withdrawalIds.includes(id)), withdrawalIds,
         policyPriors: priors.filter(({ id }) => judgePolicyIds.includes(id)),
         baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), ...evidence,
         replies: review.replies, structuredFindings: review.findings, model: thresholds.model });

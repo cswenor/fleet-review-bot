@@ -41,11 +41,12 @@ ${reviewPolicy}
 
 End with exactly one fenced json block, using this schema:
 \`\`\`json
-{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved","resolution_reason":"","stock_replacement":"required for simplicity","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
+{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved|withdrawn","resolution_reason":"","stock_replacement":"required for simplicity","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
 \`\`\`
 Report contract; a report that breaks it cannot pass review:
-- Report each supplied prior blocker exactly once under its prior ID, with status
-  \`still_open\` or \`resolved\`. Use \`id: null\` for new findings. Do not relabel an unresolved
+- Omit IDs listed in \`closedFindings\`. Their cited files have not been proven to
+  change. Report each supplied open prior blocker exactly once under its prior ID,
+  with status \`still_open\`, \`resolved\`, or \`withdrawn\`. Use \`id: null\` for new findings. Do not relabel an unresolved
   blocker to avoid fixing it. If the trusted policy changed the applicable criterion,
   report the reclassified advisory as \`still_open\` and explain the change in
   \`resolution_reason\`, citing the substantive criterion at \`.github/review-policy.md:line\`
@@ -73,6 +74,12 @@ Report contract; a report that breaks it cannot pass review:
   The judge evaluates your cited explanation and trusted policy, not the raw source
   or diff. Unchanged lines alone do not prove the scenario is unchanged. If the
   evidence is insufficient or policy still makes it blocking, keep it \`still_open\`.
+- Withdraw a prior blocker only if counter-evidence proves its earlier claim wrong
+  or its trigger unreachable. Keep its ID and \`severity: "blocking"\`; omit
+  \`baseline_base_line\`. In \`resolution_reason\`, explain why the original scenario
+  fails and cite at least one current, inspected head file and line using
+  \`path:line\` or \`review/head/path:line\`. No unsupported decline, fix claim,
+  or severity change qualifies; a judge verifies the proposed withdrawal.
 - A fix must explain in \`resolution_reason\` how the change addresses the reported
   scenario. Cite the exact changed lines in the affected artifact (code,
   documentation, specification, or configuration): \`repo/relative/path:line\`,

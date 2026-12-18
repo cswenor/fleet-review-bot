@@ -5084,6 +5084,41 @@ function commentFixture(f) {
     created_at: 1000000, commenter: { id: 42, login: 'author' }, due: 1000000, ...overrides });
   return { pr, outcomes, command };
 }
+test('signed waiver delivery survives restart during publication without duplicate reviews or approval', async (t) => {
+  const f = await fixture(t);
+  commentFixture(f);
+  f.store.run("UPDATE findings SET severity='blocking',file='guard.mjs',line=1 WHERE pr=1");
+  const old = f.store.enqueue({ pr: 1, base_ref: 'main', head_sha: sha('c'), due: 0, reason: 'opened' }, 0);
+  f.store.update(old.id, { status: 'publishing' });
+  const secret = 'fixture-waiver-secret';
+  // Defer handling after the signed receipt, simulating a crash before replay.
+  const server = createWebhookServer({ store: f.store, secret, scheduler: { processDelivery: async () => {} } });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const body = JSON.stringify({ action: 'created', repository: { full_name: f.github.repo },
+    issue: { number: 1, pull_request: {} }, comment: { id: 501, body: '/waive F1 Accepted <tradeoff>',
+      created_at: new Date(1000000).toISOString(), user: { id: 1004, login: 'example-owner', type: 'User' } } });
+  const deliver = id => fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+    headers: { 'x-github-event': 'issue_comment', 'x-github-delivery': id,
+      'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
+  assert.equal((await deliver('waive-1')).status, 202);
+  const reopened = new Store(join(f.root, 'state.sqlite'));
+  t.after(() => reopened.close());
+  const scheduler = new Scheduler({ ...f.scheduler, store: reopened });
+  assert.equal(await scheduler.publicationFence(reopened.review(old.id)), false);
+  await scheduler.processDelivery('waive-1');
+  assert.equal(reopened.review(old.id).status, 'cancelled');
+  const replacement = reopened.active(1);
+  assert.equal(replacement.status, 'queued');
+  assert.deepEqual(reopened.findings(1, true), []);
+  assert.equal(reopened.approvalForReview(replacement.id), undefined);
+  assert.equal((await deliver('waive-1')).status, 200);
+  assert.equal((await deliver('waive-redelivered')).status, 202);
+  await scheduler.processDelivery('waive-redelivered');
+  assert.equal(reopened.active(1).id, replacement.id);
+  assert.equal(reopened.findingClosures(1)[0].reason, 'Accepted <tradeoff>');
+});
+
 test('an approver /rereview on another author\'s PR queues immediately', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
   await c.command({ commenter: { id: 1004, login: 'example-owner' } });

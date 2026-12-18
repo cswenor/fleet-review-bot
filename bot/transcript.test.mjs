@@ -315,6 +315,21 @@ test('every successful assistant turn and non-primary model change must be autho
   assert.equal(classify(parseSession(fixture({ fallback: true }))).pass, true);
 });
 
+test('withdrawal requires inspected current-head counter-evidence and never reopens an active closure', () => {
+  const prior = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'src/example.mjs', line: 12,
+    title: 'Missing guard', scenario: 'Caller can bypass guard' };
+  const finding = { ...prior, status: 'withdrawn', resolution_reason: 'The caller cannot bypass src/example.mjs:12.' };
+  const check = (finding, options) => classify(parseSession(fixture({ result: { ...report, findings: [finding] } })),
+    { ...inspectionFixture(['src/example.mjs']), priorFindings: [prior], ...options });
+  assert.deepEqual(check(finding).withdrawalPaths, { F1: ['src/example.mjs'] });
+  for (const resolution_reason of ['Declined.', 'Only review/base/src/example.mjs:12.', 'Unseen src/other.mjs:20.']) {
+    assert.ok(check({ ...finding, resolution_reason }).reasons.includes('prior_findings_incomplete'));
+  }
+  const scoped = check({ ...finding, status: 'still_open' }, { priorFindings: [], closedFindings: [{ id: 'F1' }] });
+  assert.equal(scoped.pass, true);
+  assert.deepEqual(scoped.scopedFindings, []);
+});
+
 test('closure requires each supplied prior finding exactly once with an explicit status and cited resolution', () => {
   const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'src/example.mjs', line: 12,
     title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason: 'Fixed in src/example.mjs:12.' };
