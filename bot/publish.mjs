@@ -5,6 +5,7 @@ import { ownUser } from './approval.mjs';
 import { githubRequestRetryable, githubRequestNotDispatched, githubRequestRejected } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
+import { shadowMeasurementLine } from './shadow-measurements.mjs';
 
 const CHECK_RECONCILE_INTERVAL_MS = 60000;
 const CHECK_RECONCILE_WINDOW_MS = 5 * CHECK_RECONCILE_INTERVAL_MS;
@@ -158,7 +159,7 @@ export class Publisher {
       try {
         check = await this.guarded(guard, () => this.github.request('POST', path, {
           name: REVIEW_CHECK_NAME, head_sha: row.head_sha, external_id: row.check_external_id,
-          ...(completion ?? { status: 'queued',
+          ...(completion ? completion(row) : { status: 'queued',
             output: { title: `codex-review queued · ${row.head_sha.slice(0, 12)}`, summary: 'Review queued.' } }),
         }, guard, reconcilePost ? { onDispatch: markDispatch } : undefined));
         firstPostConfirmed = firstUncertainPost;
@@ -320,9 +321,18 @@ export class Publisher {
       const summary = sanitize(`Advisory measurement only. Verdict: ${decision ?? 'unavailable'}.\n`
         + `Normal review check would conclude: ${conclusion}.${reason ? `\nReason: ${reason}.` : ''}`,
       { secrets: this.secrets });
-      await this.#ensureCheck(row, guard, {
-        status: 'completed', conclusion: 'neutral', completed_at: new Date(this.now()).toISOString(),
-        output: { title: `${REVIEW_CHECK_NAME} · PR #${row.pr} · ${row.head_sha.slice(0, 12)}`, summary },
+      const knownIds = new Set(findings.map(({ id }) => id));
+      const blockingCount = findings.filter(({ severity, status }) => severity === 'blocking' && status !== 'resolved').length
+        + this.store.findings(row.pr, true).filter(({ id }) => !knownIds.has(id)).length;
+      await this.#ensureCheck(row, guard, (attempt) => {
+        const { count } = this.store.get(`SELECT COUNT(*) AS count FROM reviews
+          WHERE pr=? AND id<=? AND check_external_id IS NOT NULL`, attempt.pr, attempt.id);
+        const record = shadowMeasurementLine({ pr: attempt.pr, head_sha: attempt.head_sha,
+          attempt_nonce: attempt.check_external_id, verdict: decision ?? 'unavailable',
+          blocking_finding_count: blockingCount, round_index: count });
+        return { status: 'completed', conclusion: 'neutral', completed_at: new Date(this.now()).toISOString(),
+          output: { title: `${REVIEW_CHECK_NAME} · PR #${attempt.pr} · ${attempt.head_sha.slice(0, 12)}`,
+            summary: `${summary}\n\n${record}` } };
       });
       return conclusion;
     }

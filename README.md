@@ -54,9 +54,22 @@ PR comments or reviews, `app-approval`, or merge-group checks. Do not make the
 shadow check required or switch an existing reviewer with populated state to
 shadow mode. Confirm any aggregate gate ignores the new check and producer
 before enabling it on a live repository.
-If a shadow check submission remains unconfirmed after reconciliation, that
-head is not reviewed again: a late check may still appear. A new head can
-be reviewed normally.
+
+Shadow publication is at-least-once, deduplicated at analysis time. A lost
+POST reply followed by expiry or a PR close/reopen can leave multiple completed
+neutral checks for the same PR head. Every check summary includes a
+`shadow-measurement-v1` JSON line with the PR, head SHA, attempt nonce, verdict,
+unresolved blocking-finding count, and one-based local publication attempt index
+for that PR. The attempt index is not the measured round count.
+
+For each release cohort, gather all `check_runs` for enrolled heads from the
+one repository and pass them as a JSON array to
+`node bot/shadow-measurements.mjs APP_ID < check-runs.json`. It takes the latest
+completed neutral record from that App per `(PR, head SHA)` by completion time,
+breaking ties by check ID. Rounds per PR count distinct measured heads; the
+judged block rate is `block / (approve + block)`, with ambiguous and unavailable
+counts reported separately. Use the retained check IDs for independent
+adjudication and report heads without a measurement separately.
 
 If GitHub rejects the update to a historical cancellation check with HTTP 422,
 the bot starts and processes other checks. `/health` returns 503 and lists the

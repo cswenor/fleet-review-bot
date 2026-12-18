@@ -14,6 +14,7 @@ const { Store } = await import('./store.mjs');
 const { Scheduler } = await import('./scheduler.mjs');
 const { createWebhookServer } = await import('./server.mjs');
 const { REPOSITORY, REVIEW_APP_ID } = await import('./identity.mjs');
+const { collectShadowMeasurements } = await import('./shadow-measurements.mjs');
 
 const head = 'a'.repeat(40);
 function fixture(t) {
@@ -36,8 +37,10 @@ function schedulerFixture(t) {
       if (method === 'GET') return pr;
       await guard();
       options.onDispatch();
-      writes.push(body);
-      throw new Error('github_timeout');
+      const check = { id: writes.length + 1, ...body, app: { id: REVIEW_APP_ID } };
+      writes.push(check);
+      if (writes.length === 1) throw new Error('github_timeout');
+      return check;
     } };
   const publisher = new Publisher({ github, store, now: () => now });
   const scheduler = new Scheduler({ github, publisher, store, now: () => now, mode: 'shadow',
@@ -61,26 +64,46 @@ test('closing a PR during shadow check lookup cancels without stalling serialize
   assert.deepEqual(f.writes, []);
 });
 
-test('expired attempt-one shadow POST cannot trigger a new review on the same head', async t => {
-  const f = schedulerFixture(t);
-  const publish = () => f.scheduler.publishNow(f.store.review(f.row.id), f.review);
-  await assert.rejects(publish(), /queued_check_reconciliation_pending/u);
-  f.advance(3600000);
-  await publish();
-  const failed = f.store.review(f.row.id);
-  assert.deepEqual([failed.attempt, failed.status, failed.reason], [1, 'failed', 'queued_check_unconfirmed']);
-  await f.scheduler.reconcileReview(f.pr);
-  assert.equal(f.store.active(f.row.pr), undefined);
-  assert.equal(await f.scheduler.enqueue({ pr: f.row.pr, head_sha: head, base_ref: 'main', due: 0,
-    reason: 'synchronize' }), null);
-  const replay = f.store.recordRerequest('late-shadow-rerequest', head, 0);
-  assert.equal(await f.scheduler.queueRerequest(f.store.bindRerequest(replay.id, f.row.pr, { verified: true })), false);
-  const newHead = 'b'.repeat(40);
-  f.pr.head.sha = newHead;
-  await f.scheduler.reconcileReview(f.pr);
-  assert.equal(f.store.active(f.row.pr).head_sha, newHead);
-  assert.equal(f.writes.length, 1);
-});
+for (const interruption of ['close/reopen', 'lookup expiry']) {
+  test(`shadow duplicate after ${interruption} is neutral and counts only the latest measurement`, async t => {
+    const f = schedulerFixture(t);
+    const publish = () => f.scheduler.publishNow(f.store.review(f.row.id), f.review);
+    await assert.rejects(publish(), /queued_check_reconciliation_pending/u);
+    f.advance(3600000);
+    if (interruption === 'close/reopen') {
+      f.pr.state = 'closed';
+      await assert.rejects(publish(), /publication_cancelled/u);
+      assert.equal(f.store.review(f.row.id).reason, 'closed');
+      f.pr.state = 'open';
+    } else {
+      await publish();
+      assert.equal(f.store.review(f.row.id).reason, 'queued_check_unconfirmed');
+    }
+    await f.scheduler.reconcileReview(f.pr);
+    const retry = f.store.active(f.row.pr);
+    f.store.update(retry.id, { status: 'publishing' });
+    await f.scheduler.publishNow(f.store.review(retry.id), {
+      ...f.review, verdict: { decision: 'approve' }, findings: [],
+    });
+    const [older, newer] = f.writes;
+    assert.equal(older.conclusion, 'neutral');
+    assert.equal(newer.conclusion, 'neutral');
+    assert.notEqual(newer.external_id, older.external_id);
+    const data = collectShadowMeasurements([
+      newer,
+      { ...newer, id: 3, completed_at: new Date(f.scheduler.now() + 1).toISOString(), app: { id: REVIEW_APP_ID + 1 } },
+      { ...newer, id: 4, completed_at: new Date(f.scheduler.now() + 1).toISOString(), head_sha: 'b'.repeat(40) },
+      older,
+    ], REVIEW_APP_ID);
+    assert.deepEqual(data.counts, { approve: 1, block: 0, ambiguous: 0, unavailable: 0 });
+    assert.equal(data.judged_block_rate, 0);
+    assert.deepEqual(data.rounds_per_pr, { 1: 1 });
+    assert.deepEqual(data.records, [{
+      pr: 1, head_sha: head, attempt_nonce: newer.external_id, verdict: 'approve',
+      blocking_finding_count: 0, round_index: 2, check_id: newer.id, completed_at: newer.completed_at,
+    }]);
+  });
+}
 
 test('publishes the measured blocker only as one final neutral shadow check', async t => {
   const { store, row, review } = fixture(t);
@@ -103,6 +126,9 @@ test('publishes the measured blocker only as one final neutral shadow check', as
   assert.deepEqual(writes.map(({ method, path, body }) => [method, path, body.name, body.head_sha, body.status, body.conclusion]),
     [['POST', `/repos/${REPOSITORY}/check-runs`, 'codex-review-shadow', head, 'completed', 'neutral']]);
   assert.match(writes[0].body.output.summary, /Verdict: block\..*would conclude: failure\./su);
+  const record = JSON.parse(writes[0].body.output.summary.split('shadow-measurement-v1: ')[1]);
+  assert.deepEqual(record, { pr: 1, head_sha: head, attempt_nonce: writes[0].body.external_id,
+    verdict: 'block', blocking_finding_count: 1, round_index: 1 });
 });
 
 test('lost final POST reply adopts the exact shadow receipt after restart, without reposting', async t => {
