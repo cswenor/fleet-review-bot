@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Neutral `codex-review-shadow` checks now report blocking finding IDs, severities, categories, and short redacted titles in `shadow-measurement-v2`. The full count remains available when finding details exceed the summary limit (Fleet TASK-576).
+- Neutral `codex-review-shadow` checks now report blocking finding IDs, severities, categories, and fixed category-based titles in `shadow-measurement-v2`. The full count remains available when finding details exceed the summary limit (Fleet TASK-576).
 
 ## 0.2.14
 

@@ -11,27 +11,30 @@ const CHECK_RECONCILE_WINDOW_MS = 5 * CHECK_RECONCILE_INTERVAL_MS;
 const CHECK_CLEANUP_SCANS = 3;
 const CHECK_CLEANUP_INTERVAL_MS = 300000;
 const SHADOW_SUMMARY_MAX_BYTES = 65000;
-const SHADOW_FINDING_TITLE_LIMIT = 120;
+const SHADOW_FINDING_TITLES = new Map([
+  ['correctness', 'Correctness defect'],
+  ['security', 'Security defect'],
+  ['data_integrity', 'Data integrity defect'],
+  ['contract', 'Contract defect'],
+  ['test', 'Test defect'],
+  ['simplicity', 'Unnecessary complexity'],
+]);
 
-function shadowSummary(prose, record, blockers, secrets) {
+function shadowSummary(prose, record, blockers) {
   const start = `${prose}\n\nshadow-measurement-v2: ${JSON.stringify(record).slice(0, -1)},"blocking_findings":[`;
   const end = '],"blocking_findings_truncated":';
   let remaining = SHADOW_SUMMARY_MAX_BYTES - Buffer.byteLength(start) - `${end}false}`.length;
   const entries = [];
-  for (const { id, severity, category, title } of blockers) {
-    // Redact before extracting one line or clipping a title. Do not copy
-    // scenarios, source locations, suggestions, or backtick-quoted excerpts.
-    const short = sanitize(title, { secrets }).split(/[\r\n\u2028\u2029]/u, 1)[0]
-      .replace(/`+[^`]*(?:`+|$)/gu, '').replace(/\s+/gu, ' ').trim();
-    const entry = JSON.stringify({ id, severity, ...(category && { category }),
-      ...(short && { title: short.length > SHADOW_FINDING_TITLE_LIMIT
-        ? `${short.slice(0, SHADOW_FINDING_TITLE_LIMIT - 1).toWellFormed()}…` : short }) });
+  for (const { id, severity, category } of blockers.values()) {
+    // No reviewer prose or source excerpts in the public finding record.
+    const title = SHADOW_FINDING_TITLES.get(category);
+    const entry = JSON.stringify(title ? { id, severity, category, title } : { id, severity, title: 'Other' });
     const cost = Buffer.byteLength(entry) + Number(entries.length > 0);
     if (cost > remaining) break;
     remaining -= cost;
     entries.push(entry);
   }
-  return `${start}${entries.join(',')}${end}${entries.length < blockers.length}}`;
+  return `${start}${entries.join(',')}${end}${entries.length < blockers.size}}`;
 }
 
 export function rightSideLines(diff) {
@@ -357,20 +360,25 @@ export class Publisher {
         + `Normal review check would conclude: ${conclusion}.${reason ? `\nReason: ${reason}.` : ''}`,
       { secrets: this.secrets, limit: 1024 });
       const knownIds = new Set(findings.map(({ id }) => id));
-      const blockers = findings.filter(({ severity, status }) => severity === 'blocking' && status !== 'resolved');
+      const blockers = new Map();
+      for (const finding of findings) {
+        if (finding.severity === 'blocking' && finding.status !== 'resolved') blockers.set(finding.id, finding);
+      }
       for (const finding of this.store.findings(row.pr, true)) {
-        if (!knownIds.has(finding.id)) blockers.push(finding);
+        // A rejected disposition can restore severity without restoring the
+        // original description. Prefer the open ledger entry for that ID.
+        if (blockers.has(finding.id) || !knownIds.has(finding.id)) blockers.set(finding.id, finding);
       }
       await this.#ensureCheck(row, guard, (attempt) => {
         const { count } = this.store.get(`SELECT COUNT(*) AS count FROM reviews
           WHERE pr=? AND id<=? AND check_external_id IS NOT NULL`, attempt.pr, attempt.id);
         const record = { pr: attempt.pr, head_sha: attempt.head_sha,
           attempt_nonce: attempt.check_external_id, verdict,
-          blocking_finding_count: blockers.length, round_index: count,
+          blocking_finding_count: blockers.size, round_index: count,
           ...(measurementReason && { reason: measurementReason }) };
         return { status: 'completed', conclusion: 'neutral', completed_at: new Date(this.now()).toISOString(),
           output: { title: `${REVIEW_CHECK_NAME} · PR #${attempt.pr} · ${attempt.head_sha.slice(0, 12)}`,
-            summary: shadowSummary(summary, record, blockers, this.secrets) } };
+            summary: shadowSummary(summary, record, blockers) } };
       });
       return conclusion;
     }
