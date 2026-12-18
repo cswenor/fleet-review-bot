@@ -287,6 +287,11 @@ A review that uses this opt-in cannot be carried forward or become the baseline
 for a partial review.
 Independent review, CI, hold and exact-head App approval requirements still apply.
 
+If GitHub's response to creating a replacement review's check is lost, the bot
+keeps that review queued and retries the lookup, including after a restart. An
+empty lookup does not authorize another create. If the check never appears,
+push a new head to supersede the uncertain review.
+
 **Use a distinct head commit for each open PR.** GitHub's `codex-review` check
 belongs to the commit, not the PR. If two open PRs share a head SHA, a newer
 check from either PR can supersede the other PR's result. A green check alone

@@ -508,8 +508,9 @@ export class Scheduler {
       if (!await this.executionFence(row)) throw new Error('publication_cancelled');
     }); }
     catch (error) {
-      if (error.message === 'publication_cancelled') return this.store.review(row.id);
-      throw error;
+      if (error.code === 'queued_check_reconciliation_pending') this.deferStart(row, error);
+      else if (error.message !== 'publication_cancelled') throw error;
+      return this.store.review(row.id);
     }
   }
   async commentRereview(operation) {

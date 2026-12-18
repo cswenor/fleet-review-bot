@@ -2,10 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { ownUser } from './approval.mjs';
-import { githubRequestRetryable, githubRequestNotDispatched } from './github-app.mjs';
+import { githubRequestRetryable, githubRequestNotDispatched, githubRequestRejected } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
+const CHECK_RECONCILE_INTERVAL_MS = 60000;
 const CHECK_CLEANUP_SCANS = 3;
 const CHECK_CLEANUP_INTERVAL_MS = 300000;
 
@@ -41,11 +42,27 @@ export class Publisher {
     await guard();
     return result;
   }
-  async findCheck(row, guard = async () => {}) {
+  async findCheck(row, guard = async () => {}, all = false) {
     if (!row.check_external_id) return undefined;
-    const checks = await this.guarded(guard, () => this.github.paginate(`/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?check_name=codex-review&app_id=${this.github.appId ?? REVIEW_APP_ID}`, 'check_runs', guard));
-    return checks.find((check) => check.app?.id === Number(this.github.appId ?? REVIEW_APP_ID)
+    const appId = Number(this.github.appId ?? REVIEW_APP_ID);
+    const path = `/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?check_name=codex-review&app_id=${appId}`;
+    const checks = await this.guarded(guard, () => this.github.paginate(all ? `${path}&filter=all` : path, 'check_runs', guard));
+    return checks.find((check) => check.app?.id === appId && (!all || check.name === 'codex-review')
       && check.head_sha === row.head_sha && check.external_id === row.check_external_id);
+  }
+  async #reconcileQueued(row, guard, cause) {
+    try {
+      const check = await this.findCheck(row, guard, true);
+      if (check) return check;
+    } catch (error) {
+      if (error.message === 'publication_cancelled') throw error;
+      cause = error;
+    }
+    // A listing miss (or read failure) doesn't prove a dispatched POST failed.
+    throw Object.assign(new Error('queued_check_reconciliation_pending', { cause }), {
+      code: 'queued_check_reconciliation_pending',
+      retryAt: Math.max(this.now() + CHECK_RECONCILE_INTERVAL_MS, cause?.retryAt ?? 0),
+    });
   }
   async settleOrphanedChecks(row, allowed) {
     const guard = () => {
@@ -109,26 +126,43 @@ export class Publisher {
       this.store.update(row.id, { check_external_id });
       row = { ...row, check_external_id };
     }
-    let check = await this.findCheck(row, guard);
+    const replacement = row.attempt > 1;
+    const firstUncertainPost = row.check_cleanup_scans == null;
+    let check = replacement && !firstUncertainPost
+      ? await this.#reconcileQueued(row, guard)
+      : await this.findCheck(row, guard);
     let firstPostConfirmed = false;
     if (!check) {
-      const firstUncertainPost = row.check_cleanup_scans == null;
-      // Persist before the POST: a lost response or process exit cannot prove
-      // that GitHub did not create a run for this nonce.
-      if (firstUncertainPost) this.store.update(row.id, { check_cleanup_scans: CHECK_CLEANUP_SCANS, check_cleanup_at: 0 });
+      const path = `/repos/${this.github.repo}/check-runs`;
+      let dispatched = false;
+      const markDispatch = () => {
+        if (firstUncertainPost) this.store.update(row.id, { check_cleanup_scans: CHECK_CLEANUP_SCANS, check_cleanup_at: 0 });
+        dispatched = true;
+      };
+      // For a replacement, set the existing durable cleanup marker at the
+      // wire boundary, after local admission and before GitHub can accept it.
+      if (!replacement) markDispatch();
       try {
-        check = await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/check-runs`, {
+        check = await this.guarded(guard, () => this.github.request('POST', path, {
           name: 'codex-review', head_sha: row.head_sha, status: 'queued', external_id: row.check_external_id,
-          output: { title: `codex-review queued · ${row.head_sha.slice(0, 12)}`, summary: 'Review queued.' } }, guard));
+          output: { title: `codex-review queued · ${row.head_sha.slice(0, 12)}`, summary: 'Review queued.' } },
+        guard, replacement ? { onDispatch: markDispatch } : undefined));
         firstPostConfirmed = firstUncertainPost;
       } catch (error) {
-        if (githubRequestNotDispatched(error, 'POST', `/repos/${this.github.repo}/check-runs`)) {
+        if (!dispatched) throw error;
+        const status = error.github?.status;
+        if (githubRequestNotDispatched(error, 'POST', path)
+          || (replacement && status >= 400 && status < 500 && status !== 408
+            && githubRequestRejected(error, 'POST', path, status))) {
           if (firstUncertainPost) this.store.update(row.id, { check_cleanup_scans: null, check_cleanup_at: null });
           throw error;
         }
         // A cancellation may race an accepted POST. Read-only adoption retains
         // its exact identity so cancellation can terminalize it after this lease.
-        check = await this.findCheck(row, error.message === 'publication_cancelled' ? undefined : guard);
+        const cancelled = error.message === 'publication_cancelled';
+        check = replacement && !cancelled
+          ? await this.#reconcileQueued(row, guard, error)
+          : await this.findCheck(row, cancelled ? undefined : guard, replacement);
         if (!check) throw error;
         current();
         this.store.update(row.id, { check_run_id: check.id });
