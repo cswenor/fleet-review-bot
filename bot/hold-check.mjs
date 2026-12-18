@@ -103,7 +103,7 @@ function snapshot(members) {
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
   signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, settleGroup = (resolve) => resolve(),
-  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure, onEvaluationFailure }) {
+  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -396,7 +396,6 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
     await status(target, 'success', 'Live hold, draft, and Gate checks passed');
     return true;
   } catch (error) {
-    onEvaluationFailure?.(error);
     // No errors, ref names, PR content, or other unchecked data cross this boundary.
     const diagnostic = group && typeof target === 'string' ? {
       stage, reason, group_head: target,

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createPrivateKey, createSign } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { performance } from 'node:perf_hooks';
@@ -15,12 +16,14 @@ export function githubRequestNotDispatched(error, method, path) {
   return Boolean(request && request.method === method && request.path === path && request.notDispatched === true);
 }
 
-export function githubRequestLocallyDeferred(error, method, path) {
-  const request = requestDispatch.get(error);
-  return request?.notDispatched === true
-    && (method === undefined || (request.method === method && request.path === path))
-    && (error.code === 'github_rate_limited' || (error.code === 'github_budget_deferred'
-      && error.reason !== 'github_budget_accounting_unavailable'));
+const requestOutcomes = new AsyncLocalStorage();
+export function withGitHubRequestOutcomes(observe, run) {
+  return requestOutcomes.run(observe, run);
+}
+
+function retryableAdmissionRefusal(error) {
+  return error?.code === 'github_rate_limited' || (error?.code === 'github_budget_deferred'
+    && error.reason !== 'github_budget_accounting_unavailable');
 }
 
 export function githubRequestRejected(error, method, path, status) {
@@ -270,6 +273,28 @@ export class GitHubApp {
     return this.tokenPromise;
   }
   async request(method, path, body, guard = async () => {}, options = {}) {
+    const observe = requestOutcomes.getStore();
+    const pending = this.#request(method, path, body, guard, options);
+    if (!observe) return pending;
+
+    try {
+      const result = await pending;
+      observe('completed');
+      return result;
+    } catch (error) {
+      // Classify the completed logical call before a fallback can replace its
+      // error. Refusal after a wire attempt is not a no-wire deferral.
+      const request = requestDispatch.get(error);
+      if (remoteFailure(request) || (request?.notDispatched === false && retryableAdmissionRefusal(error))) {
+        observe('dispatched_failure');
+      } else if (request?.notDispatched === true && retryableAdmissionRefusal(error)) {
+        observe('locally_deferred');
+      } else observe('other_failure');
+      throw error;
+    }
+  }
+
+  #request(method, path, body, guard, options) {
     const priority = githubPriority() ?? (options.informational === true ? 'presentation' : 'review');
     return withGitHubPriority(priority, async () => {
       recordLogicalRequest({ appId: this.appId, method });

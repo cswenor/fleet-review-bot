@@ -3015,6 +3015,94 @@ test('bound synchronize caps dispatched approval 429s while its terminal check i
   assert.equal(f.store.active(pr.number), undefined);
 });
 
+test('bound replay accounts for wire and no-wire failures at each GitHub step', async (t) => {
+  const cases = [
+    { name: 'approval PR GET', method: 'GET', suffix: '/pulls/1', held: true },
+    { name: 'approval reviews GET', method: 'GET', suffix: '/pulls/1/reviews', held: true },
+    { name: 'approval denial PATCH', method: 'PATCH', suffix: '/check-runs/700', held: true },
+    { name: 'admission PR GET', method: 'GET', suffix: '/pulls/1' },
+    { name: 'superseded review terminal PATCH', method: 'PATCH', suffix: '/check-runs/701', supersede: true },
+    { name: 'queued check POST', method: 'POST', suffix: '/check-runs' },
+  ];
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  for (const step of cases) for (const wire of [false, true]) {
+    await t.test(`${step.name}: ${wire ? 'returned 429' : 'local reserve refusal'}`, async (t) => {
+      const f = await fixture(t, { mergeLaneEnabled: false });
+      const { pr } = nativeApprovalFixture(f);
+      Object.assign(pr, { body: '', labels: [] });
+      const now = f.scheduler.now;
+      const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
+        attempt: 2, reason: 'runner_lost', due: now() }, now());
+      f.store.update(lost.id, { status: 'failed', reason: 'runner_lost_terminal_pending' });
+      f.store.receiveDelivery('bound', 'pull_request', minimalPayload({
+        action: 'synchronize', repository: { full_name: f.github.repo }, pull_request: pr,
+      }), now());
+
+      if (!step.held) {
+        await f.scheduler.processDelivery('bound');
+        f.store.update(lost.id, { reason: 'runner_lost' });
+      }
+      if (step.supersede) {
+        const old = f.store.enqueue({ pr: pr.number, head_sha: sha('b'), base_ref: 'main',
+          reason: 'synchronize', due: now() }, now());
+        f.store.update(old.id, { check_run_id: 701 });
+      }
+      if (step.held) f.store.run(`INSERT INTO approval_gate_heads(app_id,repo,head_sha,check_run_id,conclusion,origin)
+        VALUES(?,?,?,700,'success','ordinary')`, f.github.appId, f.github.repo, pr.head.sha);
+
+      const budget = new GitHubBudget({ store: f.store, scope: 'bound-steps', now });
+      const target = `/repos/${f.github.repo}${step.suffix}`;
+      let targeted = false, wireCalls = 0;
+      const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, privateKey, now, budget,
+        fetchImpl: async (url, { method, body }) => {
+          const path = new URL(url).pathname;
+          if (method === step.method && path === target) {
+            wireCalls++;
+            return Response.json({}, { status: 429, headers: { 'Retry-After': '60' } });
+          }
+          if (path === `/repos/${f.github.repo}/pulls/1`) return Response.json(pr);
+          if (path.endsWith('/pulls/1/reviews')) return Response.json([]);
+          if (path === '/graphql') return Response.json({ data: { repository: { mergeQueue: null } } });
+          if (path.startsWith('/users/')) return Response.json({ ...botUser, html_url: 'https://github.com/apps/example-review' });
+          if (path.endsWith(`/commits/${pr.head.sha}/check-runs`)) return Response.json({ check_runs: [] });
+          if (path === `/repos/${f.github.repo}/check-runs/700`) {
+            return Response.json({ ...JSON.parse(body), id: 700, head_sha: pr.head.sha, app: { id: github.appId } });
+          }
+          throw new Error(`Unexpected fixture request: ${method} ${path}`);
+        } });
+      github.cachedToken = { token: 'fixture-token', expiresAt: now() + 3600000 };
+      const request = github.request.bind(github);
+      github.request = (method, path, body, guard, options) => {
+        if (method !== step.method || path.split('?')[0] !== target) return request(method, path, body, guard, options);
+        targeted = true;
+        if (wire) return request(method, path, body, guard, options);
+        return request(method, path, body, async (phase) => {
+          await guard?.(phase);
+          if (phase === 'before_send') budget.settle(budget.reserve('review'), { headers: new Headers({
+            'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '1',
+            'x-ratelimit-reset': String((now() + 60000) / 1000),
+          }) });
+        }, options);
+      };
+      Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store, now }),
+        approvalGate: step.held ? new ApprovalGate({ github, store: f.store, now,
+          reviewer: { ...botUser, html_url: 'https://github.com/apps/example-review' } }) : undefined });
+      f.setNow(now() + 15000);
+      if (step.held) await Promise.allSettled([f.scheduler.processDelivery('bound')]);
+      else await f.scheduler.retryReceivedNow();
+
+      assert.equal(targeted, true, 'the selected production call was reached');
+      assert.equal(wireCalls, Number(wire));
+      const delivery = f.store.get("SELECT state,attempts,terminal_review_id,held_approval_done FROM deliveries WHERE id='bound'");
+      assert.deepEqual([delivery.state, delivery.attempts, delivery.terminal_review_id], ['received', Number(wire), lost.id]);
+      if (step.held) {
+        assert.equal(delivery.held_approval_done, 0);
+        assert.equal(f.store.active(pr.number), undefined);
+      }
+    });
+  }
+});
+
 const botUser = { id: 1002, login: 'example-review[bot]', type: 'Bot' };
 function nativeApprovalFixture(f) {
   const calls = [], reviews = [];

@@ -15,7 +15,7 @@ import { withReconcileMetrics, withRequestPhase, withoutRequestMetrics } from '.
 import { invalidateInformational } from './informational-cache.mjs';
 import { prepareInOrder } from './read-preparation.mjs';
 import { withGitHubPriority, withGitHubReplayBudget } from './github-budget.mjs';
-import { githubRequestLocallyDeferred, githubRequestRejected } from './github-app.mjs';
+import { githubRequestRejected, withGitHubRequestOutcomes } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
@@ -379,24 +379,37 @@ export class Scheduler {
     // Age retries independently of the attempt counter. A local deferral or
     // terminal wait is free; a failed approval evaluation still spends a retry.
     this.store.run('UPDATE deliveries SET updated_at=? WHERE id=?', this.now(), delivery.id);
-    try {
-      this.dirtyDelivery(delivery.event, payload);
-      if (await this.approvalGate?.delivery(delivery.event, payload, () => {}, { boundSynchronize: true }) === false) return 'deferred';
-      if (held) {
-        this.store.run('UPDATE deliveries SET held_approval_done=1 WHERE id=?', delivery.id);
-        return 'deferred';
+    let locallyDeferred = false;
+    let dispatchedFailure = false;
+    const observe = (outcome) => {
+      // Each request is an accounting step, including fallback calls. A
+      // locally refused fallback cannot make an earlier wire failure free.
+      if (outcome === 'locally_deferred') locallyDeferred = true;
+      if (outcome === 'dispatched_failure') dispatchedFailure = true;
+    };
+    return withGitHubRequestOutcomes(observe, async () => {
+      try {
+        this.dirtyDelivery(delivery.event, payload);
+        const approval = await this.approvalGate?.delivery(delivery.event, payload);
+        if (dispatchedFailure) charge();
+        if (dispatchedFailure || locallyDeferred || approval === false) return 'deferred';
+        if (held) {
+          this.store.run('UPDATE deliveries SET held_approval_done=1 WHERE id=?', delivery.id);
+          return 'deferred';
+        }
+        const operation = this.mode !== 'off' && this.deliveryOperations(delivery.event, payload, { now: this.now() })
+          .find(item => item.reason === 'synchronize');
+        if (!operation) return 'consumed';
+        operation.afterTerminalReviewId = terminalReviewId;
+        const outcome = await withRequestPhase('deliveries', operation.pr, () => this.apply(operation));
+        if (dispatchedFailure || (!locallyDeferred && outcome !== 'deferred')) charge();
+        return dispatchedFailure || locallyDeferred ? 'deferred' : outcome;
+      } catch (error) {
+        if (!dispatchedFailure && locallyDeferred) return 'deferred';
+        charge();
+        throw error;
       }
-      const operation = this.mode !== 'off' && this.deliveryOperations(delivery.event, payload, { now: this.now() })
-        .find(item => item.reason === 'synchronize');
-      if (!operation) return 'consumed';
-      operation.afterTerminalReviewId = terminalReviewId;
-      const outcome = await withRequestPhase('deliveries', operation.pr, () => this.apply(operation));
-      if (outcome !== 'deferred') charge();
-      return outcome;
-    } catch (error) {
-      charge();
-      throw error;
-    }
+    });
   }
   #pendingSynchronizeTerminal(pr, head) {
     // A newer failed review does not settle an outstanding terminal check.
@@ -457,15 +470,7 @@ export class Scheduler {
     }
     if (operation.type === 'enqueue') {
       if (operation.reason === 'synchronize') {
-        let pr;
-        try {
-          pr = await this.#readReviewPr(operation.pr);
-        } catch (error) {
-          if (bound && githubRequestLocallyDeferred(error, 'GET', `/repos/${this.github.repo}/pulls/${operation.pr}`)) {
-            return 'deferred';
-          }
-          throw error;
-        }
+        const pr = await this.#readReviewPr(operation.pr);
         if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main'
           || pr.head?.repo?.full_name !== this.github.repo || pr.head.sha !== operation.head_sha) return bound ? 'consumed' : undefined;
       }

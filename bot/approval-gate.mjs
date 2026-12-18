@@ -1,6 +1,6 @@
 import { REVIEW_BOT } from './identity.mjs';
 import { githubPriority, withGitHubPriority } from './github-budget.mjs';
-import { githubRequestLocallyDeferred, githubRequestNotDispatched } from './github-app.mjs';
+import { githubRequestNotDispatched } from './github-app.mjs';
 import { inspectPull, isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -262,13 +262,12 @@ export class ApprovalGate {
 
   async evaluate(eventName, payload, {
     noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, onHeadVerified, onInitialListFailure,
-    onEvaluationFailure,
   } = {}) {
     let failed = false;
     let groupVerified = false;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
-    const pass = await runHoldCheck({ github: this.adapter, onInitialListFailure, onEvaluationFailure,
+    const pass = await runHoldCheck({ github: this.adapter, onInitialListFailure,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       isKnownSyntheticHead: (sha) => this.#protectsSyntheticHead(sha),
@@ -336,7 +335,7 @@ export class ApprovalGate {
       && (isDismissal(event, payload) || isHoldAddition(event, payload));
   }
 
-  async delivery(event, payload, chargeAttempt, { boundSynchronize = false } = {}) {
+  async delivery(event, payload, chargeRevocationAttempt) {
     if (payload.repository?.full_name !== this.github.repo) return;
     let number;
     let head = payload.pull_request?.head?.sha;
@@ -345,7 +344,6 @@ export class ApprovalGate {
     let unapprovedPull;
     let changedHead;
     let receiptRevocationError;
-    let evaluationDeferred = false;
     const noteChangedHead = (sha) => {
       changedHead = sha;
       this.#observeReplacement(sha);
@@ -373,15 +371,14 @@ export class ApprovalGate {
         const path = `${this.base}/pulls/${number}`;
         let pr;
         try {
-          pr = await this.github.request('GET', path, undefined, undefined, { onDispatch: chargeAttempt });
+          pr = await this.github.request('GET', path, undefined, undefined, { onDispatch: chargeRevocationAttempt });
         } catch (error) {
           // Classify only the first live lookup, before fallback can replace its error.
-          if ((chargeAttempt && githubRequestNotDispatched(error, 'GET', path)
-            && (error.serverBackoff || error.code === 'github_rate_limited'))
-            || (boundSynchronize && githubRequestLocallyDeferred(error, 'GET', path))) return false;
+          if (chargeRevocationAttempt && githubRequestNotDispatched(error, 'GET', path)
+            && (error.serverBackoff || error.code === 'github_rate_limited')) return false;
           throw error;
         }
-        chargeAttempt?.();
+        chargeRevocationAttempt?.();
         if (nativeAction && pr?.number !== number) throw new Error('Mismatched approval-gate PR identity');
         head = pr?.head?.sha ?? head;
         if (pr.state === 'open') {
@@ -396,26 +393,17 @@ export class ApprovalGate {
               blockedPull = true;
             } } : undefined,
             onPullHeadChanged: noteChangedHead,
-            onEvaluationFailure: boundSynchronize ? (error) => {
-              // Capture the primary failure before denial or revocation can replace it.
-              evaluationDeferred = githubRequestLocallyDeferred(error);
-            } : undefined,
           });
         }
       }
     } catch (error) {
-      chargeAttempt?.(); // Ordinary failures still count before fallback runs.
-      try {
-        if (event === 'merge_group') {
-          await this.revokeKnown([payload.merge_group?.head_sha].filter((sha) => SHA.test(sha)), 'unverified_synthetic');
-        } else {
-          await this.revokeKnown(this.affectedPull(number, head));
-        }
-      } catch (revocationError) {
-        if (!evaluationDeferred) throw revocationError;
-        receiptRevocationError = revocationError;
+      chargeRevocationAttempt?.(); // Ordinary failures still count before fallback runs.
+      if (event === 'merge_group') {
+        await this.revokeKnown([payload.merge_group?.head_sha].filter((sha) => SHA.test(sha)), 'unverified_synthetic');
+      } else {
+        await this.revokeKnown(this.affectedPull(number, head));
       }
-      if (!evaluationDeferred) throw error;
+      throw error;
     } finally {
       if (blockedPull || changedHead) {
         const nativeDenial = nativeDeniedHead !== undefined;
@@ -473,10 +461,6 @@ export class ApprovalGate {
           receiptRevocationError ??= error;
         }
       }
-    }
-    if (evaluationDeferred) {
-      if (receiptRevocationError) recordReceiptError(receiptRevocationError, true);
-      return false;
     }
     if (receiptRevocationError) throw receiptRevocationError;
   }
