@@ -3023,10 +3023,11 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
     { name: 'admission PR GET', method: 'GET', suffix: '/pulls/1' },
     { name: 'superseded review terminal PATCH', method: 'PATCH', suffix: '/check-runs/701', supersede: true },
     { name: 'queued check POST', method: 'POST', suffix: '/check-runs' },
+    { name: 'queued check POST before a locally refused guard GET', method: 'POST', suffix: '/check-runs', status: 503 },
   ];
   const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
-  for (const step of cases) for (const wire of [false, true]) {
-    await t.test(`${step.name}: ${wire ? 'returned 429' : 'local reserve refusal'}`, async (t) => {
+  for (const step of cases) for (const wire of step.status ? [true] : [false, true]) {
+    await t.test(`${step.name}: ${wire ? `returned ${step.status ?? 429}` : 'local reserve refusal'}`, async (t) => {
       const f = await fixture(t, { mergeLaneEnabled: false });
       const { pr } = nativeApprovalFixture(f);
       Object.assign(pr, { body: '', labels: [] });
@@ -3052,14 +3053,15 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
 
       const budget = new GitHubBudget({ store: f.store, scope: 'bound-steps', now });
       const target = `/repos/${f.github.repo}${step.suffix}`;
-      let targeted = false, wireCalls = 0;
+      let targeted = false, wireCalls = 0, laterGuardReads = 0;
       const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, privateKey, now, budget,
         fetchImpl: async (url, { method, body }) => {
           const path = new URL(url).pathname;
           if (method === step.method && path === target) {
             wireCalls++;
-            return Response.json({}, { status: 429, headers: { 'Retry-After': '60' } });
+            return Response.json({}, { status: step.status ?? 429, headers: { 'Retry-After': '60' } });
           }
+          if (step.status && wireCalls && path.endsWith('/pulls/1')) assert.fail('guard GET escaped shared Retry-After');
           if (path === `/repos/${f.github.repo}/pulls/1`) return Response.json(pr);
           if (path.endsWith('/pulls/1/reviews')) return Response.json([]);
           if (path === '/graphql') return Response.json({ data: { repository: { mergeQueue: null } } });
@@ -3073,6 +3075,12 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
       github.cachedToken = { token: 'fixture-token', expiresAt: now() + 3600000 };
       const request = github.request.bind(github);
       github.request = (method, path, body, guard, options) => {
+        if (step.status && wireCalls && method === 'GET' && path.endsWith('/pulls/1')) {
+          return request(method, path, body, guard, options).catch(error => {
+            if (error.serverBackoff) laterGuardReads++;
+            throw error;
+          });
+        }
         if (method !== step.method || path.split('?')[0] !== target) return request(method, path, body, guard, options);
         targeted = true;
         if (wire) return request(method, path, body, guard, options);
@@ -3093,6 +3101,7 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
 
       assert.equal(targeted, true, 'the selected production call was reached');
       assert.equal(wireCalls, Number(wire));
+      if (step.status) assert.ok(laterGuardReads > 0, 'the POST response caused a no-wire guard GET refusal');
       const delivery = f.store.get("SELECT state,attempts,terminal_review_id,held_approval_done FROM deliveries WHERE id='bound'");
       assert.deepEqual([delivery.state, delivery.attempts, delivery.terminal_review_id], ['received', Number(wire), lost.id]);
       if (step.held) {
@@ -3100,6 +3109,63 @@ test('bound replay accounts for wire and no-wire failures at each GitHub step', 
         assert.equal(f.store.active(pr.number), undefined);
       }
     });
+  }
+});
+
+test('a restarted scheduler sees the retry charged before approval fallback returns', async (t) => {
+  const f = await fixture(t);
+  const { pr } = nativeApprovalFixture(f);
+  const now = f.scheduler.now;
+  const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
+    attempt: 2, reason: 'runner_lost', due: now() }, now());
+  f.store.update(lost.id, { status: 'failed', reason: 'runner_lost_terminal_pending' });
+  f.store.receiveDelivery('bound', 'pull_request', minimalPayload({
+    action: 'synchronize', repository: { full_name: f.github.repo }, pull_request: pr,
+  }), now());
+  f.store.run("UPDATE deliveries SET attempts=2 WHERE id='bound'");
+  f.store.run(`INSERT INTO approval_gate_heads(app_id,repo,head_sha,check_run_id,conclusion,origin)
+    VALUES(?,?,?,700,'success','ordinary')`, f.github.appId, f.github.repo, pr.head.sha);
+
+  const fallbackStarted = Promise.withResolvers(), releaseFallback = Promise.withResolvers();
+  let failedReads = 0, restartedReads = 0;
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const app = (fetchImpl) => {
+    const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, privateKey, now, fetchImpl, sleep: async () => {} });
+    github.cachedToken = { token: 'fixture-token', expiresAt: now() + 3600000 };
+    return github;
+  };
+  const github = app(async (url, { method, body }) => {
+    if (method === 'GET') {
+      assert.equal(new URL(url).pathname, `/repos/${f.github.repo}/pulls/1`);
+      failedReads++;
+      return Response.json({}, { status: 502 });
+    }
+    assert.equal(method, 'PATCH');
+    assert.equal(new URL(url).pathname, `/repos/${f.github.repo}/check-runs/700`);
+    fallbackStarted.resolve();
+    await releaseFallback.promise;
+    return Response.json({ ...JSON.parse(body), id: 700, head_sha: pr.head.sha, app: { id: github.appId } });
+  });
+  const makeGate = (client, store) => new ApprovalGate({ github: client, store, now });
+  Object.assign(f.scheduler, { github, approvalGate: makeGate(github, f.store) });
+  const first = f.scheduler.processDelivery('bound').catch(error => error);
+  try {
+    await Promise.race([fallbackStarted.promise, first.then(() => assert.fail('approval fallback did not block'))]);
+    assert.equal(failedReads, 3, 'the primary logical GET exhausted its transport retries');
+
+    const reopened = new Store(join(f.root, 'state.sqlite'));
+    t.after(() => reopened.close());
+    const nextGitHub = app(async () => { restartedReads++; return Response.json({ ...pr, state: 'closed' }); });
+    const restarted = new Scheduler({ store: reopened, github: nextGitHub, now, concurrency: 0,
+      publisher: f.scheduler.publisher, approvalGate: makeGate(nextGitHub, reopened) });
+    f.setNow(now() + 15000);
+    await restarted.retryReceivedNow();
+    const delivery = reopened.get("SELECT state,attempts,terminal_review_id FROM deliveries WHERE id='bound'");
+    assert.deepEqual([delivery.state, delivery.attempts, delivery.terminal_review_id, restartedReads],
+      ['received', 3, lost.id, 0], 'the fresh scheduler must not reissue the exhausted GET');
+  } finally {
+    releaseFallback.resolve();
+    await first;
   }
 });
 

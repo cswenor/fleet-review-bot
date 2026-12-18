@@ -387,13 +387,15 @@ export class Scheduler {
       // Each request is an accounting step, including fallback calls. A
       // locally refused fallback cannot make an earlier wire failure free.
       if (outcome === 'locally_deferred') locallyDeferred = true;
-      if (outcome === 'dispatched_failure') dispatchedFailure = true;
+      if (outcome === 'dispatched_failure') {
+        charge();
+        dispatchedFailure = true;
+      }
     };
     return withGitHubRequestOutcomes(observe, async () => {
       try {
         this.dirtyDelivery(delivery.event, payload);
         const approval = await this.approvalGate?.delivery(delivery.event, payload);
-        if (dispatchedFailure) charge();
         if (dispatchedFailure || locallyDeferred || approval === false) return 'deferred';
         if (held) {
           this.store.run('UPDATE deliveries SET held_approval_done=1 WHERE id=?', delivery.id);
@@ -404,8 +406,9 @@ export class Scheduler {
         if (!operation) return 'consumed';
         operation.afterTerminalReviewId = terminalReviewId;
         const outcome = await withRequestPhase('deliveries', operation.pr, () => this.apply(operation));
-        if (dispatchedFailure || (!locallyDeferred && outcome !== 'deferred')) charge();
-        return dispatchedFailure || locallyDeferred ? 'deferred' : outcome;
+        if (dispatchedFailure || locallyDeferred) return 'deferred';
+        if (outcome !== 'deferred') charge();
+        return outcome;
       } catch (error) {
         if (!dispatchedFailure && locallyDeferred) return 'deferred';
         charge();

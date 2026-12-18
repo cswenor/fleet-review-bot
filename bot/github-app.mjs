@@ -166,6 +166,7 @@ export class GitHubApp {
   }
   async send(method, path, body, token, guard = async () => {}, logicalRecorded = false, informational = null, onDispatch,
     receiptRevocation = false, retryServerErrors = true) {
+    const observe = requestOutcomes.getStore();
     if (!logicalRecorded) recordLogicalRequest({ appId: this.appId, method });
     if (!path.startsWith('/') || path.startsWith('//')) throw new Error('GitHub path must be relative');
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -193,7 +194,10 @@ export class GitHubApp {
         if (error && typeof error === 'object') requestDispatch.delete(error);
         this.settleBudget(receipt);
         finish({ latencyMs: Math.max(0, metricTime() - started), outcome: signal.aborted ? 'timeout' : 'transport_error' });
-        if (dispatched) throw transportFailure(error, method, path, signal);
+        if (dispatched) {
+          observe?.('dispatched_failure');
+          throw transportFailure(error, method, path, signal);
+        }
         throw error;
       }
       latencyMs += Math.max(0, metricTime() - started);
@@ -213,7 +217,10 @@ export class GitHubApp {
               result = informational.representation();
             } else {
               try { result = response.status === 204 ? null : await response.json(); }
-              catch (error) { throw transportFailure(error, method, path, signal); }
+              catch (error) {
+                observe?.('dispatched_failure');
+                throw transportFailure(error, method, path, signal);
+              }
             }
           }
           finally { latencyMs += Math.max(0, metricTime() - started); }
@@ -239,21 +246,33 @@ export class GitHubApp {
         else {
           // A received PATCH 422 is proven even without its diagnostic body.
           const status = method === 'PATCH' && response.status === 422 ? 422 : undefined;
+          observe?.('dispatched_failure');
           throw transportFailure(error, method, path, signal, status);
         }
       }
       latencyMs += Math.max(0, metricTime() - started);
       finish({ status: response.status, latencyMs, outcome: 'http_error' });
       const failure = this.failure(method, path, response, detail, token);
-      if (!['GET', 'PATCH'].includes(method) && response.status >= 400 && response.status < 500) {
-        // A received mutation rejection remains conclusive even if authorization changed.
+      const retries = retryServerErrors && !failure.retryAt && ['GET', 'PATCH'].includes(method)
+        && response.status >= 500 && attempt < 2;
+      if (!retries) {
+        // Record the terminal wire outcome before a downstream guard can
+        // reject with its own local error or start asynchronous fallback.
+        observe?.('dispatched_failure');
+        if (['GET', 'PATCH'].includes(method) || response.status < 400 || response.status >= 500) {
+          await requestGuard(guard, undefined, method, path);
+        }
         throw failure;
       }
-      await requestGuard(guard, undefined, method, path);
-      // Rate windows never sleep on the serialized publication/lane queue.
-      if (!retryServerErrors || failure.retryAt || !['GET', 'PATCH'].includes(method) || response.status < 500 || attempt === 2) throw failure;
-      await this.sleep(attempt === 0 ? 1000 : 3000);
-      await requestGuard(guard, undefined, method, path);
+      try {
+        await requestGuard(guard, undefined, method, path);
+        await this.sleep(attempt === 0 ? 1000 : 3000);
+        await requestGuard(guard, undefined, method, path);
+      } catch (error) {
+        // A guard aborted the internal retry, making the last wire failure final.
+        observe?.('dispatched_failure');
+        throw error;
+      }
     }
   }
   cachedInstallationToken() {
