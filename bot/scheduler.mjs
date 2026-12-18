@@ -40,6 +40,8 @@ class PriorityDiscoveryUnavailable extends Error {
   }
 }
 
+class QueuedPrReadDeferred extends Error {}
+
 class SchedulerTickFailure extends Error {
   constructor(stage, cause) {
     super(cause?.message ?? 'scheduler_tick_failed', { cause });
@@ -509,10 +511,28 @@ export class Scheduler {
     if (blocked()) return null;
     return this.#publishQueuedCheck(this.store.enqueue(operation, this.now()));
   }
+  async #queueWithExecutionGuard(row) {
+    let firstReplacementGuard = row.attempt > 1;
+    const onReadFailure = error => {
+      if (githubRequestRejected(error, 'GET', `/repos/${this.github.repo}/pulls/${row.pr}`, 404)) return { state: 'closed' };
+      // Persist backoff before the shared lease rejects. Joiners never run
+      // their own guard when the owner's first read fails.
+      this.deferStart(row, error, error.retryAt ?? this.now() + 60000);
+      throw new QueuedPrReadDeferred('queued_pr_read_deferred');
+    };
+    try {
+      return await this.publisher.queued(row, async () => {
+        const handleReadFailure = firstReplacementGuard ? onReadFailure : undefined;
+        firstReplacementGuard = false;
+        if (!await this.#executionPr(row, handleReadFailure)) throw new Error('publication_cancelled');
+      });
+    } catch (error) {
+      if (!(error instanceof QueuedPrReadDeferred)) throw error;
+      return null;
+    }
+  }
   async #publishQueuedCheck(row) {
-    try { return await this.publisher.queued(row, async () => {
-      if (!await this.executionFence(row)) throw new Error('publication_cancelled');
-    }); }
+    try { return await this.#queueWithExecutionGuard(row) ?? this.store.review(row.id); }
     catch (error) {
       if (error.code === 'queued_check_reconciliation_pending') this.deferStart(row, error);
       else if (error.message === 'queued_check_unconfirmed') await this.fail(row, error.message);
@@ -977,23 +997,10 @@ export class Scheduler {
       });
     }
     if (!row.check_run_id) {
-      let firstReplacementGuard = row.attempt > 1;
-      let readFailure;
-      const onReadFailure = error => {
-        if (githubRequestRejected(error, 'GET', path, 404)) return { state: 'closed' };
-        readFailure = error;
-        throw error;
-      };
       try {
-        row = await this.publisher.queued(row, async () => {
-          const handleReadFailure = firstReplacementGuard ? onReadFailure : undefined;
-          firstReplacementGuard = false;
-          if (!await this.#executionPr(row, handleReadFailure)) throw new Error('publication_cancelled');
-        });
+        row = await this.#queueWithExecutionGuard(row);
+        if (!row) return;
       } catch (error) {
-        // Only a failed read at the first replacement guard gets this
-        // backoff. Check adoption and subsequent guards keep their policy.
-        if (readFailure) return this.deferStart(row, readFailure, readFailure.retryAt ?? this.now() + 60000);
         if (error.message !== 'publication_cancelled' || !this.pendingCommentRereview(row)) throw error;
         return;
       }
