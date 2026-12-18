@@ -396,6 +396,18 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal(await mirror.carry(restored, carriedRollback, pr), null, 'carrying once does not discard the deletion dependency');
   assert.equal(await mirror.carry(restored, freshPrior, pr), null, 'a clean legacy receipt cannot hide an older rollback');
 
+  await writeFile(join(source, 'unrelated-fix.txt'), 'unrelated follow-up\n');
+  const rollbackUpdate = { ...restored, head_sha: commit('Add a delta unrelated to the restored blocker') };
+  const unknownRollback = { ...original, result_json: JSON.stringify({
+    ...JSON.parse(original.result_json), rollback_removed_paths: null,
+  }) };
+  for (const [run_id, prior] of [['restored-rollback-delta', freshPrior], ['unknown-rollback-delta', unknownRollback]]) {
+    const review = await mirror.prepare({ ...rollbackUpdate, run_id }, pr, [], prior, null, null, true);
+    assert.equal(review.review_route.scope, 'full', run_id);
+    assert.equal((await job(run_id)).thinking, 'high');
+    await assert.rejects(readFile(join(root, 'work', run_id, 'repo', 'review', 'delta.patch')), { code: 'ENOENT' });
+  }
+
   async function prepareSettlement(row, run_id, priors = deletionPriors) {
     await mirror.prepare({ ...row, run_id }, pr, priors, null, null);
     return JSON.parse(await readFile(join(root, 'work', run_id, 'metadata.json'), 'utf8'));
