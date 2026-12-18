@@ -1531,6 +1531,71 @@ test('provider refusal is durable under GitHub backoff, parks only spent request
   assert.equal(Boolean(prepared[6]), false, 'explicit recovery cannot narrow the review');
   assert.equal(f.store.review(recovery.id).status, 'running');
 });
+test('reopening a refused head as a draft creates a failing marker, not a skipped check', async t => {
+  const f = await fixture(t);
+  const pr = { ...await f.github.request(), number: 1, draft: true };
+  const head_sha = pr.head.sha;
+  const row = f.store.enqueue({ pr: 1, head_sha, base_ref: 'main', due: 0, reason: 'opened' }, 1);
+  const running = f.store.update(row.id, { status: 'running', run_id: '1-cccccccccccc-12345678' });
+  f.store.refuse(running, { model: 'anthropic/claude-opus-5-5', signal: 'stop_details', type: 'refusal' }, null, 2);
+  const checks = [];
+  f.github.request = async (method, _path, body) => {
+    if (method === 'GET') return pr;
+    assert.equal(method, 'POST');
+    checks.push(body);
+    return { id: 44 };
+  };
+  f.scheduler.publisher = new Publisher({ store: f.store, github: f.github, draftConclusion: 'skipped' });
+  f.store.receiveDelivery('reopen-draft', 'pull_request', minimalPayload({
+    repository: { full_name: f.github.repo }, action: 'reopened', pull_request: pr,
+  }), f.scheduler.now());
+  await f.scheduler.processDelivery('reopen-draft');
+  assert.deepEqual(checks.map(check => [check.head_sha, check.conclusion]), [[head_sha, 'failure']]);
+});
+test('a newer inconclusive completion leaves older evidence as context, not carry or delta proof', async t => {
+  const f = await fixture(t);
+  const pr = 1, base_ref = 'main';
+  const first = f.store.enqueue({ pr, head_sha: sha('b'), base_ref, due: 0, reason: 'opened' }, 1);
+  f.store.update(first.id, { status: 'completed', result_json: '{"result":{"pass":true},"findings":[]}' });
+  const second = f.store.enqueue({ pr, head_sha: first.head_sha, base_ref, due: 0, reason: 'comment_rereview' }, 2);
+  f.store.update(second.id, { status: 'completed', result_json: '{"result":{"pass":false},"findings":[]}' });
+  const carries = [];
+  f.scheduler.mirror.carry = async (_row, evidence) => { carries.push(evidence.id); return null; };
+  const preparations = [];
+  f.scheduler.mirror.prepare = async (_row, _pr, _findings, previous, _since, _proof, allowDelta) => {
+    preparations.push([previous.id, allowDelta]);
+    return { base_sha: sha('d') };
+  };
+  const next = await f.scheduler.enqueue({ pr, head_sha: sha('c'), base_ref, due: 0, reason: 'synchronize' });
+  await f.scheduler.start(next);
+  assert.deepEqual(carries, []);
+  assert.deepEqual(preparations, [[first.id, false]]);
+});
+test('ambiguous session evidence cannot block startup or authorize a runner-loss retry', async t => {
+  const f = await fixture(t);
+  const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+  const run_id = '1-cccccccccccc-12345678';
+  f.store.update(row.id, { status: 'running', run_id, check_run_id: 44 });
+  const sessionsRoot = join(f.root, 'sessions'), workRoot = join(f.root, 'work');
+  const directory = join(sessionsRoot, run_id);
+  await mkdir(directory);
+  await writeFile(join(directory, 'known.jsonl'), JSON.stringify({ type: 'message', message: {
+    role: 'assistant', provider: 'anthropic', model: 'claude-opus-5-5', stopDetails: { type: 'refusal' }, content: [],
+  } }) + '\n');
+  await writeFile(join(directory, 'unknown.jsonl'), '');
+  f.scheduler.mirror = new Mirror({ github: f.github, workRoot, sessionsRoot });
+  f.scheduler.fetch = async () => ({ status: 404, ok: false });
+  await f.scheduler.recover({ waitForPublications: false });
+  assert.equal(f.store.active(1)?.id, row.id);
+  await f.scheduler.executionPump();
+  assert.equal(f.store.active(1)?.id, row.id);
+  assert.equal(f.store.all('SELECT id FROM reviews').length, 1);
+  await rm(join(directory, 'unknown.jsonl'));
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(row.id).status, 'refused_void');
+  assert.equal(f.store.active(1), undefined);
+  assert.deepEqual(f.calls.filter(([kind]) => kind === 'check').map(([, id, result]) => [id, result]), [[row.id, 'failure']]);
+});
 test('a live runner 404 cannot authorize a replacement if the refusal transcript survived', async t => {
   const f = await fixture(t);
   const head_sha = sha('c');

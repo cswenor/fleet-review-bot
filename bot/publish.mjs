@@ -215,19 +215,21 @@ export class Publisher {
       return { requestFailure: error };
     }
   }
-  async draft(pr, head_sha, guard = async () => {}) {
+  async draft(pr, head_sha, guard = async () => {}, refused = () => false) {
     const identity = { check_external_id: `draft:${pr}:${head_sha}`, head_sha };
     const existing = await this.findCheck(identity, guard);
     try {
       await this.guarded(guard, () => {
-        const blocked = this.store.findings(pr, true).length > 0;
+        const refusal = refused();
+        const blockers = this.store.findings(pr, true).length > 0;
+        const blocked = refusal || blockers;
         // Returning to an old draft head can reuse a previously passing marker.
         if (existing && (!blocked || !['neutral', 'skipped', 'success'].includes(existing.conclusion))) return;
         const completion = {
           status: 'completed', conclusion: blocked ? 'failure' : this.draftConclusion,
           completed_at: new Date(this.now()).toISOString(), output: {
             title: `codex-review ${blocked ? 'failure' : 'skipped'} · draft · ${head_sha.slice(0, 12)}`,
-            summary: `${blocked ? 'Open review blockers remain. ' : ''}Re-run this check to review the draft.` } };
+            summary: `${refusal ? 'Provider refused a review of this head. ' : blockers ? 'Open review blockers remain. ' : ''}Re-run this check to review the draft.` } };
         return existing
           ? this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${existing.id}`, completion, guard)
           : this.github.request('POST', `/repos/${this.github.repo}/check-runs`, {

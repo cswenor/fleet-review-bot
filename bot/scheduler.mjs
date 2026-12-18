@@ -452,7 +452,7 @@ export class Scheduler {
         return await this.publisher.draft(operation.pr, operation.head_sha, async () => {
           const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
           if (pr.base?.ref !== 'main' || pr.state !== 'open' || !pr.draft || pr.head.sha !== operation.head_sha) throw new Error('publication_cancelled');
-        });
+        }, () => this.store.latestRefusal(operation.pr, operation.head_sha) > 0);
       } catch (error) { if (error.message !== 'publication_cancelled') throw error; }
     }
     // CI completion wakes the single merge lane; it never starts another review.
@@ -744,15 +744,21 @@ export class Scheduler {
         }));
         continue;
       }
+      const stopped = row.status === 'running' && row.run_id
+        ? await this.runner('DELETE', row.run_id).catch(() => null) : null;
+      let refusal;
+      try { refusal = await this.#probeRefusal(row); }
+      catch (error) {
+        // Keep this attempt active for later intake. Unknown is not absence
+        // and must not enter the runner-loss or restart retry path.
+        this.recordPollFailure(row, error, 'refusal_probe_pending');
+        continue;
+      }
+      if (refusal) { this.#recordRefusal(row, refusal); continue; }
       if (row.status === 'publishing') {
-        const refusal = await this.#probeRefusal(row);
-        if (refusal) { this.#recordRefusal(row, refusal); continue; }
         await this.fail(row, 'review_evidence_failed');
         continue;
       }
-      const stopped = row.run_id ? await this.runner('DELETE', row.run_id).catch(() => null) : null;
-      const refusal = await this.#probeRefusal(row);
-      if (refusal) { this.#recordRefusal(row, refusal); continue; }
       if (stopped?.status === 404) {
         resumes.push(this.fail(row, 'runner_lost', true).catch(error =>
           this.recordPollFailure(row, error, 'runner_loss_recovery_failed')));
@@ -1084,7 +1090,8 @@ export class Scheduler {
       const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
       // Supersession can cancel publication after the origin check. Do not
       // bypass that rejection by reusing the older completed review.
-      const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
+      const reusable = previous && this.store.latest(row.pr)?.id === previous.id
+        && previousReport?.carry?.kind !== 'deferral_settlement'
         && !this.store.latestRefusal(row.pr, row.head_sha)
         && this.store.latestRefusal(row.pr, previous.head_sha) < previous.id
         // A command replacing a dispatched same-head attempt must run full
@@ -1367,6 +1374,13 @@ export class Scheduler {
     }
     let exit = row.execution_exit_json ? JSON.parse(row.execution_exit_json) : null;
     if (!exit) {
+      if (row.status === 'publishing') {
+        // A restored publishing row without exit or intent may still have the
+        // transcript. Do not retry execution to replace unreadable evidence.
+        const refusal = await this.#probeRefusal(row);
+        if (refusal) return this.#recordRefusal(row, refusal);
+        return this.serialize(() => this.fail(row, 'review_evidence_failed'));
+      }
       const response = await this.runner('GET', row.run_id);
       if (response.status === 404) {
         const refusal = await this.#probeRefusal(row);
