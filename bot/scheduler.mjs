@@ -315,6 +315,7 @@ export class Scheduler {
   async processDeliveryNow(id, replay = false) {
     const delivery = this.store.get('SELECT * FROM deliveries WHERE id=?', id);
     if (!delivery || delivery.state === 'processed') return;
+    if (delivery.pending_review_id && ['running', 'publishing'].includes(this.store.review(delivery.pending_review_id)?.status)) return;
     const rerequest = this.store.get('SELECT * FROM rerequests WHERE delivery_id=?', id);
     if (delivery.attempts >= 3 && !rerequest) throw new Error('Delivery retries exhausted');
     let payload;
@@ -351,7 +352,14 @@ export class Scheduler {
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
       appId: this.github.appId, now: this.now(), completed,
-    })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+    })) {
+      const result = await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+      if (operation.type === 'commentRereview' && result?.pendingReviewId) {
+        this.store.run('UPDATE deliveries SET pending_review_id=?,attempts=? WHERE id=?',
+          result.pendingReviewId, delivery.attempts, id);
+        return;
+      }
+    }
     this.store.processedDelivery(id, this.now());
   }
   #waitForSynchronizeTerminal(event, payload) {
@@ -369,7 +377,9 @@ export class Scheduler {
   }
   async retryReceivedNow() {
     if (this.mode === 'off') return;
-    for (const delivery of this.store.all("SELECT id FROM deliveries WHERE state='received' AND attempts<3 AND received_at<=? AND updated_at<=? AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id)",
+    for (const delivery of this.store.all(`SELECT id FROM deliveries WHERE state='received' AND attempts<3
+      AND received_at<=? AND updated_at<=? AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id)
+      AND NOT EXISTS (SELECT 1 FROM reviews WHERE id=deliveries.pending_review_id AND status IN ('running','publishing'))`,
       this.now() - 15000, this.now() - 15000)) {
       try { await this.processDeliveryNow(delivery.id, true); } catch (error) {
         if (this.reconcileCounts) this.reconcileCounts.failed++;
@@ -510,6 +520,8 @@ export class Scheduler {
     const blocked = () => (operation.reason !== 'comment_rereview' && operation.attempt !== 2
       && this.#sameHeadRetryExhausted(operation.pr, operation.head_sha, operation.reason === 'synchronize'
         ? 0 : this.store.latest(operation.pr, operation.head_sha)?.id ?? 0))
+      || (operation.attempt !== 2 && !['comment_rereview', 'rerequested', 'rerequest_recovered'].includes(operation.reason)
+        && this.store.latest(operation.pr, operation.head_sha)?.status === 'refused_void')
       || (['reconcile', 'upgrade_rereview', 'reuse_verdict', 'synchronize', 'ambiguous_rereview'].includes(operation.reason)
         && this.pendingRestart(operation.pr, operation.head_sha, { runnerLoss: true }));
     if (blocked()) return null;
@@ -589,7 +601,12 @@ export class Scheduler {
       if (this.shepherd) this.statusDue.add(pr.number);
       return done('absorbed');
     }
-    if (active?.head_sha === head && ['running', 'publishing'].includes(active.status) && this.commentSeen(operation, active)) return done('covered');
+    if (active?.head_sha === head && this.commentSeen(operation, active)) {
+      // A timely start is provisional coverage. Only completed substantive
+      // evidence may consume the delivery, including across restart.
+      done('pending_review');
+      return { pendingReviewId: active.id };
+    }
     if (!active && this.commentSeen(operation, this.store.latest(pr.number, head))) return done('covered');
     await this.enqueue({ pr: pr.number, head_sha: head, base_ref: 'main', due: operation.due, reason: 'comment_rereview' });
     if (this.shepherd) this.statusDue.add(pr.number);
@@ -597,13 +614,13 @@ export class Scheduler {
   }
   // Merge-main carry does not read comments.
   commentSeen(operation, row) {
-    if (!Number.isFinite(operation.created_at) || row?.started_at == null
+    if (!Number.isFinite(operation.created_at) || row?.started_at == null || row.status === 'refused_void'
       || operation.created_at >= row.started_at - COMMENT_COVERAGE_MARGIN_MS) return false;
     if (row.result_json) {
       const review = JSON.parse(row.result_json);
-      return !review.carried_forward_from;
+      return review.result?.pass === true && !review.carried_forward_from;
     }
-    return !CARRY_REASONS.includes(row.reason);
+    return ['running', 'publishing'].includes(row.status) && !CARRY_REASONS.includes(row.reason);
   }
   // A comment request is decided only when its delivery is processed; until then it fences
   // execution and approval that did not see the comment, across retries and restarts.
@@ -689,6 +706,7 @@ export class Scheduler {
   async recover({ waitForPublications = true } = {}) {
     await this.resumeCancellationTerminals();
     if (this.mode === 'off') { await this.reconcileArmed(); return; }
+    await this.#resumeRefusals();
     this.#startRunnerLossDrain();
     const rows = this.store.all("SELECT * FROM reviews WHERE status IN ('running','publishing')");
     // Fast CI still owns admission. No runner dispatch or in-progress check
@@ -723,10 +741,12 @@ export class Scheduler {
         continue;
       }
       if (row.status === 'publishing') {
+        if (row.run_id && await this.#recoverRefusal(row)) continue;
         await this.fail(row, 'review_evidence_failed');
         continue;
       }
       const stopped = row.run_id ? await this.runner('DELETE', row.run_id).catch(() => null) : null;
+      if (row.run_id && await this.#recoverRefusal(row)) continue;
       if (stopped?.status === 404) {
         resumes.push(this.fail(row, 'runner_lost', true).catch(error =>
           this.recordPollFailure(row, error, 'runner_loss_recovery_failed')));
@@ -1049,7 +1069,7 @@ export class Scheduler {
     try {
       if (!needsFastCi && !row.allow_draft) await markStarted();
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
-      const previous = this.store.latest(row.pr);
+      const previous = this.store.latestSubstantive(row.pr);
       const settledBaseline = this.store.hasSettledBaseline(row.pr);
       const needsRerequestReview = () => this.#unsatisfiedRerequest(row, previous?.rerequest_watermark);
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
@@ -1059,6 +1079,8 @@ export class Scheduler {
       // Supersession can cancel publication after the origin check. Do not
       // bypass that rejection by reusing the older completed review.
       const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
+        && !this.store.latestRefusal(row.pr, row.head_sha)
+        && this.store.latestRefusal(row.pr, previous.head_sha) < previous.id
         && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
       const proof = previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
@@ -1321,8 +1343,8 @@ export class Scheduler {
   async pollNow(row) {
     if (row && this.frozenCarrier(row.pr)) return;
     if (!row || !['running', 'publishing'].includes(row.status) || this.starting.has(row.id)) return;
-    if (row.status === 'publishing' && this.now() < this.github?.retryAt) return;
     if (row.result_json) {
+      if (this.now() < this.github?.retryAt) return;
       const review = JSON.parse(row.result_json);
       if (review.result && Array.isArray(review.findings)) {
         if (!await this.executionFence(row)) return;
@@ -1335,7 +1357,10 @@ export class Scheduler {
     let exit = row.execution_exit_json ? JSON.parse(row.execution_exit_json) : null;
     if (!exit) {
       const response = await this.runner('GET', row.run_id);
-      if (response.status === 404) return this.serialize(() => this.fail(row, 'runner_lost', true));
+      if (response.status === 404) {
+        if (await this.#recoverRefusal(row)) return;
+        return this.serialize(() => this.fail(row, 'runner_lost', true));
+      }
       if (!response.ok) throw new Error('Runner unavailable');
       exit = await response.json();
       if (exit.state !== 'exited') return;
@@ -1344,16 +1369,17 @@ export class Scheduler {
       // Free capacity before evidence, GitHub, verdict, or publication can block.
       this.refill().catch((error) => this.recordPollFailure(row, error, 'review_refill_failed'));
     }
-    if (this.now() < this.github?.retryAt) return;
+    if (this.now() < this.github?.retryAt) return this.#recoverRefusal(row);
     let review;
     try { review = await this.mirror.result(row, exit); }
     catch (error) {
       if (['github_timeout', 'mirror_timeout'].includes(error.message) || error.retryAt) throw error;
       return this.serialize(() => this.fail(row, 'review_evidence_failed'));
     }
-    // Read-only fences during evidence preparation; all authority mutations below
-    // remain on the publication/maintenance queue.
-    if (this.store.review(row.id)?.status !== 'publishing' || this.pendingCancels.has(row.id) || this.mode === 'off') return;
+    if (review.result.refusal) return this.#recordRefusal(row, review);
+    // Positive review authority still follows the execution and publication fences.
+    if (this.store.review(row.id)?.status !== 'publishing' || this.pendingCancels.has(row.id) || this.mode === 'off'
+      || this.now() < this.github?.retryAt) return;
     await this.attachCi(row, review);
     if (!await this.executionFence(row)) return;
     if (review.result.pass && !review.findingsAssigned
@@ -1379,6 +1405,48 @@ export class Scheduler {
     // Full intent is durable independently of the serialized publisher backlog.
     await this.releaseRun(row);
     return this.serialize(() => this.publishNow(this.store.review(row.id), review));
+  }
+  async #recoverRefusal(row) {
+    // Deleting an exited runner is not evidence that no transcript survived.
+    // In particular a 404 after a restart cannot authorize a same-head retry.
+    const review = await this.mirror.refusal?.(row).catch(error => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!review) return false;
+    await this.#recordRefusal(row, review);
+    return true;
+  }
+  #recordRefusal(row, review) {
+    // Commit negative evidence before joining the publication queue. A command
+    // waiting on GitHub can then see the void, not cancel it as in-flight work.
+    // If supersession already committed, the exact row/run guard drops the observation.
+    const refused = this.store.refuse(row, review.result.refusal, review.transcript, this.now());
+    if (!refused) return;
+    this.dirtySweep({ pr: row.pr, headSha: row.head_sha });
+    this.batchLane?.invalidateCandidates({ pr: row.pr, headSha: row.head_sha });
+    return this.serialize(() => this.#finishRefusal(refused));
+  }
+
+  async #finishRefusal(row) {
+    if (this.mode === 'off' || this.frozenCarrier(row.pr) || this.now() < this.github?.retryAt) return;
+    try {
+      // Retry only this attempt's check, even if a newer review is active.
+      await this.publisher.terminal(row, 'failure',
+        `refused_void: provider refused review of PR #${row.pr}. Request a fresh full review.`);
+      this.store.run('UPDATE reviews SET refusal_published_at=? WHERE id=?', this.now(), row.id);
+      this.reconcileSoon(0);
+    } catch (error) {
+      this.store.update(row.id, { due_at: Math.max(this.now() + 60000, error.retryAt ?? 0) });
+      this.recordPollFailure(row, error, 'refusal_publication_pending');
+    } finally {
+      await this.releaseRun(row);
+      this.releasedRuns.delete(row.run_id);
+    }
+  }
+  async #resumeRefusals() {
+    for (const row of this.store.all(`SELECT * FROM reviews WHERE status='refused_void'
+      AND refusal_published_at IS NULL AND due_at<=? ORDER BY id`, this.now())) await this.#finishRefusal(row);
   }
   async ciRuns(headSha, { requireComplete = false, informational = false, pr } = {}) {
     const options = informational ? { informational: true, headSha, pr } : {};
@@ -1699,7 +1767,7 @@ export class Scheduler {
     // A timed-out POST can become visible after terminal cleanup's adoption
     // read. Use the durable nonce even when the PR is closed or moved on.
     for (const row of this.store.all(`SELECT * FROM reviews
-      WHERE status IN ('cancelled','failed','completed') AND check_cleanup_at<=?
+      WHERE status IN ('cancelled','failed','completed','refused_void') AND check_cleanup_at<=?
       AND (check_run_id IS NOT NULL OR json_extract(result_json,'$.cancellation_terminal_pending') IS NULL)
       ORDER BY check_cleanup_at,id`, this.now())) {
       const allowed = () => this.mode !== 'off' && this.admission?.state?.mode !== 'off' && !this.frozenCarrier(row.pr);
@@ -1951,7 +2019,7 @@ export class Scheduler {
       if (active) await this.cancel(pr.number, 'superseded');
       step = 'inspection';
       const stored = this.store.get(`SELECT * FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
-        AND (status='completed' OR (status='failed' AND attempt>=2)) ORDER BY id DESC LIMIT 1`, pr.number, pr.head.sha);
+        AND (status IN ('completed','refused_void') OR (status='failed' AND attempt>=2)) ORDER BY id DESC LIMIT 1`, pr.number, pr.head.sha);
       const review = stored?.status === 'completed' && stored.result_json ? JSON.parse(stored.result_json) : null;
       if (!stored) {
         step = 'enqueue';
@@ -2010,7 +2078,8 @@ export class Scheduler {
     const row = this.store.latest(pr.number, pr.head.sha);
     const failed = this.store.exhaustedFailure(pr.number, pr.head.sha);
     if (failed && (!row || failed.id > row.id)) return { state: 'blocked' };
-    if (!row || row.status !== 'completed' || !row.result_json) return { state: 'wait', reason: 'review_pending' };
+    if (row?.status === 'refused_void') return { state: 'blocked', reason: 'provider_refused' };
+    if (!row || !row.result_json) return { state: 'wait', reason: 'review_pending' };
     const review = JSON.parse(row.result_json);
     if (!review.result?.pass || review.verdict?.reason || review.verdict?.decision !== 'approve') return { state: 'blocked' };
     if (requiresCurrentPrContext(review) && prContextDigest(pr) !== review.pr_context_sha256) {
@@ -2100,7 +2169,7 @@ export class Scheduler {
     if (this.pendingRestart(pr.number, pr.head.sha, { runnerLoss: true })) return;
     if (this.revision === null || this.store.active(pr.number)) return;
     const latest = this.store.latest(pr.number, pr.head.sha);
-    if (!latest || latest.base_ref !== 'main' || latest.bot_revision === this.revision
+    if (!latest || latest.status !== 'completed' || latest.base_ref !== 'main' || latest.bot_revision === this.revision
       || ['approved', 'merged_direct'].includes(this.store.approvalForReview(latest.id)?.outcome)
       || this.store.upgradeRereviewsSince(this.now() - 3600000) >= UPGRADE_REREVIEWS_PER_HOUR) return;
     if (this.store.exhaustedFailure(pr.number, pr.head.sha)?.id > latest.id) return;
@@ -2135,7 +2204,8 @@ export class Scheduler {
     const checkOnlyFailure = Boolean(exhausted && ['runner_lost', 'runner_lost_terminal_pending'].includes(failed.reason));
     let guard = this.presentationGuard(pr, batch);
     let review = !exhausted && latest?.result_json ? JSON.parse(latest.result_json) : null;
-    const failedReason = exhausted && !checkOnlyFailure ? failed.reason : null;
+    const failedReason = exhausted && !checkOnlyFailure ? failed.reason
+      : latest?.status === 'refused_void' ? latest.reason : null;
     const humans = presentation?.humans ?? [...effectiveHumanReviews(await this.github.paginate(
       `/repos/${this.github.repo}/pulls/${pr.number}/reviews`, undefined, undefined, { informational: true, headSha: head, pr: pr.number })).values()];
     if (update === undefined) update = botMayUpdateBranch(pr) ? this.store.failedUpdate(pr.number, head)?.outcome ?? null : null;
@@ -2312,6 +2382,7 @@ export class Scheduler {
         return;
       }
       this.#startRunnerLossDrain();
+      await this.#resumeRefusals();
       await this.approvalGate?.reconcile();
       await this.resumeRestartTerminals();
       await this.reconcileRerequests();

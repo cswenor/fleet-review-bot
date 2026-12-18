@@ -49,6 +49,35 @@ test('normal and fallback receipts derive served model from successful assistant
     if (fallback) assert.equal(session.modelChanges[1].role, 'fallback');
   }
 });
+test('a provider refusal voids an otherwise accepted same-route report', () => {
+  const assistant = (message) => ({ type: 'message', message: { role: 'assistant',
+    provider: 'openai-codex', model: 'gpt-6.2-sol', stopReason: 'error', content: [], ...message } });
+  const fixtures = [
+    [{ type: 'custom', customType: 'provider_refusal', data: {
+      provider: 'openai-codex', model: 'gpt-6.2-sol', stopType: 'refusal', responseId: 'resp_fixture',
+    } }, 'provider_refusal'],
+    [assistant({ provider: 'anthropic', model: 'claude-opus-5-5',
+      stopDetails: { type: 'refusal', explanation: 'private provider explanation' } }), 'stop_details'],
+    [assistant({ stopDetails: { type: 'sensitive' } }), 'stop_details'],
+    [assistant({ errorMessage: 'Codex error event: request denied (code=cyber_policy, status=failed)' }), 'codex_policy'],
+    [assistant({ errorMessage: 'Codex response failed: This content was flagged for possible cybersecurity risk.' }), 'codex_policy'],
+  ];
+  for (const [event, signal] of fixtures) {
+    const session = parseSession(rewriteFixture((entries) => entries.splice(-2, 0, event)));
+    const result = classify(session, { allowModelFallback: false });
+    assert.equal(result.pass, false);
+    assert.deepEqual(result.reasons, ['provider_refused']);
+    assert.equal(result.refusal.signal, signal);
+    assert.equal(JSON.stringify(result).includes('private provider explanation'), false);
+  }
+  const prose = parseSession(rewriteFixture((entries) => entries.splice(-2, 0,
+    assistant({ errorMessage: 'tool printed code=cyber_policy' }),
+    assistant({ provider: 'other', stopDetails: { type: 'sensitive' } }),
+    { type: 'message', message: { role: 'toolResult', content: [{ type: 'text',
+      text: 'Codex error event: request denied (code=cyber_policy)' }] } })));
+  assert.equal(classify(prose, { stdout: 'Codex error event (code=cyber_policy)' }).pass, true);
+  assert.deepEqual(classify(parseSession(fixture({ text: '' }))).reasons, ['json_missing']);
+});
 test('pinned work rejects fallback and effort drift even if the last effort is restored', () => {
   const fallback = parseSession(fixture({ fallback: true }));
   assert.ok(classify(fallback, { allowModelFallback: false }).reasons.includes('model_not_allowed'));
