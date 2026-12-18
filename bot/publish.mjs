@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { sanitize, buildCheckOutput } from './evidence.mjs';
-import { REVIEW_APP_ID } from './identity.mjs';
+import { REVIEW_APP_ID, REVIEW_CHECK_NAME, SHADOW_REVIEW } from './identity.mjs';
 import { ownUser } from './approval.mjs';
 import { githubRequestRetryable, githubRequestNotDispatched, githubRequestRejected } from './github-app.mjs';
 import { divergenceMarker } from './divergence.mjs';
@@ -46,9 +46,9 @@ export class Publisher {
   async findCheck(row, guard = async () => {}, all = false) {
     if (!row.check_external_id) return undefined;
     const appId = Number(this.github.appId ?? REVIEW_APP_ID);
-    const path = `/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?check_name=codex-review&app_id=${appId}`;
+    const path = `/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?check_name=${REVIEW_CHECK_NAME}&app_id=${appId}`;
     const checks = await this.guarded(guard, () => this.github.paginate(all ? `${path}&filter=all` : path, 'check_runs', guard));
-    return checks.find((check) => check.app?.id === appId && (!all || check.name === 'codex-review')
+    return checks.find((check) => check.app?.id === appId && ((!all && !SHADOW_REVIEW) || check.name === REVIEW_CHECK_NAME)
       && check.head_sha === row.head_sha && check.external_id === row.check_external_id);
   }
   async #reconcileQueued(row, guard, cause) {
@@ -82,9 +82,9 @@ export class Publisher {
     // Presentation cleanup must not start or join the shared installation-token refresh.
     const options = { cachedTokenOnly: true };
     const checks = await this.github.paginate(
-      `/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?check_name=codex-review&app_id=${appId}&filter=all`, 'check_runs', guard, options);
+      `/repos/${this.github.repo}/commits/${row.head_sha}/check-runs?check_name=${REVIEW_CHECK_NAME}&app_id=${appId}&filter=all`, 'check_runs', guard, options);
     for (const check of checks) {
-      if (check.app?.id !== appId || check.name !== 'codex-review'
+      if (check.app?.id !== appId || check.name !== REVIEW_CHECK_NAME
         || check.head_sha !== row.head_sha || check.external_id !== row.check_external_id) continue;
       // The canonical check belongs to ordinary publication or cancellation.
       if (check.id === row.check_run_id) continue;
@@ -103,9 +103,16 @@ export class Publisher {
     });
   }
   async queued(row, guard = async () => {}) {
+    if (SHADOW_REVIEW) {
+      await guard();
+      return row;
+    }
+    return this.#ensureCheck(row, guard);
+  }
+  async #ensureCheck(row, guard, completion) {
     let work = this.queuedPending.get(row.id);
     if (!work) {
-      work = this.createQueued(row, guard).finally(() => {
+      work = this.#createCheck(row, guard, completion).finally(() => {
         if (this.queuedPending.get(row.id) === work) this.queuedPending.delete(row.id);
       });
       this.queuedPending.set(row.id, work);
@@ -116,7 +123,7 @@ export class Publisher {
       || current.publication_id !== row.publication_id) throw new Error('publication_cancelled');
     return current;
   }
-  async createQueued(row, guard) {
+  async #createCheck(row, guard, completion) {
     const current = () => {
       const live = this.store.review ? this.store.review(row.id) : row;
       if (!live || live.head_sha !== row.head_sha || live.pr !== row.pr
@@ -133,9 +140,9 @@ export class Publisher {
       this.store.update(row.id, { check_external_id });
       row = { ...row, check_external_id };
     }
-    const replacement = row.attempt > 1;
+    const reconcilePost = SHADOW_REVIEW || row.attempt > 1;
     const firstUncertainPost = row.check_cleanup_scans == null;
-    let check = replacement && !firstUncertainPost
+    let check = reconcilePost && !firstUncertainPost
       ? await this.#reconcileQueued(row, guard)
       : await this.findCheck(row, guard);
     let firstPostConfirmed = false;
@@ -146,20 +153,20 @@ export class Publisher {
         if (firstUncertainPost) this.store.update(row.id, { check_cleanup_scans: CHECK_CLEANUP_SCANS, check_cleanup_at: 0 });
         dispatched = true;
       };
-      // For a replacement, set the existing durable cleanup marker at the
-      // wire boundary, after local admission and before GitHub can accept it.
-      if (!replacement) markDispatch();
+      // For replacements and shadow checks, record intent at the wire boundary.
+      if (!reconcilePost) markDispatch();
       try {
         check = await this.guarded(guard, () => this.github.request('POST', path, {
-          name: 'codex-review', head_sha: row.head_sha, status: 'queued', external_id: row.check_external_id,
-          output: { title: `codex-review queued · ${row.head_sha.slice(0, 12)}`, summary: 'Review queued.' } },
-        guard, replacement ? { onDispatch: markDispatch } : undefined));
+          name: REVIEW_CHECK_NAME, head_sha: row.head_sha, external_id: row.check_external_id,
+          ...(completion ?? { status: 'queued',
+            output: { title: `codex-review queued · ${row.head_sha.slice(0, 12)}`, summary: 'Review queued.' } }),
+        }, guard, reconcilePost ? { onDispatch: markDispatch } : undefined));
         firstPostConfirmed = firstUncertainPost;
       } catch (error) {
         if (!dispatched) throw error;
         const status = error.github?.status;
         if (githubRequestNotDispatched(error, 'POST', path)
-          || (replacement && status >= 400 && status < 500 && status !== 408
+          || (reconcilePost && status >= 400 && status < 500 && status !== 408
             && githubRequestRejected(error, 'POST', path, status))) {
           if (firstUncertainPost) this.store.update(row.id, { check_cleanup_scans: null, check_cleanup_at: null });
           throw error;
@@ -167,9 +174,9 @@ export class Publisher {
         // A cancellation may race an accepted POST. Read-only adoption retains
         // its exact identity so cancellation can terminalize it after this lease.
         const cancelled = error.message === 'publication_cancelled';
-        check = replacement && !cancelled
+        check = reconcilePost && !cancelled
           ? await this.#reconcileQueued(row, guard, error)
-          : await this.findCheck(row, cancelled ? undefined : guard, replacement);
+          : await this.findCheck(row, cancelled ? undefined : guard, reconcilePost);
         if (!check) throw error;
         current();
         this.store.update(row.id, { check_run_id: check.id });
@@ -190,11 +197,12 @@ export class Publisher {
         && receipt.commit_id === review.head_sha && receipt.body?.split('\n', 1)[0] === marker);
   }
   async started(row, guard = async () => {}) {
+    if (SHADOW_REVIEW) return guard();
     await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'in_progress', started_at: new Date(this.now()).toISOString() }, guard);
   }
   async terminal(row, conclusion, summary, guard, options) {
-    if (!row.check_run_id) return;
+    if (SHADOW_REVIEW || !row.check_run_id) return;
     if (guard) guard();
     // An uncertain terminal PATCH must not leave an older output receipt reusable.
     this.#forgetOutput(row);
@@ -216,6 +224,7 @@ export class Publisher {
     }
   }
   async draft(pr, head_sha, guard = async () => {}) {
+    if (SHADOW_REVIEW) return;
     const identity = { check_external_id: `draft:${pr}:${head_sha}`, head_sha };
     const existing = await this.findCheck(identity, guard);
     try {
@@ -306,6 +315,17 @@ export class Publisher {
       || this.store.findings(review.pr, true).some(({ id }) => !findings.some((finding) => finding.id === id));
     const conclusion = blocked ? 'failure' : decision === 'approve' ? 'success' : 'neutral';
     review.outcome = conclusion;
+    if (SHADOW_REVIEW) {
+      const reason = review.verdict?.reason ?? review.result.reasons?.[0];
+      const summary = sanitize(`Advisory measurement only. Verdict: ${decision ?? 'unavailable'}.\n`
+        + `Normal review check would conclude: ${conclusion}.${reason ? `\nReason: ${reason}.` : ''}`,
+      { secrets: this.secrets });
+      await this.#ensureCheck(row, guard, {
+        status: 'completed', conclusion: 'neutral', completed_at: new Date(this.now()).toISOString(),
+        output: { title: `${REVIEW_CHECK_NAME} · PR #${row.pr} · ${row.head_sha.slice(0, 12)}`, summary },
+      });
+      return conclusion;
+    }
     const output = this.#checkOutput(review);
     await this.guarded(guard, () => this.postReview(review, diff, row, guard, output));
     this.#forgetOutput(row);

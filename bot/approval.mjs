@@ -8,7 +8,7 @@ const DISABLE = `mutation($input: DisablePullRequestAutoMergeInput!) {
 const APPROVE_BODY = 'Automated review verdict: approve. This approval is for the exact commit_id; required CI checks govern merging.';
 export const ownUser = (user) => user?.id === REVIEW_BOT.id && user.login === REVIEW_BOT.login;
 // Orca/OMP workers push and comment as the builder App's bot user.
-export const builderUser = (user) => user?.id === BUILDER_BOT.id && user?.login === BUILDER_BOT.login;
+export const builderUser = (user) => BUILDER_BOT !== null && user?.id === BUILDER_BOT.id && user?.login === BUILDER_BOT.login;
 const AUTHORIZATION_ERRORS = new Set([
   'publication_cancelled', 'approval_admission_failed', 'approval_closed', 'approval_draft',
   'approval_target_changed', 'approval_head_changed', 'approval_conflicts', 'approval_identity_missing',

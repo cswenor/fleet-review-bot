@@ -18,6 +18,7 @@ import { withGitHubPriority, withGitHubReplayBudget } from './github-budget.mjs'
 import { githubRequestRejected } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
 import { findingsForPublication } from './verdict.mjs';
+import { REVIEW_CHECK_NAME, SHADOW_REVIEW } from './identity.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
 const FAST_CI_RECHECK_MS = 60000;
@@ -262,7 +263,7 @@ export class Scheduler {
   }
   unchangedReviewStatus(event, payload) {
     const check = payload.check_run;
-    if (event !== 'check_run' || payload.action !== 'completed' || check?.name !== 'codex-review'
+    if (event !== 'check_run' || payload.action !== 'completed' || check?.name !== REVIEW_CHECK_NAME
       || check.status !== 'completed' || !['success', 'neutral', 'skipped'].includes(check.conclusion)
       || !Number.isSafeInteger(check.id) || check.id <= 0 || !Number.isSafeInteger(check.app?.id)
       || check.app.id !== Number(this.github.appId) || !/^[0-9a-f]{40}$/u.test(check.head_sha ?? '')) return false;
@@ -1325,6 +1326,8 @@ export class Scheduler {
     if (row.result_json) {
       const review = JSON.parse(row.result_json);
       if (review.result && Array.isArray(review.findings)) {
+        if (SHADOW_REVIEW && review.publication_failure?.cause?.code === 'queued_check_reconciliation_pending'
+          && this.now() < review.publication_failure.cause.retryAt) return;
         if (!await this.executionFence(row)) return;
         this.store.publicationIntent(row, review);
         this.refill().catch((error) => this.recordPollFailure(row, error, 'review_refill_failed'));
@@ -1467,7 +1470,7 @@ export class Scheduler {
             }
           }
           if (source?.id !== check.id || source.app?.id !== Number(this.github.appId)
-              || source.name !== 'codex-review' || source.head_sha !== request.head_sha) return this.#parkUnattributedRerequest(request);
+              || source.name !== REVIEW_CHECK_NAME || source.head_sha !== request.head_sha) return this.#parkUnattributedRerequest(request);
           const draft = /^draft:([1-9]\d*):([a-f0-9]{40})$/u.exec(source.external_id ?? '');
           const draftPr = Number(draft?.[1]);
           if (draft && Number.isSafeInteger(draftPr) && draft[2] === request.head_sha) number = draftPr;
@@ -1605,6 +1608,7 @@ export class Scheduler {
       let completed;
       try { completed = await this.#publishNow(row, review); }
       catch (error) {
+        if (SHADOW_REVIEW && error.message === 'queued_check_unconfirmed') return this.fail(row, error.message);
         if (error.message !== 'pr_context_changed') throw error;
         return this.fail(row, 'pr_context_changed', true);
       }

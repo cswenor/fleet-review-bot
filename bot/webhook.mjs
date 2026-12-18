@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { REPOSITORY, REPOSITORY_OWNER, REVIEW_APP_ID } from './identity.mjs';
+import { REPOSITORY, REPOSITORY_OWNER, REVIEW_APP_ID, REVIEW_CHECK_NAME } from './identity.mjs';
 import { builderUser } from './approval.mjs';
 import { HOLD_LABEL } from './merge-gate.mjs';
 
@@ -70,7 +70,7 @@ export function routeEvent(name, payload, { appId = REVIEW_APP_ID, now = Date.no
     return [{ type: 'enqueue', ...identity, due: now + 60000, reason: payload.action }];
   }
   if (name === 'check_run' && payload.action === 'rerequested'
-    && payload.check_run?.app?.id === Number(appId) && payload.check_run.name === 'codex-review') {
+    && payload.check_run?.app?.id === Number(appId) && payload.check_run.name === REVIEW_CHECK_NAME) {
     return [{ type: 'enqueue', head_sha: payload.check_run.head_sha,
       branch: payload.check_run.check_suite?.head_branch, due: now, reason: 'rerequested', allowDraft: true }];
   }

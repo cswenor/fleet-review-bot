@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { REPOSITORY, REVIEW_APP_ID } from './identity.mjs';
+import { REPOSITORY, REVIEW_APP_ID, SHADOW_REVIEW } from './identity.mjs';
 import { verifySignature, minimalPayload } from './webhook.mjs';
 import { GitHubApp } from './github-app.mjs';
 import { GitHubBudget } from './github-budget.mjs';
@@ -184,6 +184,9 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
       const id = req.headers['x-github-delivery'];
       const event = req.headers['x-github-event'];
       if (typeof id !== 'string' || !id || typeof event !== 'string') return send(res, 400, { error: 'missing_delivery' });
+      if (runtime.mode === 'shadow' && !['pull_request', 'check_run'].includes(event)) {
+        return send(res, 200, { ignored: true });
+      }
       const delivery = store.receiveDelivery(id, event, minimalPayload(payload), now(), appId);
       if (delivery.state === 'processed') return send(res, 200, { duplicate: true });
       lastWebhookAt = now();
@@ -201,8 +204,12 @@ export function createWebhookServer({ store, scheduler, secret, appId = REVIEW_A
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const env = process.env;
   const requestedMode = env.REVIEW_BOT_MODE;
-  if (!['off', 'advisory', 'approve'].includes(requestedMode)) throw new Error('Invalid REVIEW_BOT_MODE');
+  if (!['off', 'advisory', 'approve', 'shadow'].includes(requestedMode)) throw new Error('Invalid REVIEW_BOT_MODE');
   const laneConfig = mergeLaneConfig(env);
+  const batchConfig = mergeBatchConfig(env);
+  if (SHADOW_REVIEW && (laneConfig.mergeLaneEnabled || batchConfig.batchEnabled)) {
+    throw new Error('Shadow review requires merge lane and merge batch disabled');
+  }
   const concurrency = Number(env.REVIEW_CONCURRENCY ?? 2);
   const retentionDays = Number(env.RETENTION_DAYS ?? 180);
   if (!Number.isInteger(concurrency) || concurrency < 1 || !Number.isInteger(retentionDays) || retentionDays < 1) throw new Error('Invalid runtime limits');
@@ -230,8 +237,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const encodedKey = env.GITHUB_APP_PRIVATE_KEY_B64;
   if (!encodedKey || !/^[A-Za-z0-9+/]+={0,2}$/u.test(encodedKey)) throw new Error('Invalid GITHUB_APP_PRIVATE_KEY_B64');
   const github = new GitHubApp({ appId: REVIEW_APP_ID, privateKey: Buffer.from(encodedKey, 'base64').toString('utf8'), repo: REPOSITORY, log, budget });
-  const approvalGate = laneConfig.mergeLaneEnabled || requestedMode === 'off' ? null : new ApprovalGate({ github, store, log });
-  const approval = new Approval({ store, github, mode: requestedMode, ...laneConfig, log,
+  const approvalGate = SHADOW_REVIEW || laneConfig.mergeLaneEnabled || requestedMode === 'off' ? null : new ApprovalGate({ github, store, log });
+  const approval = SHADOW_REVIEW ? null : new Approval({ store, github, mode: requestedMode, ...laneConfig, log,
     admit: async () => (await admission.refresh({ fresh: true })).mode === 'approve' });
   const secrets = [token, judgeToken].filter(Boolean);
   // Off mode still settles durable canonical cancellation checks.
@@ -240,7 +247,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   let verdict = null;
   let shepherd = null;
   const revision = /^[0-9a-f]{40}$/u.test(env.IMAGE_REVISION ?? '') ? env.IMAGE_REVISION : null;
-  const batchConfig = mergeBatchConfig(env);
   const { batchAuthor, batchMirror } = createMergeClients(env, stateRoot, laneConfig.mergeLaneEnabled);
   if (mode !== 'off') {
     mirror = new Mirror({ github, stateRoot, workRoot, sessionsRoot, secrets,
