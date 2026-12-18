@@ -23,6 +23,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     ['advisory', 'success'], ['real blocker', 'failure'], ['missing inspection', 'neutral'],
     ['runner failure', 'neutral'], ['provider refusal', 'failure'], ['judge unavailable', 'neutral'],
     ['legacy full', 'failure'], ['legacy delta', 'failure'], ['capped P0', 'failure'], ['capped advisory', 'success'],
+    ['capped unclassified', 'neutral'],
   ]) await t.test(kind, async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'calibration-'));
     const store = new Store(':memory:');
@@ -51,7 +52,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
         ...(delta && { file: 'untouched.mjs', category: 'data_integrity', p0_scope_exception: 'data-loss' }) }] : [
         finding,
         { ...finding, severity: 'P3', title: 'Rename helper' },
-        ...(['real blocker', 'capped P0'].includes(kind) ? [{ ...finding, title: 'Cancellation discards the receipt', confidence: 'high',
+        ...(['real blocker', 'capped P0', 'capped unclassified'].includes(kind) ? [{ ...finding, title: 'Cancellation discards the receipt', confidence: 'high',
           counterargument_checked: 'The transaction commits deletion before checking cancellation.',
           ...(kind === 'capped P0' && { p0_scope_exception: 'data-loss', introduced_by_pr: true }) }] : []),
       ] };
@@ -116,6 +117,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     if (kind.startsWith('capped')) {
       assert.deepEqual(store.findings(row.pr).map(({ severity }) => severity), kind === 'capped P0' ? ['blocking'] : []);
       assert.doesNotMatch(check.output.text, /Rename helper|Retry loses saved position/u);
+      if (kind === 'capped unclassified') assert.match(check.output.summary, /p0_evidence_incomplete/u);
     }
     if (kind === 'advisory') {
       const comment = writes.find(({ body }) => body.event === 'COMMENT').body;
@@ -352,6 +354,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     assert.equal(metadata.verifyPriorOnly, true);
     assert.match(prompt, allowDelta ? /Read review\/delta\.patch first/u : /Read review\/diff\.patch first/u);
     assert.match(prompt, /Verify every supplied prior blocker; do not start a fresh audit/u);
+    assert.match(prompt.split('```json\n')[1].split('\n```')[0], /"p0_scope_exception":"security\|data-loss\|outage\|not-p0/u);
     assert.doesNotMatch(prompt, /audit the full current PR|On round 1/u);
   }
   await t.test('a published origin mismatch forces full review after replay', async (t) => {

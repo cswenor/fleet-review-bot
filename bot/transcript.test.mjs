@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSession, classifyRun, findingKey } from './transcript.mjs';
+import { parseSession, classifyRun } from './transcript.mjs';
 
 // Sanitized fixtures follow the real JSONL paths documented in transcript.mjs.
 const sha = 'a'.repeat(40);
@@ -159,29 +159,30 @@ for (const scope of ['full', 'delta']) test(`capped ${scope} review keeps prior 
   const p0 = { ...prior, id: null, status: 'new', title: 'New exposure', scenario: 'Every tenant can see the full dataset.',
     introduced_by_pr: true, p0_scope_exception: 'security', confidence: 'high',
     counterargument_checked: 'The authorization check only applies to the private route.' };
-  const old = { ...p0, title: 'Previously dismissed' };
-  const findings = [prior, fixed, p0, { ...old, line: 19 }, { ...p0, line: 11 },
-    { ...p0, title: 'Repeated prior', scenario: prior.scenario, p0_scope_exception: undefined },
-    { ...p0, title: prior.title, scenario: prior.scenario, line: 20 },
+  const sameOpenDefect = { ...p0, title: prior.title, scenario: prior.scenario, line: prior.line };
+  const newSiteOfFixedDefect = { ...p0, title: fixed.title, scenario: fixed.scenario, line: 20 };
+  const findings = [prior, fixed, p0, { ...p0 }, sameOpenDefect, newSiteOfFixedDefect,
     { ...p0, title: 'Uncertain P0', confidence: 'medium' },
     { ...p0, title: 'Unverified counterargument', counterargument_checked: ' ' },
-    { ...p0, title: 'P1', p0_scope_exception: undefined },
+    { ...p0, title: 'P1', p0_scope_exception: 'not-p0' },
     { ...p0, title: 'P2', severity: 'P2' }, { ...p0, title: 'P3', severity: 'P3' }];
   const patch = scope === 'delta' ? 'review/delta.patch' : 'review/diff.patch';
   const inspect = inspectionFixture(['src/example.mjs']);
   const extra = { ...inspect, inspectionPatch: patch, exportedEntries: [...inspect.exportedEntries, patch],
-    verifyPriorOnly: true, knownFindingKeys: [findingKey(old)],
+    verifyPriorOnly: true,
     priorFindings: [prior, { ...fixed, status: 'still_open' }] };
   const run = (reportFindings, options = {}) => classify(parseSession(fixture({ result: {
     ...report, findings: reportFindings, suggestions: [{ file: p0.file, line: p0.line, text: 'Advisory observation' }],
   } }).replace('review/diff.patch', patch)), { ...extra, ...options });
-  assert.deepEqual(run(findings).findings.map(({ title }) => title), [prior.title, fixed.title, p0.title]);
+  assert.deepEqual(run(findings).findings.map(({ id, line }) => [id, line]),
+    [[prior.id, prior.line], [fixed.id, fixed.line], [null, p0.line], [null, newSiteOfFixedDefect.line]]);
   assert.deepEqual(run(findings).suggestions, []);
   assert.ok(run([fixed, p0]).reasons.includes('prior_findings_incomplete'));
   assert.ok(run([prior, { ...fixed, resolution_reason: 'No pinned artifact' }, p0]).reasons.includes('prior_findings_incomplete'));
   assert.ok(run(findings, { headSha: 'b'.repeat(40) }).reasons.includes('sha_mismatch'));
   assert.ok(run(findings, { exportedEntries: [patch] }).reasons.includes('no_source_inspection'));
-  for (const bad of [{ file: 'unread.mjs' }, { introduced_by_pr: false }]) {
+  for (const bad of [{ file: 'unread.mjs' }, { introduced_by_pr: false },
+    { p0_scope_exception: undefined }, { p0_scope_exception: 'typo' }]) {
     const rejected = run([prior, fixed, { ...p0, ...bad }]);
     assert.equal(rejected.pass, false);
     assert.ok(rejected.reasons.includes('p0_evidence_incomplete'));

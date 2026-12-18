@@ -15,6 +15,9 @@ read its pinned source, explain the immediate impact and how this PR introduces,
 or worsens the defect, set \`introduced_by_pr: true\`, and include the high-confidence
 counterargument evidence. Add \`"p0_scope_exception":"security|data-loss|outage"\`
 with exactly one of these values, even on a changed path or in a full review.
+If you include a high-confidence new blocking claim that does not meet the P0 bar,
+explicitly label it \`"p0_scope_exception":"not-p0"\` so it can be omitted from publication.
+A high-confidence new blocking claim without a recognized classification makes the report incomplete.
 The cap does not waive inspections, evidence requirements or prior dispositions.`
     : delta ? `Read review/delta.patch first. Verify prior P0/P1 findings and inspect new regressions
 introduced by this delta. Code untouched by the delta is closed to new findings unless
@@ -65,7 +68,7 @@ ${reviewPolicy}
 
 End with exactly one fenced json block, using this schema:
 \`\`\`json
-{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","confidence":"high|medium","counterargument_checked":"","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved","resolution_reason":"","stock_replacement":"required for simplicity","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
+{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","confidence":"high|medium","counterargument_checked":"","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved","resolution_reason":"","stock_replacement":"required for simplicity","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"${verifyPriorOnly ? ',"p0_scope_exception":"security|data-loss|outage|not-p0 (required for high-confidence new blocking claims)"' : ''}}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
 \`\`\`
 Report contract; a report that breaks it cannot pass review:
 - For a new blocking claim, record \`confidence\` in the evidence (not the impact) and

@@ -16,7 +16,7 @@ import { invalidateInformational } from './informational-cache.mjs';
 import { prepareInOrder } from './read-preparation.mjs';
 import { withGitHubPriority, withGitHubReplayBudget } from './github-budget.mjs';
 import { githubRequestRejected } from './github-app.mjs';
-import { findingKey, matchesReviewRoute } from './transcript.mjs';
+import { matchesReviewRoute } from './transcript.mjs';
 import { ROUND_CAP, substantiveHeads } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
 import { SHADOW_REVIEW } from './identity.mjs';
@@ -1114,10 +1114,7 @@ export class Scheduler {
         sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
         reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
-          && ledgerMatches(previousReport), settledBaseline, verifyPriorOnly ? {
-          verifyPriorOnly, knownFindingKeys: this.store.all(
-            'SELECT file,category,title,scenario FROM findings WHERE pr=?', row.pr).map(findingKey),
-        } : undefined);
+          && ledgerMatches(previousReport), settledBaseline, { verifyPriorOnly });
       workspacePrepared = true;
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });

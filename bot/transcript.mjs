@@ -220,13 +220,18 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
 const p0Exception = (finding) => finding.severity === 'blocking'
   && ['security', 'data-loss', 'outage'].includes(finding.p0_scope_exception);
 
-export function findingKey({ file, category, title, scenario }) {
-  return JSON.stringify([file, category, title, scenario]);
+function findingLocationKey({ file, line, category, title, scenario }) {
+  return JSON.stringify([file, line, category, title, scenario]);
 }
 
 function effectiveReport(report, deltaPaths, calibrateNewFindings, capped) {
   const findings = [];
   let suggestions = capped ? [] : report.suggestions;
+  // Suppress a duplicate only if the current report still blocks on that
+  // exact defect at that location. A resolved prior or a different location
+  // is not proof that this P0 is covered by the old finding.
+  const covered = capped ? new Set(report.findings.filter(({ status, severity }) =>
+    status === 'still_open' && severity === 'blocking').map(findingLocationKey)) : null;
   for (let finding of report.findings) {
     // Existing blocker IDs settle through the prior-finding rules, not calibration.
     if (finding.status === 'new') {
@@ -235,12 +240,13 @@ function effectiveReport(report, deltaPaths, calibrateNewFindings, capped) {
         finding = { ...finding, severity: 'P2' };
       }
       if (capped) {
-        if (!p0Exception(finding)) continue;
-        const key = findingKey(finding);
-        if (capped.known.has(key)) continue;
+        if (finding.severity !== 'blocking' || finding.p0_scope_exception === 'not-p0') continue;
+        if (!p0Exception(finding)) return null;
+        const key = findingLocationKey(finding);
+        if (covered.has(key)) continue;
         if (finding.introduced_by_pr !== true || !finding.title.trim() || !finding.scenario.trim()
           || !capped.inspectedSource(finding.file)) return null;
-        capped.known.add(key);
+        covered.add(key);
       }
       if (deltaPaths && !Object.hasOwn(deltaPaths, finding.file) && !p0Exception(finding)) continue;
       if (calibrateNewFindings && finding.severity === 'P3') {
@@ -258,7 +264,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
   reviewCriteriaHash, trustedFullReviewPolicy, policyDirectiveLine = freshDowngradeDirectiveLine(trustedFullReviewPolicy), priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true, calibrateNewFindings = false,
-  verifyPriorOnly = false, knownFindingKeys = [] }) {
+  verifyPriorOnly = false }) {
   if (session.providerRefused) return { pass: false, reasons: ['provider_refused'] };
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
@@ -329,11 +335,9 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   }
   const inspectedFile = (target) => !target.endsWith('/') && !entries.has(`${target}/`) && inspected(target);
   const capped = verifyPriorOnly ? {
-    known: new Set(knownFindingKeys),
     inspectedSource: (path) => (Object.hasOwn(inspectionTargets, path) && inspectionTargets[path].some(inspectedFile))
       || inspectedFile(path) || inspectedFile(`review/head/${path}`) || inspectedFile(`review/base/${path}`),
   } : null;
-  if (capped) for (const prior of priorFindings) capped.known.add(findingKey(prior));
   const effective = reasons.length ? undefined
     : effectiveReport(session.json, patch === 'review/delta.patch' ? inspectionTargets : null, calibrateNewFindings, capped);
   if (effective === null) reasons.push('p0_evidence_incomplete');
