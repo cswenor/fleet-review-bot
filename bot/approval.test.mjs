@@ -234,6 +234,31 @@ test('run posts exactly one exact-head approval and never arms or merges', async
   assert.equal(disables(f).length + merges(f).length, 0);
 });
 
+test('approval after refusal must post a fresh full-review approval, not adopt an old one', async t => {
+  const f = await fixture(t);
+  const stale = await approve(f);
+  const input = { pr: f.row.pr, base_ref: 'main', head_sha: HEAD, due: 0, reason: 'comment_rereview' };
+  const earlier = f.store.enqueue(input, 0);
+  f.store.update(earlier.id, { status: 'completed' });
+  assert.equal(earlier.id, f.row.id);
+  const refused = f.store.enqueue(input, 1);
+  const running = f.store.update(refused.id, { status: 'running', run_id: 'refused' });
+  f.store.refuse(f.store.executionExited(running, { state: 'exited' }),
+    { model: 'openai-codex/gpt-6.2-sol', signal: 'codex_policy', type: 'refusal' }, null, 2);
+  assert.equal(await approve(f), null);
+  await assert.rejects(merge(f), /approval_receipt_missing/u);
+  assert.equal(merges(f).length, 0);
+
+  const row = f.store.enqueue(input, 3);
+  assert.equal(await f.approval.run(row, { ...f.report, review_route: { scope: 'delta' } }, guard), null);
+  const report = { ...f.report, review_route: { scope: 'full' } };
+  f.store.update(row.id, { status: 'completed', result_json: JSON.stringify(report) });
+  const fresh = await f.approval.run(row, report, guard);
+  assert.deepEqual(posts(f).map(({ body }) => body.event), ['APPROVE', 'APPROVE']);
+  assert.notEqual(fresh.github_review_id, stale.github_review_id);
+  assert.equal(f.store.nativeApprovalSurvivesRefusal(row.pr, HEAD, stale.github_review_id), false);
+  assert.equal(f.store.nativeApprovalSurvivesRefusal(row.pr, HEAD, fresh.github_review_id), true);
+});
 for (const match of ['exact', 'absent', 'wrong-marker', 'wrong-head', 'wrong-bot']) {
   test(`restart adopts only exact unfinished approval: ${match}`, async (t) => {
     const f = await fixture(t);

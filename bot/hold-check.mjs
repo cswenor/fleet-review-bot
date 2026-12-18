@@ -103,7 +103,8 @@ function snapshot(members) {
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
   signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, settleGroup = (resolve) => resolve(),
-  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure }) {
+  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure,
+  reviewAllowed = () => true }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -126,7 +127,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       let pass = true;
       for (const pr of pulls) {
         const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
-          onLiveReplacement,
+          onLiveReplacement, reviewAllowed,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -224,7 +225,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       if (data.length < 100) { complete = true; break; }
     }
     requireData(complete, 'Review pagination limit exceeded');
-    const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha;
+    const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha
+      && reviewAllowed(number, sha, latest.review.id);
     if (!approved && sha === target) {
       unapprovedPull = number;
       if (signedVeto && number === pull.number

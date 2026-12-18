@@ -5,6 +5,26 @@ const PRIMARY_MODEL = 'openai-codex/gpt-6.2-sol';
 const FALLBACK_MODEL = 'anthropic/claude-opus-5-5';
 const authorizedFallback = (change) => change.model === FALLBACK_MODEL
   && change.role === 'fallback' && change.resolvedModelIsFallback === true;
+
+function refusalReceipt(message, journal = false) {
+  const model = `${message.provider}/${message.model}`;
+  if (model !== PRIMARY_MODEL && model !== FALLBACK_MODEL) return null;
+  const type = journal ? message.stopType : message.stopDetails?.type;
+  if (type === 'refusal' || type === 'sensitive') {
+    return { model, signal: journal ? 'provider_refusal' : 'stop_details', type };
+  }
+  // OMP 18.22.2 formats Codex policy events in assistant errorMessage.
+  // Never scan model prose, shell output, or tool results for policy words.
+  const diagnostic = message.errorMessage;
+  if (!journal && model === PRIMARY_MODEL && message.stopReason === 'error'
+    && typeof diagnostic === 'string'
+    && /^Codex (?:error event|response failed)(?=[: ]|$)/u.test(diagnostic)
+    && (/^Codex (?:error event|response failed): This content was flagged for possible cybersecurity risk\b/u.test(diagnostic)
+      || / \(code=cyber_policy(?:, status=[^)\r\n]*)?\)$/u.test(diagnostic))) {
+    return { model, signal: 'codex_policy', type: 'refusal' };
+  }
+  return null;
+}
 export function matchesReviewRoute(review, model, thinking, round1Thinking = thinking) {
   const route = review?.review_route;
   if (route?.scope === 'full' || route?.scope === undefined) thinking = round1Thinking;
@@ -21,7 +41,7 @@ export function parseSession(jsonlText) {
     stopReason: null, exitKind: null, credentialPin: null, toolReads: [],
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
     finalText: '', json: null, jsonState: 'missing', malformed: false, errorMessages: [],
-    assistantTurns: [], reportReceipt: null };
+    assistantTurns: [], reportReceipt: null, refusal: null };
   const pendingTools = new Map();
   let fallbackAuthorized = false;
   for (const line of jsonlText.split('\n').filter((value) => value.trim())) {
@@ -52,8 +72,12 @@ export function parseSession(jsonlText) {
         session.toolReads.push({ ...started, toolCallId: message.toolCallId });
       }
     }
+    if (entry.type === 'custom' && entry.customType === 'provider_refusal' && entry.data) {
+      session.refusal ??= refusalReceipt(entry.data, true);
+    }
     if (entry.type !== 'message' || entry.message?.role !== 'assistant') continue;
     const message = entry.message;
+    session.refusal ??= refusalReceipt(message);
     if (message.stopReason === 'error' && typeof message.errorMessage === 'string') {
       session.errorMessages.push(message.errorMessage);
     }
@@ -198,6 +222,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
   reviewCriteriaHash, trustedFullReviewPolicy, policyDirectiveLine = freshDowngradeDirectiveLine(trustedFullReviewPolicy), priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true }) {
+  if (session.refusal) return { pass: false, reasons: ['provider_refused'], refusal: session.refusal };
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
   if (signal) reasons.push('killed');

@@ -1447,6 +1447,90 @@ for (const canonical of [false, true]) {
     assert.equal(f.store.review(row.id).result_json.includes('durable diff'), false, 'completed evidence drops the publication-only diff');
   });
 }
+test('provider refusal is durable under GitHub backoff, parks only spent requests, and retries the red check', async t => {
+  const f = await fixture(t);
+  const head = sha('c'), pr = 1;
+  const prior = f.store.enqueue({ pr, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+  f.store.update(prior.id, { status: 'completed', result_json: '{"result":{"pass":true}}' });
+  const empty = f.store.enqueue({ pr, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 1);
+  f.store.update(empty.id, { status: 'completed', started_at: 910000, result_json: '{"result":{"pass":false}}' });
+  const author = { id: 42, login: 'author', type: 'User' };
+  const pull = { ...await f.github.request(), number: pr, user: author };
+  const lookup = (id) => f.store.get('SELECT * FROM rerequests WHERE id=?', id);
+  const request = (name, number) => f.store.bindRerequest(
+    f.store.recordRerequest(name, head, 1).id, number, { verified: true }).id;
+  const spent = request('spent', pr);
+  const peer = request('peer', pr + 1);
+  const row = f.store.enqueue({ pr, head_sha: head, base_ref: 'main', due: 0, reason: 'rerequested', allowDraft: true }, 1);
+  const newer = request('newer', pr);
+  const run_id = `${row.id}-cccccccccccc-12345678`;
+  const running = f.store.update(row.id, { status: 'running', run_id, check_run_id: 44, started_at: 920000 });
+  const publishing = f.store.executionExited(running, { state: 'exited', exitCode: 0 });
+  const sessionsRoot = join(f.root, 'sessions'), workRoot = join(f.root, 'work');
+  const sessionDir = join(sessionsRoot, run_id);
+  await mkdir(sessionDir);
+  await writeFile(join(sessionDir, 'fixture.jsonl'), JSON.stringify({ type: 'message', message: {
+    role: 'assistant', provider: 'openai-codex', model: 'gpt-6.2-sol', stopReason: 'error',
+    errorMessage: 'Codex response failed: scrubbed diagnostic (code=cyber_policy)', content: [],
+  } }) + '\n');
+  f.scheduler.mirror = new Mirror({ github: f.github, workRoot, sessionsRoot });
+  f.scheduler.attachCi = async () => assert.fail('refusal cannot reach CI');
+  f.scheduler.verdict.evaluate = async () => assert.fail('refusal cannot reach the judge');
+  f.github.retryAt = 1010000;
+  await f.scheduler.pollNow(publishing);
+  const voided = f.store.review(row.id);
+  assert.equal(voided.status, 'refused_void');
+  assert.equal(voided.result_json, null);
+  assert.equal(voided.verdict_json, null);
+  assert.equal(f.store.findings(pr).length, 0);
+  assert.equal(lookup(spent).parked, 1);
+  assert.equal(lookup(spent).satisfied_by_review_id, null);
+  assert.equal(lookup(spent).moot_at, null);
+  assert.equal(lookup(peer).parked, 0);
+  assert.equal(lookup(newer).parked, 0);
+  assert.equal(f.store.active(pr), undefined);
+  assert.equal(f.store.latest(pr, head).id, row.id);
+
+  const patches = [];
+  f.github.request = async (method, path, body) => {
+    if (method === 'GET') return pull;
+    assert.equal(method, 'PATCH');
+    assert.match(path, /\/check-runs\/44$/u);
+    patches.push(body);
+    if (patches.length === 1) throw new Error('test: lost PATCH response');
+  };
+  const recovered = new Scheduler({ store: f.store, github: f.github, workRoot, sessionsRoot,
+    now: f.scheduler.now, fetchImpl: f.scheduler.fetch,
+    publisher: new Publisher({ store: f.store, github: f.github }),
+    mirror: { result: async () => assert.fail('terminal refusal cannot read the runner again') } });
+  f.setNow(1020000);
+  await recovered.recover();
+  assert.equal(f.store.review(row.id).refusal_published_at, null);
+  f.setNow(1090000);
+  await recovered.recover();
+  assert.deepEqual(patches.map(({ conclusion }) => conclusion), ['failure', 'failure']);
+  assert.match(patches[1].output.summary, /refused_void/u);
+  await recovered.enqueue({ pr, head_sha: head, base_ref: 'main', due: 0, reason: 'synchronize' });
+  assert.equal(f.store.active(pr), undefined);
+  assert.equal(recovered.commentSeen({ created_at: 1 }, f.store.review(empty.id)), false);
+  assert.equal(recovered.commentSeen({ created_at: 1 }, voided), false);
+  assert.deepEqual(await recovered.sourceAuthorization({ pr: pull, conflicting: false }),
+    { state: 'blocked', reason: 'provider_refused' });
+
+  const c = commentFixture(f);
+  await c.command();
+  const recovery = f.store.active(pr);
+  assert.equal(recovery.reason, 'comment_rereview');
+  let prepared;
+  f.scheduler.mirror = {
+    carry: async () => assert.fail('an exact refused head cannot carry'),
+    prepare: async (...args) => { prepared = args; return { base_sha: sha('d') }; },
+  };
+  await f.scheduler.start(recovery);
+  assert.equal(prepared[3].id, prior.id, 'neither empty output nor a refusal is comparison evidence');
+  assert.equal(Boolean(prepared[6]), false, 'explicit recovery cannot narrow the review');
+  assert.equal(f.store.review(recovery.id).status, 'running');
+});
 test('newer head cancels running reviewer and its check', async (t) => {
   const f = await fixture(t);
   const old = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'opened' });
@@ -1988,7 +2072,7 @@ test('conversation evidence survives a completed non-pass review after the findi
   const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'comment_rereview' });
   await f.scheduler.start(row);
   assert.equal(prepared[2][0].last_review_id, judged.id);
-  assert.equal(prepared[3].id, neutral.id);
+  assert.equal(prepared[3].id, judged.id);
   assert.equal(prepared[4], 100);
   assert.equal(f.store.review(row.id).status, 'running');
 });
@@ -1996,7 +2080,8 @@ test('conversation evidence survives a completed non-pass review after the findi
 test('conversation evidence without open findings starts after the previous completed review finished', async (t) => {
   const f = await fixture(t);
   const previous = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' }, 1);
-  f.store.update(previous.id, { status: 'completed', conclusion: 'success', started_at: 100, finished_at: 200 });
+  f.store.update(previous.id, { status: 'completed', conclusion: 'success', started_at: 100, finished_at: 200,
+    result_json: '{"result":{"pass":true}}' });
   let prepared;
   f.scheduler.mirror.prepare = async (...args) => { prepared = args; return { base_sha: sha('d') }; };
   const row = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'comment_rereview' });
@@ -5147,7 +5232,8 @@ test('an undecided comment request fences approval across failed processing unti
   await f.scheduler.reconcileArmed();
   assert.deepEqual(disabled, [1], 'An existing bot arm is disarmed while the request is undecided');
   const fresh = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'rerequested' }, 1);
-  f.store.update(fresh.id, { status: 'completed', conclusion: 'success', result_json: '{}', started_at: 1040000, finished_at: 1040001 });
+  f.store.update(fresh.id, { status: 'completed', conclusion: 'success', result_json: '{"result":{"pass":true}}',
+    started_at: 1040000, finished_at: 1040001 });
   assert.equal(f.scheduler.hasPendingEnqueue(f.store.review(fresh.id)), false);
   assert.equal(f.scheduler.hasPendingEnqueue(f.store.review(old.id)), true);
   f.setNow(1000000 + 30 * 86400000); await f.scheduler.prune();
@@ -6495,7 +6581,8 @@ async function pendingCommandFixture(t) {
   const f = await queuedReviews(t, [1, 3].map(pr => ({ pr, created: pr })), 2);
   f.prs.set(2, { ...structuredClone(f.prs.get(3)), number: 2, user: { id: 42, login: 'author' } });
   const previous = f.store.enqueue({ pr: 2, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
-  f.store.update(previous.id, { status: 'completed', conclusion: 'success', result_json: '{}', started_at: 1, finished_at: 2 });
+  f.store.update(previous.id, { status: 'completed', conclusion: 'success', result_json: '{"result":{"pass":true}}',
+    started_at: 1, finished_at: 2 });
   const queued = f.store.enqueue({ pr: 2, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'synchronize' }, 2);
   const outcomes = [];
   f.scheduler.log = entry => { if (entry.event === 'comment_rereview') outcomes.push(entry.outcome); };

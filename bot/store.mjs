@@ -135,7 +135,7 @@ export class Store {
         PRIMARY KEY(scope,minute)
       );
       CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY,pr INTEGER,head_sha TEXT,base_sha TEXT,
-        status TEXT CHECK(status IN ('queued','running','publishing','completed','cancelled','failed')),reason TEXT,attempt INTEGER,
+        status TEXT CHECK(status IN ('queued','running','publishing','completed','cancelled','failed','refused_void')),reason TEXT,attempt INTEGER,
         allow_draft INTEGER,due_at INTEGER,check_run_id INTEGER,run_id TEXT,conclusion TEXT,result_json TEXT,verdict_json TEXT,
         created_at INTEGER,started_at INTEGER,finished_at INTEGER,execution_exit_json TEXT);
       CREATE TABLE IF NOT EXISTS check_output_receipts(app_id INTEGER NOT NULL,repo TEXT NOT NULL,check_run_id INTEGER NOT NULL,
@@ -227,6 +227,9 @@ export class Store {
     if (!reviewColumns.has('check_cleanup_scans')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_cleanup_scans INTEGER');
     if (!reviewColumns.has('check_cleanup_at')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_cleanup_at INTEGER');
     if (!reviewColumns.has('queued_check_reconcile_until')) this.db.exec('ALTER TABLE reviews ADD COLUMN queued_check_reconcile_until INTEGER');
+    if (!reviewColumns.has('refusal_json')) this.db.exec('ALTER TABLE reviews ADD COLUMN refusal_json TEXT');
+    if (!reviewColumns.has('refusal_published_at')) this.db.exec('ALTER TABLE reviews ADD COLUMN refusal_published_at INTEGER');
+    this.db.exec("CREATE INDEX IF NOT EXISTS refused_reviews_head ON reviews(pr,head_sha) WHERE status='refused_void'");
     this.db.exec('CREATE INDEX IF NOT EXISTS review_check_cleanup_due ON reviews(check_cleanup_at) WHERE check_cleanup_at IS NOT NULL');
     this.run('UPDATE reviews SET publication_id=id WHERE publication_id IS NULL');
     if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'ambiguous_rereviews')) {
@@ -334,6 +337,22 @@ export class Store {
       if (current.status !== 'running') throw new Error('Invalid execution exit transition');
       this.run("UPDATE reviews SET status='publishing',execution_exit_json=? WHERE id=?", receipt, current.id);
       return this.review(current.id);
+    });
+  }
+  refuse(row, refusal, transcript, now) {
+    return this.transaction(() => {
+      const current = this.review(row.id);
+      if (current?.status !== 'publishing' || current.run_id !== row.run_id
+        || current.result_json !== null || current.verdict_json !== null) return null;
+      this.run(`UPDATE reviews SET status='refused_void',reason='provider_refused',conclusion='failure',
+        finished_at=?,refusal_json=?,execution_exit_json=NULL WHERE id=?`,
+      now, JSON.stringify({ ...refusal, transcript_sha256: transcript?.sha256 ?? null }), row.id);
+      if (current.allow_draft && !current.fast_ci_admission) {
+        this.run(`UPDATE rerequests SET parked=1 WHERE pr=? AND head_sha=? AND id<=?
+          AND origin_verified=1 AND satisfied_by_review_id IS NULL AND moot_at IS NULL`,
+        row.pr, row.head_sha, row.rerequest_watermark);
+      }
+      return this.review(row.id);
     });
   }
   publicationIntent(row, review) {
@@ -506,8 +525,27 @@ export class Store {
   active(pr) { return this.get("SELECT * FROM reviews WHERE pr=? AND status IN ('queued','running','publishing')", pr); }
   review(id) { return this.get('SELECT * FROM reviews WHERE id=?', id); }
   latest(pr, head = null) {
-    return head ? this.get("SELECT * FROM reviews WHERE pr=? AND head_sha=? AND status='completed' ORDER BY id DESC LIMIT 1", pr, head)
-      : this.get("SELECT * FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
+    const status = "status IN ('completed','refused_void')";
+    return head ? this.get(`SELECT * FROM reviews WHERE pr=? AND head_sha=? AND ${status} ORDER BY id DESC LIMIT 1`, pr, head)
+      : this.get(`SELECT * FROM reviews WHERE pr=? AND ${status} ORDER BY id DESC LIMIT 1`, pr);
+  }
+  latestSubstantive(pr) {
+    return this.get(`SELECT * FROM reviews WHERE pr=? AND status='completed'
+      AND base_ref='main' AND json_extract(result_json,'$.result.pass') IS 1 ORDER BY id DESC LIMIT 1`, pr);
+  }
+  latestRefusal(pr, head) {
+    return this.get(`SELECT id FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
+      AND status='refused_void' ORDER BY id DESC LIMIT 1`, pr, head)?.id ?? 0;
+  }
+  nativeApprovalSurvivesRefusal(pr, head, nativeReviewId) {
+    const refusal = this.latestRefusal(pr, head);
+    return !refusal || Boolean(this.get(`SELECT 1 FROM approvals a JOIN reviews r ON r.id=a.review_id
+      WHERE a.pr=? AND a.head_sha=? AND a.github_review_id=? AND a.outcome='approved'
+      AND r.id>? AND r.status='completed' AND r.base_ref='main' AND r.pr=a.pr AND r.head_sha=a.head_sha
+      AND r.publication_id=a.publication_id AND json_extract(r.result_json,'$.review_route.scope')='full'
+      AND json_extract(r.result_json,'$.carried_forward_from') IS NULL
+      AND json_extract(r.result_json,'$.result.pass') IS 1 AND json_extract(r.result_json,'$.verdict.decision')='approve'`,
+    pr, head, nativeReviewId, refusal));
   }
   hasBaselineOriginRejectionAfter(pr, reviewId) {
     return Boolean(this.get(`SELECT 1 FROM reviews WHERE pr=? AND id>?
@@ -538,13 +576,14 @@ export class Store {
     this.db.exec('PRAGMA foreign_keys=OFF');
     try {
       this.transaction(() => {
-        if (!check[1].includes("'publishing'")) {
+        const missing = ['publishing', 'refused_void'].filter((status) => !check[1].includes(`'${status}'`));
+        if (missing.length) {
           const dependents = this.all("SELECT name,sql FROM sqlite_master WHERE tbl_name='reviews' AND type IN ('index','trigger') AND sql IS NOT NULL");
           const columns = this.all('PRAGMA table_xinfo(reviews)').filter((column) => !column.hidden)
             .map((column) => `"${column.name.replaceAll('"', '""')}"`).join(',');
           const replacement = schema
             .replace(/^CREATE TABLE(?: IF NOT EXISTS)?\s+(?:"reviews"|`reviews`|\[reviews\]|reviews)/iu, 'CREATE TABLE reviews_migrating')
-            .replace(statusCheck, `CHECK(status IN (${check[1]},'publishing'))`);
+            .replace(statusCheck, `CHECK(status IN (${check[1]},${missing.map((status) => `'${status}'`).join(',')}))`);
           this.db.exec(replacement);
           this.db.exec(`INSERT INTO reviews_migrating(${columns}) SELECT ${columns} FROM reviews;
             DROP TABLE reviews;

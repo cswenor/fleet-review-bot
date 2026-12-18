@@ -139,6 +139,49 @@ test('periodic queue checks require every member and recover after valid approva
   assert.equal(result(f, sha('e')).conclusion, 'success');
 });
 
+test('a refused shared head fails native App and queue gates until a fresh exact approval', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'approval-refusal-'));
+  const path = join(dir, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(dir, { recursive: true }); });
+  const pulls = [pr(1), pr(2, sha('b')), pr(3, sha('b'))];
+  const queue = [
+    { position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: sha('d') }, pullRequest: { number: 1, headRefOid: sha('a') } },
+    { position: 2, baseCommit: { oid: sha('d') }, headCommit: { oid: sha('e') }, pullRequest: { number: 2, headRefOid: sha('b') } },
+  ];
+  const refs = queue.map((entry, i) => ({ ref: `refs/heads/gh-readonly-queue/main/pr-${i + 1}-fixture`, object: { sha: entry.headCommit.oid } }));
+  const f = fixture({ pulls, queue, refs });
+  const input = { pr: 3, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'comment_rereview' };
+  await new ApprovalGate({ github: f.github, store }).reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'success');
+  const row = store.enqueue(input, 1);
+  const running = store.update(row.id, { status: 'running', run_id: 'refused' });
+  store.refuse(store.executionExited(running, { state: 'exited' }),
+    { model: 'anthropic/claude-opus-5-5', signal: 'stop_details', type: 'refusal' }, null, 2);
+
+  store.close(); store = new Store(path);
+  let clock = 500000;
+  const gate = new ApprovalGate({ github: f.github, store, now: () => clock });
+  await gate.reconcile();
+  assert.equal(result(f, sha('b')).conclusion, 'failure');
+  assert.equal(result(f, sha('e')).conclusion, 'failure');
+  assert.equal(result(f, sha('d')).conclusion, 'success');
+
+  const fresh = store.enqueue(input, 3);
+  store.update(fresh.id, { status: 'completed', result_json: JSON.stringify({
+    result: { pass: true }, verdict: { decision: 'approve' }, review_route: { scope: 'full' },
+  }) });
+  store.reserveApproval(fresh, 'fixture-pr', 4);
+  store.updateApproval(fresh.publication_id, { outcome: 'approved', github_review_id: 2 }, 4);
+  clock += 300001;
+  await gate.reconcile();
+  assert.equal(result(f, sha('e')).conclusion, 'failure', 'authority must match the effective native review');
+  f.reviews.set(3, [{ ...approved(sha('b'))[0], id: 2 }]);
+  clock += 300001;
+  await gate.reconcile();
+  assert.equal(result(f, sha('b')).conclusion, 'success');
+  assert.equal(result(f, sha('e')).conclusion, 'success');
+});
 test('review API loss cannot preserve prior success', async () => {
   const f = fixture();
   await f.delivery('pull_request_review', 'submitted');

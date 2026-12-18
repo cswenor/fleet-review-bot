@@ -97,8 +97,11 @@ export class Approval {
   async run(row, review, guard = async () => {}) {
     if (!this.mergeLaneEnabled && this.store.sealedCarrier(row.pr)) return null;
     if (row.base_ref !== 'main' || this.mode !== 'approve' || !review.result.pass || review.verdict?.decision !== 'approve' || !await this.admit()) return null;
+    const refusal = this.store.latestRefusal(row.pr, row.head_sha);
+    if (refusal && (row.id <= refusal || review.review_route?.scope !== 'full' || review.carried_forward_from)) return null;
     const mutationGuard = async () => {
       await guard();
+      if (this.store.latestRefusal(row.pr, row.head_sha) !== refusal) throw new Error('publication_cancelled');
       if (this.mode !== 'approve' || !await this.admit()) throw new Error('approval_admission_failed');
       await guard();
       await this.live(row, guard, review);
@@ -182,7 +185,7 @@ export class Approval {
       // Approval owns no merge request. Legacy owned requests are disarmed by disable().
       await this.live(row, guard, review);
       stage = 'approval_unconfirmed';
-      let approved = await this.find(row, null, guard);
+      let approved = await this.find(row, refusal ? marker : null, guard);
       if (!approved) {
         await this.live(row, guard, review);
         try {
@@ -265,6 +268,9 @@ export class Approval {
     const mergeGuard = async (phase) => {
       await guard();
       if (this.mode !== 'approve') throw new Error('approval_admission_failed');
+      if (!this.store.nativeApprovalSurvivesRefusal(row.pr, row.head_sha, receipt.github_review_id)) {
+        throw new Error('approval_receipt_missing');
+      }
       // Transport token/response checkpoints need local cancellation fences, not
       // another remote authorization chain. Keep live preflight and send checks.
       if (phase !== 'preflight' && phase !== 'before_send') return;

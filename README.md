@@ -74,6 +74,13 @@ blocker, push a fix or post an explicit `/rereview` PR comment. You can also
 re-run a `codex-review` check whose receipt identifies the PR. Only the check
 rerun bypasses the fast CI gate for a model run.
 
+A recorded provider refusal ends that review as `refused_void` and fails the
+`codex-review` check. It produces no verdict or findings and does not satisfy a
+review request. The bot does not automatically retry the same head. To recover,
+request a fresh full review; an earlier approval for that head cannot satisfy
+the App or merge-queue gate. A new qualifying approval can restore eligibility.
+An empty report alone is not evidence that the provider refused.
+
 If the bot loses the first runner for a review, it automatically queues a
 second attempt on the same PR and head, with a new check. If GitHub cannot
 complete the lost attempt's check, the bot retries that update on the
