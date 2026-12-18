@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Follow-up reviews can stay focused on PR changes after a clean merge or rebase onto `main` when upstream changes do not overlap the PR. The first review asks for all evidenced instances of the same problem in one round (Fleet TASK-558).
+
 ## 0.2.15
 
 - Neutral `codex-review-shadow` checks now report blocking finding IDs, severities, categories, and fixed category-based titles in `shadow-measurement-v2`. The full count remains available when finding details exceed the summary limit (Fleet TASK-576).

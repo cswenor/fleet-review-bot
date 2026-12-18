@@ -1,4 +1,5 @@
 import { executeProcess, SubprocessOutputLimitError } from './subprocess.mjs';
+import { isUtf8 } from 'node:buffer';
 import { mkdir, writeFile, rm, readdir } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { buildPrompt } from './prompt.mjs';
@@ -105,6 +106,44 @@ async function walkCheckout(root, visit, prefix = '') {
   }
 }
 
+function changedPaths(git, range, ...pathspecs) {
+  return git('diff', '--name-only', '--no-renames', '-z', range, '--', ...pathspecs);
+}
+
+function decodePaths(bytes) {
+  return bytes.toString().split('\0').filter(Boolean);
+}
+
+function touchesPath(path, paths) {
+  for (;;) {
+    if (paths.has(path)) return true;
+    const slash = path.lastIndexOf('/');
+    if (slash < 0) return false;
+    path = path.slice(0, slash);
+  }
+}
+
+async function movedBasePathspecs(git, { mainSha, priorBaseSha, baseSha, deltaBase, headSha, currentChanges }) {
+  // Read the old base first; an unavailable object also rules out optional context.
+  const upstreamChanges = await changedPaths(git, `${priorBaseSha}..${baseSha}`);
+  // The first equality proves the old base is an ancestor of both inputs.
+  // An ambiguous merge base produces more than one SHA.
+  if ((await git('merge-base', '--all', deltaBase, baseSha)).toString().trim() !== priorBaseSha
+    || (await git('merge-base', '--all', mainSha, headSha)).toString().trim() !== baseSha) return null;
+
+  const priorChanges = await changedPaths(git, `${priorBaseSha}..${deltaBase}`);
+  if (![upstreamChanges, priorChanges, currentChanges].every(isUtf8)) return null;
+
+  // Without rename detection both names participate. A file at an ancestor
+  // path also overlaps, but different files sharing a directory do not.
+  const upstream = new Set(decodePaths(upstreamChanges));
+  const owned = new Set([...decodePaths(priorChanges), ...decodePaths(currentChanges)]);
+  if (!owned.size) return null;
+  for (const path of upstream) if (touchesPath(path, owned)) return null;
+  for (const path of owned) if (touchesPath(path, upstream)) return null;
+  return Array.from(owned, (path) => `:(top,literal)${path}`);
+}
+
 export async function exportWorkspace(options) {
   let ownsCheckout = false;
   try { return await exportWorkspaceData(options, () => { ownsCheckout = true; }); }
@@ -182,8 +221,8 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   };
   const range = `${baseSha}..${headSha}`;
   await put('diff.patch', await git('diff', '--no-color', '--find-renames', range));
-  const changedPaths = async (revisions) => (await git('diff', '--name-only', '--no-renames', '-z', revisions))
-    .toString().split('\0').filter(Boolean);
+  const currentChanges = await changedPaths(git, range);
+  const paths = decodePaths(currentChanges);
   let deltaPaths;
   let deltaPatch;
   let contextPatch;
@@ -192,17 +231,13 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     // An unavailable prior object or optional delta that exceeds the budget
     // must not prevent a full review of the current head.
     try {
-      const patch = await git('diff', '--no-color', '--no-ext-diff', '--no-textconv', '--find-renames', revisions);
+      const pathspecs = priorBaseSha === baseSha ? []
+        : await movedBasePathspecs(git, { mainSha, priorBaseSha, baseSha, deltaBase, headSha, currentChanges });
+      const patch = await git('diff', '--no-color', '--no-ext-diff', '--no-textconv', '--find-renames',
+        revisions, '--', ...(pathspecs ?? []));
       if (patch.length && patch.length <= budget.limit - budget.used) {
-        // A head-to-head comparison misses changes in what the PR overwrites on
-        // the base. Only exact base tree identity makes it safe to narrow.
-        const sameBaseTree = priorBaseSha === baseSha
-          || await git('rev-parse', `${priorBaseSha}^{tree}`, `${baseSha}^{tree}`).then((trees) => {
-            const [priorTree, currentTree] = trees.toString().trim().split('\n');
-            return priorTree === currentTree;
-          });
-        if (sameBaseTree) {
-          const changed = await changedPaths(revisions);
+        if (pathspecs) {
+          const changed = decodePaths(await changedPaths(git, revisions, ...pathspecs));
           if (changed.length) {
             deltaPaths = changed;
             deltaPatch = patch;
@@ -219,7 +254,6 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   await put('changed-files.txt', await git('diff', '--name-status', '--find-renames', range));
   await put('tree.txt', await git('ls-tree', '-r', '--name-only', headSha));
   // Without rename pairing, both the old and new names are exported on the available side.
-  const paths = await changedPaths(range);
   const currentPaths = deltaPaths ? new Set([...paths, ...deltaPaths]) : paths;
   const allTargets = Object.fromEntries([...currentPaths].map((path) => [path, checkoutFiles.has(path) ? [path] : []]));
   const uninspectablePaths = new Set();

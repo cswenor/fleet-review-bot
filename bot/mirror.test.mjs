@@ -381,6 +381,13 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await writeFile(join(source, 'feature.txt'), 'second review\n');
   const restoredHead = commit('Rebase the unchanged PR patch over the restored file');
   const restored = { ...sameHead, head_sha: restoredHead };
+  const cleanDelta = await mirror.prepare({ ...restored, run_id: 'changed-base-delta' }, pr, [], original, null, null, true);
+  assert.equal(cleanDelta.base_sha, restoredBase);
+  assert.equal(cleanDelta.review_route.scope, 'delta');
+  assert.equal((await job('changed-base-delta')).thinking, 'medium');
+  const movedBasePatch = await readFile(join(root, 'work', 'changed-base-delta', 'repo', 'review', 'delta.patch'), 'utf8');
+  assert.match(movedBasePatch, /\+second review/u);
+  assert.doesNotMatch(movedBasePatch, /pr-only\.txt/u);
   assert.equal((await mirror.carry(restored, deltaPrior, pr)).base_sha, restoredBase,
     'the normalized patch alone still permits carry');
   assert.equal(await mirror.carry(restored, rollbackPrior, pr), null);
