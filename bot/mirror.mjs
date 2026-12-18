@@ -306,8 +306,7 @@ export class Mirror {
     }
     return changes;
   }
-  async result(row, exit, { refusalOnly = false } = {}) {
-    const work = join(this.workRoot, row.run_id);
+  async #session(row) {
     const directory = join(this.sessionsRoot, row.run_id);
     const names = (await readdir(directory)).filter((name) => name.endsWith('.jsonl'));
     if (names.length > 1) throw new Error('Multiple reviewer transcripts');
@@ -320,11 +319,16 @@ export class Mirror {
       transcript = { path: `/var/lib/project-alpha-review-bot/sessions/${row.run_id}/${names[0]}`,
         sha256: createHash('sha256').update(text).digest('hex') };
     }
-    const session = parseSession(text);
-    if (session.refusal) {
-      return { result: classifyRun({ session }), transcript };
-    }
-    if (refusalOnly) return null;
+    return { session: parseSession(text), transcript };
+  }
+  async refusal(row) {
+    const { session, transcript } = await this.#session(row);
+    return session.refusal ? { result: classifyRun({ session }), transcript } : null;
+  }
+  async result(row, exit) {
+    const { session, transcript } = await this.#session(row);
+    if (session.refusal) return { result: classifyRun({ session }), transcript };
+    const work = join(this.workRoot, row.run_id);
     const metadata = JSON.parse(await readFile(join(work, 'metadata.json'), 'utf8'));
     const inspection = JSON.parse(await readFile(join(work, 'repo', 'review', 'inspection.json'), 'utf8'));
     const prData = JSON.parse(await readFile(join(work, 'repo', 'review', 'pr.json'), 'utf8'));

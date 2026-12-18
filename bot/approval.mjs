@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { BUILDER_BOT, REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
 import { prContextDigest, requiresCurrentPrContext } from './evidence.mjs';
@@ -94,6 +95,10 @@ export class Approval {
     if (this.store.approval(row.publication_id).armed) throw new Error('approval_disarm_unconfirmed');
     this.store.releaseUnpostedApproval(row.publication_id);
   }
+  #marker(row, nonce) {
+    return `<!-- codex-review approval ${row.publication_id}${nonce ? `:${nonce}` : ''} -->`;
+  }
+
   async run(row, review, guard = async () => {}) {
     if (!this.mergeLaneEnabled && this.store.sealedCarrier(row.pr)) return null;
     if (row.base_ref !== 'main' || this.mode !== 'approve' || !review.result.pass || review.verdict?.decision !== 'approve' || !await this.admit()) return null;
@@ -106,7 +111,6 @@ export class Approval {
       await guard();
       await this.live(row, guard, review);
     };
-    const marker = `<!-- codex-review approval ${row.publication_id} -->`;
     let existing = this.store.approval(row.publication_id);
     // Disabling the lane freezes legacy merge authority, including uncertain
     // armed intents. Only the enabled lane/operator may reconcile those rows.
@@ -121,6 +125,7 @@ export class Approval {
       existing = this.store.approval(row.publication_id);
     }
     if (existing) {
+      if (refusal && !existing.publication_nonce) return null;
       if (['approved', 'merged_direct'].includes(existing.outcome)) return existing;
       if (existing.outcome.startsWith('failed:')) {
         await this.disable(row.pr);
@@ -131,7 +136,7 @@ export class Approval {
         return this.store.approval(row.publication_id);
       }
       // A durable intent is never a licence to repeat APPROVE after a crash.
-      const adopted = await this.find(row, marker);
+      const adopted = await this.find(row, this.#marker(row, existing.publication_nonce));
       if (adopted) return this.store.updateApproval(row.publication_id,
         { github_review_id: adopted.id, outcome: 'approved' }, this.now());
       await this.disable(row.pr);
@@ -180,8 +185,11 @@ export class Approval {
         this.log({ event: 'approval_skipped', pr: row.pr, skipped: 'human_changes_requested' });
         return null;
       }
-      this.store.reserveApproval(row, pr.node_id, this.now());
+      // An older GitHub review can survive restoring SQLite and reusing a row ID.
+      const intent = this.store.reserveApproval(row, pr.node_id, this.now(), refusal ? randomUUID() : null);
       reserved = true;
+      if (refusal && !intent.publication_nonce) throw new Error('approval_receipt_invalid');
+      const marker = this.#marker(row, intent.publication_nonce);
       // Approval owns no merge request. Legacy owned requests are disarmed by disable().
       await this.live(row, guard, review);
       stage = 'approval_unconfirmed';

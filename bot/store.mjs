@@ -176,6 +176,9 @@ export class Store {
     if (!this.all('PRAGMA table_info(approvals)').some((column) => column.name === 'arm_error')) {
       this.db.exec('ALTER TABLE approvals ADD COLUMN arm_error TEXT');
     }
+    if (!this.all('PRAGMA table_info(approvals)').some((column) => column.name === 'publication_nonce')) {
+      this.db.exec('ALTER TABLE approvals ADD COLUMN publication_nonce TEXT');
+    }
     if (this.all('PRAGMA table_info(approvals)').some((column) => column.name === 'disarm_reason')) {
       // Old admission-degraded receipts keep their armed state, without restoration authority.
       this.db.exec('ALTER TABLE approvals DROP COLUMN disarm_reason');
@@ -188,7 +191,7 @@ export class Store {
     const columns = new Set(this.all('PRAGMA table_info(deliveries)').map((column) => column.name));
     for (const [name, definition] of Object.entries({
       state: "TEXT NOT NULL DEFAULT 'received'", payload_json: 'TEXT', attempts: 'INTEGER NOT NULL DEFAULT 0',
-      updated_at: 'INTEGER NOT NULL DEFAULT 0',
+      updated_at: 'INTEGER NOT NULL DEFAULT 0', pending_review_id: 'INTEGER',
     })) if (!columns.has(name)) this.db.exec(`ALTER TABLE deliveries ADD COLUMN ${name} ${definition}`);
     if (columns.has('review_floor_id')) this.db.exec('ALTER TABLE deliveries DROP COLUMN review_floor_id');
     if (!this.all('PRAGMA table_info(rerequests)').some((column) => column.name === 'parked')) {
@@ -342,7 +345,7 @@ export class Store {
   refuse(row, refusal, transcript, now) {
     return this.transaction(() => {
       const current = this.review(row.id);
-      if (current?.status !== 'publishing' || current.run_id !== row.run_id
+      if (!current || !['running', 'publishing'].includes(current.status) || current.run_id !== row.run_id
         || current.result_json !== null || current.verdict_json !== null) return null;
       this.run(`UPDATE reviews SET status='refused_void',reason='provider_refused',conclusion='failure',
         finished_at=?,refusal_json=?,execution_exit_json=NULL WHERE id=?`,
@@ -540,7 +543,7 @@ export class Store {
   nativeApprovalSurvivesRefusal(pr, head, nativeReviewId) {
     const refusal = this.latestRefusal(pr, head);
     return !refusal || Boolean(this.get(`SELECT 1 FROM approvals a JOIN reviews r ON r.id=a.review_id
-      WHERE a.pr=? AND a.head_sha=? AND a.github_review_id=? AND a.outcome='approved'
+      WHERE a.pr=? AND a.head_sha=? AND a.github_review_id=? AND a.outcome='approved' AND a.publication_nonce IS NOT NULL
       AND r.id>? AND r.status='completed' AND r.base_ref='main' AND r.pr=a.pr AND r.head_sha=a.head_sha
       AND r.publication_id=a.publication_id AND json_extract(r.result_json,'$.review_route.scope')='full'
       AND json_extract(r.result_json,'$.carried_forward_from') IS NULL
@@ -828,9 +831,9 @@ export class Store {
   clearArmed(pr, now) {
     this.run('UPDATE approvals SET armed=0,updated_at=? WHERE pr=? AND armed=1', now, pr);
   }
-  reserveApproval(row, pullRequestId, now) {
-    this.run(`INSERT OR IGNORE INTO approvals(publication_id,pr,head_sha,review_id,pull_request_id,outcome,updated_at)
-      VALUES(?,?,?,?,?,'reserved',?)`, row.publication_id, row.pr, row.head_sha, row.id, pullRequestId, now);
+  reserveApproval(row, pullRequestId, now, nonce = null) {
+    this.run(`INSERT OR IGNORE INTO approvals(publication_id,pr,head_sha,review_id,pull_request_id,outcome,updated_at,publication_nonce)
+      VALUES(?,?,?,?,?,'reserved',?,?)`, row.publication_id, row.pr, row.head_sha, row.id, pullRequestId, now, nonce);
     return this.approval(row.publication_id);
   }
   updateApproval(publicationId, values, now) {

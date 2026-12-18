@@ -253,11 +253,19 @@ test('approval after refusal must post a fresh full-review approval, not adopt a
   assert.equal(await f.approval.run(row, { ...f.report, review_route: { scope: 'delta' } }, guard), null);
   const report = { ...f.report, review_route: { scope: 'full' } };
   f.store.update(row.id, { status: 'completed', result_json: JSON.stringify(report) });
+  // GitHub kept an exact-head approval from before a DB restore that reused this row ID.
+  f.reviews.push({ ...f.reviews[0], id: 2, body: `<!-- codex-review approval ${row.publication_id} -->\nOld approval` });
   const fresh = await f.approval.run(row, report, guard);
   assert.deepEqual(posts(f).map(({ body }) => body.event), ['APPROVE', 'APPROVE']);
-  assert.notEqual(fresh.github_review_id, stale.github_review_id);
+  assert.equal(fresh.github_review_id, 3);
   assert.equal(f.store.nativeApprovalSurvivesRefusal(row.pr, HEAD, stale.github_review_id), false);
+  assert.equal(f.store.nativeApprovalSurvivesRefusal(row.pr, HEAD, 2), false);
   assert.equal(f.store.nativeApprovalSurvivesRefusal(row.pr, HEAD, fresh.github_review_id), true);
+  // A crash after POST but before recording the response may adopt only the nonce-bound review.
+  f.store.updateApproval(row.publication_id, { outcome: 'reserved', github_review_id: null }, 4);
+  restartApproval(f);
+  assert.equal((await f.approval.run(row, report)).github_review_id, fresh.github_review_id);
+  assert.equal(posts(f).length, 2);
 });
 for (const match of ['exact', 'absent', 'wrong-marker', 'wrong-head', 'wrong-bot']) {
   test(`restart adopts only exact unfinished approval: ${match}`, async (t) => {

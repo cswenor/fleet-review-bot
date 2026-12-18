@@ -171,7 +171,7 @@ test('a refused shared head fails native App and queue gates until a fresh exact
   store.update(fresh.id, { status: 'completed', result_json: JSON.stringify({
     result: { pass: true }, verdict: { decision: 'approve' }, review_route: { scope: 'full' },
   }) });
-  store.reserveApproval(fresh, 'fixture-pr', 4);
+  store.reserveApproval(fresh, 'fixture-pr', 4, 'fresh-publication-nonce');
   store.updateApproval(fresh.publication_id, { outcome: 'approved', github_review_id: 2 }, 4);
   clock += 300001;
   await gate.reconcile();

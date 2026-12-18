@@ -315,6 +315,7 @@ export class Scheduler {
   async processDeliveryNow(id, replay = false) {
     const delivery = this.store.get('SELECT * FROM deliveries WHERE id=?', id);
     if (!delivery || delivery.state === 'processed') return;
+    if (delivery.pending_review_id && ['running', 'publishing'].includes(this.store.review(delivery.pending_review_id)?.status)) return;
     const rerequest = this.store.get('SELECT * FROM rerequests WHERE delivery_id=?', id);
     if (delivery.attempts >= 3 && !rerequest) throw new Error('Delivery retries exhausted');
     let payload;
@@ -351,7 +352,14 @@ export class Scheduler {
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
       appId: this.github.appId, now: this.now(), completed,
-    })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+    })) {
+      const result = await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+      if (operation.type === 'commentRereview' && result?.pendingReviewId) {
+        this.store.run('UPDATE deliveries SET pending_review_id=?,attempts=? WHERE id=?',
+          result.pendingReviewId, delivery.attempts, id);
+        return;
+      }
+    }
     this.store.processedDelivery(id, this.now());
   }
   #waitForSynchronizeTerminal(event, payload) {
@@ -369,7 +377,9 @@ export class Scheduler {
   }
   async retryReceivedNow() {
     if (this.mode === 'off') return;
-    for (const delivery of this.store.all("SELECT id FROM deliveries WHERE state='received' AND attempts<3 AND received_at<=? AND updated_at<=? AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id)",
+    for (const delivery of this.store.all(`SELECT id FROM deliveries WHERE state='received' AND attempts<3
+      AND received_at<=? AND updated_at<=? AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id)
+      AND NOT EXISTS (SELECT 1 FROM reviews WHERE id=deliveries.pending_review_id AND status IN ('running','publishing'))`,
       this.now() - 15000, this.now() - 15000)) {
       try { await this.processDeliveryNow(delivery.id, true); } catch (error) {
         if (this.reconcileCounts) this.reconcileCounts.failed++;
@@ -591,7 +601,12 @@ export class Scheduler {
       if (this.shepherd) this.statusDue.add(pr.number);
       return done('absorbed');
     }
-    if (active?.head_sha === head && ['running', 'publishing'].includes(active.status) && this.commentSeen(operation, active)) return done('covered');
+    if (active?.head_sha === head && this.commentSeen(operation, active)) {
+      // A timely start is provisional coverage. Only completed substantive
+      // evidence may consume the delivery, including across restart.
+      done('pending_review');
+      return { pendingReviewId: active.id };
+    }
     if (!active && this.commentSeen(operation, this.store.latest(pr.number, head))) return done('covered');
     await this.enqueue({ pr: pr.number, head_sha: head, base_ref: 'main', due: operation.due, reason: 'comment_rereview' });
     if (this.shepherd) this.statusDue.add(pr.number);
@@ -730,6 +745,7 @@ export class Scheduler {
         continue;
       }
       const stopped = row.run_id ? await this.runner('DELETE', row.run_id).catch(() => null) : null;
+      if (row.run_id && await this.#recoverRefusal(row)) continue;
       if (stopped?.status === 404) {
         resumes.push(this.fail(row, 'runner_lost', true).catch(error =>
           this.recordPollFailure(row, error, 'runner_loss_recovery_failed')));
@@ -1349,27 +1365,18 @@ export class Scheduler {
       // Free capacity before evidence, GitHub, verdict, or publication can block.
       this.refill().catch((error) => this.recordPollFailure(row, error, 'review_refill_failed'));
     }
-    const refusalOnly = this.now() < this.github?.retryAt;
+    if (this.now() < this.github?.retryAt) return this.#recoverRefusal(row);
     let review;
-    try { review = await this.mirror.result(row, exit, { refusalOnly }); }
+    try { review = await this.mirror.result(row, exit); }
     catch (error) {
-      if (refusalOnly) return;
       if (['github_timeout', 'mirror_timeout'].includes(error.message) || error.retryAt) throw error;
       return this.serialize(() => this.fail(row, 'review_evidence_failed'));
     }
-    if (review?.result.refusal) {
-      return this.serialize(async () => {
-        const refused = this.store.refuse(row, review.result.refusal, review.transcript, this.now());
-        if (!refused) return;
-        this.dirtySweep({ pr: row.pr, headSha: row.head_sha });
-        this.batchLane?.invalidateCandidates({ pr: row.pr, headSha: row.head_sha });
-        await this.#finishRefusal(refused);
-      });
-    }
+    if (review.result.refusal) return this.serialize(() => this.#recordRefusal(row, review));
     // Read-only fences during evidence preparation; all authority mutations below
     // remain on the publication/maintenance queue.
     if (this.store.review(row.id)?.status !== 'publishing' || this.pendingCancels.has(row.id) || this.mode === 'off'
-      || refusalOnly || this.now() < this.github?.retryAt) return;
+      || this.now() < this.github?.retryAt) return;
     await this.attachCi(row, review);
     if (!await this.executionFence(row)) return;
     if (review.result.pass && !review.findingsAssigned
@@ -1396,6 +1403,25 @@ export class Scheduler {
     await this.releaseRun(row);
     return this.serialize(() => this.publishNow(this.store.review(row.id), review));
   }
+  async #recoverRefusal(row) {
+    // Deleting an exited runner is not evidence that no transcript survived.
+    // In particular a 404 after a restart cannot authorize a same-head retry.
+    const review = await this.mirror.refusal?.(row).catch(error => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!review) return false;
+    await this.serialize(() => this.#recordRefusal(row, review));
+    return true;
+  }
+  async #recordRefusal(row, review) {
+    const refused = this.store.refuse(row, review.result.refusal, review.transcript, this.now());
+    if (!refused) return;
+    this.dirtySweep({ pr: row.pr, headSha: row.head_sha });
+    this.batchLane?.invalidateCandidates({ pr: row.pr, headSha: row.head_sha });
+    await this.#finishRefusal(refused);
+  }
+
   async #finishRefusal(row) {
     if (this.mode === 'off' || this.frozenCarrier(row.pr) || this.now() < this.github?.retryAt) return;
     try {
