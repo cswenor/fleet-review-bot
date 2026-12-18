@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.14
+
 - A dedicated `shadow` instance reports measured verdicts as completed neutral `codex-review-shadow` checks. It does not publish PR reviews, approvals, or merge-queue checks (Fleet TASK-563).
 
 ## 0.2.13
