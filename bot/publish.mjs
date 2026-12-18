@@ -34,9 +34,10 @@ export function rightSideLines(diff) {
   return lines;
 }
 export class Publisher {
+  #queuedPending = new Map();
+
   constructor({ github, store, secrets = [], draftConclusion = 'skipped', now = Date.now }) {
     Object.assign(this, { github, store, secrets, draftConclusion, now });
-    this.queuedPending = new Map();
   }
   async guarded(guard, operation) {
     await guard();
@@ -62,7 +63,7 @@ export class Publisher {
       const check = await this.findCheck(row, guard, true);
       if (check) return check;
     } catch (error) {
-      if (error.message === 'publication_cancelled') throw error;
+      if (error.message === 'publication_cancelled' || error.code === 'ERR_SQLITE_ERROR') throw error;
       readError = error;
     }
     if (!readError && this.now() >= until) throw new Error('queued_check_unconfirmed');
@@ -103,22 +104,26 @@ export class Publisher {
       check_cleanup_at: remaining ? this.now() + CHECK_CLEANUP_INTERVAL_MS : null,
     });
   }
+  waitForQueued(id) {
+    const work = this.#queuedPending.get(id);
+    return work && joinSharedGitHubWork(work);
+  }
+
   async queued(row, guard = async () => {}) {
-    let work = this.queuedPending.get(row.id);
-    const joining = work !== undefined;
-    if (!joining) {
-      work = startSharedGitHubWork(() => this.createQueued(row, guard).finally(() => {
-        if (this.queuedPending.get(row.id) === work) this.queuedPending.delete(row.id);
+    let work = this.waitForQueued(row.id);
+    if (!work) {
+      work = startSharedGitHubWork(() => this.#createQueued(row, guard).finally(() => {
+        if (this.#queuedPending.get(row.id) === work) this.#queuedPending.delete(row.id);
       }));
-      this.queuedPending.set(row.id, work);
+      this.#queuedPending.set(row.id, work);
     }
-    const current = await (joining ? joinSharedGitHubWork(work) : work);
+    const current = await work;
     await guard();
     if (current.head_sha !== row.head_sha || current.pr !== row.pr
       || current.publication_id !== row.publication_id) throw new Error('publication_cancelled');
     return current;
   }
-  async createQueued(row, guard) {
+  async #createQueued(row, guard) {
     const current = () => {
       const live = this.store.review ? this.store.review(row.id) : row;
       if (!live || live.head_sha !== row.head_sha || live.pr !== row.pr
@@ -161,7 +166,7 @@ export class Publisher {
         } }));
         firstPostConfirmed = firstUncertainPost;
       } catch (error) {
-        if (!dispatched) throw error;
+        if (!dispatched || error.code === 'ERR_SQLITE_ERROR') throw error;
         const status = error.github?.status;
         if (githubRequestNotDispatched(error, 'POST', path)
           || (replacement && status >= 400 && status < 500 && status !== 408

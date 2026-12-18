@@ -330,10 +330,13 @@ export class ApprovalGate {
     return pass && !failed;
   }
 
-  #observeReplacement(sha) {
-    // A failed reset keeps the old clock without blocking denial or causing replay.
+  #observeReplacement(sha, notePersistenceFault) {
+    // A failed reset keeps the old clock without blocking denial.
     try { this.#observe(sha); }
-    catch { this.log({ event: 'app_approval_drift_retention_reset_failed', head: sha }); }
+    catch (error) {
+      notePersistenceFault?.(error);
+      this.log({ event: 'app_approval_drift_retention_reset_failed', head: sha });
+    }
   }
 
   isSignedRevocation(event, payload) {
@@ -341,14 +344,12 @@ export class ApprovalGate {
       && (isDismissal(event, payload) || isHoldAddition(event, payload));
   }
 
-  async delivery(event, payload, chargeRevocationAttempt, onPersistenceFault) {
+  async delivery(event, payload, chargeRevocationAttempt, bound) {
     if (payload.repository?.full_name !== this.github.repo) return;
+    let receipt;
     let persistenceFault;
-    const notePersistenceFault = onPersistenceFault && ((error) => {
-      if (!persistenceFault && error?.code === 'ERR_SQLITE_ERROR') {
-        persistenceFault = error;
-        onPersistenceFault(error);
-      }
+    const notePersistenceFault = bound && ((error) => {
+      if (error?.code === 'ERR_SQLITE_ERROR') persistenceFault ??= error;
     });
     let number;
     let head = payload.pull_request?.head?.sha;
@@ -356,13 +357,15 @@ export class ApprovalGate {
     let nativeDeniedHead;
     let unapprovedPull;
     let changedHead;
+    let lateChangedHead;
     let receiptRevocationError;
     const noteChangedHead = (sha) => {
       changedHead = sha;
-      this.#observeReplacement(sha);
+      this.#observeReplacement(sha, notePersistenceFault);
     };
     const recordReceiptError = (error, supplemental) => {
       if (!error) return;
+      notePersistenceFault?.(error);
       if (supplemental) {
         this.log({ event: 'app_approval_receipt_revocation_incomplete', pr: number, head });
       } else {
@@ -395,6 +398,11 @@ export class ApprovalGate {
         chargeRevocationAttempt?.();
         if (nativeAction && pr?.number !== number) throw new Error('Mismatched approval-gate PR identity');
         head = pr?.head?.sha ?? head;
+        if (bound) receipt = {
+          pr: pr?.number, head: pr?.head?.sha,
+          kind: pr?.number !== number || !SHA.test(pr?.head?.sha) ? 'incomplete'
+            : pr.number !== bound.pr || pr.head.sha !== bound.head ? 'drift' : 'complete',
+        };
         if (pr.state === 'open') {
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
             signedVeto: dismissed || held,
@@ -415,10 +423,15 @@ export class ApprovalGate {
     } catch (error) {
       notePersistenceFault?.(error);
       chargeRevocationAttempt?.(); // Ordinary failures still count before fallback runs.
-      if (event === 'merge_group') {
-        await this.revokeKnown([payload.merge_group?.head_sha].filter((sha) => SHA.test(sha)), 'unverified_synthetic');
-      } else {
-        await this.revokeKnown(this.affectedPull(number, head));
+      try {
+        if (event === 'merge_group') {
+          await this.revokeKnown([payload.merge_group?.head_sha].filter((sha) => SHA.test(sha)), 'unverified_synthetic');
+        } else {
+          await this.revokeKnown(this.affectedPull(number, head));
+        }
+      } catch (cleanupError) {
+        notePersistenceFault?.(cleanupError);
+        throw cleanupError;
       }
       throw error;
     } finally {
@@ -441,16 +454,16 @@ export class ApprovalGate {
           }
           if (changedHead) await failChangedHead(changedHead);
         } catch (error) {
+          notePersistenceFault?.(error);
           receiptRevocationError = error;
         }
-        let lateChangedHead;
         try {
           // A live draft/Gate veto belongs to the PR, including receipts from before a push.
           const listed = (members) => members?.some(changedHead || nativeDenial
             ? (member) => member.number === number : listedAtHead);
           await withGitHubPriority('presentation', async () => {
             if (changedHead || unapprovedPull === undefined) {
-              const { deferred, error } = await this.revokeReceiptGroups(number, head, listed);
+              const { deferred, error } = await this.revokeReceiptGroups(number, head, listed, notePersistenceFault);
               // Native receipt-only misses belong to the live sweep, not delivery replay.
               recordReceiptError(error, nativeDenial && !changedHead);
               if (deferred) return;
@@ -465,21 +478,27 @@ export class ApprovalGate {
               const current = await this.confirmReceiptPull(unapprovedPull, number, head,
                 (sha) => {
                   lateChangedHead = sha;
-                  this.#observeReplacement(sha);
+                  this.#observeReplacement(sha, notePersistenceFault);
                 });
               if (current?.head.sha !== head) return;
             }
-            const { error } = await this.revokeReceiptGroups(number, sharedHead, sharedOnly);
+            const { error } = await this.revokeReceiptGroups(number, sharedHead, sharedOnly, notePersistenceFault);
             recordReceiptError(error, nativeDenial);
           });
           // Shared-only drift invalidates the replacement PR head, not the old peer group.
           if (lateChangedHead && lateChangedHead !== changedHead) await failChangedHead(lateChangedHead);
         } catch (error) {
+          notePersistenceFault?.(error);
           receiptRevocationError ??= error;
         }
       }
+      if (persistenceFault) throw persistenceFault;
     }
     if (receiptRevocationError) throw receiptRevocationError;
+    if (bound) {
+      if (receipt?.kind === 'complete' && (changedHead || lateChangedHead)) receipt.kind = 'drift';
+      return receipt ?? { kind: 'incomplete' };
+    }
   }
 
   async confirmReceiptPull(reviewedPull, number, head, observeDrift) {
@@ -498,7 +517,7 @@ export class ApprovalGate {
     }
   }
 
-  async revokeReceiptGroups(number, head, matches) {
+  async revokeReceiptGroups(number, head, matches, notePersistenceFault) {
     let failed = false;
     let deferred = false;
     for (const [sha, members] of this.dependencies) {
@@ -510,7 +529,8 @@ export class ApprovalGate {
           deferred = true;
           break;
         }
-      } catch {
+      } catch (error) {
+        notePersistenceFault?.(error);
         failed = true;
       }
     }

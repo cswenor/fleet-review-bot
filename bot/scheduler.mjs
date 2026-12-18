@@ -91,7 +91,6 @@ export class Scheduler {
     this.starting = new Map();
     this.preparing = new Map();
     this.polling = new Map();
-    this.startStatus = new Map();
     this.refilling = null;
     this.refillDiscovery = null;
     this.releasedRuns = new Set();
@@ -384,7 +383,6 @@ export class Scheduler {
     this.store.run('UPDATE deliveries SET updated_at=? WHERE id=?', this.now(), delivery.id);
     let blocked = false;
     let dispatchedFailure = false;
-    let persistenceFault;
     const observe = (outcome) => {
       if (outcome.kind === 'local_refusal' || outcome.result !== 'ok') blocked = true;
       if (outcome.kind === 'dispatched' && outcome.result === 'failed') {
@@ -395,9 +393,13 @@ export class Scheduler {
     return withGitHubRequestOutcomes(observe, async () => {
       try {
         this.dirtyDelivery(delivery.event, payload);
-        const approval = await this.approvalGate?.delivery(delivery.event, payload, undefined,
-          (error) => { persistenceFault ??= error; });
-        if (blocked || approval === false) return 'deferred';
+        if (this.approvalGate) {
+          const pr = payload.pull_request;
+          const expected = { pr: pr?.number ?? payload.number, head: pr?.head?.sha };
+          const approval = await this.approvalGate.delivery(delivery.event, payload, undefined, expected);
+          if (blocked || approval?.kind !== 'complete'
+            || approval.pr !== expected.pr || approval.head !== expected.head) return 'deferred';
+        }
         if (held) {
           this.store.run('UPDATE deliveries SET held_approval_done=1 WHERE id=?', delivery.id);
           return 'deferred';
@@ -410,7 +412,6 @@ export class Scheduler {
         const outcome = await withRequestPhase('deliveries', operation.pr, () => this.apply(operation));
         return blocked ? 'deferred' : outcome;
       } catch (error) {
-        if (persistenceFault) throw persistenceFault;
         if (error?.code === 'ERR_SQLITE_ERROR') throw error;
         if (blocked && !dispatchedFailure) return 'deferred';
         throw error;
@@ -687,6 +688,7 @@ export class Scheduler {
     const row = this.store.active(pr);
     if (row) this.store.update(row.id, { status: 'cancelled', reason, conclusion: 'cancelled', finished_at: this.now(),
       result_json: JSON.stringify({ ...JSON.parse(row.result_json ?? '{}'), cancellation_terminal_pending: { retry_at: 0 } }) });
+    let persistenceFault;
     try {
       if (!row) { await this.resumeCancellationTerminals(pr); return; }
       if (['running', 'publishing'].includes(row.status) && row.run_id) {
@@ -694,7 +696,13 @@ export class Scheduler {
         this.releasedRuns.delete(row.run_id);
       }
       await this.finishCancellationTerminal(this.store.review(row.id));
-    } finally { await this.disarm(pr); }
+    } catch (error) {
+      if (error?.code === 'ERR_SQLITE_ERROR') persistenceFault = error;
+      throw error;
+    } finally {
+      try { await this.disarm(pr); }
+      finally { if (persistenceFault) throw persistenceFault; }
+    }
   }
   async finishCancellationTerminal(row, { historical = false } = {}) {
     if (this.frozenCarrier(row.pr)) return;
@@ -710,9 +718,12 @@ export class Scheduler {
     if (this.now() < intent.retry_at) return;
     // Neither an accepted queued POST nor an in-flight in-progress PATCH may
     // land after the terminal write. Re-read only this review's canonical ID.
-    await this.startStatus.get(row.id)?.catch(() => {});
-    const queued = this.publisher.queuedPending?.get(row.id);
-    if (queued) await joinSharedGitHubWork(queued).catch(() => {});
+    const preserveLocalFault = (error) => {
+      if (error?.code === 'ERR_SQLITE_ERROR') throw error;
+    };
+    const start = this.#startStatus.get(row.id);
+    if (start) await joinSharedGitHubWork(start).catch(preserveLocalFault);
+    await this.publisher.waitForQueued?.(row.id)?.catch(preserveLocalFault);
     row = this.store.review(row.id);
     let check;
     let failure;
@@ -1061,6 +1072,8 @@ export class Scheduler {
     }
     return true;
   }
+  #startStatus = new Map();
+
   async #startNow(row) {
     if (this.frozenCarrier(row.pr) || this.#deferRunnerLossRevocation(row)) return;
     const path = `/repos/${this.github.repo}/pulls/${row.pr}`;
@@ -1109,13 +1122,13 @@ export class Scheduler {
     let workspacePrepared = false;
     let statusFailed = false;
     const markStarted = async () => {
-      const status = this.publisher.started(row, async () => {
+      const status = startSharedGitHubWork(async () => this.publisher.started(row, async () => {
         if (preparation.revoked || !await this.executionFence(row) || preparation.revoked) throw new Error('publication_cancelled');
-      });
-      this.startStatus.set(row.id, status);
+      }));
+      this.#startStatus.set(row.id, status);
       try { await status; }
       catch (error) { statusFailed = true; throw error; }
-      finally { this.startStatus.delete(row.id); }
+      finally { if (this.#startStatus.get(row.id) === status) this.#startStatus.delete(row.id); }
     };
     try {
       if (!needsFastCi && !row.allow_draft) await markStarted();

@@ -3287,6 +3287,191 @@ test('K: cancellation joins blocked queued publication without admitting or char
   assert.equal(f.store.active(pr.number).check_run_id, 703);
 });
 
+test('bound replay joins the in-progress PATCH without spending the owner’s retry', async (t) => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const { pr } = nativeApprovalFixture(f);
+  const now = f.scheduler.now;
+  const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
+    attempt: 2, reason: 'runner_lost', due: now() }, now());
+  f.store.update(lost.id, { status: 'failed', reason: 'runner_lost_terminal_pending' });
+  f.store.receiveDelivery('bound', 'pull_request', minimalPayload({
+    action: 'synchronize', repository: { full_name: f.github.repo }, pull_request: pr,
+  }), now());
+  await f.scheduler.processDelivery('bound');
+  f.store.update(lost.id, { reason: 'runner_lost' });
+
+  const other = { ...pr, head: { ...pr.head, sha: sha('b') } };
+  let live = other;
+  const old = f.store.enqueue({ pr: pr.number, head_sha: other.head.sha, base_ref: 'main',
+    reason: 'opened', due: now() }, now());
+  f.store.update(old.id, { check_run_id: 701 });
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), cancelling = Promise.withResolvers();
+  const mutations = [];
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, privateKey, now,
+    fetchImpl: async (url, { method, body }) => {
+      const path = new URL(url).pathname;
+      if (method === 'GET' && path.endsWith('/pulls/1')) return Response.json(live);
+      if (method === 'GET' && path.includes('/commits/')) return Response.json({ check_runs: [] });
+      const { status, conclusion } = JSON.parse(body);
+      mutations.push([method, status, conclusion]);
+      if (status === 'in_progress') {
+        entered.resolve();
+        await release.promise;
+        throw new Error('fixture in-progress transport failure');
+      }
+      return Response.json({ id: 702 });
+    } });
+  github.cachedToken = { token: 'fixture-token', expiresAt: now() + 3600000 };
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store, now }) });
+  const finishCancellation = f.scheduler.finishCancellationTerminal.bind(f.scheduler);
+  t.mock.method(f.scheduler, 'finishCancellationTerminal', (...args) => {
+    cancelling.resolve();
+    return finishCancellation(...args);
+  });
+  const owner = assert.rejects(f.scheduler.start(f.store.review(old.id)));
+  await Promise.race([entered.promise, owner.then(() => assert.fail('start did not dispatch the PATCH'))]);
+  live = pr;
+  f.setNow(now() + 15000);
+  const replay = f.scheduler.processDelivery('bound');
+  try {
+    await Promise.race([cancelling.promise, replay.then(() => assert.fail('replay did not cancel the old review'))]);
+  } finally { release.resolve(); }
+  await Promise.all([owner, replay]);
+  const delivery = () => f.store.get("SELECT state,attempts FROM deliveries WHERE id='bound'");
+  assert.deepEqual({ ...delivery() }, { state: 'received', attempts: 0 });
+  assert.equal(f.store.active(pr.number), undefined);
+  assert.deepEqual(mutations, [['PATCH', 'in_progress', undefined], ['PATCH', 'completed', 'cancelled']]);
+
+  f.setNow(now() + 15000);
+  await f.scheduler.retryReceivedNow();
+  assert.deepEqual({ ...delivery() }, { state: 'processed', attempts: 0 });
+  assert.equal(f.store.active(pr.number).check_run_id, 702);
+});
+
+test('bound Gate replay requires a matching, drift-free head before checkpoint or consumption', async (t) => {
+  for (const stage of ['held', 'settled', 'covered']) for (const driftRead of [1, 2]) {
+    await t.test(`${stage}, alternate head at PR read ${driftRead}`, async (t) => {
+      const f = await fixture(t, { mergeLaneEnabled: false });
+      const { pr } = nativeApprovalFixture(f);
+      const now = f.scheduler.now;
+      const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
+        attempt: 2, reason: 'runner_lost', due: now() }, now());
+      f.store.update(lost.id, { status: 'failed', reason: 'runner_lost_terminal_pending' });
+      f.store.receiveDelivery('bound', 'pull_request', minimalPayload({
+        action: 'synchronize', repository: { full_name: f.github.repo }, pull_request: pr,
+      }), now());
+
+      const other = { ...pr, head: { ...pr.head, sha: sha('b') } };
+      let drift = false, reads = 0, wireHead;
+      const checks = new Map(), gateWrites = [];
+      const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+      const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, privateKey, now,
+        fetchImpl: async (url, { method, body }) => {
+          const path = new URL(url).pathname;
+          if (method === 'GET' && path.endsWith('/pulls/1')) {
+            reads++;
+            // The PR returns to H once B has been evaluated (or detected mid-evaluation).
+            wireHead = drift && (reads === driftRead || driftRead === 1 && !gateWrites.includes(other.head.sha))
+              ? other : pr;
+            return Response.json(wireHead);
+          }
+          if (method === 'GET' && path.includes('/commits/')) return Response.json({ check_runs: [] });
+          if (method === 'GET' && path.endsWith('/reviews')) return Response.json([]);
+          if (method === 'GET' && path.startsWith('/users/')) {
+            return Response.json({ ...botUser, html_url: 'https://github.com/apps/example-review' });
+          }
+          if (method === 'GET' && path.endsWith('/pulls')) return Response.json([wireHead ?? pr]);
+          if (path === '/graphql') return Response.json({ data: { repository: { mergeQueue: null } } });
+          const write = JSON.parse(body);
+          const id = method === 'POST' ? checks.size + 700 : Number(path.split('/').at(-1));
+          const receipt = { ...checks.get(id), ...write, id, app: { id: github.appId } };
+          checks.set(id, receipt);
+          if (receipt.name === 'fleet-app-approval' && receipt.status === 'completed') gateWrites.push(receipt.head_sha);
+          return Response.json(receipt);
+        } });
+      github.cachedToken = { token: 'fixture-token', expiresAt: now() + 3600000 };
+      Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store, now }),
+        approvalGate: new ApprovalGate({ github, store: f.store, now,
+          reviewer: { ...botUser, html_url: 'https://github.com/apps/example-review' } }) });
+      let covered;
+      if (stage !== 'held') {
+        await f.scheduler.processDelivery('bound');
+        f.store.update(lost.id, { reason: 'runner_lost' });
+        if (stage === 'covered') covered = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha,
+          base_ref: 'main', reason: 'comment_rereview', due: now() + 50000 }, now());
+      }
+      reads = 0;
+      drift = true;
+      await f.scheduler.processDelivery('bound');
+      const delivery = () => f.store.get("SELECT state,attempts,held_approval_done FROM deliveries WHERE id='bound'");
+      assert.deepEqual({ ...delivery() }, { state: 'received', attempts: 0, held_approval_done: Number(stage !== 'held') });
+      assert.equal(f.store.active(pr.number)?.id, covered?.id);
+      assert.ok(reads >= driftRead);
+
+      drift = false;
+      f.setNow(now() + 15000);
+      await f.scheduler.retryReceivedNow();
+      assert.deepEqual({ ...delivery() }, { state: stage === 'held' ? 'received' : 'processed', attempts: 0, held_approval_done: 1 });
+      if (covered) assert.equal(f.store.active(pr.number).due_at, covered.due_at);
+      else if (stage === 'settled') assert.equal(f.store.active(pr.number).head_sha, pr.head.sha);
+    });
+  }
+});
+
+test('bound cancellation surfaces the original SQLite receipt failure through disarm refusal', async (t) => {
+  const f = await fixture(t, { mergeLaneEnabled: true });
+  const native = nativeApprovalFixture(f);
+  const { pr } = native;
+  armReceipt(f, native);
+  const now = f.scheduler.now;
+  const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
+    attempt: 2, reason: 'runner_lost', due: now() }, now());
+  f.store.update(lost.id, { status: 'failed', reason: 'runner_lost_terminal_pending' });
+  f.store.receiveDelivery('bound', 'pull_request', minimalPayload({
+    action: 'synchronize', repository: { full_name: f.github.repo }, pull_request: pr,
+  }), now());
+  await f.scheduler.processDelivery('bound');
+  f.store.update(lost.id, { reason: 'runner_lost' });
+  const old = f.store.enqueue({ pr: pr.number, head_sha: sha('b'), base_ref: 'main', reason: 'opened', due: now() }, now());
+  f.store.update(old.id, { check_run_id: 701 });
+  f.store.run(`CREATE TRIGGER fail_cancellation_receipt BEFORE UPDATE OF result_json ON reviews
+    WHEN OLD.id=${old.id} AND OLD.status='cancelled' AND NEW.result_json IS NULL
+    BEGIN SELECT RAISE(ABORT, 'fixture cancellation receipt failed'); END`);
+  let original;
+  const update = f.store.update.bind(f.store);
+  t.mock.method(f.store, 'update', (...args) => {
+    try { return update(...args); }
+    catch (error) { original = error; throw error; }
+  });
+  let patched = false, refused = false;
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, privateKey, now, budget: {
+    reserve(priority) {
+      if (!patched) return {};
+      refused = true;
+      throw new GitHubBudgetDeferred(priority, now() + 60000, 'github_core_reserve');
+    },
+    settle() {},
+  }, fetchImpl: async (url, { method }) => {
+    if (method === 'GET' && !patched) return Response.json(pr);
+    assert.equal(method, 'PATCH');
+    assert.ok(new URL(url).pathname.endsWith('/check-runs/701'));
+    patched = true;
+    return Response.json({ id: 701 });
+  } });
+  github.cachedToken = { token: 'fixture-token', expiresAt: now() + 3600000 };
+  Object.assign(f.scheduler, { github, publisher: new Publisher({ github, store: f.store, now }),
+    approval: new Approval({ github, store: f.store, now, mode: 'approve', mergeLaneEnabled: true }) });
+  await assert.rejects(f.scheduler.processDelivery('bound'), (error) => error === original && error.code === 'ERR_SQLITE_ERROR');
+  assert.equal(patched, true, 'the remote terminal PATCH succeeded');
+  assert.equal(refused, true, 'the cleanup disarm was refused before dispatch');
+  const delivery = f.store.get("SELECT state,attempts FROM deliveries WHERE id='bound'");
+  assert.deepEqual({ ...delivery }, { state: 'received', attempts: 0 });
+  assert.ok(JSON.parse(f.store.review(old.id).result_json).cancellation_terminal_pending);
+  assert.equal(f.store.active(pr.number), undefined);
+});
+
 test('B: an accounting outage does not exhaust bound replay before recovery', async (t) => {
   const f = await fixture(t, { mergeLaneEnabled: false });
   const { pr } = nativeApprovalFixture(f);
@@ -6203,7 +6388,6 @@ test('queued creation cancellation adopts accepted POST and terminalizes only it
   assert.equal(f.store.review(old.id).status, 'cancelled');
   assert.equal(f.store.review(old.id).check_run_id, 91);
   assert.deepEqual(patches.map(p => [p.path, p.body.conclusion]), [[`/repos/${f.github.repo}/check-runs/91`, 'cancelled']]);
-  assert.equal(f.scheduler.publisher.queuedPending.size, 0);
 });
 
 for (const outcome of ['two timeouts', 'budget deferral', 'retry succeeds', 'first POST succeeds']) {
@@ -6593,10 +6777,10 @@ for (const moved of [false, true]) {
     const publisher = new Publisher({ github, store, now: scheduler.now });
     scheduler.publisher = publisher;
     const queued = publisher.queued.bind(publisher);
+    let queuedCalls = 0;
     publisher.queued = (row, guard) => {
-      const joining = publisher.queuedPending.has(row.id);
       const work = queued(row, guard);
-      if (joining) joined.resolve(true);
+      if (++queuedCalls === 2) joined.resolve(true);
       return work;
     };
 
@@ -6655,7 +6839,6 @@ test('failed queued creation releases its lease and restart adopts only the exac
   f.github.request = async () => { posts++; throw new Error('creation unavailable'); };
   let publisher = new Publisher({ store: f.store, github: f.github });
   await assert.rejects(publisher.queued(row), /creation unavailable/u);
-  assert.equal(publisher.queuedPending.size, 0);
   assert.equal(f.store.review(row.id).check_run_id, null);
   const external = f.store.review(row.id).check_external_id;
   checks = [{ id: 90, head_sha: sha('b'), external_id: external, app: { id: f.github.appId } },
@@ -6676,7 +6859,6 @@ test('queued creation retry shares a fresh lease and rejects a different row ide
   const joinedFailure = publisher.queued(row);
   const results = await Promise.allSettled([failed, joinedFailure]);
   assert.ok(results.every(result => result.status === 'rejected' && result.reason.message === 'not accepted'));
-  assert.equal(publisher.queuedPending.size, 0);
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
   let posts = 0;
   f.github.request = async () => { posts++; entered.resolve(); await release.promise; return { id: 93 }; };
