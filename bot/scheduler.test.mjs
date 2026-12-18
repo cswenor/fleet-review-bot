@@ -2505,7 +2505,7 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
   'rerequest-pending', 'rerequest-during-proof', 'rerequest-during-run', 'rerequested',
   'description-during-proof', 'description-during-run', 'description-during-run-after-exhaustion',
   'description-during-run-then-loss-native', 'description-during-run-then-loss-sync',
-  'description-during-run-then-loss-sync-pending',
+  'description-during-run-then-loss-sync-pending', 'description-during-run-then-loss-sync-pending-newer-head',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
     const f = await fixture(t);
@@ -2590,17 +2590,26 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
           return method === 'POST' ? { status: 202 } : { status: 404 };
         };
         await f.scheduler.start(retry);
-        const pending = scenario.endsWith('-pending');
+        const pending = scenario.includes('-sync-pending');
+        const newerHead = scenario.endsWith('-newer-head');
         const patch = Promise.withResolvers();
         const retryPatch = Promise.withResolvers();
         let patches = 0;
         let approvals = 0;
+        let failApproval = false;
         if (pending) {
-          f.scheduler.publisher.terminal = async () => {
+          const terminal = f.scheduler.publisher.terminal;
+          f.scheduler.publisher.terminal = async (row, ...args) => {
+            if (row.id !== retry.id) return terminal(row, ...args);
             return ++patches === 1 ? patch.promise : retryPatch.promise;
           };
           f.scheduler.approvalGate = {
-            isSignedRevocation: () => false, delivery: async () => { approvals++; }, reconcile: async () => {}, prune: () => {},
+            isSignedRevocation: () => false, reconcile: async () => {}, prune: () => {},
+            delivery: async (_event, payload) => {
+              if (payload.pull_request?.head.sha !== sha('c')) return;
+              approvals++;
+              if (failApproval) throw new Error('transient approval read failure');
+            },
           };
         }
         await f.scheduler.poll(f.store.review(retry.id));
@@ -2627,6 +2636,18 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
           assert.equal(f.store.active(1), undefined);
           assert.equal(approvals, 0);
 
+          if (newerHead) {
+            native.pr.head.sha = sha('b');
+            f.store.receiveDelivery('new-head', 'pull_request',
+              { repository: { full_name: f.github.repo }, action: 'synchronize', pull_request: native.pr }, f.scheduler.now());
+            await f.scheduler.processDelivery('new-head');
+            assert.equal(f.store.active(1)?.head_sha, sha('b'));
+            native.pr.head.sha = sha('c');
+            await f.scheduler.retryReceivedNow();
+            assert.deepEqual({ ...receipt() }, { state: 'received', attempts: 0 }, 'return to A still waits for A’s PATCH');
+            assert.equal(approvals, 0);
+            assert.equal(f.store.active(1)?.head_sha, sha('b'));
+          }
           f.setNow(f.scheduler.now() + 8 * 86400000);
           f.scheduler.lastReconcileAt = f.scheduler.now();
           await f.scheduler.tickNow();
@@ -2636,9 +2657,17 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
           await f.scheduler.runnerLossDrain;
           await f.scheduler.prune();
           assert.deepEqual({ ...receipt() }, { state: 'received', attempts: 0 }, 'prune after settlement, before replay');
+          failApproval = !newerHead;
           await f.scheduler.retryReceivedNow();
+          if (failApproval) {
+            await f.scheduler.prune();
+            assert.deepEqual({ ...receipt() }, { state: 'received', attempts: 1 }, 'prune after a real replay failure');
+            failApproval = false;
+            f.setNow(f.scheduler.now() + 15000);
+            await f.scheduler.retryReceivedNow();
+          }
           assert.equal(receipt().state, 'processed');
-          assert.equal(approvals, 1);
+          assert.equal(approvals, newerHead ? 1 : 2);
           await f.scheduler.prune();
           assert.equal(receipt(), undefined, 'settled receipts still expire');
         } else await receive();

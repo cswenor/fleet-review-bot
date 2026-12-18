@@ -361,11 +361,11 @@ export class Scheduler {
     if (!operation) return false;
     const { pr, head_sha: head } = operation;
     if (this.frozenCarrier(pr, head)) return false;
-    const pending = this.pendingRestart(pr, head, { runnerLoss: true });
-    // Leave the receipt uncharged for the ordinary delivery retry. Only a
-    // mixed chain can admit a fresh synchronize after the failure PATCH settles.
-    return pending?.reason === 'runner_lost_terminal_pending' && pending.attempt === 2
-      && pending.base_ref === 'main' && !this.#sameHeadRetryExhausted(pr, head);
+    // Newer reviews do not settle an outstanding terminal check on this head.
+    // Only a mixed chain can admit a fresh synchronize once that write settles.
+    return Boolean(this.store.get(`SELECT 1 FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
+      AND attempt=2 AND status='failed' AND reason='runner_lost_terminal_pending' LIMIT 1`, pr, head))
+      && !this.#sameHeadRetryExhausted(pr, head);
   }
   async retryReceivedNow() {
     if (this.mode === 'off') return;
@@ -2201,11 +2201,11 @@ export class Scheduler {
         if (info.isDirectory() && !info.isSymbolicLink() && info.mtimeMs < cutoff) await rm(path, { recursive: true });
       }
     }
-    // Keep approval-fencing comments, unattempted synchronize receipts (the
-    // terminal PATCH may just have settled), and unresolved check identities.
+    // Keep approval-fencing comments, synchronize receipts that can still
+    // retry after a terminal wait, and unresolved check identities.
     this.store.run(`DELETE FROM deliveries WHERE received_at<?
       AND NOT (state='received' AND (event='issue_comment' OR
-        (attempts=0 AND event='pull_request' AND json_extract(payload_json,'$.action') IS 'synchronize')))
+        (attempts<3 AND event='pull_request' AND json_extract(payload_json,'$.action') IS 'synchronize')))
       AND NOT EXISTS (SELECT 1 FROM rerequests WHERE delivery_id=deliveries.id
         AND pr IS NULL AND parked=0 AND satisfied_by_review_id IS NULL AND moot_at IS NULL)`, this.now() - 7 * 86400000);
   }
