@@ -331,11 +331,12 @@ export class Scheduler {
         payload = JSON.parse(delivery.payload_json);
         // Lifecycle events retain their write-ahead attempt accounting.
         const signed = this.approvalGate?.isSignedRevocation(delivery.event, payload);
-        deferred = signed && replay && this.github.budget?.serverBackoffActive();
         revocation = signed;
+        deferred = (signed && replay && this.github.budget?.serverBackoffActive())
+          || this.#waitForSynchronizeTerminal(delivery.event, payload);
       }
     } finally {
-      if (!revocation) charge();
+      if (!revocation && !deferred) charge();
     }
     if (deferred) return;
     if (rerequest) {
@@ -352,6 +353,19 @@ export class Scheduler {
       appId: this.github.appId, now: this.now(), completed,
     })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
     this.store.processedDelivery(id, this.now());
+  }
+  #waitForSynchronizeTerminal(event, payload) {
+    if (this.mode === 'off' || event !== 'pull_request' || payload?.action !== 'synchronize') return false;
+    const operation = this.deliveryOperations(event, payload, { now: this.now() })
+      .find(({ type, reason }) => type === 'enqueue' && reason === 'synchronize');
+    if (!operation) return false;
+    const { pr, head_sha: head } = operation;
+    if (this.frozenCarrier(pr, head)) return false;
+    const pending = this.pendingRestart(pr, head, { runnerLoss: true });
+    // Leave the receipt uncharged for the ordinary delivery retry. Only a
+    // mixed chain can admit a fresh synchronize after the failure PATCH settles.
+    return pending?.reason === 'runner_lost_terminal_pending' && pending.attempt === 2
+      && pending.base_ref === 'main' && !this.#sameHeadRetryExhausted(pr, head);
   }
   async retryReceivedNow() {
     if (this.mode === 'off') return;
