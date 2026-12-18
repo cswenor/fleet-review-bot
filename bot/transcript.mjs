@@ -5,6 +5,19 @@ const PRIMARY_MODEL = 'openai-codex/gpt-6.2-sol';
 const FALLBACK_MODEL = 'anthropic/claude-opus-5-5';
 const authorizedFallback = (change) => change.model === FALLBACK_MODEL
   && change.role === 'fallback' && change.resolvedModelIsFallback === true;
+
+function isProviderRefusal({ provider, model, stopType, stopDetails, stopReason, errorMessage }, journal = false) {
+  const codex = provider === 'openai-codex' && model === 'gpt-6.2-sol';
+  if (!codex && !(provider === 'anthropic' && model === 'claude-opus-5-5')) return false;
+  const type = journal ? stopType : stopDetails?.type;
+  if (type === 'refusal' || type === 'sensitive') return true;
+  // OMP 18.22.2 puts the Codex provider diagnostic in the assistant error,
+  // not in model prose, the runner streams, or a tool result.
+  return !journal && codex && stopReason === 'error' && typeof errorMessage === 'string'
+    && /^Codex (?:error event|response failed)(?=[: ]|$)/u.test(errorMessage)
+    && (/^Codex (?:error event|response failed): This content was flagged for possible cybersecurity risk\b/u.test(errorMessage)
+      || / \(code=cyber_policy(?:, status=[^)\r\n]*)?\)$/u.test(errorMessage));
+}
 export function matchesReviewRoute(review, model, thinking, round1Thinking = thinking) {
   const route = review?.review_route;
   if (route?.scope === 'full' || route?.scope === undefined) thinking = round1Thinking;
@@ -21,7 +34,7 @@ export function parseSession(jsonlText) {
     stopReason: null, exitKind: null, credentialPin: null, toolReads: [],
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
     finalText: '', json: null, jsonState: 'missing', malformed: false, errorMessages: [],
-    assistantTurns: [], reportReceipt: null };
+    assistantTurns: [], reportReceipt: null, providerRefused: false };
   const pendingTools = new Map();
   let fallbackAuthorized = false;
   for (const line of jsonlText.split('\n').filter((value) => value.trim())) {
@@ -52,8 +65,12 @@ export function parseSession(jsonlText) {
         session.toolReads.push({ ...started, toolCallId: message.toolCallId });
       }
     }
+    if (entry.type === 'custom' && entry.customType === 'provider_refusal' && entry.data) {
+      session.providerRefused ||= isProviderRefusal(entry.data, true);
+    }
     if (entry.type !== 'message' || entry.message?.role !== 'assistant') continue;
     const message = entry.message;
+    session.providerRefused ||= isProviderRefusal(message);
     if (message.stopReason === 'error' && typeof message.errorMessage === 'string') {
       session.errorMessages.push(message.errorMessage);
     }
@@ -198,6 +215,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
   reviewCriteriaHash, trustedFullReviewPolicy, policyDirectiveLine = freshDowngradeDirectiveLine(trustedFullReviewPolicy), priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true }) {
+  if (session.providerRefused) return { pass: false, reasons: ['provider_refused'] };
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
   if (signal) reasons.push('killed');
