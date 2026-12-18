@@ -8,7 +8,7 @@ function settlementInputs(review) {
   const resolved = new Set(review.findings.filter(({ status }) => status === 'resolved').map(({ id }) => id));
   const fixIds = priors.filter(({ id }) => resolved.has(id) && !baselineIds.includes(id) && !policyIds.includes(id))
     .map(({ id }) => id);
-  const withdrawalIds = priors.filter(({ id }) => review.result.withdrawalPaths?.[id]?.length).map(({ id }) => id);
+  const withdrawalIds = priors.filter(({ id }) => review.result.withdrawalCitations?.[id]?.length).map(({ id }) => id);
   return { priors, fixIds, withdrawalIds, policyIds, baselineIds };
 }
 
@@ -43,7 +43,7 @@ function authorizedEvidence({ policyChanges, trustedPolicy }, options) {
 }
 
 // These fields have already been checked byte-for-byte before authorizing a question.
-const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'trusted_policy']);
+const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'trusted_policy', 'withdrawal_evidence']);
 
 export class VerdictService {
   constructor({ mirror, token, judgeToken, log = (entry) => console.error(JSON.stringify(entry)),
@@ -65,7 +65,12 @@ export class VerdictService {
       const evidence = authorizedEvidence({ policyChanges,
         trustedPolicy: baselineIds.length ? substantivePolicy(review.policy.review_policy_text) : undefined },
       { ...options, neutralizeMentions: false });
-      const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText,
+      const withdrawalEvidence = withdrawalIds.length ? await this.mirror.withdrawalEvidence(review.head_sha,
+        Object.fromEntries(withdrawalIds.map((id) => [id, review.result.withdrawalCitations[id]]))) : undefined;
+      if (!verificationIntact(withdrawalEvidence, { ...options, neutralizeMentions: false })) {
+        throw new Error('Withdrawal source cannot be sent intact');
+      }
+      const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText, withdrawalEvidence,
         priorFindings: priors.filter(({ id }) => fixIds.includes(id) || withdrawalIds.includes(id)), withdrawalIds,
         policyPriors: priors.filter(({ id }) => judgePolicyIds.includes(id)),
         baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), ...evidence,

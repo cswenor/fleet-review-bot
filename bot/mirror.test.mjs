@@ -41,6 +41,17 @@ test('only a proven change of a cited Git path reopens the existing finding', as
   }
   const literal = { ...closure, paths: ['*.md'] };
   assert.deepEqual(await mirror.closureScope(changed, [literal]), { active: [literal], reopened: [] });
+  assert.deepEqual((await mirror.draftClosureScope(1, changed, [closure])).reopened, [closure.id]);
+  assert.deepEqual((await mirror.draftClosureScope(1, mainSha, [closure])).reopened, []);
+  const citations = { F2: [{ path: 'counter.md', start: 1, end: 1 }] };
+  assert.deepEqual(await mirror.withdrawalEvidence(original, citations), {
+    F2: [{ ...citations.F2[0], source: 'counter-evidence' }],
+  }, 'source comes from the requested commit, not the current tree');
+  assert.deepEqual(await mirror.withdrawalEvidence(changed, citations), {
+    F2: [{ ...citations.F2[0], source: 'changed counter-evidence' }],
+  });
+  await assert.rejects(mirror.withdrawalEvidence(original, { F2: [{ path: 'counter.md', start: 1, end: 2 }] }),
+    /Withdrawal source unavailable/u);
 });
 
 test('mirror defaults to Sol/medium and validates instance review configuration', () => {

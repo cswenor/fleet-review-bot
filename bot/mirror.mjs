@@ -221,6 +221,39 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
+  async draftClosureScope(pr, head, closures) {
+    if (closures.every(({ head_sha }) => head_sha === head)) return { reopened: [] };
+    const work = this.chain.then(async () => {
+      try { await this.git('cat-file', '-e', `${head}^{commit}`); }
+      catch { try { await this.fetchHead(pr, head); } catch { /* Missing evidence does not reopen. */ } }
+      return this.closureScope(head, closures);
+    });
+    this.chain = work.catch(() => {});
+    return work;
+  }
+  async withdrawalEvidence(head, citations) {
+    const evidence = {};
+    let remaining = 32 * 1024;
+    for (const [id, ranges] of Object.entries(citations)) {
+      evidence[id] = [];
+      for (const { path, start, end } of ranges) {
+        const entry = await this.git('--literal-pathspecs', 'ls-tree', '-z', '--full-tree',
+          '--format=%(objectmode) %(objectname) %(objectsize)', head, '--', path);
+        const blob = /^(100644|100755) ([0-9a-f]{40}) (\d+)\0$/u.exec(entry);
+        if (!blob || Number(blob[3]) > 256 * 1024) throw new Error('Withdrawal source unavailable');
+        const bytes = await this.git('show', blob[2]);
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        const lines = text.split('\n');
+        if (lines.at(-1) === '') lines.pop();
+        if (lines.length < end || text.includes('\0')) throw new Error('Withdrawal source unavailable');
+        const source = lines.slice(start - 1, end).join('\n');
+        remaining -= Buffer.byteLength(source);
+        if (remaining < 0) throw new Error('Withdrawal source exceeds evidence budget');
+        evidence[id].push({ path, start, end, source });
+      }
+    }
+    return evidence;
+  }
   async closureScope(head, closures) {
     const active = [], reopened = [];
     for (const closure of closures) {

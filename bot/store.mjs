@@ -407,7 +407,7 @@ export class Store {
       const { id, severity, status } = finding;
       if (status === 'withdrawn') {
         if (blockers.has(id) && verdict?.validatedWithdrawalIds?.includes(id) && !verdict.reason
-          && review.result.withdrawalPaths?.[id]?.length) accepted.push(finding);
+          && review.result.withdrawalCitations?.[id]?.length) accepted.push(finding);
         else unverified.push(id);
         continue;
       }
@@ -503,7 +503,7 @@ export class Store {
         for (const { id, status, resolution_reason } of accepted) {
           if (status === 'withdrawn') {
             const prior = review.priorFindings.find((finding) => finding.id === id);
-            const paths = [...new Set([prior.file, ...review.result.withdrawalPaths[id]])];
+            const paths = [...new Set([prior.file, ...review.result.withdrawalCitations[id].map(({ path }) => path)])];
             this.run(`INSERT INTO finding_closures(pr,finding_id,head_sha,paths_json,reason,review_id)
               VALUES(?,?,?,?,?,?)`, row.pr, id, row.head_sha, JSON.stringify(paths), resolution_reason, row.id);
           } else if (baselines.has(id)) {
@@ -899,7 +899,7 @@ export class Store {
   waiver(commentId) {
     return this.get('SELECT * FROM finding_closures WHERE comment_id=?', commentId);
   }
-  recordWaiver(pr, head, { comment_id, commenter, waive }) {
+  recordWaiver(pr, head, { comment_id, created_at, commenter, waive }) {
     return this.transaction(() => {
       const existing = this.waiver(comment_id);
       if (existing) return existing.pr === pr ? existing : null;
@@ -907,6 +907,11 @@ export class Store {
       if (!stored) return null;
       const finding = this.restoreOpenBlocker(stored);
       if (finding.status === 'resolved') return null;
+      // GitHub issue-comment events carry no head. Accept only the current
+      // published finding revision, already visible when the comment was created.
+      const published = this.get(`SELECT 1 FROM reviews WHERE pr=? AND id=? AND head_sha=?
+        AND status='completed' AND finished_at<?`, pr, finding.last_review_id, head, created_at ?? null);
+      if (!published) return null;
       this.run(`INSERT INTO finding_closures(pr,finding_id,head_sha,paths_json,reason,comment_id,approver_login,approver_id,review_floor)
         VALUES(?,?,?,?,?,?,?,?,(SELECT coalesce(max(id),0) FROM reviews WHERE pr=?))`,
       pr, waive.id, head, JSON.stringify([finding.file]), waive.reason, comment_id, commenter.login, commenter.id, pr);

@@ -109,10 +109,12 @@ rerun bypasses the fast CI gate for a model run.
 
 A configured `REVIEW_APPROVERS` human can post `/waive F1 <reason>` as the only
 line of a new PR comment on an open, ready PR. Use the actual finding ID and a
-plain-text reason of at most 200 characters. The bot records the waiver and
-requests a fresh review; the comment does not approve the PR. A reviewer can
-also withdraw a prior finding by citing counter-evidence that the judge
-verifies. Later reviews show the closure and do not re-block that finding
+plain-text reason of at most 200 characters. The finding must already have
+been published on the current head; if the head moved, wait for that head's
+review. The bot records the waiver and requests a fresh review; the comment
+does not approve the PR. A reviewer can also withdraw a prior finding by
+citing inspected lines that the judge verifies against the pinned source.
+Later reviews show the closure and do not re-block that finding
 unless Git proves a change to a cited file. The finding then returns for
 verification under the same ID. Shadow instances do not accept waivers.
 

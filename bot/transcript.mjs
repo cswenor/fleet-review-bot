@@ -162,8 +162,24 @@ function citesPolicyCriterion(text, directiveLine) {
   return false;
 }
 
-function completePriorFindings(report, priors, entries, inspected, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies,
-  policyReclassifiedIds, baselineIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawalPaths) {
+function withdrawalRanges(reason, inspectedRange) {
+  const ranges = [];
+  for (const { path: citation, lines } of resolutionCitations(reason)) {
+    const path = citation.replace(/^review\/head\//u, '');
+    if (path.startsWith('review/')) return [];
+    for (const range of lines.split(',')) {
+      const [start, end = start] = range.split('-').map(Number);
+      if (ranges.length === 8 || !Number.isSafeInteger(end) || end - start >= 20
+        || !inspectedRange(`review/head/${path}`, start, end)) return [];
+      ranges.push({ path, start, end });
+    }
+  }
+  return ranges;
+}
+
+function completePriorFindings(report, priors, entries, inspected, inspectedRange, reviewPolicyHash,
+  reviewCriteriaHash, policyDirectiveLine, priorPolicies, policyReclassifiedIds, baselineIds, trustedFullReviewPolicy,
+  freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawalCitations) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
   for (const entry of entries) {
@@ -192,10 +208,10 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
     }
     if (finding?.status === 'withdrawn') {
       if (severity !== 'blocking' || finding.severity !== 'blocking') return false;
-      const paths = [...resolutionCitations(finding.resolution_reason)].map(({ path }) => path.replace(/^review\/head\//u, ''));
-      if (!paths.length || paths.some((path) => path.startsWith('review/')
-        || ![path, `review/head/${path}`].some((target) => files.has(target) && inspected(target)))) return false;
-      withdrawalPaths[id] = [...new Set(paths)];
+      const ranges = withdrawalRanges(finding.resolution_reason,
+        (target, start, end) => files.has(target) && inspectedRange(target, start, end));
+      if (!ranges.length) return false;
+      withdrawalCitations[id] = ranges;
       return true;
     }
     if (finding?.status === 'resolved') {
@@ -274,15 +290,22 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     .map((read) => read.path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''));
   const inspected = (target) => entries.has(target) && reads.some((path) => path === target
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
+  const inspectedRange = (target, start, end) => reads.some((path) => {
+    if (entries.has(path) || !path.startsWith(`${target}:`)) return false;
+    const selector = path.slice(target.length + 1).replace(/^raw:|:raw$/gu, '');
+    if (!/^[1-9]\d*(?:-[1-9]\d*)?$/u.test(selector)) return false;
+    const [first, last = first] = selector.split('-').map(Number);
+    return first <= start && last >= end && last - first < 50;
+  });
   // Workspaces staged before the scope receipt used patch presence to select it.
   const patch = inspectionPatch ?? (entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch');
   const policyReclassifiedIds = [], baselineIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [];
-  const withdrawalPaths = {};
+  const withdrawalCitations = {};
   if (report?.prior_findings_checked === false
-      || (priorFindings.length > 0 && !completePriorFindings(report, priorFindings, entries, inspected,
+      || (priorFindings.length > 0 && !completePriorFindings(report, priorFindings, entries, inspected, inspectedRange,
         reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies, policyReclassifiedIds, baselineIds,
         inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined,
-        freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawalPaths))) {
+        freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawalCitations))) {
     reasons.push('prior_findings_incomplete');
   }
   if (!inspected(patch) || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
@@ -309,7 +332,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
       : true)
     : pass && report !== session.json ? report.findings : undefined;
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired }, scopedFindings,
-    ...(pass && Object.keys(withdrawalPaths).length && { withdrawalPaths }),
+    ...(pass && Object.keys(withdrawalCitations).length && { withdrawalCitations }),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),
     ...(pass && freshPolicyFallbackIds.length > 0 && { freshPolicyFallbackIds }),

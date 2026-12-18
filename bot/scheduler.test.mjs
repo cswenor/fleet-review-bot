@@ -4386,6 +4386,34 @@ for (const draftConclusion of ['skipped', 'neutral']) {
   });
 }
 
+test('a draft with changed cited paths reports the waived blocker open again', async (t) => {
+  const f = await fixture(t);
+  const review = f.store.enqueue({ pr: 1, head_sha: sha('b'), base_ref: 'main', due: 0, reason: 'opened' }, 0);
+  f.store.saveFindings(review, [{ status: 'new', severity: 'blocking', file: 'guard.mjs', line: 1,
+    title: 'Missing guard', scenario: 'A caller bypasses the guard' }]);
+  f.store.update(review.id, { status: 'completed', finished_at: 1 });
+  const closure = f.store.recordWaiver(1, sha('b'), { comment_id: 501, created_at: 2,
+    commenter: { id: 1004, login: 'example-owner' }, waive: { id: 'F1', reason: 'Already guarded' } });
+  const checks = [];
+  f.scheduler.mirror.draftClosureScope = async (pr, head, closures) => {
+    assert.equal(pr, 1);
+    assert.deepEqual(closures.map(({ id }) => id), [closure.id]);
+    return { reopened: head === sha('c') ? [closure.id] : [] };
+  };
+  f.github.request = async (method, path, body) => {
+    if (method === 'GET') return { state: 'open', draft: true, base: { ref: 'main' }, head: { sha: head } };
+    assert.equal(method, 'POST');
+    checks.push(body.conclusion);
+    return { id: 100 + checks.length };
+  };
+  f.scheduler.publisher = new Publisher({ github: f.github, store: f.store, draftConclusion: 'skipped' });
+  let head = sha('b');
+  await f.scheduler.handle({ type: 'markDraft', pr: 1, head_sha: head });
+  head = sha('c');
+  await f.scheduler.handle({ type: 'markDraft', pr: 1, head_sha: head });
+  assert.deepEqual(checks, ['skipped', 'failure']);
+});
+
 test('returning to a previously marked draft head corrects only its passing marker', async t => {
   const f = await fixture(t);
   const marker = { id: 101, app: { id: f.github.appId }, head_sha: sha('c'),
@@ -5088,7 +5116,10 @@ test('signed waiver delivery survives restart during publication without duplica
   const f = await fixture(t);
   commentFixture(f);
   f.store.run("UPDATE findings SET severity='blocking',file='guard.mjs',line=1 WHERE pr=1");
-  const old = f.store.enqueue({ pr: 1, base_ref: 'main', head_sha: sha('c'), due: 0, reason: 'opened' }, 0);
+  const earlier = f.store.enqueue({ pr: 1, base_ref: 'main', head_sha: sha('c'), due: 0, reason: 'opened' }, 0);
+  f.store.update(earlier.id, { status: 'completed', finished_at: 999000 });
+  f.store.run('UPDATE findings SET first_review_id=?,last_review_id=? WHERE pr=1', earlier.id, earlier.id);
+  const old = f.store.enqueue({ pr: 1, base_ref: 'main', head_sha: sha('c'), due: 0, reason: 'comment_rereview' }, 0);
   f.store.update(old.id, { status: 'publishing' });
   const secret = 'fixture-waiver-secret';
   // Defer handling after the signed receipt, simulating a crash before replay.

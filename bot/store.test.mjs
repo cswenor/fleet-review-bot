@@ -14,18 +14,25 @@ test('finding closures upgrade an existing ledger and preserve waiver identity a
   const review = store.enqueue({ pr: 1, base_ref: 'main', head_sha: a, due: 0, reason: 'opened' }, 1);
   const [original] = store.saveFindings(review, [{ status: 'new', severity: 'blocking', file: 'a.mjs', line: 2,
     title: 'Missing guard', scenario: 'Caller can bypass guard' }]);
+  store.update(review.id, { status: 'completed', finished_at: 1 });
   store.db.exec('DROP TABLE finding_closures');
   store.close(); store = new Store(path);
   assert.deepEqual(store.findings(1, true).map(({ id }) => id), [original.id]);
-  const command = { comment_id: 501, commenter: { id: 1004, login: 'example-owner' },
+  const command = { comment_id: 501, created_at: 2, commenter: { id: 1004, login: 'example-owner' },
     waive: { id: 'F1', reason: 'Accepted tradeoff' } };
   assert.equal(store.recordWaiver(2, a, command), null);
+  assert.equal(store.recordWaiver(1, b, command), null, 'a push before delivery cannot waive the new head');
+  assert.equal(store.recordWaiver(1, a, { ...command, created_at: 1 }), null, 'finding was not yet known at comment creation');
   const first = store.recordWaiver(1, a, command);
   assert.deepEqual(store.findings(1, true), []);
   assert.deepEqual(store.findings(1, true, [first.id]).map(({ id }) => id), ['F1']);
   store.close(); store = new Store(path);
   assert.deepEqual(store.recordWaiver(1, b, command), first);
-  const second = store.recordWaiver(1, b, { ...command, comment_id: 502 });
+  const afterPush = store.enqueue({ pr: 1, base_ref: 'main', head_sha: b, due: 0, reason: 'synchronize' }, 2);
+  store.saveFindings(afterPush, [{ ...original, status: 'still_open' }]);
+  store.update(afterPush.id, { status: 'completed', finished_at: 3 });
+  assert.equal(store.recordWaiver(1, b, { ...command, comment_id: 502 }), null, 'a later review cannot authorize an old comment');
+  const second = store.recordWaiver(1, b, { ...command, comment_id: 503, created_at: 4 });
   assert.deepEqual(store.findings(1, true, [first.id]), [], 'old reopen proof cannot override a fresh waiver');
   assert.equal(store.findingClosures(1)[0].id, second.id);
   assert.equal(store.findings(1)[0].title, original.title);

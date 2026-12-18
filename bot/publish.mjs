@@ -258,13 +258,13 @@ export class Publisher {
       return { requestFailure: error };
     }
   }
-  async draft(pr, head_sha, guard = async () => {}) {
+  async draft(pr, head_sha, guard = async () => {}, reopenedClosureIds) {
     if (SHADOW_REVIEW) return;
     const identity = { check_external_id: `draft:${pr}:${head_sha}`, head_sha };
     const existing = await this.findCheck(identity, guard);
     try {
       await this.guarded(guard, () => {
-        const blocked = this.store.findings(pr, true).length > 0;
+        const blocked = this.store.findings(pr, true, reopenedClosureIds).length > 0;
         // Returning to an old draft head can reuse a previously passing marker.
         if (existing && (!blocked || !['neutral', 'skipped', 'success'].includes(existing.conclusion))) return;
         const completion = {

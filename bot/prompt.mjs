@@ -77,9 +77,10 @@ Report contract; a report that breaks it cannot pass review:
 - Withdraw a prior blocker only if counter-evidence proves its earlier claim wrong
   or its trigger unreachable. Keep its ID and \`severity: "blocking"\`; omit
   \`baseline_base_line\`. In \`resolution_reason\`, explain why the original scenario
-  fails and cite at least one current, inspected head file and line using
-  \`path:line\` or \`review/head/path:line\`. No unsupported decline, fix claim,
-  or severity change qualifies; a judge verifies the proposed withdrawal.
+  fails. Read each cited span from \`review/head/<file>:start-end:raw\` in
+  chunks of at most 50 lines. Cite up to eight spans of at most 20 lines each
+  as \`path:line\` or \`path:start-end\`. The judge receives those lines from
+  pinned Git; an unsupported decline, fix claim, or severity change does not qualify.
 - A fix must explain in \`resolution_reason\` how the change addresses the reported
   scenario. Cite the exact changed lines in the affected artifact (code,
   documentation, specification, or configuration): \`repo/relative/path:line\`,

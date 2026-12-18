@@ -321,8 +321,9 @@ test('withdrawal requires inspected current-head counter-evidence and never reop
   const finding = { ...prior, status: 'withdrawn', resolution_reason: 'The caller cannot bypass src/example.mjs:12.' };
   const check = (finding, options) => classify(parseSession(fixture({ result: { ...report, findings: [finding] } })),
     { ...inspectionFixture(['src/example.mjs']), priorFindings: [prior], ...options });
-  assert.deepEqual(check(finding).withdrawalPaths, { F1: ['src/example.mjs'] });
-  for (const resolution_reason of ['Declined.', 'Only review/base/src/example.mjs:12.', 'Unseen src/other.mjs:20.']) {
+  assert.deepEqual(check(finding).withdrawalCitations, { F1: [{ path: 'src/example.mjs', start: 12, end: 12 }] });
+  for (const resolution_reason of ['Declined.', 'Only review/base/src/example.mjs:12.', 'Unseen src/other.mjs:20.',
+    'Unseen range of inspected file src/example.mjs:42.', 'Partly inspected range src/example.mjs:39-42.']) {
     assert.ok(check({ ...finding, resolution_reason }).reasons.includes('prior_findings_incomplete'));
   }
   const scoped = check({ ...finding, status: 'still_open' }, { priorFindings: [], closedFindings: [{ id: 'F1' }] });

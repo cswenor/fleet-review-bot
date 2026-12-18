@@ -26,8 +26,10 @@ test('only judge-verified withdrawals close the original finding at publication 
   t.after(() => store.close());
   for (const [pr, score] of [[1, 0.8], [2, 0.79]]) {
     const f = fixture();
+    f.service.mirror.withdrawalEvidence = async () => ({ F1: [{ path: 'caller.mjs', start: 5, end: 5, source: 'guard();' }] });
     f.service.judgeImpl = async ({ body }) => {
       assert.match(body.questions.prior_resolved_F1.instructions, /disprove the original finding/u);
+      assert.deepEqual(body.state.withdrawal_evidence, { F1: [{ path: 'caller.mjs', start: 5, end: 5, source: 'guard();' }] });
       return { model: thresholds.model, answers: { ...answers, prior_resolved_F1: { noul: score } } };
     };
     const previous = store.enqueue({ pr, base_ref: 'main', head_sha: sha, due: 0, reason: 'opened' }, 0);
@@ -38,7 +40,7 @@ test('only judge-verified withdrawals close the original finding at publication 
     store.update(row.id, { status: 'running' });
     Object.assign(f.review, { priorFindings: [prior], findings: [{ ...prior, status: 'withdrawn',
       resolution_reason: 'Entry point always calls the guard; see caller.mjs:5.' }] });
-    f.review.result.withdrawalPaths = { F1: ['caller.mjs'] };
+    f.review.result.withdrawalCitations = { F1: [{ path: 'caller.mjs', start: 5, end: 5 }] };
     store.publicationIntent(row, f.review);
     f.review.verdict = await f.service.evaluate(f.review);
     store.recordVerdict(row, f.review);
@@ -49,6 +51,22 @@ test('only judge-verified withdrawals close the original finding at publication 
     store.completePublication(row, f.review, accepted ? 'success' : 'failure', 1);
     assert.deepEqual(store.findings(pr, true).map(({ id }) => id), accepted ? [] : ['F1']);
     assert.deepEqual(store.findingClosures(pr).map(({ paths }) => paths), accepted ? [['guard.mjs', 'caller.mjs']] : []);
+  }
+});
+
+test('withdrawal with unavailable or redacted source withholds without calling Jev', async () => {
+  for (const load of [
+    async () => { throw new Error('Withdrawal source unavailable'); },
+    async () => ({ F1: [{ path: 'caller.mjs', start: 5, end: 5, source: 'fixture-judge-token' }] }),
+  ]) {
+    const { service, review, calls } = fixture();
+    service.mirror.withdrawalEvidence = load;
+    review.head_sha = sha;
+    review.priorFindings = [{ id: 'F1', severity: 'blocking' }];
+    review.findings = [{ id: 'F1', severity: 'blocking', status: 'withdrawn' }];
+    review.result.withdrawalCitations = { F1: [{ path: 'caller.mjs', start: 5, end: 5 }] };
+    assert.equal((await service.evaluate(review)).decision, 'ambiguous');
+    assert.equal(calls.length, 0);
   }
 });
 

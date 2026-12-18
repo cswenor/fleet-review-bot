@@ -440,10 +440,17 @@ export class Scheduler {
     if (operation.type === 'markDraft') {
       await this.cancel(operation.pr, 'draft');
       try {
-        return await this.publisher.draft(operation.pr, operation.head_sha, async () => {
+        const guard = async () => {
           const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
           if (pr.base?.ref !== 'main' || pr.state !== 'open' || !pr.draft || pr.head.sha !== operation.head_sha) throw new Error('publication_cancelled');
-        });
+        };
+        const closures = this.store.findingClosures(operation.pr);
+        let reopened;
+        if (closures.length) {
+          await guard();
+          ({ reopened } = await this.mirror.draftClosureScope(operation.pr, operation.head_sha, closures));
+        }
+        return await this.publisher.draft(operation.pr, operation.head_sha, guard, reopened);
       } catch (error) { if (error.message !== 'publication_cancelled') throw error; }
     }
     // CI completion wakes the single merge lane; it never starts another review.
@@ -572,7 +579,7 @@ export class Scheduler {
       && !builderUser(commenter))) return done('unauthorized');
     if (operation.waive) {
       const receipt = this.store.recordWaiver(pr.number, pr.head.sha, operation);
-      if (!receipt) return done('unknown_or_resolved_finding');
+      if (!receipt) return done('missing_current_published_finding');
       const active = this.store.active(pr.number);
       if (this.commentSeen(operation, active ?? this.store.latest(pr.number, pr.head.sha))) return done('covered');
       if (active) await this.cancel(pr.number, 'superseded');
