@@ -15,7 +15,7 @@ import { withReconcileMetrics, withRequestPhase, withoutRequestMetrics } from '.
 import { invalidateInformational } from './informational-cache.mjs';
 import { prepareInOrder } from './read-preparation.mjs';
 import { withGitHubPriority, withGitHubReplayBudget } from './github-budget.mjs';
-import { githubRequestRejected } from './github-app.mjs';
+import { githubRequestLocallyBudgetDeferred, githubRequestRejected } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
@@ -332,7 +332,10 @@ export class Scheduler {
         if (terminalReviewId === null && delivery.event === 'pull_request' && payload?.action === 'synchronize') {
           const synchronize = this.deliveryOperations(delivery.event, payload, { now: this.now() })
             .find(operation => operation.reason === 'synchronize');
-          pendingTerminal = this.#pendingSynchronizeTerminal(synchronize);
+          if (synchronize && this.mode !== 'off' && !this.frozenCarrier(synchronize.pr, synchronize.head_sha)
+            && !this.#runnerLossExhausted(synchronize.pr, synchronize.head_sha)) {
+            pendingTerminal = this.#pendingSynchronizeTerminal(synchronize.pr, synchronize.head_sha);
+          }
         }
         // Lifecycle events retain their write-ahead attempt accounting.
         const signed = this.approvalGate?.isSignedRevocation(delivery.event, payload);
@@ -378,7 +381,7 @@ export class Scheduler {
     this.store.run('UPDATE deliveries SET updated_at=? WHERE id=?', this.now(), delivery.id);
     try {
       this.dirtyDelivery(delivery.event, payload);
-      if (await this.approvalGate?.delivery(delivery.event, payload, () => {}) === false) return 'deferred';
+      if (await this.approvalGate?.delivery(delivery.event, payload, () => {}, { boundSynchronize: true }) === false) return 'deferred';
       if (held) {
         this.store.run('UPDATE deliveries SET held_approval_done=1 WHERE id=?', delivery.id);
         return 'deferred';
@@ -395,14 +398,10 @@ export class Scheduler {
       throw error;
     }
   }
-  #pendingSynchronizeTerminal(operation) {
-    if (!operation || this.mode === 'off' || this.frozenCarrier(operation.pr, operation.head_sha)) return;
-    const { pr, head_sha: head } = operation;
-    // Unlike ordinary restart admission, reporting remains outstanding even
-    // when an explicit review was queued before this delivery arrived.
-    const pending = this.store.get(`SELECT id FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
+  #pendingSynchronizeTerminal(pr, head) {
+    // A newer failed review does not settle an outstanding terminal check.
+    return this.store.get(`SELECT id FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
       AND attempt=2 AND status='failed' AND reason='runner_lost_terminal_pending' ORDER BY id DESC LIMIT 1`, pr, head);
-    if (pending && !this.#runnerLossExhausted(pr, head)) return pending;
   }
   async retryReceivedNow() {
     if (this.mode === 'off') return;
@@ -425,7 +424,8 @@ export class Scheduler {
   }
 
   async apply(operation) {
-    if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
+    const bound = operation.afterTerminalReviewId !== undefined;
+    if (this.frozenCarrier(operation.pr, operation.head_sha)) return bound ? 'consumed' : undefined;
     if (operation.type === 'fastCiChanged') {
       this.#invalidateFastCi(operation.head_sha);
       return;
@@ -457,11 +457,17 @@ export class Scheduler {
     }
     if (operation.type === 'enqueue') {
       if (operation.reason === 'synchronize') {
-        const ineligible = operation.afterTerminalReviewId === undefined ? undefined : 'consumed';
-        if (this.frozenCarrier(operation.pr, operation.head_sha)) return ineligible;
-        const pr = await this.#readReviewPr(operation.pr);
+        let pr;
+        try {
+          pr = await this.#readReviewPr(operation.pr);
+        } catch (error) {
+          if (bound && githubRequestLocallyBudgetDeferred(error, 'GET', `/repos/${this.github.repo}/pulls/${operation.pr}`)) {
+            return 'deferred';
+          }
+          throw error;
+        }
         if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main'
-          || pr.head?.repo?.full_name !== this.github.repo || pr.head.sha !== operation.head_sha) return ineligible;
+          || pr.head?.repo?.full_name !== this.github.repo || pr.head.sha !== operation.head_sha) return bound ? 'consumed' : undefined;
       }
       return this.enqueue(operation);
     }
@@ -531,9 +537,8 @@ export class Scheduler {
   #boundSynchronizeRefusal({ pr, head_sha: head, afterTerminalReviewId }) {
     if (this.frozenCarrier(pr, head) || this.#runnerLossExhausted(pr, head)) return 'consumed';
     if (this.store.get(`SELECT 1 FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main' AND id>?
-      AND (status IN ('queued','running','publishing') OR (status='completed'
-        AND reason IN ('comment_rereview','rerequested','rerequest_recovered'))) LIMIT 1`, pr, head, afterTerminalReviewId)) return 'consumed';
-    if (this.pendingRestart(pr, head, { runnerLoss: true })) return 'deferred';
+      AND status IN ('queued','running','publishing','completed') LIMIT 1`, pr, head, afterTerminalReviewId)) return 'consumed';
+    if (this.#pendingSynchronizeTerminal(pr, head) || this.pendingRestart(pr, head, { runnerLoss: true })) return 'deferred';
   }
   async enqueue(operation) {
     const bound = operation.afterTerminalReviewId !== undefined;

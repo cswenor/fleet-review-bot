@@ -2508,11 +2508,13 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
   'description-during-run-then-loss-sync-pending', 'description-during-run-then-loss-sync-stale',
   'description-during-run-then-loss-sync-backoff',
   'description-during-run-then-loss-sync-settled-backoff',
+  'description-during-run-then-loss-sync-approval-reserve', 'description-during-run-then-loss-sync-admission-reserve',
   'description-during-run-then-loss-sync-short-backoff', 'description-during-run-then-loss-sync-second-terminal',
+  'description-during-run-then-loss-sync-second-terminal-hidden',
   'description-during-run-then-loss-sync-explicit-queued', 'description-during-run-then-loss-sync-explicit-completed',
   'description-during-run-then-loss-sync-explicit-first',
   'description-during-run-then-loss-sync-explicit-after-second-terminal',
-  'description-during-run-then-loss-sync-explicit-churn',
+  'description-during-run-then-loss-sync-explicit-churn', 'description-during-run-then-loss-sync-explicit-churn-completed',
   'opened', 'synchronize', 'reconcile', 'upgrade_rereview']) {
   test(`comment convergence preserves the correct finding authority: ${scenario}`, async (t) => {
     const f = await fixture(t);
@@ -2636,12 +2638,17 @@ for (const scenario of ['minors-only', 'blocking', 'cancelled-resolution', 'canc
 async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
   const stale = scenario === 'stale', shortBackoff = scenario === 'short-backoff';
   const backoff = scenario === 'backoff' || shortBackoff;
-  const secondOnly = scenario === 'second-terminal';
+  const secondHidden = scenario === 'second-terminal-hidden';
+  const secondOnly = scenario === 'second-terminal' || secondHidden;
   const settledBackoff = scenario === 'settled-backoff';
+  const approvalReserve = scenario === 'approval-reserve', admissionReserve = scenario === 'admission-reserve';
+  const settledWithBudgetHold = settledBackoff || approvalReserve || admissionReserve;
   const started = Promise.withResolvers(), unavailable = Promise.withResolvers();
   const lostAt = f.scheduler.now();
   let patches = 0, approvalChecks = 0;
   let terminalSettled = false;
+  const reserveHeaders = { 'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '1',
+    'x-ratelimit-reset': String((lostAt + 90000) / 1000) };
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const budget = new GitHubBudget({ store: f.store, scope: 'mixed-retry', now: f.scheduler.now });
   const github = new GitHubApp({ appId: f.github.appId, repo: f.github.repo, now: f.scheduler.now, budget,
@@ -2653,7 +2660,7 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
           return new Response('unavailable', { status: 503, headers: { 'Retry-After': '90' } });
         }
         assert.equal(path, `/repos/${github.repo}/pulls/${pr.number}`);
-        return Response.json(pr);
+        return Response.json(pr, { headers: admissionReserve && approvalChecks === 0 ? reserveHeaders : {} });
       }
       assert.equal(method, 'PATCH');
       const checkId = lost.check_run_id + (secondOnly && patches === 2 ? 100 : 0);
@@ -2663,12 +2670,12 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
       if (++patches === 1) {
         started.resolve();
         await unavailable.promise;
-        if (!settledBackoff) return new Response('unavailable', {
+        if (!settledWithBudgetHold) return new Response('unavailable', {
           status: 503, headers: backoff ? { 'Retry-After': shortBackoff ? '20' : '90' } : {},
         });
       }
       terminalSettled = true;
-      return Response.json({ id: checkId });
+      return Response.json({ id: checkId }, { headers: approvalReserve ? reserveHeaders : {} });
     } });
   github.cachedToken = { token: 'fixture-token', expiresAt: f.scheduler.now() + 3600000 };
   const terminal = new Publisher({ github, store: f.store, now: f.scheduler.now });
@@ -2714,17 +2721,20 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
     unavailable.resolve();
     await drain;
   }
-  if (settledBackoff) {
-    assert.equal(f.store.review(lost.id).reason, 'runner_lost', 'the already dispatched PATCH settled during shared backoff');
+  if (settledWithBudgetHold) {
+    assert.equal(f.store.review(lost.id).reason, 'runner_lost', 'the dispatched PATCH settled');
     Object.assign(f.scheduler, { github, approvalGate: makeGate(f.store) });
     for (const elapsed of [15000, 30000, 45000, 60000, 75000]) {
       f.setNow(lostAt + elapsed);
       await f.scheduler.retryReceivedNow();
     }
-    assert.equal(approvalChecks, 0);
+    assert.equal(approvalChecks, admissionReserve ? 1 : 0);
+    const held = f.store.get("SELECT state,attempts FROM deliveries WHERE id='during-terminal'");
+    assert.deepEqual([held.state, held.attempts], ['received', 0], 'local refusal cannot spend delivery attempts');
+    assert.equal(f.store.active(pr.number), undefined);
     f.setNow(lostAt + 90000);
     await f.scheduler.retryReceivedNow();
-    assert.equal(approvalChecks, 1, 'locally blocked approval reads cannot exhaust the held delivery');
+    assert.equal(approvalChecks, admissionReserve ? 2 : 1, 'fresh approval ran after the reserve cleared');
     const fresh = f.store.active(pr.number);
     assert.deepEqual(fresh && [fresh.reason, fresh.attempt, fresh.head_sha], ['synchronize', 1, lost.head_sha]);
     return;
@@ -2752,17 +2762,25 @@ async function synchronizeDuringTerminalFailure(t, f, pr, lost, scenario) {
       reason: 'runner_lost', attempt: 2, due: settleAt + 60000 }, f.scheduler.now());
     secondTerminal = f.store.update(row.id, { status: 'failed', reason: 'runner_lost_terminal_pending',
       check_run_id: lost.check_run_id + 100, conclusion: 'failure' });
+    if (secondHidden) {
+      const newer = await queueExplicit();
+      await f.scheduler.fail(newer, 'mirror_timeout');
+      assert.equal(f.store.review(newer.id).status, 'failed');
+    }
   }
   if (scenario.startsWith('explicit-') && !explicit) {
     f.setNow(lostAt + 1000);
     explicit = await queueExplicit();
-    if (scenario === 'explicit-churn') {
+    if (scenario === 'explicit-churn' || scenario === 'explicit-churn-completed') {
       await f.scheduler.start(explicit);
       const running = f.store.review(explicit.id);
       assert.equal(running.status, 'running');
       await f.scheduler.fail(running, 'pr_context_changed', true);
       explicit = f.store.active(pr.number);
       assert.deepEqual([explicit?.reason, explicit?.attempt], ['pr_context_changed', 2]);
+      if (scenario === 'explicit-churn-completed') {
+        explicit = f.store.update(explicit.id, { status: 'completed', conclusion: 'failure', finished_at: f.scheduler.now() });
+      }
     } else if (scenario === 'explicit-completed') {
       explicit = f.store.update(explicit.id, { status: 'completed', conclusion: 'failure', finished_at: f.scheduler.now() });
     }

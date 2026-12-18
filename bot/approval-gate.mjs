@@ -1,6 +1,6 @@
 import { REVIEW_BOT } from './identity.mjs';
 import { githubPriority, withGitHubPriority } from './github-budget.mjs';
-import { githubRequestNotDispatched } from './github-app.mjs';
+import { githubRequestLocallyBudgetDeferred, githubRequestNotDispatched } from './github-app.mjs';
 import { inspectPull, isUnbuiltQueueEntry, readQueue, runHoldCheck } from './hold-check.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -335,7 +335,7 @@ export class ApprovalGate {
       && (isDismissal(event, payload) || isHoldAddition(event, payload));
   }
 
-  async delivery(event, payload, chargeAttempt) {
+  async delivery(event, payload, chargeAttempt, { boundSynchronize = false } = {}) {
     if (payload.repository?.full_name !== this.github.repo) return;
     let number;
     let head = payload.pull_request?.head?.sha;
@@ -374,8 +374,9 @@ export class ApprovalGate {
           pr = await this.github.request('GET', path, undefined, undefined, { onDispatch: chargeAttempt });
         } catch (error) {
           // Classify only the first live lookup, before fallback can replace its error.
-          if (chargeAttempt && githubRequestNotDispatched(error, 'GET', path)
-            && (error.serverBackoff || error.code === 'github_rate_limited')) return false;
+          if ((chargeAttempt && githubRequestNotDispatched(error, 'GET', path)
+            && (error.serverBackoff || error.code === 'github_rate_limited'))
+            || (boundSynchronize && githubRequestLocallyBudgetDeferred(error, 'GET', path))) return false;
           throw error;
         }
         chargeAttempt?.();
