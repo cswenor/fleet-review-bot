@@ -5632,8 +5632,9 @@ test('cold orphan cleanup cannot consume the auth refresh of a concurrent approv
   assert.equal(late.conclusion, 'cancelled');
 });
 
-for (const outcome of ['timeout', 'network', 503, 429, 404, 'closed', 'moved']) {
-  test(`queued replacement PR preflight: ${outcome}`, async t => {
+for (const [phase, outcome] of ['preflight', 'first publisher guard'].flatMap(phase =>
+  ['timeout', 'network', 503, 429, 404, 'closed', 'moved'].map(outcome => [phase, outcome]))) {
+  test(`queued replacement PR ${phase}: ${outcome}`, async t => {
     const f = await fixture(t);
     const head = sha('c');
     const due = f.scheduler.now();
@@ -5657,7 +5658,7 @@ for (const outcome of ['timeout', 'network', 503, 429, 404, 'closed', 'moved']) 
         if (path.endsWith('/pulls')) return Response.json([]);
         if (path.endsWith('/pulls/1')) {
           preflights++;
-          if (!unavailable) return Response.json(pr);
+          if (!unavailable || (phase === 'first publisher guard' && preflights === 1)) return Response.json(pr);
           if (outcome === 'timeout') throw new Error('github_timeout');
           if (outcome === 'network') throw new TypeError('fetch failed');
           if (outcome === 'closed') return Response.json({ ...pr, state: 'closed' });
@@ -5687,6 +5688,7 @@ for (const outcome of ['timeout', 'network', 503, 429, 404, 'closed', 'moved']) 
     const deferred = f.store.review(row.id);
     assert.equal(deferred.status, 'queued');
     assert.equal(deferred.due_at, retryAt);
+    assert.equal(deferred.check_run_id, null);
     assert.equal(check.status, 'queued');
     assert.deepEqual(f.calls, []);
     unavailable = false;

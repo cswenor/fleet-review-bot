@@ -977,11 +977,23 @@ export class Scheduler {
       });
     }
     if (!row.check_run_id) {
+      let firstReplacementGuard = row.attempt > 1;
+      let readFailure;
+      const onReadFailure = error => {
+        if (githubRequestRejected(error, 'GET', path, 404)) return { state: 'closed' };
+        readFailure = error;
+        throw error;
+      };
       try {
         row = await this.publisher.queued(row, async () => {
-          if (!await this.executionFence(row)) throw new Error('publication_cancelled');
+          const handleReadFailure = firstReplacementGuard ? onReadFailure : undefined;
+          firstReplacementGuard = false;
+          if (!await this.#executionPr(row, handleReadFailure)) throw new Error('publication_cancelled');
         });
       } catch (error) {
+        // Only a failed read at the first replacement guard gets this
+        // backoff. Check adoption and subsequent guards keep their policy.
+        if (readFailure) return this.deferStart(row, readFailure, readFailure.retryAt ?? this.now() + 60000);
         if (error.message !== 'publication_cancelled' || !this.pendingCommentRereview(row)) throw error;
         return;
       }
@@ -1229,7 +1241,7 @@ export class Scheduler {
     } while (push !== this.#latestPendingPush(number));
     return pr;
   }
-  async #executionPr(row) {
+  async #executionPr(row, onReadFailure) {
     if (this.frozenCarrier(row.pr)) return false;
     const eligible = () => {
       const current = this.store.review(row.id);
@@ -1238,7 +1250,8 @@ export class Scheduler {
         && !this.pendingCancels.has(row.id) && !this.pendingCommentRereview(row);
     };
     if (!eligible()) return false;
-    const pr = await this.#readReviewPr(row.pr);
+    const read = this.#readReviewPr(row.pr);
+    const pr = await (onReadFailure ? read.catch(onReadFailure) : read);
     if (!eligible()) return false;
     if (row.base_ref === 'main' && this.store.review(row.id)?.base_ref === 'main' && pr.base?.ref === 'main'
       && pr.state === 'open' && pr.head.sha === row.head_sha && (!pr.draft || this.#canRerunDraft(row))
