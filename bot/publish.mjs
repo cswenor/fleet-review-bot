@@ -325,8 +325,11 @@ export class Publisher {
     const conclusion = blocked ? 'failure' : decision === 'approve' ? 'success' : 'neutral';
     review.outcome = conclusion;
     if (SHADOW_REVIEW) {
-      const reason = review.verdict?.reason ?? review.result.reasons?.[0];
-      const verdict = reason === 'verdict_unavailable' ? 'unavailable' : decision ?? 'unavailable';
+      // Only a scored ambiguity carries evidence, even when no fixes validated.
+      const measurementReason = review.verdict?.reason === 'verdict_unavailable' ? 'verdict_unavailable'
+        : decision === 'ambiguous' && !Array.isArray(review.verdict.validatedCodeFixIds) ? 'judge_receipt_unscored' : null;
+      const verdict = measurementReason ? 'unavailable' : decision ?? 'unavailable';
+      const reason = measurementReason ?? review.verdict?.reason ?? review.result.reasons?.[0];
       const summary = sanitize(`Advisory measurement only. Verdict: ${verdict}.\n`
         + `Normal review check would conclude: ${conclusion}.${reason ? `\nReason: ${reason}.` : ''}`,
       { secrets: this.secrets });
@@ -338,7 +341,8 @@ export class Publisher {
           WHERE pr=? AND id<=? AND check_external_id IS NOT NULL`, attempt.pr, attempt.id);
         const record = JSON.stringify({ pr: attempt.pr, head_sha: attempt.head_sha,
           attempt_nonce: attempt.check_external_id, verdict,
-          blocking_finding_count: blockingCount, round_index: count });
+          blocking_finding_count: blockingCount, round_index: count,
+          ...(measurementReason && { reason: measurementReason }) });
         return { status: 'completed', conclusion: 'neutral', completed_at: new Date(this.now()).toISOString(),
           output: { title: `${REVIEW_CHECK_NAME} · PR #${attempt.pr} · ${attempt.head_sha.slice(0, 12)}`,
             summary: `${summary}\n\nshadow-measurement-v1: ${record}` } };

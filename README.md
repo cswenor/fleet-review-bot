@@ -68,7 +68,9 @@ for that PR. The attempt index is not the measured round count.
 For analysis, use only completed neutral records from the dedicated App that
 match an enrolled `(PR, head SHA)` pair. HEAD SHA alone does not establish
 cohort membership. For each pair, use the latest completion, breaking ties by
-check ID. An outage uses `unavailable`, not `ambiguous`.
+check ID. `ambiguous` means a scored judgment. An outage or unusable judge
+response uses `unavailable`, with `reason` set to `verdict_unavailable` or
+`judge_receipt_unscored` respectively.
 
 If GitHub rejects the update to a historical cancellation check with HTTP 422,
 the bot starts and processes other checks. `/health` returns 503 and lists the

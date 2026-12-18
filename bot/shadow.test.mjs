@@ -14,6 +14,7 @@ const { Store } = await import('./store.mjs');
 const { Scheduler } = await import('./scheduler.mjs');
 const { createWebhookServer } = await import('./server.mjs');
 const { REPOSITORY, REVIEW_APP_ID } = await import('./identity.mjs');
+const { scoreVerdict } = await import('./verdict.mjs');
 
 const head = 'a'.repeat(40);
 const measurement = ({ output }) => JSON.parse(output.summary.split('\n\nshadow-measurement-v1: ')[1]);
@@ -108,7 +109,29 @@ test('unavailable judge is not a measured ambiguous verdict', async t => {
   f.review.verdict = { decision: 'ambiguous', reason: 'verdict_unavailable' };
   const publish = () => f.scheduler.publishNow(f.store.review(f.row.id), f.review);
   await assert.rejects(publish(), /queued_check_reconciliation_pending/u);
-  assert.equal(measurement(f.writes[0]).verdict, 'unavailable');
+  const record = measurement(f.writes[0]);
+  assert.equal(record.verdict, 'unavailable');
+  assert.equal(record.reason, 'verdict_unavailable');
+});
+
+test('shadow distinguishes unscored judge receipts from scored ambiguity', async t => {
+  const validAnswers = { blocking_defect: { noul: 0.1 },
+    most_severe: { probabilities: { blocking: 0, non_blocking: 0, none: 1 } } };
+  const thresholds = { calibratedModel: 'jev-pinned', priorResolvedMin: 0.95 };
+  for (const [model, answers, expected] of [
+    ['jev-other', validAnswers, 'unavailable'],
+    ['jev-pinned', { blocking_defect: validAnswers.blocking_defect }, 'unavailable'],
+    ['jev-pinned', validAnswers, 'ambiguous'],
+  ]) {
+    const f = schedulerFixture(t);
+    const verdict = scoreVerdict({ model, answers, thresholds, structuredFindings: [], fixIds: ['F1'] });
+    assert.equal(verdict.decision, 'ambiguous');
+    await assert.rejects(f.scheduler.publishNow(f.store.review(f.row.id), { ...f.review, verdict, findings: [] }),
+      /queued_check_reconciliation_pending/u);
+    const record = measurement(f.writes[0]);
+    assert.equal(record.verdict, expected);
+    assert.equal(record.reason, expected === 'unavailable' ? 'judge_receipt_unscored' : undefined);
+  }
 });
 
 test('publishes the measured blocker only as one final neutral shadow check', async t => {
