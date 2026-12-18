@@ -3350,8 +3350,71 @@ test('bound replay joins the in-progress PATCH without spending the owner’s re
   assert.equal(f.store.active(pr.number).check_run_id, 702);
 });
 
+test('bound replay waits for a superseded cancellation deadline before admitting a replacement', async (t) => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const { pr } = nativeApprovalFixture(f);
+  const now = f.scheduler.now;
+  const lost = f.store.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
+    attempt: 2, reason: 'runner_lost', due: now() }, now());
+  f.store.update(lost.id, { status: 'failed', reason: 'runner_lost_terminal_pending' });
+  f.store.receiveDelivery('bound', 'pull_request', minimalPayload({
+    action: 'synchronize', repository: { full_name: f.github.repo }, pull_request: pr,
+  }), now());
+  await f.scheduler.processDelivery('bound');
+  f.store.update(lost.id, { reason: 'runner_lost' });
+  const old = f.store.enqueue({ pr: pr.number, head_sha: sha('b'), base_ref: 'main',
+    reason: 'synchronize', due: now() }, now());
+  f.store.update(old.id, { status: 'running', run_id: 'old', check_run_id: 700 });
+  const deadline = now() + 60000;
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const writes = [];
+  const github = new GitHubApp({ repo: f.github.repo, appId: f.github.appId, privateKey, now,
+    fetchImpl: async (url, { method }) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith('/pulls/1')) return Response.json(pr);
+      if (path.endsWith('/unrelated-read')) return new Response('limited', {
+        status: 429, headers: { 'Retry-After': String((deadline - now()) / 1000) },
+      });
+      if (method === 'GET' && path.includes('/commits/')) return Response.json({ check_runs: [] });
+      writes.push(method);
+      return Response.json({ id: method === 'PATCH' ? 700 : 701 });
+    } });
+  github.cachedToken = { token: 'fixture-token', expiresAt: now() + 3600000 };
+  const publisher = new Publisher({ github, store: f.store, now });
+  const dispatchIndependentRead = Promise.withResolvers();
+  // Register outside the replay's request-outcome context.
+  const independentRead = dispatchIndependentRead.promise.then(() => assert.rejects(
+    github.request('GET', '/unrelated-read'), /429/));
+  const runnerCalls = [];
+  Object.assign(f.scheduler, { github, publisher, runner: async (method, id) => {
+    runnerCalls.push([method, id]);
+    dispatchIndependentRead.resolve();
+    await independentRead;
+  } });
+
+  const delivery = () => ({ ...f.store.get("SELECT state,attempts,terminal_review_id FROM deliveries WHERE id='bound'") });
+  for (const elapsed of [0, 15000]) {
+    f.setNow(deadline - 60000 + elapsed);
+    await f.scheduler.processDelivery('bound');
+    assert.equal(f.store.get('SELECT count(*) AS n FROM reviews WHERE pr=? AND head_sha=?',
+      pr.number, pr.head.sha).n, 1, 'no replacement row until the terminal has settled');
+    assert.deepEqual(delivery(), { state: 'received', attempts: 0, terminal_review_id: lost.id });
+    assert.deepEqual(writes, []);
+    assert.deepEqual(runnerCalls, [['DELETE', 'old']]);
+    assert.equal(JSON.parse(f.store.review(old.id).result_json).cancellation_terminal_pending.retry_at, deadline);
+    // Only the durable obligation survives a new client's in-memory window.
+    github.retryAt = 0;
+  }
+  f.setNow(deadline);
+  await f.scheduler.processDelivery('bound');
+  assert.deepEqual(writes, ['PATCH', 'POST']);
+  assert.deepEqual(delivery(), { state: 'processed', attempts: 0, terminal_review_id: lost.id });
+  assert.equal(f.store.active(pr.number).check_run_id, 701);
+});
+
 test('bound Gate replay requires complete exact-head authority before checkpoint or admission', async (t) => {
-  for (const stage of ['held', 'settled', 'covered']) for (const change of ['first', 'during', 'closed', 'superseded']) {
+  const changes = ['first', 'during', 'closed', 'superseded', 'stable-closure', 'reopened'];
+  for (const stage of ['held', 'settled', 'covered']) for (const change of changes) {
     await t.test(`${stage}, ${change}`, async (t) => {
       const f = await fixture(t, { mergeLaneEnabled: false });
       const { pr } = nativeApprovalFixture(f);
@@ -3377,7 +3440,9 @@ test('bound Gate replay requires complete exact-head authority before checkpoint
             if (drift) {
               if (change === 'superseded' || change === 'first' && reads === 1 || change === 'during' && reads === 2) {
                 wireHead = other;
-              } else if (change === 'closed' && reads === 2) wireHead = { ...pr, state: 'closed' };
+              } else if (change === 'stable-closure' || change === 'reopened' && reads === 1 || change === 'closed' && reads === 2) {
+                wireHead = { ...pr, state: 'closed' };
+              }
             }
             return Response.json(wireHead);
           }
@@ -3411,12 +3476,12 @@ test('bound Gate replay requires complete exact-head authority before checkpoint
       drift = true;
       await f.scheduler.processDelivery('bound');
       const delivery = () => f.store.get("SELECT state,attempts,held_approval_done FROM deliveries WHERE id='bound'");
-      const retired = change === 'superseded' && stage !== 'held';
+      const retired = (change === 'superseded' || change === 'stable-closure') && stage !== 'held';
       assert.deepEqual({ ...delivery() }, { state: retired ? 'processed' : 'received', attempts: 0,
         held_approval_done: Number(stage !== 'held') });
       assert.equal(f.store.active(pr.number)?.id, covered?.id);
-      if (change === 'first' || change === 'superseded') {
-        assert.deepEqual(gateWrites, [], 'an alternate initial head is not evaluated');
+      if (change === 'first' || change === 'superseded' || change === 'stable-closure' || change === 'reopened') {
+        assert.deepEqual(gateWrites, [], 'an alternate or closed initial snapshot is not evaluated');
         assert.equal(reads, stage === 'held' ? 1 : 2);
       } else assert.ok(reads >= 2);
       if (retired) return;

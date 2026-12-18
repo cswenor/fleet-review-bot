@@ -398,11 +398,13 @@ export class Scheduler {
           const expected = { pr: pr?.number ?? payload.number, head: pr?.head?.sha };
           const approval = await this.approvalGate.delivery(delivery.event, payload, undefined, expected);
           if (blocked || approval?.pr !== expected.pr) return 'deferred';
-          if (approval.kind === 'different-head' && !held) {
+          if (!held && (approval.kind === 'different-head' || approval.kind === 'closed')) {
             const live = await withRequestPhase('deliveries', expected.pr, () => this.#readReviewPr(expected.pr));
-            // B only retires H when it is also observed by admission. Never
-            // use B's observation to admit H if the PR has since returned to H.
-            return !blocked && live.number === expected.pr && live.head?.sha === approval.head ? 'consumed' : 'deferred';
+            // A second observation can retire stale work, never grant
+            // authority if the PR has returned to open at the bound head.
+            const confirmed = live.number === expected.pr && live.head?.sha === approval.head
+              && (approval.kind !== 'closed' || live.state === 'closed');
+            return !blocked && confirmed ? 'consumed' : 'deferred';
           }
           if (approval.kind !== 'complete' || approval.head !== expected.head) return 'deferred';
         }
@@ -593,8 +595,13 @@ export class Scheduler {
       if (active.status === 'queued') this.store.update(active.id, { due_at: operation.due });
       return active;
     }
-    if (active) await this.cancel(operation.pr, 'superseded');
-    else await this.disarm(operation.pr);
+    if (active) {
+      const settled = await this.cancel(operation.pr, 'superseded');
+      if (bound && settled === false) return 'deferred';
+    } else await this.disarm(operation.pr);
+    // A previous replay can already have moved the superseded row out of
+    // active state without settling its terminal write.
+    if (bound && await this.resumeCancellationTerminals(operation.pr) === false) return 'deferred';
     const finalRefusal = check();
     if (finalRefusal) return bound ? finalRefusal : null;
     if (bound && operation.replayBlocked()) return 'deferred';
@@ -696,12 +703,12 @@ export class Scheduler {
       result_json: JSON.stringify({ ...JSON.parse(row.result_json ?? '{}'), cancellation_terminal_pending: { retry_at: 0 } }) });
     let persistenceFault;
     try {
-      if (!row) { await this.resumeCancellationTerminals(pr); return; }
+      if (!row) return await this.resumeCancellationTerminals(pr);
       if (['running', 'publishing'].includes(row.status) && row.run_id) {
         try { await this.runner('DELETE', row.run_id); } catch { this.log({ event: 'runner_cancel_unavailable', review: row.id }); }
         this.releasedRuns.delete(row.run_id);
       }
-      await this.finishCancellationTerminal(this.store.review(row.id));
+      return await this.finishCancellationTerminal(this.store.review(row.id));
     } catch (error) {
       if (error?.code === 'ERR_SQLITE_ERROR') persistenceFault = error;
       throw error;
@@ -721,7 +728,7 @@ export class Scheduler {
       intent.retry_at = this.github.retryAt;
       this.store.update(row.id, { result_json: JSON.stringify(result) });
     }
-    if (this.now() < intent.retry_at) return;
+    if (this.now() < intent.retry_at) return false;
     // Neither an accepted queued POST nor an in-flight in-progress PATCH may
     // land after the terminal write. Re-read only this review's canonical ID.
     const preserveLocalFault = (error) => {
@@ -758,18 +765,20 @@ export class Scheduler {
       if (rejected) pending.rejected_status = 422;
       this.store.update(row.id, { result_json: JSON.stringify(result) });
       this.log({ event: rejected ? 'cancellation_terminal_rejected' : 'cancellation_terminal_deferred', review: row.id });
-      return;
+      return false;
     }
     const completed = JSON.parse(this.store.review(row.id).result_json);
     delete completed.cancellation_terminal_pending;
     this.store.update(row.id, { result_json: Object.keys(completed).length ? JSON.stringify(completed) : null });
   }
   async resumeCancellationTerminals(pr) {
+    let settled = true;
     for (const row of this.store.all(`SELECT * FROM reviews WHERE status='cancelled'
       AND json_extract(result_json,'$.cancellation_terminal_pending') IS NOT NULL
       ${pr === undefined ? '' : 'AND pr=?'} ORDER BY id`, ...(pr === undefined ? [] : [pr]))) {
-      await this.finishCancellationTerminal(row, { historical: pr === undefined });
+      if (await this.finishCancellationTerminal(row, { historical: pr === undefined }) === false) settled = false;
     }
+    return settled;
   }
   async recover({ waitForPublications = true } = {}) {
     await this.resumeCancellationTerminals();

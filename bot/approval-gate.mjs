@@ -405,6 +405,7 @@ export class ApprovalGate {
           // The scheduler may confirm a stale event independently. A Gate
           // evaluation of the alternate SHA says nothing about the bound SHA.
           if (receipt.head !== bound.head) return { ...receipt, kind: 'different-head' };
+          if (pr.state === 'closed') return { ...receipt, kind: 'closed' };
         }
         if (pr.state === 'open') {
           await this.evaluate('pull_request_target', { action: 'edited', pull_request: pr }, {
