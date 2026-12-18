@@ -146,7 +146,7 @@ export class Store {
         severity TEXT,file TEXT,line INTEGER,title TEXT,scenario TEXT,status TEXT,comment_id INTEGER,PRIMARY KEY(pr,finding_id));
       CREATE TABLE IF NOT EXISTS finding_waivers(comment_id INTEGER PRIMARY KEY,
         pr INTEGER NOT NULL, finding_id TEXT NOT NULL, publication_id INTEGER NOT NULL, head_sha TEXT NOT NULL,
-        paths_json TEXT NOT NULL, reason TEXT NOT NULL, approver_login TEXT NOT NULL, approver_id INTEGER NOT NULL,
+        evidence_json TEXT NOT NULL, reason TEXT NOT NULL, approver_login TEXT NOT NULL, approver_id INTEGER NOT NULL,
         review_floor INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS finding_waivers_pr ON finding_waivers(pr, finding_id, comment_id);
       CREATE TABLE IF NOT EXISTS shepherd(pr INTEGER PRIMARY KEY,comment_id INTEGER,status_sha256 TEXT,updated_at INTEGER NOT NULL);
@@ -891,15 +891,18 @@ export class Store {
     return this.transaction(() => {
       const existing = this.findingWaiver(comment_id);
       if (existing) return existing.pr === pr && existing.head_sha === head ? existing : null;
+      // GitHub timestamps comments to whole seconds. A durable completed
+      // publication in the same second is eligible, not a later publication.
+      const endOfCommentSecond = Math.floor(created_at / 1000) * 1000 + 1000;
       const publication = this.get(`SELECT result_json FROM reviews WHERE id=? AND pr=? AND head_sha=?
-        AND base_ref='main' AND status='completed' AND finished_at<?`, waiver.publicationId, pr, head, created_at);
+        AND base_ref='main' AND status='completed' AND finished_at<?`, waiver.publicationId, pr, head, endOfCommentSecond);
       if (!publication?.result_json) return null;
       const review = JSON.parse(publication.result_json);
-      const paths = review.waiverTargets?.[waiver.findingId];
-      if (review.publication_state !== 'completed' || !paths?.length) return null;
-      this.run(`INSERT INTO finding_waivers(pr,finding_id,publication_id,head_sha,paths_json,reason,approver_login,approver_id,comment_id,review_floor)
+      const evidence = review.waiverTargets?.[waiver.findingId];
+      if (review.publication_state !== 'completed' || !evidence?.paths?.length) return null;
+      this.run(`INSERT INTO finding_waivers(pr,finding_id,publication_id,head_sha,evidence_json,reason,approver_login,approver_id,comment_id,review_floor)
         VALUES(?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(id),0) FROM reviews WHERE pr=?))`,
-      pr, waiver.findingId, waiver.publicationId, head, JSON.stringify(paths), waiver.reason,
+      pr, waiver.findingId, waiver.publicationId, head, JSON.stringify(evidence), waiver.reason,
       commenter.login, commenter.id, comment_id, pr);
       return this.findingWaiver(comment_id);
     });
@@ -907,7 +910,7 @@ export class Store {
   findingWaivers(pr) {
     return this.all(`SELECT w.* FROM finding_waivers w WHERE w.pr=? AND w.comment_id=(
       SELECT max(comment_id) FROM finding_waivers WHERE pr=w.pr AND finding_id=w.finding_id) ORDER BY w.comment_id`, pr)
-      .map(({ paths_json, ...waiver }) => ({ ...waiver, paths: JSON.parse(paths_json) }));
+      .map(({ evidence_json, ...waiver }) => ({ ...waiver, ...JSON.parse(evidence_json) }));
   }
   findings(pr, blockersOnly = false, waivedFindingIds = []) {
     return this.all('SELECT * FROM findings WHERE pr=? ORDER BY first_review_id,finding_id', pr)

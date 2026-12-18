@@ -569,7 +569,8 @@ export class Scheduler {
   async commentRereview(operation) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
     const done = (outcome) => { this.log({ event: 'comment_rereview', pr: operation.pr, trigger: operation.trigger, outcome }); };
-    const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
+    const pr = operation.waiver ? await this.#readReviewPr(operation.pr)
+      : await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
     if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main' || pr.head?.repo?.full_name !== this.github.repo) {
       return done('ineligible');
     }

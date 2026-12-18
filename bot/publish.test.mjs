@@ -49,7 +49,8 @@ test('publication exposes a token for the displayed blocker, not advisory findin
   f.review.findings = [finding, { ...finding, id: 'F2', severity: 'blocking', status: 'still_open', file: 'reported.mjs' }];
   f.publisher.store.blockerDescription = () => ({ ...finding, file: 'original.mjs' });
   assert.equal(await f.publisher.completed({ id: 123, pr: 1, check_run_id: 10 }, f.review, diff), 'failure');
-  assert.deepEqual(f.review.waiverTargets, { F2: ['original.mjs', 'reported.mjs'] });
+  assert.deepEqual(f.review.waiverTargets, { F2: { paths: ['original.mjs', 'reported.mjs'],
+    description: { file: 'original.mjs', line: finding.line, title: finding.title, scenario: finding.scenario } } });
   const check = f.bodies.find(({ path }) => path.endsWith('/check-runs/10')).body;
   assert.match(check.output.summary, /`\/waive F2 P123 <reason>`/u);
   assert.match(check.output.summary, /originally original\.mjs:2/u);

@@ -28,9 +28,11 @@ function showsOriginal(review, { id, status }) {
 export function waiverTargets(review, findings, blockerDescription) {
   return Object.fromEntries(findings.flatMap((finding) => {
     if (finding.severity !== 'blocking' || !['new', 'still_open'].includes(finding.status) || !finding.file) return [];
-    const displayed = showsOriginal(review, finding) ? blockerDescription(finding.id)?.file : finding.file;
-    if (!displayed) return [];
-    return [[finding.id, displayed === finding.file ? [displayed] : [displayed, finding.file]]];
+    const displayed = showsOriginal(review, finding) ? blockerDescription(finding.id) : finding;
+    if (!displayed?.file) return [];
+    const { file, line, title, scenario } = displayed;
+    return [[finding.id, { paths: file === finding.file ? [file] : [file, finding.file],
+      description: { file, line, title, scenario } }]];
   }));
 }
 

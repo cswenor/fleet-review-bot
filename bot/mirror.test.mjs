@@ -21,8 +21,9 @@ test('literal Git tree comparison respects identical rebases, changed citations 
   git('init', '-q');
   git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid');
   const commit = (subject) => { git('add', '.'); git('commit', '-qm', subject); return git('rev-parse', 'HEAD'); };
-  git('commit', '--allow-empty', '-qm', 'Base');
-  const base = git('rev-parse', 'HEAD');
+  await mkdir(join(root, '.omp'));
+  for (const name of ['config.yml', 'unadvised-review.yml']) await writeFile(join(root, '.omp', name), '{}\n');
+  const base = commit('Base');
   await writeFile(join(root, 'original.mjs'), 'original source\n');
   await writeFile(join(root, 'reported.mjs'), 'reported source\n');
   const original = commit('Original');
@@ -34,7 +35,9 @@ test('literal Git tree comparison respects identical rebases, changed citations 
   await rm(join(root, 'reported.mjs'));
   const deleted = commit('Reported citation removed');
   const mirror = new Mirror({ github: {} }); mirror.gitDir = join(root, '.git');
-  const waiver = { finding_id: 'F1', head_sha: original, paths: ['original.mjs', 'reported.mjs'] };
+  const description = { file: 'original.mjs', line: 1, title: 'Pinned defect', scenario: 'Original scenario' };
+  const waiver = { finding_id: 'F1', head_sha: original, paths: ['original.mjs', 'reported.mjs'],
+    description, reason: 'Accepted for this PR' };
   for (const head of [original, unrelated, identical, mainSha]) {
     assert.deepEqual(await mirror.draftWaiverScope(1, head, [waiver]), ['F1']);
   }
@@ -57,6 +60,16 @@ test('literal Git tree comparison respects identical rebases, changed citations 
         waivers: [waiver], saveWaiverScope: (ids) => { scoped = ids; },
       }), /discussion lookup failed/u);
   }
+  mirror.workRoot = root;
+  mirror.closure = async () => [];
+  mirror.policyReceipt = async () => ({ review_policy_text: '# Review policy\nReview the proposed source changes.' });
+  await mirror.prepare({ pr: 1, head_sha: identical, base_ref: 'main', run_id: 'waived' },
+    { base: { ref: 'main' } }, [{ id: 'F1' }], null, null, null, false, false, {
+      waivers: [waiver], saveWaiverScope: (ids) => { scoped = ids; },
+    });
+  const worksheet = JSON.parse(await readFile(join(root, 'waived', 'repo', 'review', 'prior-findings.json'), 'utf8'));
+  assert.deepEqual(worksheet.waivedFindings, [{ id: 'F1', paths: waiver.paths, description }]);
+  assert.deepEqual(worksheet.findings, []);
 });
 
 test('mirror defaults to Sol/medium and validates instance review configuration', () => {

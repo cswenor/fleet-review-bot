@@ -5086,8 +5086,9 @@ function commentFixture(f) {
 }
 function publishWaivableFixture(store, head, pr = 1) {
   const row = store.enqueue({ pr, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 0);
-  store.update(row.id, { status: 'completed', finished_at: 10, result_json: JSON.stringify({
-    publication_state: 'completed', waiverTargets: { F1: ['original.mjs', 'reported.mjs'] },
+  store.update(row.id, { status: 'completed', finished_at: 1000200, result_json: JSON.stringify({
+    publication_state: 'completed', waiverTargets: { F1: { paths: ['original.mjs', 'reported.mjs'],
+      description: { file: 'original.mjs', line: 2, title: 'Pinned blocker', scenario: 'Original defect' } } },
   }) });
   return row;
 }
@@ -5137,10 +5138,32 @@ test('signed waiver is bound to the named completed publication when an older re
   assert.equal(reopened.approvalForReview(next.id), undefined);
   const [waiver] = reopened.findingWaivers(1);
   assert.deepEqual(waiver.paths, ['original.mjs', 'reported.mjs']);
+  assert.equal(waiver.description.scenario, 'Original defect');
   assert.equal(waiver.reason, 'Already [redacted]');
   assert.equal((await deliver('redelivered', wanted.id, 503)).status, 202);
   await scheduler.processDelivery('redelivered');
   assert.equal(reopened.active(1).id, next.id);
+});
+
+test('a synchronize received during the waiver lookup invalidates the first head snapshot', async (t) => {
+  const f = await fixture(t);
+  const c = commentFixture(f);
+  const target = publishWaivableFixture(f.store, c.pr.head.sha);
+  let reread = false;
+  f.github.request = async () => {
+    const snapshot = structuredClone(c.pr);
+    if (!reread) {
+      reread = true;
+      c.pr.head.sha = sha('d');
+      f.scheduler.pendingEnqueues.add({ type: 'enqueue', pr: 1, reason: 'synchronize', head_sha: c.pr.head.sha });
+    }
+    return snapshot;
+  };
+  await c.command({ comment_id: 501, commenter: { id: 1004, login: 'example-owner' },
+    waiver: { findingId: 'F1', publicationId: target.id, reason: 'Accepted for this PR' } });
+  assert.deepEqual(c.outcomes, ['waiver_publication_mismatch']);
+  assert.deepEqual(f.store.findingWaivers(1), []);
+  assert.equal(f.store.active(1), undefined);
 });
 
 test('an early failure on a head with a proven reopened blocker cannot pass its required check', async (t) => {
@@ -5148,7 +5171,9 @@ test('an early failure on a head with a proven reopened blocker cannot pass its 
   const prior = publishWaivableFixture(f.store, sha('b'));
   f.store.saveFindings(prior, [{ status: 'new', severity: 'blocking', file: 'reported.mjs', line: 1,
     title: 'Missing guard', scenario: 'Caller can bypass guard' }]);
-  assert.ok(f.store.recordFindingWaiver(1, prior.head_sha, { comment_id: 501, created_at: 11,
+  assert.equal(f.store.recordFindingWaiver(1, prior.head_sha, { comment_id: 500, created_at: 999000,
+    commenter: { id: 1004, login: 'example-owner' }, waiver: { findingId: 'F1', publicationId: prior.id, reason: 'Too early' } }), null);
+  assert.ok(f.store.recordFindingWaiver(1, prior.head_sha, { comment_id: 501, created_at: 1000000,
     commenter: { id: 1004, login: 'example-owner' }, waiver: { findingId: 'F1', publicationId: prior.id, reason: 'Guarded' } }));
   const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'synchronize' }, 12);
   for (const phase of ['discussion/export', 'runner start']) {

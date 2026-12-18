@@ -223,7 +223,8 @@ export class Mirror {
   }
   async #activeWaivers(head, waivers) {
     const active = [];
-    for (const { head_sha, paths, ...waiver } of waivers) {
+    for (const waiver of waivers) {
+      const { head_sha, paths } = waiver;
       if (head !== head_sha) {
         const tree = (sha) => this.git('--literal-pathspecs', 'ls-tree', '-z', '--full-tree', sha, '--', ...paths);
         try { if (await tree(head_sha) !== await tree(head)) continue; }
@@ -272,7 +273,8 @@ export class Mirror {
       const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
         ? previous.head_sha : undefined;
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
-      const prior = { prior_head_sha: previous?.head_sha ?? null, findings, waivedFindings };
+      const prior = { prior_head_sha: previous?.head_sha ?? null, findings,
+        waivedFindings: active.map(({ finding_id: id, paths, description }) => ({ id, paths, description })) };
       const outDir = join(this.workRoot, row.run_id);
       const exported = await exportWorkspace({ gitDir: this.gitDir, mainRef: mainSha, baseSha,
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },
