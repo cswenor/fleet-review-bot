@@ -257,7 +257,7 @@ export class Mirror {
         originalArtifactIds: exported.originalArtifactIds,
         unknownOriginalSourceIds: exported.unknownOriginalSourceIds,
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
-        policy, review_route,
+        policy, review_route, finding_calibration: 1,
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
           .map(({ id, blocker_policy }) => [id, blocker_policy])),
         pr_context_sha256: prContextDigest(pr) };
@@ -328,6 +328,8 @@ export class Mirror {
     const prefix = `${work}/repo/`;
     session.toolReads = session.toolReads.map((read) => typeof read.path === 'string' && read.path.startsWith(prefix)
       ? { ...read, path: read.path.slice(prefix.length) } : read);
+    // An exit receipt can outlive the image that prepared the review prompt.
+    const calibrateNewFindings = metadata.finding_calibration === 1;
     const { findings = [], suggestions = [], ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
       reviewPolicyHash: metadata.policy.review_policy_sha256,
@@ -335,11 +337,12 @@ export class Mirror {
       policyDirectiveLine: freshDowngradeDirectiveLine(metadata.policy.review_policy_text),
       trustedFullReviewPolicy: metadata.review_route.scope === 'full' ? metadata.policy.review_policy_text : undefined,
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
-      allowModelFallback: false,
+      allowModelFallback: false, calibrateNewFindings,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });
-    // Give the judge the same scoped, calibrated severities the ledger receives.
-    // The transcript and result evidence retain the raw report.
-    const reportText = result.pass ? JSON.stringify({ findings, suggestions }) : session.finalText;
+    // Keep the historical judge input for old workspaces; new ones supply the
+    // same calibrated severities to the judge and the ledger.
+    const reportText = !result.pass ? session.finalText : calibrateNewFindings ? JSON.stringify({ findings, suggestions })
+      : metadata.review_route.scope === 'delta' ? JSON.stringify({ findings }) : session.finalText;
     return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript,
       prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings, suggestions, exit,
       diff: await readFile(join(work, 'repo', 'review', 'diff.patch'), 'utf8') };

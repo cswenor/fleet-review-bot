@@ -37,7 +37,7 @@ const inspectionFixture = (paths) => {
   return { inspectionTargets, exportedEntries: ['review/diff.patch', ...Object.values(inspectionTargets).flat()] };
 };
 const classify = (session, extra = {}) => classifyRun({ session, stdout: '', exitCode: 0,
-  signal: null, headSha: sha, ...inspectionFixture(['src/example.mjs']), ...extra });
+  signal: null, headSha: sha, calibrateNewFindings: true, ...inspectionFixture(['src/example.mjs']), ...extra });
 const nativeCodexPayload = (part) => ({ type: 'openaiResponsesHistory', provider: 'openai-codex', dt: true,
   items: [{ type: 'message', role: 'assistant', status: 'completed', content: [part] }] });
 test('normal and fallback receipts derive served model from successful assistant usage', () => {
