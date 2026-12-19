@@ -42,7 +42,33 @@ function authorizedEvidence({ policyChanges, trustedPolicy }, options) {
 }
 
 // These fields have already been checked byte-for-byte before authorizing a question.
-const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'trusted_policy']);
+const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'trusted_policy', 'prior_fix_evidence']);
+
+async function ordinaryFixInput(mirror, review, priors, fixIds, clean, intact) {
+  const fixEvidence = new Map();
+  if (!fixIds.length) return { fixEvidence, ordinaryPriors: [], findings: review.findings, reportText: review.reportText };
+  const proposed = new Set(fixIds);
+  const byId = new Map(review.findings.map((finding) => [finding.id, finding]));
+  for (const prior of priors) {
+    if (!proposed.has(prior.id)) continue;
+    const { resolution_reason: reason, fixing_citations: citations } = byId.get(prior.id);
+    if (typeof reason !== 'string') continue;
+    const explanation = clean(reason);
+    if (explanation !== reason || !explanation.trim()) continue;
+    const excerpts = await mirror.readFixExcerpts(review, prior, citations, intact);
+    if (excerpts?.length) fixEvidence.set(prior.id, {
+      head_sha: review.head_sha, explanation: explanation.trim(), excerpts,
+    });
+  }
+  // Neither raw proposed reasons nor unverified locators are alternate fix evidence.
+  const findings = review.findings.map((finding) => {
+    if (!proposed.has(finding.id)) return finding;
+    const { resolution_reason, fixing_citations, ...description } = finding;
+    return description;
+  });
+  return { fixEvidence, findings, ordinaryPriors: priors.filter(({ id }) => fixEvidence.has(id)),
+    reportText: JSON.stringify({ findings, suggestions: review.suggestions }) };
+}
 
 export class VerdictService {
   constructor({ mirror, token, judgeToken, log = (entry) => console.error(JSON.stringify(entry)),
@@ -61,15 +87,18 @@ export class VerdictService {
       const judgePolicyIds = policyIds.filter((id) => !review.result.freshPolicyReclassifiedIds?.includes(id));
       const policyChanges = judgePolicyIds.length ? await this.mirror.policyChanges(review, judgePolicyIds) : {};
       const options = { secrets: [this.token, this.judgeToken, ...this.secrets], limit: Infinity };
+      const exactOptions = { ...options, neutralizeMentions: false };
       const evidence = authorizedEvidence({ policyChanges,
         trustedPolicy: baselineIds.length ? substantivePolicy(review.policy.review_policy_text) : undefined },
-      { ...options, neutralizeMentions: false });
-      const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText,
-        priorFindings: priors.filter(({ id }) => fixIds.includes(id)),
+      exactOptions);
+      const clean = (value) => sanitize(value, options);
+      const { fixEvidence, ordinaryPriors, findings, reportText } = await ordinaryFixInput(
+        this.mirror, review, priors, fixIds, clean, (value) => verificationIntact(value, exactOptions));
+      const body = buildVerdictRequest({ prTitle: review.prTitle, reportText,
+        priorFindings: ordinaryPriors, fixEvidence,
         policyPriors: priors.filter(({ id }) => judgePolicyIds.includes(id)),
         baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), ...evidence,
-        replies: review.replies, structuredFindings: review.findings, model: thresholds.model });
-      const clean = (value) => sanitize(value, options);
+        replies: review.replies, structuredFindings: findings, model: thresholds.model });
       for (const [key, value] of Object.entries(body.state)) {
         if (!PINNED_EVIDENCE.has(key)) body.state[key] = redactJudgeState(value, clean);
       }
@@ -78,7 +107,7 @@ export class VerdictService {
       const response = await this.judgeImpl({ gatewayUrl: 'https://api.typesafe.ai', token: this.judgeToken, body, fetchImpl: this.fetchImpl });
       return { ...response, request_ids: [response.requestId], thresholds,
         ...score(review, response, thresholds, inputs, {
-          policy: Object.keys(evidence.policyChanges),
+          eligibleFixIds: [...fixEvidence.keys()], policy: Object.keys(evidence.policyChanges),
           baselines: evidence.trustedPolicy ? baselineIds : [],
         }) };
     } catch (error) {

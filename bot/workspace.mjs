@@ -48,7 +48,7 @@ async function inspectExportTree(gitDir, headSha, maxExportBytes, maxEntries) {
   return paths;
 }
 
-async function lookupOriginalFile(git, sha, file) {
+export async function lookupOriginalFile(git, sha, file) {
   const output = await git('--literal-pathspecs', 'ls-tree', '--full-tree', '-lz', sha, '--', file);
   for (const entry of output.toString().split('\0')) {
     const tab = entry.indexOf('\t');

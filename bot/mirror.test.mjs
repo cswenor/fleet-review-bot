@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, rm, mkdir, readFile } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, mkdir, readFile, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadReviewPolicy, loadThresholds, Mirror } from './mirror.mjs';
@@ -9,7 +9,8 @@ import { createHash } from 'node:crypto';
 import { buildCheckOutput, prContextDigest } from './evidence.mjs';
 import { Store } from './store.mjs';
 import { Publisher } from './publish.mjs';
-import { findingsForPublication, scoreVerdict } from './verdict.mjs';
+import { callJev, findingsForPublication, scoreVerdict } from './verdict.mjs';
+import { classifyRun } from './transcript.mjs';
 import { VerdictService } from './verdict-service.mjs';
 import { Approval } from './approval.mjs';
 import { REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
@@ -17,6 +18,189 @@ const mainSha = 'a'.repeat(40);
 const headSha = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
   approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 };
+
+test('fresh fix authority joins intact explanations with exact pinned Git proof', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'judge-fix-'));
+  const source = join(root, 'source');
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(source, 'docs'), { recursive: true });
+  await mkdir(join(source, 'review'));
+  const git = (...args) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.email', 'fixture@example.com');
+  git('config', 'user.name', 'Fixture');
+  const commit = (title) => {
+    git('add', '-A');
+    git('commit', '-qm', title);
+    return git('rev-parse', 'HEAD');
+  };
+  const repairs = {
+    'docs/spec.md': 'Retry contract\nRetry must persist the receipt.\nNo blind resends.\n',
+    'docs/guide.md': 'Retries\nConfirm before retrying.\n',
+    'config.yml': 'retries: 0\n',
+    'worker.mjs': 'return guarded();\n',
+    'review/checklist.md': 'Verify the durable receipt.\n',
+  };
+  for (const path of [...Object.keys(repairs), 'removed.yml', 'directory.yml']) {
+    await writeFile(join(source, path), 'unsafe default\nstale line\nthird base line\n');
+  }
+  const base = commit('before fixes');
+  await writeFile(join(source, 'short-lived.yml'), 'unsafe transient path\n');
+  await rm(join(source, 'directory.yml'));
+  await mkdir(join(source, 'directory.yml'));
+  await writeFile(join(source, 'directory.yml', 'marker'), 'historical directory\n');
+  const origin = commit('file became directory');
+  for (const path of ['removed.yml', 'directory.yml', 'short-lived.yml']) await rm(join(source, path), { recursive: true });
+  for (const [path, content] of Object.entries(repairs)) await writeFile(join(source, path), content);
+  await writeFile(join(source, 'private.txt'), '-----BEGIN PRIVATE KEY-----\nfixture-key-line\n-----END PRIVATE KEY-----\n');
+  await writeFile(join(source, 'binary.txt'), Buffer.from([255, 10]));
+  await writeFile(join(source, 'long.txt'), 'x'.repeat(4097));
+  await writeFile(join(source, 'wide.txt'), `${'a'.repeat(3900)}\n${'b'.repeat(3900)}\n${'c'.repeat(3900)}\n`);
+  const head = commit('reviewed head');
+  await writeFile(join(source, 'docs/spec.md'), 'moving branch is not evidence\n');
+  await writeFile(join(source, 'removed.yml'), 'restored file\n');
+  await mkdir(join(source, 'directory.yml'));
+  await writeFile(join(source, 'directory.yml', 'marker'), 'restored directory\n');
+  await symlink('config.yml', join(source, 'short-lived.yml'));
+  const moved = commit('move live main');
+  git('clone', '-q', '--bare', source, join(root, 'mirror.git'));
+  const mirror = new Mirror({ stateRoot: root, workRoot: root, sessionsRoot: root, github: {} });
+  mirror.thresholds = async () => thresholds;
+  const cases = [
+    ['docs/spec.md', ['docs/spec.md:2-3'], '  Persisting the receipt prevents a blind retry.  '],
+    ['docs/guide.md', ['review/head/docs/guide.md:2']],
+    ['config.yml', ['config.yml:1']],
+    ['worker.mjs', ['worker.mjs:1']],
+    ['review/checklist.md', ['review/head/review/checklist.md:1']],
+    ['removed.yml', ['review/base/removed.yml:1']],
+    ['short-lived.yml', ['review/original/F7.txt:1']],
+    ['directory.yml', ['review/original/F8.txt:1']],
+    ['review/checklist.md', ['review/checklist.md:1']],
+    ['docs/guide.md', ['docs/guide.md:3']],
+    ['config.yml', ['config.yml:1'], undefined],
+    ['config.yml', ['config.yml:1'], null],
+    ['config.yml', ['config.yml:1'], ''],
+    ['config.yml', ['config.yml:1'], ' \t\n'],
+    ['config.yml', ['config.yml:1'], { fix: 'untrusted shape' }],
+    ['config.yml', ['config.yml:1'], 'No longer reads fixture-redact-me.'],
+    ['config.yml', ['config.yml:1'], 'No longer imports @old/module.'],
+    ['config.yml', ['leak-locator-sentinel.yml:1']],
+    ['config.yml', undefined],
+    ['short-lived.yml', ['review/original/F8.txt:1']],
+    ['config.yml', ['review/base/config.yml:1']],
+    ['private.txt', ['private.txt:2']],
+    ['binary.txt', ['binary.txt:1']],
+    ['long.txt', ['long.txt:1']],
+    ['config.yml', ['config.yml:1', 'config.yml:0']],
+    ['config.yml', ['../config.yml:1']],
+    ['docs/spec.md', ['docs/spec.md:1']], // eligible, but the judge denies it
+    ['worker.mjs', ['worker.mjs:1']], // eligible, but no judge answer
+    ['docs/spec.md', ['docs/spec.md:1-17']],
+    ['docs/spec.md', ['docs/spec.md:3-2']],
+  ];
+  const priors = cases.map(([file], index) => {
+    const id = `F${index + 1}`;
+    return { id, file, line: 1, title: `Fixture ${id}`, scenario: 'Supported path fails', severity: 'blocking',
+      category: 'correctness', ...([6, 7, 8, 20, 21].includes(index + 1)
+        && { blocker_origin: { file, sha: origin, base_sha: base } }) };
+  });
+  const findings = priors.map((prior, index) => {
+    const [, citations, ...reason] = cases[index];
+    return { ...prior, status: 'resolved', fixing_citations: citations,
+      resolution_reason: reason.length ? reason[0] : 'The artifact now prevents a blind retry.' };
+  });
+  const paths = ['review/diff.patch', 'review/head/docs/spec.md'];
+  const session = {
+    exitKind: 'normal', stopReason: 'stop', jsonState: 'valid', modelChanges: [], assistantTurns: [],
+    servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium',
+    reportReceipt: { servedModel: 'openai-codex/gpt-6.2-sol', usage: { totalTokens: 10 } },
+    toolReads: paths.map((path) => ({ toolName: 'read', path })),
+    json: JSON.parse(JSON.stringify({ reviewed_sha: head, inputs_sufficient: true, prior_findings_checked: true,
+      suggestions: [], findings })),
+  };
+  const { findings: covered, ...result } = classifyRun({ session, exitCode: 0, headSha: head, priorFindings: priors,
+    exportedEntries: paths, inspectionTargets: { 'docs/spec.md': [paths[1]] } });
+  assert.equal(result.pass, true, result.reasons.join(', '));
+  assert.deepEqual(covered.map(({ id }) => id), priors.map(({ id }) => id));
+  const review = { head_sha: head, base_sha: base, result, policy: { revision: base },
+    originalArtifactIds: ['F6', 'F7', 'F8', 'F20', 'F21'], priorFindings: priors, prTitle: 'Repair retries',
+    reportText: JSON.stringify({ findings }), replies: [], findings: covered };
+  const service = new VerdictService({ mirror, judgeToken: 'fixture-redact-me', log: () => {} });
+  let requests = 0, maxTokenFailure = false, wire;
+  service.fetchImpl = async (_url, { body }) => {
+    requests++;
+    wire = JSON.parse(body);
+    if (maxTokenFailure) return Response.json({ detail: { error_type: 'max_tokens_exceeded' } }, { status: 400 });
+    const fixes = Object.fromEntries(priors.filter(({ id }) => id !== 'F28')
+      .map(({ id }) => [`prior_resolved_${id}`, { noul: id === 'F27' ? 0.1 : 1 }]));
+    return Response.json({ model: thresholds.model, usage: {}, answers: { ...fixes, blocking_defect: { noul: 0 },
+      most_severe: { probabilities: { blocking: 0, non_blocking: 0, none: 1 } } } });
+  };
+  const verdict = await service.evaluate(review);
+  const evidence = wire.state.prior_fix_evidence;
+  const eligible = ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F27', 'F28'];
+  assert.deepEqual(Object.keys(evidence), eligible);
+  assert.deepEqual(Object.keys(wire.questions).slice(2), eligible.map((id) => `prior_resolved_${id}`));
+  assert.deepEqual(evidence.F1, { head_sha: head, explanation: 'Persisting the receipt prevents a blind retry.', excerpts: [{
+    path: 'docs/spec.md', revision: head, start: 2, end: 3, text: 'Retry must persist the receipt.\nNo blind resends.',
+  }] });
+  assert.deepEqual(['F2', 'F3', 'F4', 'F5'].map((id) => evidence[id].excerpts[0].text),
+    ['Confirm before retrying.', 'retries: 0', 'return guarded();', 'Verify the durable receipt.']);
+  assert.deepEqual(['F6', 'F7', 'F8'].map((id) => {
+    const { revision, removed_from_head, text } = evidence[id].excerpts[0];
+    return [revision, removed_from_head, text];
+  }), [[base, 'removed.yml', 'unsafe default'], [origin, 'short-lived.yml', 'unsafe transient path'],
+    [base, 'directory.yml', 'unsafe default']]);
+  assert.doesNotMatch(JSON.stringify(wire),
+    /fixture-redact-me|No longer reads|old\/module|leak-locator-sentinel|fixture-key-line|moving branch is not evidence|fixing_citations/u);
+  const settled = eligible.slice(0, 8);
+  assert.deepEqual(verdict.validatedCodeFixIds, settled);
+  assert.equal(verdict.decision, 'ambiguous', 'keep ineligible IDs in the final decision despite unsolicited high scores');
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const enqueue = (sha) => store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha, due: 0, reason: 'rerequested' }, 1);
+  const first = enqueue(base);
+  store.saveFindings(first, priors.map((prior) => ({ ...prior, status: 'new' })));
+  store.update(first.id, { status: 'completed' });
+  const current = store.update(enqueue(head).id, { status: 'running' });
+  const publication = { ...review, verdict };
+  store.publicationIntent(current, publication);
+  store.recordVerdict(current, publication);
+  assert.deepEqual(findingsForPublication(publication).filter(({ status }) => status === 'resolved').map(({ id }) => id), settled);
+  store.completePublication(current, publication, 'neutral', 2);
+  assert.deepEqual(new Set(store.findings(1, true).map(({ id }) => id)),
+    new Set(priors.map(({ id }) => id).filter((id) => !settled.includes(id))));
+
+  const subset = (ids, extra = {}) => ({ ...review, ...extra, findings: review.findings.filter(({ id }) => ids.includes(id)),
+    priorFindings: priors.filter(({ id }) => ids.includes(id)) });
+  const restored = await service.evaluate(subset(['F6', 'F7', 'F8'], { head_sha: moved }));
+  assert.deepEqual(Object.keys(wire.questions), ['blocking_defect', 'most_severe'], 'file, symlink, and tree are all entries');
+  assert.equal(restored.decision, 'ambiguous');
+  const failedLookup = await service.evaluate(subset(['F6'], { head_sha: 'f'.repeat(40) }));
+  assert.deepEqual(failedLookup.validatedCodeFixIds, [], 'failed lookup is not path absence');
+  assert.equal(failedLookup.decision, 'ambiguous');
+  const unknownReceipt = await service.evaluate(subset(['F7'], { originalArtifactIds: [] }));
+  assert.deepEqual(unknownReceipt.validatedCodeFixIds, [], 'an ID without an original export cannot use the deletion exception');
+
+  const widePriors = ['F1', 'F2', 'F3'].map((id) => ({ id, file: 'wide.txt', severity: 'blocking' }));
+  const wide = { ...review, priorFindings: widePriors, findings: widePriors.map((prior) => ({
+    ...prior, status: 'resolved', resolution_reason: 'These three lines address the defect.',
+    fixing_citations: ['wide.txt:1', 'wide.txt:2', 'wide.txt:3'],
+  })) };
+  const before = requests;
+  for (const order of [widePriors, widePriors.slice().reverse()]) {
+    const evaluated = await service.evaluate({ ...wide, priorFindings: order });
+    const ids = order.map(({ id }) => id);
+    assert.ok(Buffer.byteLength(JSON.stringify(wire.state.prior_fix_evidence)) > 32 * 1024);
+    assert.deepEqual(Object.keys(wire.questions).slice(2), ids.map((id) => `prior_resolved_${id}`));
+    assert.deepEqual(evaluated.validatedCodeFixIds, ids);
+    assert.equal(evaluated.decision, 'approve');
+  }
+  assert.equal(requests - before, 2, 'one request in each ordering');
+  maxTokenFailure = true;
+  assert.deepEqual(await service.evaluate(wide), { decision: 'ambiguous', reason: 'verdict_unavailable', request_ids: [] });
+  assert.equal(requests - before, 3, 'provider size rejection is terminal');
+});
 
 test('calibrated runner evidence controls the ledger, check and exact-head approval', async (t) => {
   for (const [kind, expected] of [
@@ -819,12 +1003,6 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.notEqual(rejected.policy.review_policy_sha256, trusted.policy.review_policy_sha256, 'the policy receipt still pins exact content');
   assert.equal(rejected.policy.review_policy_criteria_sha256, trusted.policy.review_policy_criteria_sha256, 'removing only the directive leaves criteria unchanged');
   assert.ok(rejected.result.reasons.includes('prior_findings_incomplete'), 'withdrawal applies to the next review of the same head');
-  const unrecognizedCitation = await rerate('unrecognized-fix-citation', {
-    severity: 'blocking', status: 'resolved', resolution_reason: 'Fixed in nonexistent.mjs:12.',
-  });
-  assert.ok(unrecognizedCitation.result.reasons.includes('prior_findings_incomplete'));
-  assert.deepEqual(unrecognizedCitation.findings, [], 'validation discarded the structured findings');
-  assert.equal((await publishRating(unrecognizedCitation)).conclusion, 'failure');
   assert.equal((await publishRating(rejected)).conclusion, 'failure', 'incomplete evidence does not clear the open blocker');
   const oldReceiptChanged = await rerate('old-receipt-changed-full-hash', { ledger: oldStore,
     resolution_reason: 'See .github/review-policy.md:1.' });

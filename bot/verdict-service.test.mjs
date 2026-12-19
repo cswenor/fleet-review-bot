@@ -14,7 +14,8 @@ function fixture({ model = 'jev-1.13.0', failure = false } = {}) {
   const calls = [], logs = [];
   const service = new VerdictService({ token: 'fixture-token', judgeToken: 'fixture-judge-token',
     log: (event) => logs.push(event),
-    mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }) },
+    mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }),
+      readFixExcerpts: async () => [{ path: 'example.mjs', revision: sha, start: 4, end: 4, text: 'guard();' }] },
     judgeImpl: async (request) => { calls.push(request); if (failure) throw new Error('Failure with fixture-judge-token');
       return { model, answers, requestId: 'receipt', latencyMs: 12, usage: { input_tokens: 10 } }; } });
   const review = { result: { pass: true }, policy: { revision: sha }, reportText: 'No findings.',
@@ -412,7 +413,9 @@ test('large PR diff stays out of the actual HTTP body; an unavailable baseline q
     assert.doesNotMatch(wire, /baseline_pr_diff|baseline_evidence|raw source line|fixture-judge-token/u);
     const { state, questions } = JSON.parse(wire);
     assert.deepEqual(state.baseline_priors, [baseline]);
-    assert.equal(state.review_report, review.reportText);
+    assert.deepEqual(JSON.parse(state.review_report).findings, [review.findings[0],
+      { ...fix, status: 'resolved' }]);
+    assert.equal(state.prior_fix_evidence.F2.explanation, 'Guarded b.mjs:5.');
     assert.equal(Boolean(questions.baseline_unchanged_F1), shouldSettle);
     assert.ok(questions.prior_resolved_F2);
     assert.deepEqual(verdict.validatedBaselineIds, shouldSettle ? ['F1'] : []);

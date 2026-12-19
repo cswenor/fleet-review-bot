@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The judge verifies prior-blocker fixes against cited lines from the pinned review, including documentation, specifications, and configuration. Missing proof keeps the affected blocker open without discarding other fixes (Fleet TASK-560).
+
 ## 0.2.17
 
 - New P0/P1 findings block only with high confidence and a checked counterargument. Other blocking claims become advisory P2 findings; new P3 observations appear in the summary only (Fleet TASK-557).

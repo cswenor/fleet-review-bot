@@ -101,7 +101,12 @@ export function parseSession(jsonlText) {
   return session;
 }
 
-function validReport(report) {
+function ordinaryPriorFix(finding, priors) {
+  return finding?.status === 'resolved' && finding.baseline_base_line == null
+    && priors.some(({ id, severity }) => id === finding.id && severity === 'blocking');
+}
+
+function validReport(report, priors) {
   return report && /^[0-9a-f]{40}$/u.test(report.reviewed_sha)
     && typeof report.inputs_sufficient === 'boolean' && typeof report.prior_findings_checked === 'boolean'
     && Array.isArray(report.findings) && report.findings.every((finding) =>
@@ -117,7 +122,7 @@ function validReport(report) {
         && Number.isSafeInteger(finding.baseline_base_line) && finding.baseline_base_line > 0))
       && typeof finding.file === 'string' && Number.isInteger(finding.line) && finding.line >= 1
       && typeof finding.title === 'string' && typeof finding.scenario === 'string'
-      && (typeof finding.resolution_reason === 'string'
+      && (typeof finding.resolution_reason === 'string' || ordinaryPriorFix(finding, priors)
         || (finding.status !== 'resolved' && finding.resolution_reason == null)))
     && Array.isArray(report.suggestions) && report.suggestions.every((suggestion) =>
       typeof suggestion?.file === 'string' && Number.isInteger(suggestion.line) && suggestion.line >= 0
@@ -191,6 +196,8 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
       return true;
     }
     if (finding?.status === 'resolved') {
+      // A structurally covered blocker is still open until its own fix is verified.
+      if (severity === 'blocking') return true;
       for (const { path } of resolutionCitations(finding.resolution_reason)) {
         if (path.startsWith('review/original/')) {
           if (path === `review/original/${id}.txt` && inspected(path)) return true;
@@ -269,12 +276,12 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   else if (session.exitKind !== 'normal') reasons.push('abnormal_exit');
   if (session.stopReason !== 'stop') reasons.push('stop_reason_not_stop');
   if (session.jsonState === 'missing') reasons.push('json_missing');
-  else if (session.malformed || !validReport(session.json) || session.json.findings.some((finding) =>
+  else if (session.malformed || !validReport(session.json, priorFindings) || session.json.findings.some((finding) =>
     finding.status !== 'new' && !priorFindings.some(({ id }) => id === finding.id))) {
     reasons.push('json_invalid');
   } else {
     for (const finding of session.json.findings) {
-      finding.resolution_reason ??= '';
+      if (typeof finding.resolution_reason !== 'string') finding.resolution_reason = '';
       if (finding.baseline_base_line === null) delete finding.baseline_base_line;
     }
   }

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { canCarryForward, fingerprintDiff, rollbackRemovedPaths } from './carry-forward.mjs';
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { exportWorkspace } from './workspace.mjs';
+import { exportWorkspace, lookupOriginalFile } from './workspace.mjs';
 import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
@@ -47,6 +47,36 @@ export function loadThresholds({ git, mainSha }) {
         .every((key) => Number.isFinite(value[key]) && value[key] >= 0 && value[key] <= 1)
       && (!Object.hasOwn(value, 'baselineUnchangedMin')
         || (Number.isFinite(value.baselineUnchangedMin) && value.baselineUnchangedMin > 0 && value.baselineUnchangedMin <= 1)) });
+}
+
+const FIX_CITATION_LIMIT = 4;
+const FIX_LINE_LIMIT = 16;
+const FIX_BLOB_LIMIT = 1024 * 1024;
+const FIX_EXCERPT_LIMIT = 4096;
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const commitSha = (sha) => typeof sha === 'string' && /^[a-f0-9]{40}$/u.test(sha);
+const repoPath = (path) => typeof path === 'string' && !/[\u0000-\u001f\u007f]/u.test(path)
+  && path.split('/').every((part) => part && part !== '.' && part !== '..');
+
+function parseFixCitation(citation) {
+  if (typeof citation !== 'string' || citation.length > 1024) return null;
+  const match = /^(.+):([1-9]\d*)(?:-([1-9]\d*))?$/u.exec(citation);
+  if (!match || match[0] !== citation) return null;
+  const [, path, first, last = first] = match;
+  const start = Number(first), end = Number(last);
+  return repoPath(path) && Number.isSafeInteger(end) && end >= start && end - start < FIX_LINE_LIMIT
+    ? { path, start, end } : null;
+}
+
+function sourceLines(source, start, end) {
+  let offset = 0, first;
+  for (let line = 1; line <= end && offset < source.length; line++) {
+    if (line === start) first = offset;
+    const newline = source.indexOf('\n', offset);
+    if (line === end) return source.slice(first, newline < 0 ? source.length : newline);
+    if (newline < 0) break;
+    offset = newline + 1;
+  }
 }
 
 function sameReviewPolicy(current, previous) {
@@ -305,6 +335,63 @@ export class Mirror {
       if (diff !== null) changes[id] = diff;
     }
     return changes;
+  }
+  async readFixExcerpts(review, prior, citations, intact) {
+    if (!commitSha(review.head_sha) || review.unknownOriginalSourceIds?.includes(prior.id)
+      || !Array.isArray(citations) || !citations.length || citations.length > FIX_CITATION_LIMIT) return null;
+    const excerpts = [];
+    for (const citation of citations) {
+      const parsed = parseFixCitation(citation);
+      if (!parsed) return null;
+      const excerpt = await this.#readFixExcerpt(review, prior, parsed, intact);
+      if (!excerpt) return null;
+      excerpts.push(excerpt);
+    }
+    return excerpts;
+  }
+  async #readFixExcerpt(review, prior, { path, start, end }, intact) {
+    const head = review.head_sha;
+    let revision = head, fallback, removed, file;
+    const git = async (...args) => (await this.command(['--no-replace-objects', `--git-dir=${this.gitDir}`, ...args],
+      { encoding: args[0] === 'cat-file' ? 'buffer' : 'utf8' })).stdout;
+    try {
+      if (path.startsWith('review/base/') || path.startsWith('review/original/')) {
+        const origin = prior.blocker_origin;
+        file = prior.file;
+        if (!repoPath(file) || origin?.file !== file || !review.originalArtifactIds?.includes(prior.id)
+          || await git('--literal-pathspecs', 'ls-tree', '--full-tree', '-z', head, '--', file) !== '') return null;
+        removed = file;
+        if (path === `review/base/${file}` && commitSha(review.base_sha)) {
+          revision = review.base_sha;
+        } else if (path === `review/original/${prior.id}.txt` && commitSha(origin.sha)) {
+          revision = origin.sha;
+          if (origin.base_sha !== revision && commitSha(origin.base_sha)) fallback = origin.base_sha;
+        } else return null;
+      } else {
+        const prefix = 'review/head/';
+        if (path.startsWith(prefix)) file = path.slice(prefix.length);
+        else if (!path.startsWith('review/')) file = path;
+        if (!repoPath(file)) return null;
+      }
+      let entry = await lookupOriginalFile(git, revision, file);
+      if (!entry && fallback) {
+        revision = fallback;
+        entry = await lookupOriginalFile(git, revision, file);
+      }
+      if (entry?.[1] !== 'blob' || !['100644', '100755'].includes(entry[0])
+        || !/^[1-9]\d*$/u.test(entry[3]) || Number(entry[3]) > FIX_BLOB_LIMIT) return null;
+      const source = decoder.decode(await git('cat-file', 'blob', entry[2]));
+      // A range inside a private-key block must not bypass whole-source redaction.
+      if (source.includes('\0') || !intact(source)) return null;
+      const text = sourceLines(source, start, end);
+      if (!text?.trim() || Buffer.byteLength(text) > FIX_EXCERPT_LIMIT) return null;
+      const excerpt = { path, revision, start, end, text, ...(removed && { removed_from_head: removed }) };
+      return intact(excerpt) ? excerpt : null;
+    } catch (error) {
+      if (error.code === 'ERR_ENCODING_INVALID_ENCODED_DATA'
+        || ['Mirror git command failed', 'mirror_timeout'].includes(error.message)) return null;
+      throw error;
+    }
   }
   async result(row, exit) {
     const work = join(this.workRoot, row.run_id);

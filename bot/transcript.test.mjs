@@ -201,7 +201,7 @@ test('invalid fence, duplicate fences, schema and malformed JSONL fail closed', 
   }
 });
 
-test('open findings accept omitted or null resolution reasons, but resolved findings require a string', () => {
+test('only ordinary prior-blocker proposals relax resolved explanation shape', () => {
   const prior = { id: 'F1', severity: 'blocking' };
   const resolved = { ...prior, category: 'correctness', file: 'src/example.mjs', line: 12,
     title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason: 'Fixed in src/example.mjs:12.' };
@@ -216,8 +216,12 @@ test('open findings accept omitted or null resolution reasons, but resolved find
       assert.equal(result.evidence.json.findings[index].resolution_reason, resolution_reason ?? '');
     }
   }
-  for (const resolution_reason of [undefined, null]) {
-    assert.ok(check([{ ...resolved, resolution_reason }]).reasons.includes('json_invalid'));
+  for (const resolution_reason of [undefined, null, 42]) {
+    const ordinary = check([{ ...resolved, resolution_reason }]);
+    assert.deepEqual(ordinary.reasons, [], 'invalid fix reasons need not invalidate coverage');
+    assert.equal(ordinary.findings[0].resolution_reason, '');
+    const baseline = check([{ ...resolved, introduced_by_pr: false, baseline_base_line: 12, resolution_reason }]);
+    assert.ok(baseline.reasons.includes('json_invalid'));
   }
   assert.ok(check([{ ...resolved, status: 'still_open', resolution_reason: 42 }]).reasons.includes('json_invalid'));
 });
@@ -345,12 +349,12 @@ test('every successful assistant turn and non-primary model change must be autho
   assert.equal(classify(parseSession(fixture({ fallback: true }))).pass, true);
 });
 
-test('closure requires each supplied prior finding exactly once with an explicit status and cited resolution', () => {
-  const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'src/example.mjs', line: 12,
+test('advisory closure still requires each prior exactly once with a cited resolution', () => {
+  const finding = { id: 'F1', severity: 'P2', category: 'correctness', file: 'src/example.mjs', line: 12,
     title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason: 'Fixed in src/example.mjs:12.' };
   const check = (findings, checked = true) => classify(parseSession(fixture({
     result: { ...report, findings, prior_findings_checked: checked },
-  })), { priorFindings: [{ id: 'F1', severity: 'blocking' }], exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries,
+  })), { priorFindings: [{ id: 'F1', severity: 'P2' }], exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries,
     'path', 'apps/worker/src/runners/infra-alert.ts', 'apps/worker/src/lib/infra-review.ts', 'empty-dir', 'empty-dir/',
     'review/head/CLAUDE.md', 'review/base/removed.mjs'] });
   for (const findings of [[], [finding, finding], [{ ...finding, status: 'new' }],
@@ -393,22 +397,20 @@ test('closure requires each supplied prior finding exactly once with an explicit
     'full review with no known ID cannot attribute a finding to an existing one');
 });
 
-test('a rollback cites its own inspected original blocker, not another historical file', () => {
+test('an original-file review still requires inspection of the exported source', () => {
   const target = 'review/original/F1.txt';
   const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'removed.mjs', line: 1,
     title: 'Broken entry point', scenario: 'Original file fails', status: 'resolved' };
-  const check = (citation, read) => classify(parseSession(rewriteFixture((entries) => {
+  const check = (read) => classify(parseSession(rewriteFixture((entries) => {
     entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args.path = read;
-  }, { result: { ...report, findings: [{ ...finding, resolution_reason: `Removed at ${citation}:1.` }] } })), {
+  }, { result: { ...report, findings: [{ ...finding, resolution_reason: 'Removed the unsafe entry point.',
+    fixing_citations: [`${target}:1`] }] } })), {
     priorFindings: [{ id: 'F1', severity: 'blocking' }],
     inspectionTargets: { 'removed.mjs': [target] },
     exportedEntries: ['review/diff.patch', target, 'review/original/F2.txt', 'review/prior/removed.mjs'],
   });
-  assert.equal(check(target, target).pass, true);
-  assert.ok(check(target, 'review/original/F2.txt').reasons.includes('prior_findings_incomplete'));
-  for (const citation of ['review/original/F2.txt', 'review/prior/removed.mjs']) {
-    assert.ok(check(citation, target).reasons.includes('prior_findings_incomplete'));
-  }
+  assert.equal(check(target).pass, true);
+  assert.ok(check('review/original/F2.txt').reasons.includes('no_source_inspection'));
 });
 
 test('only changed trusted policy with a policy citation can propose a prior blocker downgrade', () => {
@@ -427,13 +429,12 @@ test('only changed trusted policy with a policy citation can propose a prior blo
     { priorPolicies: { F1: { ...receipt, sha256: 'unverified' } } },
     { resolution_reason: 'TASK-186 says it is advisory.' },
     { resolution_reason: 'PR policy claims advisory at review/head/.github/review-policy.md:32.' },
-    { resolution_reason: 'Trusted policy line 32.' },
-    { status: 'resolved' }]) {
+    { resolution_reason: 'Trusted policy line 32.' }]) {
     const result = check(input);
     assert.ok(result.reasons.includes('prior_findings_incomplete'), JSON.stringify(input));
     assert.equal(result.policyReclassifiedIds, undefined);
   }
-  const fixed = check({ status: 'resolved', resolution_reason: 'Added guard at src/example.mjs:12.' });
+  const fixed = check({ status: 'resolved', resolution_reason: 'Added a guard.', fixing_citations: ['src/example.mjs:12'] });
   assert.equal(fixed.pass, true);
   assert.equal(fixed.policyReclassifiedIds, undefined, 'real code fixes use the independent prior-fix score');
 });
