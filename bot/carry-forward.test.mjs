@@ -100,6 +100,13 @@ for (const changed of [true, false]) {
     const sameBase = await mirror.carry({ ...row, head_sha: f.priorHead }, previous, pr);
     assert.equal(sameBase?.base_sha, f.priorBase);
     assert.deepEqual(sameBase.verdict.validatedCodeFixIds, ['F1']);
+    if (!changed) {
+      await writeFile(join(f.dir, 'source.txt'), 'first\n  second\nfourth\n');
+      f.git('commit', '-am', 'Follow-up edit on the new base');
+      const followup = { ...row, head_sha: f.git('rev-parse', 'HEAD').trim(), run_id: 'followup' };
+      const review = await mirror.prepare(followup, pr, [], previous, null, null, true);
+      assert.equal(review.review_route.scope, 'full');
+    }
   });
 }
 
