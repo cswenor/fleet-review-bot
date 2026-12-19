@@ -5529,6 +5529,33 @@ for (const [outcome, classification] of [
     });
   }
 }
+for (const status of ['queued', 'running']) {
+  test(`a published review covers delayed /rereview without changing a newer ${status} review`, async (t) => {
+    const f = await fixture(t), c = commentFixture(f);
+    const head = c.pr.head.sha;
+    const review = await f.scheduler.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' });
+    const running = f.store.update(review.id, { status: 'running', started_at: 1000000 });
+    const report = { result: { pass: true }, findings: [], priorFindingIds: [], diff: '' };
+    f.scheduler.publisher.completed = async () => 'failure';
+    f.store.publicationIntent(running, report);
+    await f.scheduler.publishNow(f.store.review(review.id), report);
+    f.setNow(1020000);
+
+    const rerun = await f.scheduler.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 1040000, reason: 'ambiguous_rereview' });
+    if (status === 'running') f.store.update(rerun.id, { status, started_at: f.scheduler.now() });
+    const active = f.store.review(rerun.id);
+    f.store.receiveDelivery('comment-1', 'issue_comment', minimalPayload({ action: 'created',
+      repository: { full_name: f.github.repo }, issue: { number: 1, pull_request: true },
+      comment: { id: 901, created_at: new Date(900000).toISOString(),
+        body: '/rereview', user: { id: 42, login: 'author', type: 'User' } } }), f.scheduler.now());
+
+    await f.scheduler.processDelivery('comment-1');
+
+    assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='comment-1'").state, 'processed');
+    assert.deepEqual(c.outcomes, ['covered']);
+    assert.deepEqual(f.store.active(1), active);
+  });
+}
 test('a delayed /rereview does not wait for a review of the old head', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
   const old = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' });
