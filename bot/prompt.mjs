@@ -5,7 +5,7 @@ export const SIMPLICITY_BLOCKING_IMPACTS = Object.freeze([
 ]);
 
 export function buildPrompt({ repo, pr, baseSha, headSha, commits, priorFindings, replies, mainSha,
-  reviewPolicy, delta = false, deltaContext = false }) {
+  reviewPolicy, delta = false, deltaContext = false, verifyPriorOnly = false }) {
   if (typeof reviewPolicy !== 'string' || !reviewPolicy.trim()) throw new Error('policy_unavailable');
   const freshDowngrades = delta ? [] : freshDowngradeSeverities(reviewPolicy);
   const untrusted = JSON.stringify({ repo, pr, commits, priorFindings, replies }, null, 2)
@@ -15,11 +15,11 @@ introduced by this delta. Code untouched by the delta is closed to new findings 
 you discover an unambiguous P0 security, data-loss, or outage defect. Use review/diff.patch,
 review/head/, review/base/ and the checkout only as needed for context. For a delta-only
 deletion, review/prior/ (or review/symlinks/prior/) holds historical source, not evidence of a fix.`
-    : `Read review/diff.patch first, then review/head/, review/base/ and the checkout for context.
+    : `Read review/diff.patch first, then review/head/, review/base/ and the checkout for context.${verifyPriorOnly ? '' : `
 On round 1, when you identify a problem, check relevant sibling routes, callers and
 implementations within the review scope. Report all instances of that problem class
 supported by the evidence in the same round, citing each affected location rather
-than reporting one instance per round.`;
+than reporting one instance per round.`}`;
   return `# Read-only code review
 Review exactly head ${headSha}, against base ${baseSha}. Policy revision: ${mainSha}.
 ${scope}${deltaContext ? `
@@ -30,9 +30,20 @@ review/symlinks/head/ and review/symlinks/base/. Size/skip notices in review/ski
 are not source inspection. Read review/inspection.json for the exact inspection targets;
 Changed sources over 1 MiB have no eligible targets. An oversized-only change cannot pass inspection.
 Do not modify files or execute code from the checkout.
-Use the trusted policy to calibrate severity. Only high-confidence policy P0/P1 findings
-are new blockers. P2 findings are advisory: no fix, reply, or deferral is required.
-Put new P3 observations in summary \`suggestions\` only. Do not promote an advisory to force a fix.
+Use the trusted policy to calibrate severity. P2 findings are advisory: no fix, reply,
+or deferral is required. Do not promote an advisory to force a fix.
+${verifyPriorOnly ? `
+The PR has three published substantive review heads. Verify prior IDs as usual;
+do not refile a prior finding as new. For new findings below P0, use advisory P2
+(summary only). Only high-confidence policy P0 findings are new blockers.
+Set \`priority\` to the trusted policy severity (\`P0\` or \`P1\`) for every new
+claim with \`severity: "blocking"\`; missing or contradictory priority evidence
+makes the report non-passing. A P1 claim becomes advisory. Priority is separate
+from the concrete impact required for simplicity findings.
+` : `
+Only high-confidence policy P0/P1 findings are new blockers.
+Put new P3 observations in summary \`suggestions\` only.
+`}
 
 Question Zero before filing a new blocker: what concrete harm can this PR introduce,
 expose, or worsen? Identify the supported trigger or in-scope threat, the material
@@ -58,7 +69,7 @@ ${reviewPolicy}
 
 End with exactly one fenced json block, using this schema:
 \`\`\`json
-{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","confidence":"high|medium","counterargument_checked":"","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved|withdrawn|disposition_unchanged","resolution_reason":"","stock_replacement":"required for simplicity","blocking_impact":"required for new blocking simplicity claims; otherwise omit","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
+{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","confidence":"high|medium","counterargument_checked":"","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved|withdrawn|disposition_unchanged","resolution_reason":"","stock_replacement":"required for simplicity","blocking_impact":"required for new blocking simplicity claims; otherwise omit"${verifyPriorOnly ? ',"priority":"required for new blocking claims: P0|P1"' : ''},"introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
 \`\`\`
 Report contract; a report that breaks it cannot pass review:
 - For a new blocking claim, record \`confidence\` in the evidence (not the impact) and

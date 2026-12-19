@@ -129,6 +129,13 @@ post an authorized `/rereview` comment to start another review.
 For ready PRs, delayed push notifications for older commits do not replace
 the review of the current commit.
 
+After three distinct heads on a PR get completed, scored, fresh reviews, a
+new review still verifies prior finding IDs but reports new findings below
+P0 as advisory P2 in the summary. Retries on the same head, failed or
+unpublished attempts, and carried reviews do not add rounds. A new P0 still
+blocks through the existing review check; the summary points project Main
+to the exact head for triage. Approval and queue rules are unchanged.
+
 The bot adds a Fleet divergence marker at four distinct source-reviewed heads.
 Repeat reviews on a head and carried-forward results do not add rounds. The
 marker reports review rounds, not diff growth or same-file recurrence. Fleet

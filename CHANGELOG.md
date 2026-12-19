@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.19
+
+- After three distinct published substantive review heads, fresh reviews still verify prior finding IDs. New findings below P0 are summary-only advisories; a new P0 still blocks and the check directs project Main to triage the exact head (Fleet TASK-586).
+
 ## 0.2.18
 
 - New simplicity findings block only when they demonstrate P0/P1 harm. P2 findings appear in the summary, not as inline comments, and the bot checks prior rounds for repeats (Fleet TASK-561).

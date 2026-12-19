@@ -81,6 +81,10 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
   return {
     title: sanitize(`codex-review ${review.outcome} · ${(evidence.servedModel ?? 'unavailable').split('/').at(-1)} ${evidence.thinkingLevel ?? 'unknown'} · ${review.head_sha.slice(0, 12)}`, { secrets, limit: 256 }),
     summary: sanitize((review.result?.reasons?.includes('provider_refused') ? 'provider refused; no review performed\n\n' : '')
+      + (review.verifyPriorOnly && !review.carried_forward_from
+        ? 'Three published review heads reached: new findings below P0 are advisory.\n'
+          + (findings.some(({ status, severity }) => status === 'new' && severity === 'blocking')
+            ? `Project Main: triage the new P0 on this exact head (${review.head_sha}).\n\n` : '\n') : '')
       + fields.map(([key, value]) => `${key}: ${clean(value)}`).join('\n')
       + (review.carried_forward_from ? `\ncarried_forward_from ${review.carried_forward_from}` : '')
       + (review.waitingForHuman ? `\nverdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})` : '')

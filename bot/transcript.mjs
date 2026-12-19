@@ -2,6 +2,8 @@ import { validJob } from './runner.mjs';
 import { freshDowngradeDirectiveLine, freshDowngradeSeverities } from './review-policy.mjs';
 import { SIMPLICITY_BLOCKING_IMPACTS } from './prompt.mjs';
 
+const P0_DELTA_EXCEPTIONS = ['security', 'data-loss', 'outage'];
+
 const PRIMARY_MODEL = 'openai-codex/gpt-6.2-sol';
 const FALLBACK_MODEL = 'anthropic/claude-opus-5-5';
 const authorizedFallback = (change) => change.model === FALLBACK_MODEL
@@ -103,12 +105,15 @@ export function parseSession(jsonlText) {
   return session;
 }
 
-function validReport(report, calibrateSimplicity) {
+function validReport(report, calibrateSimplicity, verifyPriorOnly) {
   return report && /^[0-9a-f]{40}$/u.test(report.reviewed_sha)
     && typeof report.inputs_sufficient === 'boolean' && typeof report.prior_findings_checked === 'boolean'
     && Array.isArray(report.findings) && report.findings.every((finding) =>
       (finding?.status === 'new' ? finding.id === null : typeof finding?.id === 'string' && /^F[1-9][0-9]*$/u.test(finding.id))
       && ['blocking', 'P2', 'P3'].includes(finding.severity)
+      && (!verifyPriorOnly || finding.status !== 'new' || finding.severity !== 'blocking'
+        || (['P0', 'P1'].includes(finding.priority) && (finding.p0_scope_exception == null
+          || (finding.priority === 'P0' && P0_DELTA_EXCEPTIONS.includes(finding.p0_scope_exception)))))
       && ['correctness', 'security', 'data_integrity', 'contract', 'test', 'simplicity'].includes(finding.category)
       && (finding.category !== 'simplicity' || (typeof finding.stock_replacement === 'string'
         && finding.stock_replacement.trim().length > 0 && typeof finding.introduced_by_pr === 'boolean'
@@ -281,18 +286,22 @@ function completePriorFindings(report, priors, entries, inspected, readLines, re
   });
 }
 
-function effectiveReport(report, deltaPaths, calibrateNewFindings, priorAdvisories, withdrawals) {
+function effectiveReport(report, deltaPaths, calibrateNewFindings, priorAdvisories, withdrawals, verifyPriorOnly) {
   const findings = [];
   let { suggestions } = report;
   for (let finding of report.findings) {
     // Existing blocker IDs settle through the prior-finding rules, not calibration.
     if (finding.status === 'new') {
+      if (verifyPriorOnly && finding.severity !== 'P2'
+        && !(finding.severity === 'blocking' && finding.priority === 'P0')) {
+        finding = { ...finding, severity: 'P2' };
+      }
       if (calibrateNewFindings && finding.severity === 'blocking' && (finding.confidence !== 'high'
         || typeof finding.counterargument_checked !== 'string' || !finding.counterargument_checked.trim())) {
         finding = { ...finding, severity: 'P2' };
       }
       if (deltaPaths && !Object.hasOwn(deltaPaths, finding.file)
-        && !(finding.severity === 'blocking' && ['security', 'data-loss', 'outage'].includes(finding.p0_scope_exception))) continue;
+        && !(finding.severity === 'blocking' && P0_DELTA_EXCEPTIONS.includes(finding.p0_scope_exception))) continue;
       if (finding.severity === 'P2' && priorAdvisories.some((prior) =>
         prior.file === finding.file && prior.category === finding.category
         && (prior.id === finding.repeats_advisory
@@ -313,7 +322,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
   reviewCriteriaHash, trustedFullReviewPolicy, policyDirectiveLine = freshDowngradeDirectiveLine(trustedFullReviewPolicy), priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true, calibrateNewFindings = false,
-  calibrateSimplicity = false, priorAdvisories = [] }) {
+  calibrateSimplicity = false, priorAdvisories = [], verifyPriorOnly = false }) {
   if (session.providerRefused) return { pass: false, reasons: ['provider_refused'] };
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
@@ -338,7 +347,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   if (!session.exitKind) reasons.push('no_session_exit');
   else if (session.exitKind !== 'normal') reasons.push('abnormal_exit');
   if (session.stopReason !== 'stop') reasons.push('stop_reason_not_stop');
-  const reportValid = validReport(session.json, calibrateSimplicity);
+  const reportValid = validReport(session.json, calibrateSimplicity, verifyPriorOnly);
   if (session.jsonState === 'missing') reasons.push('json_missing');
   else if (session.malformed || !reportValid || session.json.findings.some((finding) =>
     finding.status !== 'new' && !priorFindings.some(({ id }) => id === finding.id))) {
@@ -398,7 +407,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const pass = reasons.length === 0;
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired },
     ...(pass && effectiveReport(session.json, patch === 'review/delta.patch' ? inspectionTargets : null,
-      calibrateNewFindings, priorAdvisories, withdrawals)),
+      calibrateNewFindings, priorAdvisories, withdrawals, verifyPriorOnly)),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),
     ...(pass && freshPolicyFallbackIds.length > 0 && { freshPolicyFallbackIds }),

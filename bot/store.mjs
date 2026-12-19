@@ -529,6 +529,22 @@ export class Store {
     return head ? this.get("SELECT * FROM reviews WHERE pr=? AND head_sha=? AND status='completed' ORDER BY id DESC LIMIT 1", pr, head)
       : this.get("SELECT * FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
   }
+  hasReachedReviewCap(pr) {
+    // Count exact heads with a final published check and a fresh, scored review.
+    // Replayed attempts and carried or partially published results add no round.
+    return Boolean(this.get(`SELECT 1 FROM reviews
+      WHERE pr=? AND base_ref='main' AND status='completed' AND check_run_id IS NOT NULL
+      AND CASE WHEN json_valid(result_json) THEN
+        json_extract(result_json, '$.publication_state')='completed'
+        AND json_extract(result_json, '$.result.pass')=1
+        AND json_extract(result_json, '$.carried_forward_from') IS NULL
+        AND json_extract(result_json, '$.verdict.reason') IS NULL
+        AND (json_extract(result_json, '$.verdict.decision') IN ('approve','block')
+          OR (json_extract(result_json, '$.verdict.decision')='ambiguous'
+            AND json_type(result_json, '$.verdict.validatedCodeFixIds')='array'))
+      ELSE 0 END
+      GROUP BY head_sha LIMIT 1 OFFSET 2`, pr));
+  }
   hasBaselineOriginRejectionAfter(pr, reviewId) {
     return Boolean(this.get(`SELECT 1 FROM reviews WHERE pr=? AND id>?
       AND json_array_length(result_json, '$.baseline_origin_rejected_ids')>0 LIMIT 1`, pr, reviewId));

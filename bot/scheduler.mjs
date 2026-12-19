@@ -1182,7 +1182,8 @@ export class Scheduler {
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
         !closures.length && reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
           && ledgerMatches(previousReport), settledBaseline,
-        closures.length ? (baseSha) => this.#checkFindingClosures(row, baseSha, closures) : undefined, advisories);
+        closures.length ? (baseSha) => this.#checkFindingClosures(row, baseSha, closures) : undefined, advisories,
+        !SHADOW_REVIEW && this.store.hasReachedReviewCap(row.pr));
       workspacePrepared = true;
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });

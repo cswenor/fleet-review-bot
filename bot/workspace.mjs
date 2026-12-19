@@ -119,7 +119,7 @@ export async function exportWorkspace(options) {
 }
 
 async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, priorFindings, replies, outDir,
-  reviewPolicy, deltaBase, priorBaseSha, maxExportBytes = 512 * 1024 * 1024, maxEntries = 200000 }, onCreated) {
+  reviewPolicy, deltaBase, priorBaseSha, verifyPriorOnly, maxExportBytes = 512 * 1024 * 1024, maxEntries = 200000 }, onCreated) {
   const budget = { limit: maxExportBytes, used: 0, take(bytes) {
     this.used += bytes;
     if (this.used > this.limit) throw new SubprocessOutputLimitError(this.limit);
@@ -322,7 +322,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   // Standalone exports must use the same main revision, never a local/image policy.
   if (reviewPolicy === undefined) reviewPolicy = (await git('show', `${mainSha}:.github/review-policy.md`)).toString();
   await put('prompt.md', buildPrompt({ repo: pr.repo, pr, baseSha, headSha, commits,
-    priorFindings: prior, replies: prior.replies, mainSha, reviewPolicy, delta, deltaContext }));
+    priorFindings: prior, replies: prior.replies, mainSha, reviewPolicy, delta, deltaContext, verifyPriorOnly }));
   const exportedEntries = new Set();
   await walkCheckout(repoDir, async (path, entry) => {
     exportedEntries.add(path);

@@ -295,7 +295,7 @@ export class Mirror {
     return reopened;
   }
   prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false,
-    resolveClosures, advisories = []) {
+    resolveClosures, advisories = [], verifyPriorOnly = false) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -324,7 +324,8 @@ export class Mirror {
       const outDir = join(this.workRoot, row.run_id);
       const exported = await exportWorkspace({ gitDir: this.gitDir, mainRef: mainSha, baseSha,
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },
-        priorFindings: prior, replies, outDir, reviewPolicy: policy.review_policy_text, deltaBase, priorBaseSha: previous?.base_sha });
+        priorFindings: prior, replies, outDir, reviewPolicy: policy.review_policy_text, deltaBase,
+        priorBaseSha: previous?.base_sha, verifyPriorOnly });
       const thinking = exported.delta ? this.reviewThinking : this.reviewRound1Thinking;
       const review_route = { model: this.reviewModel, thinking, scope: exported.delta ? 'delta' : 'full' };
       if (exported.delta) review_route.full_review = baselineReview.review_route.full_review ?? {
@@ -336,7 +337,7 @@ export class Mirror {
         originalArtifactIds: exported.originalArtifactIds,
         unknownOriginalSourceIds: exported.unknownOriginalSourceIds,
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
-        policy, review_route, finding_calibration: 2,
+        policy, review_route, finding_calibration: 2, ...(verifyPriorOnly && { verifyPriorOnly }),
         ...(findingClosures.length && { findingClosures }),
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
           .map(({ id, blocker_policy }) => [id, blocker_policy])),
@@ -419,6 +420,7 @@ export class Mirror {
       trustedFullReviewPolicy: metadata.review_route.scope === 'full' ? metadata.policy.review_policy_text : undefined,
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
       allowModelFallback: false, calibrateNewFindings, calibrateSimplicity, priorAdvisories: prior.advisories,
+      verifyPriorOnly: metadata.verifyPriorOnly === true,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });
     // Keep the historical judge input for old workspaces; new ones supply the
     // same calibrated severities to the judge and the ledger.

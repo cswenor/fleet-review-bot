@@ -22,7 +22,8 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
   for (const [kind, expected] of [
     ['advisory', 'success'], ['Evermore refile', 'success'], ['real blocker', 'failure'], ['missing inspection', 'neutral'],
     ['runner failure', 'neutral'], ['provider refusal', 'failure'], ['judge unavailable', 'neutral'],
-    ['legacy full', 'failure'], ['legacy delta', 'failure'],
+    ['legacy full', 'failure'], ['legacy delta', 'failure'], ['capped advisory', 'success'],
+    ['capped P0', 'failure'], ['capped prior blocker', 'failure'],
   ]) await t.test(kind, async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'calibration-'));
     const store = new Store(':memory:');
@@ -45,6 +46,15 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
       title: 'Retry loses saved position', scenario: 'The next attempt skips committed work.',
       confidence: 'medium', counterargument_checked: 'The receipt may already preserve the old position.' };
     const refile = kind === 'Evermore refile';
+    const capped = kind.startsWith('capped');
+    const priorBlocker = kind === 'capped prior blocker';
+    const newP0 = kind === 'capped P0';
+    const confident = { ...finding, confidence: 'high',
+      counterargument_checked: 'The transaction does not restore the saved position.' };
+    const priorFindings = priorBlocker
+      ? store.saveFindings(store.enqueue({ pr: 1, head_sha: mainSha, base_ref: 'main', due: 0, reason: 'opened' }, 0),
+        [{ ...confident, title: 'Prior incomplete write' }]) : [];
+    if (priorBlocker) store.update(store.active(1).id, { status: 'completed' });
     const clone = { ...finding, category: 'simplicity', severity: 'P2', introduced_by_pr: true,
       stock_replacement: 'Use one WorldState field inventory.',
       title: 'Keep one WorldState clone implementation',
@@ -73,8 +83,11 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
         formatter,
       ] : legacy ? [{ ...finding, confidence: undefined, counterargument_checked: undefined,
         ...(delta && { file: 'untouched.mjs', category: 'data_integrity', p0_scope_exception: 'data-loss' }) }] : [
-        finding,
+        capped ? { ...confident, priority: 'P1', blocking_impact: 'broken_core_acceptance' } : finding,
         { ...finding, severity: 'P3', title: 'Rename helper' },
+        ...(newP0 ? [{ ...confident, category: 'data_integrity', title: 'Retry deletes accepted records',
+          priority: 'P0' }] : []),
+        ...priorFindings.map((prior) => ({ ...prior, status: 'still_open' })),
         ...(kind === 'real blocker' ? [{ ...finding, title: 'Cancellation discards the receipt', confidence: 'high',
           counterargument_checked: 'The transaction commits deletion before checking cancellation.' }] : []),
       ] };
@@ -94,14 +107,16 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     await mkdir(join(work, 'repo', 'review'), { recursive: true });
     await mkdir(sessionDir, { recursive: true });
     await Promise.all([
-      writeFile(join(work, 'metadata.json'), JSON.stringify({ base_sha: mainSha, priorFindingIds: [],
+      writeFile(join(work, 'metadata.json'), JSON.stringify({ base_sha: mainSha,
+        priorFindingIds: priorFindings.map(({ id }) => id),
         policy: { revision: mainSha }, review_route: { scope: delta ? 'delta' : 'full', model, thinking: 'medium' },
-        ...(!legacy && { finding_calibration: refile ? 2 : 1 }) })),
+        ...(capped && { verifyPriorOnly: true }),
+        ...(!legacy && { finding_calibration: refile || capped ? 2 : 1 }) })),
       writeFile(join(work, 'repo', 'review', 'inspection.json'), JSON.stringify({
         inspectionPatch: patch, inspectionTargets: { [file]: [source] }, exportedEntries: [patch, source],
       })),
       writeFile(join(work, 'repo', 'review', 'pr.json'), JSON.stringify({ title: 'Fix retry' })),
-      writeFile(join(work, 'repo', 'review', 'prior-findings.json'), JSON.stringify({ findings: [], replies: [], advisories })),
+      writeFile(join(work, 'repo', 'review', 'prior-findings.json'), JSON.stringify({ findings: priorFindings, replies: [], advisories })),
       writeFile(join(work, 'repo', 'review', 'diff.patch'),
         `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-old\n+new\n`),
       writeFile(join(sessionDir, 'run.jsonl'), events.map((entry) => JSON.stringify(entry)).join('\n')),
@@ -112,7 +127,8 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     const verdict = new VerdictService({ mirror: { thresholds: async () => thresholds }, judgeToken: 'fixture-token',
       log: () => {}, judgeImpl: async ({ body }) => {
         if (kind === 'judge unavailable') throw new Error('test outage');
-        const effective = legacy ? ['blocking'] : kind === 'real blocker' ? ['P2', 'blocking'] : ['P2'];
+        const effective = legacy ? ['blocking'] : capped ? ['P2', 'P2', ...(newP0 || priorBlocker ? ['blocking'] : [])]
+          : kind === 'real blocker' ? ['P2', 'blocking'] : ['P2'];
         assert.deepEqual(body.state.finding_resolutions.map(({ severity }) => severity), effective);
         const wireReport = body.state.review_report.replace(/^```json\n|\n```$/gu, '');
         assert.deepEqual(JSON.parse(wireReport).findings.map(({ severity }) => severity), effective);
@@ -134,7 +150,17 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     assert.deepEqual(writes.filter(({ body }) => body.event === 'APPROVE').map(({ body }) => body.commit_id),
       expected === 'success' ? [headSha] : []);
     assert.deepEqual(store.findings(row.pr, true).map(({ title }) => title),
-      kind === 'real blocker' ? ['Cancellation discards the receipt'] : legacy ? [finding.title] : []);
+      kind === 'real blocker' ? ['Cancellation discards the receipt'] : legacy ? [finding.title]
+        : newP0 ? ['Retry deletes accepted records'] : priorBlocker ? ['Prior incomplete write'] : []);
+    if (capped) {
+      const comment = writes.find(({ body }) => body.event === 'COMMENT').body;
+      assert.deepEqual(comment.comments.map(({ body }) => body.split('\n')[1]),
+        newP0 ? ['blocking: Retry deletes accepted records'] : []);
+      assert.match(check.output.summary, /\| P2 \| new \| retry\.mjs:1 \| Rename helper \|/u);
+      if (newP0) assert.ok(check.output.summary.includes(`Project Main: triage the new P0 on this exact head (${headSha})`));
+      else assert.doesNotMatch(check.output.summary, /Project Main: triage/u);
+      if (priorBlocker) assert.match(check.output.summary, /\| F1 \| blocking \| still_open \|/u);
+    }
     if (refile) {
       const comment = writes.find(({ body }) => body.event === 'COMMENT').body;
       assert.deepEqual(comment.comments, []);
