@@ -174,6 +174,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
       const comment = writes.find(({ body }) => body.event === 'COMMENT').body;
       assert.deepEqual(comment.comments.map(({ body }) => body.split('\n')[1]),
         newP0 ? ['blocking: Retry deletes accepted records'] : []);
+      assert.match(check.output.summary, /^Review round cap reached: new findings below P0 are advisory\./u);
       assert.match(check.output.summary, /\| P2 \| new \| retry\.mjs:1 \| Rename helper \|/u);
       if (newP0) assert.ok(check.output.summary.includes(`Project Main: triage the new P0 on this exact head (${headSha})`));
       else assert.doesNotMatch(check.output.summary, /Project Main: triage/u);
