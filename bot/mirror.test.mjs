@@ -388,7 +388,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
       policy: snapshot.policy, review_route: snapshot.review_route,
       pr_context_sha256: snapshot.pr_context_sha256,
       result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'high' } },
-      verdict: { decision: 'block' }, reportText: 'Minor finding.',
+      verdict: { decision: 'block', validatedCodeFixIds: [] }, reportText: 'Minor finding.',
     }),
   };
   const sameHead = { pr: 7, bot_revision: null, base_ref: 'main', head_sha: current };
@@ -519,8 +519,9 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   git('-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'merge', '-q', '--no-edit', equivalentBase);
   const mergedHead = git('rev-parse', 'HEAD');
   const afterClean = { ...sameHead, head_sha: mergedHead };
-  assert.equal((await mirror.carry(afterClean, deltaPrior, pr)).base_sha, equivalentBase);
-  assert.equal(await mirror.carry(afterClean, deltaPrior, pr, true), null, 'a clean delta receipt cannot waive a prior baseline dependency');
+  const fullFollowup = { ...original, head_sha: followup };
+  assert.equal((await mirror.carry(afterClean, fullFollowup, pr)).base_sha, equivalentBase);
+  assert.equal(await mirror.carry(afterClean, fullFollowup, pr, true), null, 'a clean receipt cannot waive a prior baseline dependency');
 
   const legacyDelta = JSON.parse(deltaPrior.result_json);
   delete legacyDelta.originalArtifactIds;
@@ -531,9 +532,10 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     verdict: { decision: 'approve', validatedCodeFixIds: [deletionPriors[0].id] },
   }) };
   assert.equal((await mirror.carry({ ...sameHead, head_sha: followup }, rollbackPrior, pr)).carried_forward_from, followup);
-  // Isolate legacy deletion evidence from the separate verified-score base guard.
-  const legacyDeletion = JSON.parse(rollbackPrior.result_json);
-  delete legacyDeletion.verdict.validatedCodeFixIds;
+  // Isolate legacy deletion citations from review-scope and score gates.
+  const legacyDeletion = { ...JSON.parse(rollbackPrior.result_json),
+    review_route: snapshot.review_route, result: JSON.parse(original.result_json).result,
+    verdict: { decision: 'approve', validatedCodeFixIds: [] } };
   const legacyDeletionPrior = { ...rollbackPrior, result_json: JSON.stringify(legacyDeletion) };
   const stillAbsent = await mirror.carry(afterClean, legacyDeletionPrior, pr);
   assert.equal(stillAbsent.carried_forward_from, followup);
@@ -559,11 +561,11 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const fresh = await mirror.prepare({ ...rollbackHead, run_id: 'fresh-after-rollback' },
     pr, open, store.latest(rollbackHead.pr), null);
   const freshPrior = completeReview({ ...cleanReview, ...fresh, priorFindings: [], findings: [],
-    verdict: { decision: 'approve' } }, 'rerequested');
+    verdict: { decision: 'approve', validatedCodeFixIds: [] } }, 'rerequested');
   assert.equal((await mirror.carry(afterClean, freshPrior, pr)).carried_forward_from, followup,
     'a fresh receipt can still carry when the rolled-back file stays absent');
   const nextClean = completeReview({ ...cleanReview, ...fresh, priorFindings: [], findings: [],
-    verdict: { decision: 'approve' } }, 'rerequested');
+    verdict: { decision: 'approve', validatedCodeFixIds: [] } }, 'rerequested');
 
   git('switch', '-q', 'main');
   await writeFile(join(source, 'pr-only.txt'), 'original broken entry point\n');
@@ -575,7 +577,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   };
   const restoredHead = rebaseFollowup('rollback-file-back', restoredBase);
   const restored = { ...sameHead, head_sha: restoredHead };
-  assert.equal((await mirror.carry(restored, deltaPrior, pr)).base_sha, restoredBase,
+  assert.equal((await mirror.carry(restored, fullFollowup, pr)).base_sha, restoredBase,
     'the normalized patch alone still permits carry');
   assert.equal(await mirror.carry(restored, legacyDeletionPrior, pr), null);
   const carriedRollback = { ...legacyDeletionPrior, head_sha: mergedHead, base_sha: equivalentBase,
@@ -620,9 +622,36 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     const settled = accepted && !unknown;
     const settlement = publish(head, report, settled ? 'success' : 'failure', metadata.base_sha);
     assert.deepEqual(ledger.findings(sameHead.pr, true).map(({ id }) => id), settled ? [] : [prior.id]);
-    return { settlement, clean: () => publish(head, { ...cleanReview, ...metadata, priorFindings: [], findings: [],
-      verdict: { decision: 'approve' } }, 'success', metadata.base_sha) };
+    return { settlement, clean: (overrides, cleanHead = head) => publish(cleanHead,
+      { ...cleanReview, ...metadata, priorFindings: [], findings: [],
+        verdict: { decision: 'approve', validatedCodeFixIds: [] }, ...overrides }, 'success', metadata.base_sha) };
   }
+
+  await t.test('cross-base carry and narrowed preparation require complete fix context', async (t) => {
+    const { settlement, clean } = await checkStructuredSettlement(t, {
+      reason: 'Fixed in feature.txt:1.', head: current,
+      prepare: (priors) => prepareSettlement(sameHead, 'settle-before-narrowing', priors),
+    });
+    assert.equal(JSON.parse(settlement.result_json).verdict.validatedCodeFixIds.length, 1);
+    git('switch', '-qc', 'edit-after-clean-round-rebase', mergedHead);
+    await writeFile(join(source, 'feature.txt'), 'unrelated follow-up\n');
+    const changed = { ...afterClean, head_sha: commit('Edit PR after advancing the comparison base') };
+    const deltaReceipt = JSON.parse(deltaPrior.result_json);
+    for (const [kind, receipt] of [
+      ['delta', { review_route: delta.review_route, result: deltaReceipt.result }],
+      ['capped', { verifyPriorOnly: true }],
+      ['legacy-scope', { review_route: { ...snapshot.review_route, scope: undefined } }],
+      ['missing-scores', { verdict: { decision: 'approve' } }],
+    ]) {
+      const prior = clean(receipt, followup);
+      assert.equal((await mirror.carry(rollbackHead, prior, pr))?.base_sha, base, kind);
+      assert.equal(await mirror.carry(afterClean, prior, pr), null, kind);
+      const run_id = `fresh-after-${kind}`;
+      const prepared = await mirror.prepare({ ...changed, run_id }, pr, [], prior, null, null, true);
+      assert.equal(prepared.review_route.scope, 'full', kind);
+      await assert.rejects(readFile(join(root, 'work', run_id, 'repo', 'review', 'delta.patch')), { code: 'ENOENT' });
+    }
+  });
 
   for (const mention of ['`review/original/F1.txt`', '[original file](<review/original/F1.txt>)']) {
     await t.test(`accepted ${mention} blocks carry only after restoration`, async (t) => {
@@ -652,11 +681,11 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     git('update-ref', 'refs/heads/main', directoryBase);
     const head = rebaseFollowup('directory-pr-rebase', directoryBase);
     const directory = { ...sameHead, head_sha: head };
-    assert.equal((await mirror.carry(directory, deltaPrior, pr))?.base_sha, directoryBase);
+    assert.equal((await mirror.carry(directory, fullFollowup, pr))?.base_sha, directoryBase);
     assert.equal(await mirror.carry(directory, legacyDeletionPrior, pr), null,
       'a directory can bring back the entry point even when the file is absent');
-    const nestedRollback = { ...deltaPrior, result_json: JSON.stringify({
-      ...JSON.parse(deltaPrior.result_json), rollback_removed_paths: ['entry.js', 'entry.js/old.js'],
+    const nestedRollback = { ...fullFollowup, result_json: JSON.stringify({
+      ...JSON.parse(fullFollowup.result_json), rollback_removed_paths: ['entry.js', 'entry.js/old.js'],
     }) };
     assert.equal(await mirror.carry(directory, nestedRollback, pr), null,
       'the nested lookup can report only index.js; that still requires fresh review');
@@ -689,7 +718,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     const restoredAfterDirectoryBase = commit('Restore the file in place of the directory');
     git('update-ref', 'refs/heads/main', restoredAfterDirectoryBase);
     const successor = { ...sameHead, head_sha: rebaseFollowup('restore-pr-rebase', restoredAfterDirectoryBase) };
-    assert.equal((await mirror.carry(successor, deltaPrior, pr))?.base_sha, restoredAfterDirectoryBase,
+    assert.equal((await mirror.carry(successor, fullFollowup, pr))?.base_sha, restoredAfterDirectoryBase,
       'the normalized patch permits reuse absent a recorded dependency');
     assert.equal(await mirror.carry(successor, clean(), pr), null);
     git('update-ref', 'refs/heads/main', equivalentBase);
@@ -818,7 +847,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     assert.equal(git('diff', `${deleted}..${cleanHead}`), git('diff', `${restored}..${successor.head_sha}`));
     for (const [kind, ledger] of ledgers) {
       const clean = publish(ledger, cleanHead, deleted, { ...cleanReview, ...fresh, priorFindings: [], findings: [],
-        verdict: { decision: 'approve' } });
+        verdict: { decision: 'approve', validatedCodeFixIds: [] } });
       assert.equal((await mirror.carry(successor, clean, pr))?.base_sha,
         kind === 'accepted' ? undefined : restored, kind);
     }
@@ -841,7 +870,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const overflow = completeReview({ ...JSON.parse(rollbackPrior.result_json),
     rollback_removed_paths: olderPaths }, 'rerequested');
   const afterOverflow = completeReview({ ...cleanReview, ...fresh, priorFindings: [], findings: [],
-    verdict: { decision: 'approve' } }, 'rerequested');
+    verdict: { decision: 'approve', validatedCodeFixIds: [] } }, 'rerequested');
   assert.equal((await mirror.carry(rollbackHead, overflow, pr)).carried_forward_from, followup,
     'overflow does not change same-head behavior');
   assert.equal(await mirror.carry(afterClean, afterOverflow, pr), null, 'overflow remains unknown after another clean review');
@@ -1247,7 +1276,7 @@ test('real clean rebase carry binds the trusted policy, reviewer route, revision
       policy, pr_context_sha256: prContextDigest(pr),
       review_route: { model: mirror.reviewModel, thinking: mirror.reviewRound1Thinking, scope: 'full' },
       result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: mirror.reviewRound1Thinking } },
-      verdict: { decision: 'approve' }, reportText: 'No findings.' }) };
+      verdict: { decision: 'approve', validatedCodeFixIds: [] }, reportText: 'No findings.' }) };
     const row = { pr: 1, head_sha: current, base_ref: 'main', bot_revision: prior.bot_revision };
     const carried = mirror.carry(row, prior, pr);
     if (change === 'missing-overlay') await assert.rejects(carried, /policy_unavailable/u);

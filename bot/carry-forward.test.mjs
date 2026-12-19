@@ -143,7 +143,7 @@ test('preserved merges carry only when every replay is clean and the PR patch is
   const pr = { title: 'Review fixture', base: { ref: 'main' } };
   const previous = { head_sha: priorHead, base_sha: f.priorBase, base_ref: 'main', status: 'completed',
     check_run_id: 7, result_json: JSON.stringify({ policy, publication_state: 'completed',
-      pr_context_sha256: prContextDigest(pr), reportText: 'Reviewed.', verdict: { decision: 'approve' },
+      pr_context_sha256: prContextDigest(pr), reportText: 'Reviewed.', verdict: { decision: 'approve', validatedCodeFixIds: [] },
       review_route: { model: mirror.reviewModel, thinking: 'high', scope: 'full' },
       result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'high' } },
     }) };
@@ -260,7 +260,7 @@ for (const shape of ['merge', 'rebase', 'rename', 'gitlink', 'main-taken', 'reta
     const pr = { title: 'Review fixture', base: { ref: 'main' } };
     const previous = { head_sha: priorHead, base_sha: priorBase, base_ref: 'main', status: 'completed',
       check_run_id: 7, result_json: JSON.stringify({ policy, publication_state: 'completed',
-        pr_context_sha256: prContextDigest(pr), reportText: 'Reviewed.', verdict: { decision: 'approve' },
+        pr_context_sha256: prContextDigest(pr), reportText: 'Reviewed.', verdict: { decision: 'approve', validatedCodeFixIds: [] },
         review_route: { model: mirror.reviewModel, thinking: 'high', scope: 'full' },
         result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'high' } },
       }) };
@@ -290,11 +290,17 @@ for (const shape of ['merge', 'rebase', 'rename', 'gitlink', 'main-taken', 'reta
     assert.equal(review.review_route.conflict_replay.prior_head_sha, priorHead);
     assert.equal(review.base_sha, baseSha);
     if (shape === 'rebase') {
-      const fixed = JSON.parse(previous.result_json);
-      fixed.verdict.validatedCodeFixIds = ['F1'];
-      const full = await mirror.prepare({ ...row, run_id: 'conflict-after-fix' }, pr, [],
-        { ...previous, result_json: JSON.stringify(fixed) }, null, null, true, false, undefined, [], false, true);
-      assert.equal(full.review_route.scope, 'full');
+      for (const kind of ['verified-fix', 'clean-delta']) {
+        const receipt = JSON.parse(previous.result_json);
+        if (kind === 'verified-fix') receipt.verdict.validatedCodeFixIds = ['F1'];
+        else {
+          receipt.review_route = review.review_route;
+          receipt.result.evidence.thinkingLevel = 'medium';
+        }
+        const full = await mirror.prepare({ ...row, run_id: `conflict-after-${kind}` }, pr, [],
+          { ...previous, result_json: JSON.stringify(receipt) }, null, null, true, false, undefined, [], false, true);
+        assert.equal(full.review_route.scope, 'full', kind);
+      }
     }
     const dir = join(f.dir, 'reviews/conflict/repo/review');
     const delta = await readFile(join(dir, 'delta.patch'), 'utf8');
@@ -370,7 +376,7 @@ for (const sameFile of [false, true]) {
     const pr = { title: 'Review fixture', base: { ref: 'main' } };
     const prior = { head_sha: priorHead, base_sha: f.priorBase, base_ref: 'main', status: 'completed',
       check_run_id: 7, result_json: JSON.stringify({ policy, publication_state: 'completed',
-        pr_context_sha256: prContextDigest(pr), reportText: 'Reviewed.', verdict: { decision: 'approve' },
+        pr_context_sha256: prContextDigest(pr), reportText: 'Reviewed.', verdict: { decision: 'approve', validatedCodeFixIds: [] },
         review_route: { model: mirror.reviewModel, thinking: 'high', scope: 'full' },
         result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'high' } },
       }) };

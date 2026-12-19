@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.40
+
+- When the comparison base changes, the bot runs a fresh full review instead of reusing a narrowed review or a receipt missing fix evidence. A narrowed review can omit a previously verified fix that still depends on the old base (Fleet TASK-648).
+
 ## 0.2.39
 
 - After two published substantive review heads, the bot verifies prior findings and only accepts new P0 blockers. The reviewer prompt now includes examples from owner overrides that distinguish advisory edge cases from material harm (Fleet TASK-649).
