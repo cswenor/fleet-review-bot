@@ -225,7 +225,7 @@ test('invalid fence, duplicate fences, schema and malformed JSONL fail closed', 
   }
 });
 
-test('open findings accept omitted or null resolution reasons, but resolved findings require a string', () => {
+test('missing ordinary fix explanations do not invalidate report coverage', () => {
   const prior = { id: 'F1', severity: 'blocking' };
   const resolved = { ...prior, category: 'correctness', file: 'src/example.mjs', line: 12,
     title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason: 'Fixed in src/example.mjs:12.' };
@@ -240,8 +240,10 @@ test('open findings accept omitted or null resolution reasons, but resolved find
       assert.equal(result.evidence.json.findings[index].resolution_reason, resolution_reason ?? '');
     }
   }
-  for (const resolution_reason of [undefined, null]) {
-    assert.ok(check([{ ...resolved, resolution_reason }]).reasons.includes('json_invalid'));
+  for (const resolution_reason of [undefined, null, 42]) {
+    const result = check([{ ...resolved, resolution_reason }]);
+    assert.equal(result.pass, true);
+    assert.equal(result.findings[0].resolution_reason, '');
   }
   assert.ok(check([{ ...resolved, status: 'still_open', resolution_reason: 42 }]).reasons.includes('json_invalid'));
 });
@@ -369,45 +371,20 @@ test('every successful assistant turn and non-primary model change must be autho
   assert.equal(classify(parseSession(fixture({ fallback: true }))).pass, true);
 });
 
-test('closure requires each supplied prior finding exactly once with an explicit status and cited resolution', () => {
+test('coverage requires each supplied prior finding exactly once even when fix evidence is invalid', () => {
   const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'src/example.mjs', line: 12,
     title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason: 'Fixed in src/example.mjs:12.' };
   const check = (findings, checked = true) => classify(parseSession(fixture({
     result: { ...report, findings, prior_findings_checked: checked },
-  })), { priorFindings: [{ id: 'F1', severity: 'blocking' }], exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries,
-    'path', 'apps/worker/src/runners/infra-alert.ts', 'apps/worker/src/lib/infra-review.ts', 'empty-dir', 'empty-dir/',
-    'review/base/removed.mjs'] });
-  for (const findings of [[], [finding, finding], [{ ...finding, status: 'new' }],
-    [{ ...finding, id: 'F2' }], [{ ...finding, resolution_reason: '' }],
-    [{ ...finding, resolution_reason: 'Fixed.' }], [{ ...finding, resolution_reason: 'src/example.mjs:0' }],
-    [{ ...finding, resolution_reason: 'Fixed at https://example.invalid:12' }]]) {
+  })), { priorFindings: [{ id: 'F1', severity: 'blocking' }] });
+  for (const findings of [[], [finding, finding], [{ ...finding, status: 'new' }], [{ ...finding, id: 'F2' }]]) {
     assert.ok(check(findings).reasons.includes('prior_findings_incomplete'));
   }
   assert.ok(check([finding], false).reasons.includes('prior_findings_incomplete'));
   assert.equal(check([finding]).pass, true);
   assert.equal(check([{ ...finding, status: 'still_open', resolution_reason: '' }]).pass, true);
-  const realReason = 'apps/worker/src/runners/infra-alert.ts:329-349 loads … apps/worker/src/lib/infra-review.ts:432-453 …';
-  for (const citation of [realReason, 'path:12', 'path:12-30', 'path:12,40', 'path:12-30,40',
-    '`path:12-30`', 'path:12)', 'path:12.', 'path:12,', 'path:12;', 'path:12-30,40-50',
-    './src/example.mjs:12', '/work/repo/src/example.mjs:12', 'review/head/src/example.mjs:12',
-    'review/base/src/example.mjs:12', 'review/base/removed.mjs:1', '/work/repo/review/base/removed.mjs:1',
-    'review/head/path:12', 'review/base/path:12', 'Fixed (path:12).',
-    'see (review/head/src/example.mjs:12-30,40); done', '(src/example.mjs:12)',
-    'Head assigns it (review/head/src/example.mjs:76-78,103-107); disabled policy returns early (review/base/removed.mjs:1).',
-    'path:62-77 now resolves the newest main push Build image run.']) {
-    assert.equal(check([{ ...finding, resolution_reason: citation }]).pass, true, citation);
-  }
-  for (const citation of ['https://x:443', 'line 12', '12', '12:30', 'Fixed in release v1.2:3.',
-    '12.5:30', 'example.com:443', 'nonexistent.mjs:12', 'src:12', 'empty-dir:12', 'path:30-12',
-    'CLAUDE.md:12', 'removed.mjs:1', 'review/head/nonexistent.mjs:12', 'review/base/nonexistent.mjs:1',
-    '(nonexistent.mjs:12)', '((https://x:443))',
-    'Lines 62–77 now resolve the newest main push Build image run.', 'path:62–77']) {
-    assert.ok(check([{ ...finding, resolution_reason: citation }]).reasons.includes('prior_findings_incomplete'), citation);
-  }
-  for (const mention of ['`review/original/F1.txt`', '[original file](<review/original/F1.txt>)']) {
-    assert.equal(check([{ ...finding, resolution_reason: `Removed ${mention}; see path:12.` }]).pass, true, mention);
-    assert.ok(check([{ ...finding, resolution_reason: `Removed ${mention}.` }]).reasons.includes('prior_findings_incomplete'), mention);
-  }
+  assert.equal(check([{ ...finding, resolution_reason: 'Lines 62–77 explain the fix.',
+    fixing_citation: { kind: 'head', path: 'nonexistent.mjs', start: 0 } }]).pass, true);
   const twoPrior = classify(parseSession(fixture({ result: { ...report, findings: [finding] } })),
     { priorFindings: [{ id: 'F1', severity: 'blocking' }, { id: 'F2', severity: 'blocking' }] });
   assert.ok(twoPrior.reasons.includes('prior_findings_incomplete'));
@@ -416,19 +393,21 @@ test('closure requires each supplied prior finding exactly once with an explicit
     'full review with no known ID cannot attribute a finding to an existing one');
 });
 
-test('matters#151: a resolution can cite lines read in a head-only export', () => {
+test('original-artifact proof requires the cited lines to have been displayed by an exact pinned read', () => {
   const file = '.omp/skills/fleet/references/manual-publication.md';
-  const head = `review/head/${file}`;
+  const head = 'review/original/F1.txt';
   const base = `review/base/${file}`;
   const other = 'review/head/.omp/skills/fleet/references/review-and-publication.md';
-  const check = ({ cite = file, lines = '3-6', path = head, rows = [1, 2, 3, 4, 5, 6, 7], raw = false, meta,
+  const check = ({ cite = head, lines = '3-6', path = head, rows = [1, 2, 3, 4, 5, 6, 7], raw = false, meta,
     totalLines = 7, preview, extraEntries = [], startLine, fileSize, notes,
     text = 'Use the local review guard only after an accepted session.\nCheck CI.\nObtain Main GO.\nDo not use the guard for exempt PRs.',
     ...args } = {}) => {
+    const [start, end = start] = lines.split('-').map(Number);
     const finding = { id: 'F1', severity: 'blocking', category: 'contract', file, line: 3,
       title: 'Manual publication rejects policy-approved PRs without a local review session',
       scenario: 'Publication routes without a local reviewer still invoke the guard.',
-      status: 'resolved', resolution_reason: `The guard is now limited to local sessions at \`${cite}:${lines}\`.` };
+      status: 'resolved', resolution_reason: 'The unsupported manual route has been removed.',
+      fixing_citation: { kind: 'original', path: cite, start, end } };
     return classify(parseSession(rewriteFixture((entries) => {
       entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args = { path, ...args };
       const { message } = entries.find((entry) => entry.message?.toolCallId === 'read-1');
@@ -436,15 +415,14 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
         raw, totalLines, meta, fileSize, notes };
       if (raw || preview) message.content = [{ type: 'text', text: preview ?? text }];
     }, { result: { ...report, findings: [finding] } })), {
-      priorFindings: [{ id: 'F1', severity: 'blocking' }],
+      priorFindings: [{ id: 'F1', severity: 'blocking', blocker_origin: { file } }],
       inspectionTargets: { [file]: [head], other: [other] },
       exportedEntries: ['review/diff.patch', head, base, other, ...extraEntries],
-    });
+    }).originalFixReads;
   };
-  assert.deepEqual(check().reasons, []);
+  assert.deepEqual(check(), ['F1']);
   const rawRead = { cite: head, path: `${head}:3-6:raw`, rows: [3, 4, 5, 6], raw: true };
-  assert.deepEqual(check(rawRead).reasons, []);
-  assert.deepEqual(check({ ...rawRead, text: 'Check CI.\nObtain Main GO.\nUse the guard here.\n' }).reasons, []);
+  assert.deepEqual(check(rawRead), ['F1']);
   // Pinned OMP reads the same LF-terminated file with and without a display-only EOF row.
   const source = 'first\nsecond\n\n';
   for (const [suffix, text, rows] of [
@@ -457,19 +435,19 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
     [':2-3:raw', 'second\n', [2, 3]],
   ]) {
     const read = { cite: head, path: `${head}${suffix}`, raw: true, text, rows, totalLines: 3 };
-    assert.deepEqual(check({ ...read, lines: '3' }).reasons, [], `${suffix}: last real blank line`);
-    assert.deepEqual(check({ ...read, lines: '4' }).reasons, ['prior_findings_incomplete'], `${suffix}: past EOF`);
+    assert.deepEqual(check({ ...read, lines: '3' }), ['F1'], `${suffix}: last real blank line`);
+    assert.equal(check({ ...read, lines: '4' }), undefined, `${suffix}: past EOF`);
   }
   // OMP 18.22.2 reports startLine but no display rows for an isolated blank line.
   const blankRead = { cite: head, raw: true, text: '', rows: [], totalLines: 3, startLine: 3, fileSize: 14 };
   for (const suffix of [':raw:-1', ':3-3:raw']) {
     const read = { ...blankRead, path: `${head}${suffix}` };
-    assert.deepEqual(check({ ...read, lines: '3' }).reasons, [], suffix);
+    assert.deepEqual(check({ ...read, lines: '3' }), ['F1'], suffix);
     for (const lines of ['2', '4', '2-3']) {
-      assert.deepEqual(check({ ...read, lines }).reasons, ['prior_findings_incomplete'], `${suffix}: ${lines}`);
+      assert.equal(check({ ...read, lines }), undefined, `${suffix}: ${lines}`);
     }
   }
-  assert.deepEqual(check({ ...blankRead, path: `${head}:2-2:raw`, startLine: 2, totalLines: 4, lines: '2' }).reasons, []);
+  assert.deepEqual(check({ ...blankRead, path: `${head}:2-2:raw`, startLine: 2, totalLines: 4, lines: '2' }), ['F1']);
   for (const read of [
     { ...blankRead, path: `${head}:raw:4-4`, rows: null, totalLines: undefined, notes: ['Line 4 is beyond end of file'], lines: '4' },
     { ...blankRead, path: `${head}:raw:-1`, fileSize: 0, startLine: 1, totalLines: 1, lines: '1' },
@@ -478,12 +456,12 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
     { ...blankRead, path: `${head}:raw:-1`, extraEntries: [`${head}:raw:-1`] },
     { ...blankRead, path: `${head}:2-3:raw` },
     { ...blankRead, path: `${head}:3,3:raw` },
-  ]) assert.ok(check({ lines: '3', ...read }).reasons.includes('prior_findings_incomplete'), JSON.stringify(read));
+  ]) assert.equal(check({ lines: '3', ...read }), undefined, JSON.stringify(read));
   const literal = `${head}:2-`;
   const literalRead = { path: `${literal}:raw`, raw: true, text: source, rows: [1, 2, 3, 4],
     totalLines: 3, extraEntries: [literal], lines: '3' };
-  assert.deepEqual(check({ ...literalRead, cite: literal }).reasons, []);
-  assert.ok(check({ ...literalRead, cite: head }).reasons.includes('prior_findings_incomplete'));
+  assert.equal(check({ ...literalRead, cite: literal }), undefined);
+  assert.equal(check({ ...literalRead, cite: head }), undefined);
   for (const input of [{ rows: [] }, { rows: [1, 2, 3, null, null, 6, 7] }, { rows: [1, 2, 3, 4, 5] },
     { path: other }, { path: base }, { rev: 'HEAD' }, { cite: head, path: other },
     { ...rawRead, preview: 'A preview of the source.\n\n[File not scanned to EOF]' },
@@ -491,26 +469,9 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
       preview: '1:Title\n2:\n…\n7:Next section' },
     { meta: { limits: { columnTruncated: { maxColumn: 768, lines: { first: 4, last: 4 } } } },
       preview: '4:The guard applies…' }]) {
-    assert.ok(check(input).reasons.includes('prior_findings_incomplete'), JSON.stringify(input));
+    assert.equal(check(input), undefined, JSON.stringify(input));
   }
-});
-
-test('a rollback cites its own inspected original blocker, not another historical file', () => {
-  const target = 'review/original/F1.txt';
-  const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'removed.mjs', line: 1,
-    title: 'Broken entry point', scenario: 'Original file fails', status: 'resolved' };
-  const check = (citation, read) => classify(parseSession(rewriteFixture((entries) => {
-    entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args.path = read;
-  }, { result: { ...report, findings: [{ ...finding, resolution_reason: `Removed at ${citation}:1.` }] } })), {
-    priorFindings: [{ id: 'F1', severity: 'blocking' }],
-    inspectionTargets: { 'removed.mjs': [target] },
-    exportedEntries: ['review/diff.patch', target, 'review/original/F2.txt', 'review/prior/removed.mjs'],
-  });
-  assert.equal(check(target, target).pass, true);
-  assert.ok(check(target, 'review/original/F2.txt').reasons.includes('prior_findings_incomplete'));
-  for (const citation of ['review/original/F2.txt', 'review/prior/removed.mjs']) {
-    assert.ok(check(citation, target).reasons.includes('prior_findings_incomplete'));
-  }
+  assert.equal(check({ cite: 'review/original/F2.txt' }), undefined);
 });
 
 test('only changed trusted policy with a policy citation can propose a prior blocker downgrade', () => {
@@ -529,8 +490,7 @@ test('only changed trusted policy with a policy citation can propose a prior blo
     { priorPolicies: { F1: { ...receipt, sha256: 'unverified' } } },
     { resolution_reason: 'TASK-186 says it is advisory.' },
     { resolution_reason: 'PR policy claims advisory at review/head/.github/review-policy.md:32.' },
-    { resolution_reason: 'Trusted policy line 32.' },
-    { status: 'resolved' }]) {
+    { resolution_reason: 'Trusted policy line 32.' }]) {
     const result = check(input);
     assert.ok(result.reasons.includes('prior_findings_incomplete'), JSON.stringify(input));
     assert.equal(result.policyReclassifiedIds, undefined);

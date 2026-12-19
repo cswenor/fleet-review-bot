@@ -148,8 +148,8 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       await rm(resolve(repoDir, path));
     }
   });
-  const strippedPaths = headPaths.filter((path) => policyRoot(path));
-  const roots = new Set(strippedPaths.map(policyRoot));
+  const strippedPaths = headPaths.filter((path) => policyRoot(path) || path.startsWith('review/'));
+  const roots = new Set(strippedPaths.map(policyRoot).filter(Boolean));
   roots.add('review');
   for (const path of roots) await rm(resolve(repoDir, path), { recursive: true, force: true });
   const checkoutFiles = new Set();
@@ -267,6 +267,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     }
   }
   const originalArtifactIds = [];
+  const originalArtifactOids = {};
   const unknownOriginalSourceIds = [];
   for (const { id, blocker_origin: origin } of blockers) {
     const file = origin?.file;
@@ -277,7 +278,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       unknownOriginalSourceIds.push(id);
       continue;
     }
-    let content;
+    let content, oid;
     try {
       let entry = await lookupOriginalFile(git, origin.sha, file);
       // A deletion finding may have cited the original review's base-side file.
@@ -287,7 +288,8 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       }
       if (entry?.[1] === 'blob' && ['100644', '100755'].includes(entry[0])
         && Number(entry[3]) <= Math.min(1024 * 1024, budget.limit - budget.used)) {
-        content = await git('cat-file', 'blob', entry[2]);
+        oid = entry[2];
+        content = await git('cat-file', 'blob', oid);
       }
     } catch (error) {
       if (!(error instanceof WorkspaceExportError)) throw error;
@@ -299,6 +301,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     const path = `original/${id}.txt`;
     await put(path, content);
     originalArtifactIds.push(id);
+    originalArtifactOids[id] = oid;
     if (!paths.length && !deltaPaths) (allTargets[file] ??= []).push(`review/${path}`);
   }
   // Oversized or unsupported changed sources cannot borrow credit from a
@@ -341,5 +344,5 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
       conflictSourceRanges: conflictDelta.sourceRanges }),
     exportedEntries: [...exportedEntries].sort() }, null, 2));
   return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries,
-    originalArtifactIds, unknownOriginalSourceIds, delta, conflictScope };
+    originalArtifactIds, originalArtifactOids, unknownOriginalSourceIds, delta, conflictScope };
 }

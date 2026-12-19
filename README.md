@@ -357,25 +357,20 @@ does not show that the bot passed this PR. Push a distinct commit, or close the
 other PR and use `/rereview` on the remaining PR before relying on its check.
 PR review and approval requirements still apply.
 
-**Known limitations of fix citations.** The reviewer reports fix citations as
-prose `path:line` references.
+**Verifying prior fixes.** Each proposed fix pairs its explanation with one
+structured citation to the pinned head, the pinned base for a whole-file
+deletion at the prior finding's current path, or that finding's inspected
+original artifact for a whole-file deletion. The judge receives the exact
+cited lines and evaluates code, documentation, specifications and configuration
+on the same standard. Missing, invalid or redacted evidence leaves that
+finding open without discarding the rest of a covered review. Every proposed
+fix still counts toward approval. Withdrawals, baseline closures and policy
+reclassifications retain their separate evidence requirements.
 
-- **TASK-214:** A missing or unrecognized citation can make the entire
-  re-review inconclusive instead of reporting the prior finding as still open.
-  If the PR's findings ledger still has an open blocker, `codex-review` fails
-  even when the structured findings are unavailable.
-- **TASK-206:** The prose parser does not reliably recognize paths containing
-  spaces. Confirm the exact file and change before treating the finding as fixed.
-- **TASK-215:** A citation can pass validation by naming an exported reviewer
-  input rather than the changed artifact. Confirm the citation against the
-  actual change, not merely a file in the review workspace.
-- **TASK-216:** A bare line list with an invalid member can be read as only
-  its valid prefix: `src/example.mjs:14,0` can count as `src/example.mjs:14`.
-  Use separate `path:line` citations for valid lines and verify each against
-  the changed artifact before relying on the reported fix.
-
-When a citation is ambiguous, verify the fix independently before relying on
-the bot's review.
+Before upgrading to 0.2.41, drain reviews on the old version, stop the control
+and runner containers, and back up the state database. The new control refuses
+to start with an older staged or in-progress review. Reconcile it using the
+owning version before retrying the upgrade; do not reset or replay it on 0.2.41.
 
 Judge request failures produce a `verdict_unavailable` container log event with
 sanitized diagnostics, including the HTTP status and provider error type when available.

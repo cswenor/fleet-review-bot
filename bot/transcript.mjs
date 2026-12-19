@@ -1,6 +1,7 @@
 import { DEFAULT_REVIEW_MAX_TIME, validJob } from './runner.mjs';
 import { freshDowngradeDirectiveLine, freshDowngradeSeverities } from './review-policy.mjs';
 import { SIMPLICITY_BLOCKING_IMPACTS } from './prompt.mjs';
+import { parseFixProof } from './fix-evidence.mjs';
 
 const P0_DELTA_EXCEPTIONS = ['security', 'data-loss', 'outage'];
 
@@ -174,8 +175,9 @@ function validReport(report, calibrateSimplicity, verifyPriorOnly) {
         && Number.isSafeInteger(finding.baseline_base_line) && finding.baseline_base_line > 0))
       && typeof finding.file === 'string' && Number.isInteger(finding.line) && finding.line >= 1
       && typeof finding.title === 'string' && typeof finding.scenario === 'string'
-      && (typeof finding.resolution_reason === 'string'
-        || (!['resolved', 'withdrawn'].includes(finding.status) && finding.resolution_reason == null)))
+      && ((finding.status === 'resolved' && finding.baseline_base_line == null)
+        || typeof finding.resolution_reason === 'string'
+        || (finding.status !== 'withdrawn' && finding.status !== 'resolved' && finding.resolution_reason == null)))
     && Array.isArray(report.suggestions) && report.suggestions.every((suggestion) =>
       typeof suggestion?.file === 'string' && Number.isInteger(suggestion.line) && suggestion.line >= 0
       && typeof suggestion.text === 'string');
@@ -260,7 +262,7 @@ function citesPolicyCriterion(text, directiveLine) {
   return false;
 }
 
-function completePriorFindings(report, priors, entries, inspected, readLines, displayedLines, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine,
+function completePriorFindings(report, priors, entries, inspected, readLines, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine,
   priorPolicies, policyReclassifiedIds, baselineIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawals, reopens) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
@@ -302,22 +304,8 @@ function completePriorFindings(report, priors, entries, inspected, readLines, di
       baselineIds.push(id);
       return true;
     }
-    if (finding?.status === 'resolved') {
-      for (const { path, lines } of resolutionCitations(finding.resolution_reason)) {
-        if (path.startsWith('review/original/')) {
-          if (path === `review/original/${id}.txt` && inspected(path)) return true;
-          continue;
-        }
-        const relative = path.replace(/^review\/(?:head|base)\//u, '');
-        const head = `review/head/${relative}`;
-        // Policy/context files stripped from the checkout are head evidence only
-        // when the reviewer actually saw the cited lines in their exported copy.
-        if (!files.has(relative) && files.has(head) && (path === relative || path === head)) {
-          if (displayedLines(head, lines)) return true;
-        } else if (files.has(path) || files.has(relative)) return true;
-      }
-      return false;
-    }
+    // Ordinary fix evidence is per-ID judge eligibility, not report coverage.
+    if (finding?.status === 'resolved') return true;
     if (finding?.status !== 'still_open') return false;
     if (prior.disposition) {
       const citations = pinnedCitations(finding.resolution_reason, files, readLines);
@@ -409,7 +397,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     reasons.push('json_invalid');
   } else {
     for (const finding of session.json.findings) {
-      finding.resolution_reason ??= '';
+      if (typeof finding.resolution_reason !== 'string') finding.resolution_reason = '';
       if (finding.baseline_base_line === null) delete finding.baseline_base_line;
       delete finding.disposition;
       delete finding.closure;
@@ -477,7 +465,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const withdrawals = new Map(), reopens = new Map();
   if (session.json?.prior_findings_checked === false
       || (priorFindings.length > 0 && (!reportValid || !completePriorFindings(session.json, priorFindings, entries,
-        inspected, readLines, displayedLines, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies,
+        inspected, readLines, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies,
         policyReclassifiedIds, baselineIds, inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined,
         freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawals, reopens)))) {
     reasons.push('prior_findings_incomplete');
@@ -526,26 +514,19 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const pass = reasons.length === 0;
   const effective = pass && effectiveReport(session.json, patch === 'review/delta.patch' ? inspectionTargets : null,
     calibrateNewFindings, priorAdvisories, withdrawals, verifyPriorOnly);
-  const baseDeletionCandidates = [];
+  const originalFixReads = [];
   if (effective && priorFindings.length) {
-    const paths = new Map(priorFindings.filter(({ severity }) => severity === 'blocking')
-      .map(({ id, file }) => [id, file]));
-    for (const { id, status, disposition, resolution_reason } of effective.findings) {
-      const file = paths.get(id);
-      if (!file || status !== 'resolved' || disposition || baselineIds.includes(id)) continue;
-      const target = `review/base/${file}`;
-      if (!entries.has(target) || entries.has(`${target}/`)) continue;
-      for (const { path, lines } of resolutionCitations(resolution_reason)) {
-        if (path === target && displayedLines(path, lines)) {
-          baseDeletionCandidates.push([id, file]);
-          break;
-        }
-      }
+    const blockers = new Map(priorFindings.filter(({ severity }) => severity === 'blocking').map((prior) => [prior.id, prior]));
+    for (const { id, status, disposition, fixing_citation } of effective.findings) {
+      const prior = blockers.get(id);
+      if (!prior || status !== 'resolved' || disposition || baselineIds.includes(id)) continue;
+      const proof = parseFixProof(fixing_citation, prior);
+      if (proof?.kind === 'original' && displayedLines(proof.path, `${proof.start}-${proof.end}`)) originalFixReads.push(id);
     }
   }
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired },
     ...effective,
-    ...(baseDeletionCandidates.length > 0 && { baseDeletionCandidates }),
+    ...(originalFixReads.length > 0 && { originalFixReads }),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),
     ...(pass && freshPolicyFallbackIds.length > 0 && { freshPolicyFallbackIds }),

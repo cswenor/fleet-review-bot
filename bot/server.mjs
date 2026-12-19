@@ -7,6 +7,7 @@ import { verifySignature, minimalPayload } from './webhook.mjs';
 import { GitHubApp } from './github-app.mjs';
 import { GitHubBudget } from './github-budget.mjs';
 import { Store } from './store.mjs';
+import { requireCurrentFixEvidenceAttempts } from './fix-evidence.mjs';
 import { Publisher } from './publish.mjs';
 import { Mirror } from './mirror.mjs';
 import { Scheduler } from './scheduler.mjs';
@@ -221,6 +222,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const sessionsRoot = env.SESSIONS_ROOT ?? '/sessions';
   await Promise.all([stateRoot, workRoot].map((path) => mkdir(path, { recursive: true })));
   const store = new Store(join(stateRoot, 'bot.sqlite'));
+  const revision = /^[0-9a-f]{40}$/u.test(env.IMAGE_REVISION ?? '') ? env.IMAGE_REVISION : null;
+  await requireCurrentFixEvidenceAttempts(store, workRoot, revision);
   const secret = env.GITHUB_WEBHOOK_SECRET;
   if (!secret || /\s/u.test(secret)) throw new Error('Invalid webhook secret');
   const log = (entry) => process.stdout.write(JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n');
@@ -249,7 +252,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   let mirror = null;
   let verdict = null;
   let shepherd = null;
-  const revision = /^[0-9a-f]{40}$/u.test(env.IMAGE_REVISION ?? '') ? env.IMAGE_REVISION : null;
   const { batchAuthor, batchMirror } = createMergeClients(env, stateRoot, laneConfig.mergeLaneEnabled);
   if (mode !== 'off') {
     mirror = new Mirror({ github, stateRoot, workRoot, sessionsRoot, secrets,

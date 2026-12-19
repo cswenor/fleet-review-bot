@@ -8,6 +8,7 @@ import { Store } from './store.mjs';
 import { Scheduler } from './scheduler.mjs';
 import { Publisher } from './publish.mjs';
 import { Mirror } from './mirror.mjs';
+import { FIX_EVIDENCE_PROTOCOL } from './fix-evidence.mjs';
 import { prContextDigest } from './evidence.mjs';
 import { Approval } from './approval.mjs';
 import { Shepherd } from './shepherd.mjs';
@@ -1810,7 +1811,7 @@ for (const refused of [true, false]) {
     await mkdir(reviewDir, { recursive: true });
     const { policy, review_route } = verdictReport(f);
     await Promise.all([
-      writeFile(join(work, 'metadata.json'), JSON.stringify({ policy, review_route })),
+      writeFile(join(work, 'metadata.json'), JSON.stringify({ policy, review_route, fix_evidence_protocol: FIX_EVIDENCE_PROTOCOL })),
       writeFile(join(reviewDir, 'inspection.json'), '{}'),
       writeFile(join(reviewDir, 'pr.json'), '{"title":"Change"}'),
       writeFile(join(reviewDir, 'prior-findings.json'), '{"findings":[],"replies":[]}'),

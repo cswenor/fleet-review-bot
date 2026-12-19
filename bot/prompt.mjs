@@ -159,23 +159,22 @@ Report contract; a report that breaks it cannot pass review:
   The judge evaluates your cited explanation and trusted policy, not the raw source
   or diff. Unchanged lines alone do not prove the scenario is unchanged. If the
   evidence is insufficient or policy still makes it blocking, keep it \`still_open\`.
-- A fix must explain in \`resolution_reason\` how the change addresses the reported
-  scenario. Cite the exact changed lines in the affected artifact (code,
-  documentation, specification, or configuration): \`repo/relative/path:line\`,
-  \`path:start-end\`, or \`path:line,line\`. Name an exported file (a
-  \`review/head/\` prefix is allowed). If a file is only available under
-  \`review/head/\` (such as stripped agent instructions), read that complete
-  copy or use a closed raw range such as \`review/head/<file>:3-6:raw\` covering
-  the citation. If a read is clipped or truncated, reread the cited lines in
-  a smaller raw range before citing them.
-  For a deletion within a surviving file,
-  cite the surrounding lines at the removal site on the pinned head. For a
-  whole-file deletion, read and cite \`review/base/<file>:line\` or the exported
-  \`review/original/<finding-ID>.txt:line\` if the file was added and then removed
-  within the PR. Explain how the removal addresses the defect.
-  Use plain digits and an ASCII hyphen, separated from other text by spaces,
-  backticks or parentheses, for example \`path/to/file.mjs:62-77\`.
-  The finding's \`file\` field, a bare line number, or “Lines 62–77” is not a citation.
+- A fix must explain in \`resolution_reason\` how the change addresses the prior
+  finding. On that finding, supply exactly one \`fixing_citation\` object, for example
+  \`{"kind":"head","path":"docs/spec.md","start":12,"end":16}\`. Use one inclusive
+  range of 1–40 lines (same start and end for one line). Cite the relevant code,
+  documentation, specification, or configuration; all use the same standard.
+  - \`head\`: use a literal repo-relative path or explicit \`review/head/<path>\`.
+    For tracked paths starting with \`review/\`, use the explicit head prefix.
+    If lines were removed from a surviving file, cite the surrounding head lines.
+  - \`base\`: use \`review/base/<path>\` only for whole-file deletion at the latest
+    prior finding's path. No entry may remain there on the pinned head.
+  - \`original\`: if the original file was deleted, use the exported
+    \`review/original/<this finding ID>.txt\`. Read the full cited range in that
+    exact artifact; use a smaller raw range if clipped.
+  Put no alternative citations in the object: the judge sees the exact pinned
+  excerpt, not a file locator parsed from the explanation. Omit the object for
+  withdrawals, baseline closures, policy changes, and open findings.
   Changing the severity or whether the same defect counts as blocking is not a fix.
 - A \`simplicity\` finding needs a non-empty \`stock_replacement\` that says how it covers the scenario.
   Set \`introduced_by_pr\` to true for machinery this PR adds. Redundancy, bespoke

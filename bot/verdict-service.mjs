@@ -1,6 +1,7 @@
 import { buildVerdictRequest, callJev, scoreVerdict } from './verdict.mjs';
 import { sanitize } from './evidence.mjs';
 import { substantivePolicy } from './review-policy.mjs';
+import { FIX_EVIDENCE_PROTOCOL, MAX_FIX_EXCERPT_BYTES, parseFixProof } from './fix-evidence.mjs';
 
 function settlementInputs(review) {
   const closed = new Set(review.findings.filter(({ closure }) => closure).map(({ id }) => id));
@@ -12,7 +13,7 @@ function settlementInputs(review) {
     .map(({ id }) => id);
   const withdrawals = new Map(fixIds.filter((id) => resolved.get(id).disposition === 'withdrawn')
     .map((id) => [id, resolved.get(id)]));
-  return { priors, fixIds, policyIds, baselineIds, withdrawals };
+  return { priors, fixIds, policyIds, baselineIds, withdrawals, resolved };
 }
 
 function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines, carry }) {
@@ -50,7 +51,7 @@ function authorizedEvidence({ policyChanges, trustedPolicy, withdrawals, withdra
 }
 
 // These fields have already been checked byte-for-byte before authorizing a question.
-const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'trusted_policy', 'withdrawal_evidence']);
+const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'trusted_policy', 'withdrawal_evidence', 'fix_evidence']);
 
 export class VerdictService {
   constructor({ mirror, token, judgeToken, log = (entry) => console.error(JSON.stringify(entry)),
@@ -65,19 +66,36 @@ export class VerdictService {
       if (typeof this.judgeToken !== 'string' || !this.judgeToken || /\s/u.test(this.judgeToken)) throw new Error('Missing hosted judge credential');
       const thresholds = await this.mirror.thresholds(review.policy.revision);
       const inputs = settlementInputs(review);
-      const { priors, fixIds, policyIds, baselineIds, withdrawals } = inputs;
+      const { priors, fixIds, policyIds, baselineIds, withdrawals, resolved } = inputs;
       const judgePolicyIds = policyIds.filter((id) => !review.result.freshPolicyReclassifiedIds?.includes(id));
       const policyChanges = judgePolicyIds.length ? await this.mirror.policyChanges(review, judgePolicyIds) : {};
       const options = { secrets: [this.token, this.judgeToken, ...this.secrets], limit: Infinity };
+      const pinnedOptions = { ...options, neutralizeMentions: false };
       const evidence = authorizedEvidence({ policyChanges, withdrawals, withdrawalEvidence: review.withdrawalEvidence,
-        trustedPolicy: baselineIds.length ? substantivePolicy(review.policy.review_policy_text) : undefined },
-      { ...options, neutralizeMentions: false });
-      const eligibleFixIds = fixIds.filter((id) => !withdrawals.has(id) || Object.hasOwn(evidence.withdrawalEvidence, id));
+        trustedPolicy: baselineIds.length ? substantivePolicy(review.policy.review_policy_text) : undefined }, pinnedOptions);
+      const fixEvidence = {}, baseDeletionPaths = {};
+      if (review.fix_evidence_protocol === FIX_EVIDENCE_PROTOCOL) {
+        const proposed = new Set(fixIds);
+        for (const prior of priors) {
+          const { id } = prior;
+          if (!proposed.has(id) || withdrawals.has(id)) continue;
+          const { fixing_citation, resolution_reason: explanation } = resolved.get(id);
+          if (typeof explanation !== 'string' || !explanation.trim() || Buffer.byteLength(explanation) > MAX_FIX_EXCERPT_BYTES
+            || !verificationIntact(explanation, pinnedOptions)) continue;
+          const proof = parseFixProof(fixing_citation, prior);
+          if (!proof) continue;
+          const excerpt = await this.mirror.fixExcerpt(review, proof, id);
+          if (!excerpt || !verificationIntact(excerpt, pinnedOptions)) continue;
+          fixEvidence[id] = { explanation, excerpt };
+          if (proof.kind === 'base') baseDeletionPaths[id] = proof.file;
+        }
+      }
+      const eligibleFixIds = fixIds.filter((id) => Object.hasOwn(evidence.withdrawalEvidence, id) || Object.hasOwn(fixEvidence, id));
       const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText,
         priorFindings: priors.filter(({ id }) => eligibleFixIds.includes(id))
           .map((prior) => evidence.withdrawalEvidence[prior.id]?.original ?? prior),
         policyPriors: priors.filter(({ id }) => judgePolicyIds.includes(id)),
-        baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), ...evidence,
+        baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), ...evidence, fixEvidence,
         replies: review.replies, structuredFindings: review.findings, model: thresholds.model });
       const clean = (value) => sanitize(value, options);
       for (const [key, value] of Object.entries(body.state)) {
@@ -86,6 +104,7 @@ export class VerdictService {
       // OMP 18.8.7 rejects pinned judge IDs. Use hosted TypeSafe without an alias
       // fallback; its credential remains in this trusted web process only.
       const response = await this.judgeImpl({ gatewayUrl: 'https://api.typesafe.ai', token: this.judgeToken, body, fetchImpl: this.fetchImpl });
+      if (Object.keys(baseDeletionPaths).length) review.baseDeletionPaths = baseDeletionPaths;
       return { ...response, request_ids: [response.requestId], thresholds,
         ...score(review, response, thresholds, inputs, {
           eligibleFixIds, policy: Object.keys(evidence.policyChanges),

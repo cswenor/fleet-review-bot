@@ -9,7 +9,8 @@ import { createHash } from 'node:crypto';
 import { buildCheckOutput, prContextDigest } from './evidence.mjs';
 import { Store } from './store.mjs';
 import { Publisher } from './publish.mjs';
-import { findingsForPublication, scoreVerdict } from './verdict.mjs';
+import { callJev, findingsForPublication, scoreVerdict } from './verdict.mjs';
+import { FIX_EVIDENCE_PROTOCOL } from './fix-evidence.mjs';
 import { VerdictService } from './verdict-service.mjs';
 import { Approval } from './approval.mjs';
 import { REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
@@ -113,7 +114,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     await mkdir(join(work, 'repo', 'review'), { recursive: true });
     await mkdir(sessionDir, { recursive: true });
     await Promise.all([
-      writeFile(join(work, 'metadata.json'), JSON.stringify({ base_sha: mainSha,
+      writeFile(join(work, 'metadata.json'), JSON.stringify({ base_sha: mainSha, fix_evidence_protocol: FIX_EVIDENCE_PROTOCOL,
         priorFindingIds: priorFindings.map(({ id }) => id),
         pr_changed_lines: changedLines,
         ...(kind !== 'small timeout' && { max_time: 1200 }),
@@ -783,7 +784,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
       ledger.completePublication(running, saved, conclusion, 3);
       return ledger.latest(row.pr);
     };
-    for (const kind of ['accepted', 'cancelled', 'unverified', 'uncited-line', 'directory']) {
+    for (const kind of ['accepted', 'cancelled', 'unverified', 'past-eof', 'directory']) {
       const ledger = new Store(':memory:');
       t.after(() => ledger.close());
       ledgers.set(kind, ledger);
@@ -805,7 +806,8 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
       await mkdir(sessionDir, { recursive: true });
       const report = { reviewed_sha: row.head_sha, inputs_sufficient: true, prior_findings_checked: true, suggestions: [],
         findings: [{ ...original, id: origin.id, file: 'new.yml', status: 'resolved',
-          resolution_reason: `Removed the defective entry at ${citation}:${kind === 'uncited-line' ? 2 : 1}.` }] };
+          fixing_citation: { kind: 'base', path: citation, start: 1, end: kind === 'past-eof' ? 2 : 1 },
+          resolution_reason: 'Removed the defective entry.' }] };
       const events = [
         { type: 'model_change', model: metadata.review_route.model },
         { type: 'thinking_level_change', thinkingLevel: metadata.review_route.thinking },
@@ -821,15 +823,28 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
       await writeFile(join(sessionDir, 'fixture.jsonl'), events.map((event) => JSON.stringify(event)).join('\n'));
       const review = await mirror.result(row, { exitCode: 0 });
       assert.equal(review.result.pass, true, JSON.stringify(review.result.reasons));
-      review.verdict = kind === 'unverified' ? { decision: 'ambiguous', validatedCodeFixIds: [] }
-        : { decision: 'approve', validatedCodeFixIds: [origin.id] };
-      const finish = () => publish(ledger, row.head_sha, moved, review, kind === 'unverified' ? 'neutral'
+      let wire;
+      const service = new VerdictService({ mirror: { thresholds: async () => thresholds, fixExcerpt: mirror.fixExcerpt.bind(mirror) },
+        judgeToken: 'fixture-judge', judgeImpl: callJev,
+        fetchImpl: async (_url, { body }) => {
+          wire = JSON.parse(body);
+          return Response.json({ model: thresholds.model, usage: {}, answers: {
+            blocking_defect: { noul: 0 }, most_severe: { probabilities: { blocking: 0, non_blocking: 0, none: 1 } },
+            [`prior_resolved_${origin.id}`]: { noul: kind === 'unverified' ? 0 : 1 },
+          } });
+        } });
+      review.verdict = await service.evaluate(review);
+      const proved = !['past-eof', 'directory'].includes(kind);
+      assert.equal(Boolean(wire.questions[`prior_resolved_${origin.id}`]), proved, kind);
+      if (proved) assert.equal(wire.state.fix_evidence[origin.id].excerpt.text, 'current location');
+      const settled = proved && kind !== 'unverified';
+      const finish = () => publish(ledger, row.head_sha, moved, review, !settled ? 'neutral'
         : kind === 'cancelled' ? 'cancelled' : 'success', row.run_id);
       if (kind === 'cancelled') assert.throws(finish, /publication_cancelled/u);
       else finish();
       const completed = JSON.parse(ledger.latest(row.pr).result_json);
       assert.deepEqual(completed.rollback_removed_paths, kind === 'accepted' ? ['new.yml'] : [], kind);
-      assert.equal(ledger.findings(row.pr, true).length, ['cancelled', 'unverified'].includes(kind) ? 1 : 0, kind);
+      assert.equal(ledger.findings(row.pr, true).length, kind === 'accepted' ? 0 : 1, kind);
     }
 
     git('update-ref', 'refs/heads/main', deleted);
@@ -1035,9 +1050,8 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const unrecognizedCitation = await rerate('unrecognized-fix-citation', {
     severity: 'blocking', status: 'resolved', resolution_reason: 'Fixed in nonexistent.mjs:12.',
   });
-  assert.ok(unrecognizedCitation.result.reasons.includes('prior_findings_incomplete'));
-  assert.deepEqual(unrecognizedCitation.findings, [], 'validation discarded the structured findings');
-  assert.equal((await publishRating(unrecognizedCitation)).conclusion, 'failure');
+  assert.equal(unrecognizedCitation.result.pass, true, 'prose citation errors do not invalidate coverage');
+  assert.equal(unrecognizedCitation.findings[0].status, 'resolved', 'the proposal still counts toward verdict scoring');
   assert.equal((await publishRating(rejected)).conclusion, 'failure', 'incomplete evidence does not clear the open blocker');
   const oldReceiptChanged = await rerate('old-receipt-changed-full-hash', { ledger: oldStore,
     resolution_reason: 'See .github/review-policy.md:1.' });

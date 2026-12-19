@@ -10,6 +10,8 @@ import { builderUser } from './approval.mjs';
 import { DEFAULT_REVIEW_MAX_TIME, validJob, validReviewMaxTime } from './runner.mjs';
 import { freshDowngradeDirectiveLine, omitDirectiveFromPolicyDiff, reviewCriteriaHash } from './review-policy.mjs';
 import { SHADOW_REVIEW } from './identity.mjs';
+import { FIX_EVIDENCE_PROTOCOL, MAX_FIX_EXCERPT_BYTES } from './fix-evidence.mjs';
+import { isUtf8 } from 'node:buffer';
 
 const regularEntry = (entry) => /^(?:100644|100755) blob [0-9a-f]{40}$/u.test(entry ?? '');
 const sourceCitation = ({ path, lines }) => {
@@ -254,7 +256,8 @@ export class Mirror {
       const review = { ...prior, head_sha: row.head_sha, base_sha: baseSha, commits, diff: '',
         prior_review: { check_run_id: previous.check_run_id, head_sha: previous.head_sha },
         carried_forward_from: previous.head_sha, source_review_head: prior.source_review_head ?? previous.head_sha,
-        carry: { main_sha: mainSha, policy, patch_fingerprint: 'sha256-normalized-hunk-offsets' }, publication_state: 'pending' };
+        carry: { main_sha: mainSha, policy, patch_fingerprint: 'sha256-normalized-hunk-offsets' },
+        fix_evidence_protocol: FIX_EVIDENCE_PROTOCOL, publication_state: 'pending' };
       delete review.sameHeadRereview;
       delete review.postedReviewId;
       delete review.approval;
@@ -264,18 +267,52 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
+  async #findingTree(sha, paths) {
+    if (!/^[0-9a-f]{40}$/u.test(sha ?? '')) throw new Error('Unpinned finding evidence');
+    const output = await this.git('--literal-pathspecs', 'ls-tree', '--full-tree', '-z', sha, '--', ...paths);
+    return new Map(output.split('\0').filter(Boolean).map((entry) => {
+      const tab = entry.indexOf('\t');
+      return [entry.slice(tab + 1), entry.slice(0, tab)];
+    }));
+  }
   async findingEntries(headSha, baseSha, paths) {
-    const tree = async (sha) => {
-      if (!/^[0-9a-f]{40}$/u.test(sha ?? '')) throw new Error('Unpinned finding evidence');
-      const output = await this.git('--literal-pathspecs', 'ls-tree', '--full-tree', '-z', sha, '--', ...paths);
-      return new Map(output.split('\0').filter(Boolean).map((entry) => {
-        const tab = entry.indexOf('\t');
-        return [entry.slice(tab + 1), entry.slice(0, tab)];
-      }));
-    };
-    const [head, base] = await Promise.all([tree(headSha), tree(baseSha)]);
+    const [head, base] = await Promise.all([this.#findingTree(headSha, paths), this.#findingTree(baseSha, paths)]);
     return paths.map((path) => ({ path, head: head.get(path) ?? null, base: base.get(path) ?? null }));
   }
+  async fixExcerpt(review, proof, id) {
+    const { kind, file, path, start, end } = proof;
+    try {
+      const head = (await this.#findingTree(review.head_sha, [file])).get(file);
+      if (kind !== 'head' && head !== undefined) return;
+      let oid;
+      if (kind === 'original') {
+        if (!review.originalArtifactIds?.includes(id) || !review.result.originalFixReads?.includes(id)) return;
+        oid = review.originalArtifactOids?.[id];
+      } else {
+        const entry = kind === 'head' ? head : (await this.#findingTree(review.base_sha, [file])).get(file);
+        if (!regularEntry(entry)) return;
+        oid = entry.split(' ')[2];
+      }
+      if (!/^[0-9a-f]{40}$/u.test(oid ?? '') || Number(await this.git('cat-file', '-s', oid)) > 1024 * 1024) return;
+      const bytes = await this.git('show', oid);
+      if (bytes.includes(0) || !isUtf8(bytes)) return;
+      let offset = 0, first;
+      for (let line = 1; offset < bytes.length; line++) {
+        const newline = bytes.indexOf(10, offset);
+        const limit = newline < 0 ? bytes.length : newline;
+        if (line === start) first = offset;
+        if (line === end) {
+          if (limit - first <= MAX_FIX_EXCERPT_BYTES) return { kind, path, start, end, text: bytes.toString('utf8', first, limit) };
+          return;
+        }
+        offset = limit + 1;
+      }
+    } catch (error) {
+      if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
+      // An unavailable pin is not evidence of deletion or of a fix.
+    }
+  }
+
   async withdrawalEvidence(row, baseSha, findings, priors) {
     const result = {};
     for (const finding of findings) {
@@ -383,6 +420,7 @@ export class Mirror {
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
         max_time: this.reviewMaxTime, pr_changed_lines,
         originalArtifactIds: exported.originalArtifactIds,
+        originalArtifactOids: exported.originalArtifactOids, fix_evidence_protocol: FIX_EVIDENCE_PROTOCOL,
         unknownOriginalSourceIds: exported.unknownOriginalSourceIds,
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
         policy, review_route, finding_calibration: 2, ...(verifyPriorOnly && { verifyPriorOnly }),
@@ -438,6 +476,7 @@ export class Mirror {
   async result(row, exit) {
     const work = join(this.workRoot, row.run_id);
     const metadata = JSON.parse(await readFile(join(work, 'metadata.json'), 'utf8'));
+    if (metadata.fix_evidence_protocol !== FIX_EVIDENCE_PROTOCOL) throw new Error('Unsupported fix-evidence protocol');
     const inspection = JSON.parse(await readFile(join(work, 'repo', 'review', 'inspection.json'), 'utf8'));
     const prData = JSON.parse(await readFile(join(work, 'repo', 'review', 'pr.json'), 'utf8'));
     const prior = JSON.parse(await readFile(join(work, 'repo', 'review', 'prior-findings.json'), 'utf8'));
@@ -468,7 +507,7 @@ export class Mirror {
     const maxTime = metadata.max_time ?? DEFAULT_REVIEW_MAX_TIME;
     const calibrateSimplicity = metadata.finding_calibration === 2;
     const calibrateNewFindings = calibrateSimplicity || metadata.finding_calibration === 1;
-    const { findings = [], suggestions = [], baseDeletionCandidates, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
+    const { findings = [], suggestions = [], ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
       reviewPolicyHash: metadata.policy.review_policy_sha256,
       reviewCriteriaHash: metadata.policy.review_policy_criteria_sha256, priorPolicies: metadata.priorPolicies,
@@ -484,19 +523,11 @@ export class Mirror {
       : metadata.review_route.scope === 'delta' ? JSON.stringify({ findings }) : session.finalText;
     const withdrawalEvidence = !SHADOW_REVIEW && result.pass && findings.some(({ disposition }) => disposition === 'withdrawn')
       ? await this.withdrawalEvidence(row, metadata.base_sha, findings, prior.findings) : undefined;
-    let baseDeletionPaths;
-    if (baseDeletionCandidates?.length) {
-      const paths = [...new Set(baseDeletionCandidates.map(([, file]) => file))];
-      const entries = await this.findingEntries(row.head_sha, metadata.base_sha, paths);
-      const deleted = new Set(entries.filter(({ head, base }) => head === null && regularEntry(base)).map(({ path }) => path));
-      if (deleted.size) baseDeletionPaths = Object.fromEntries(baseDeletionCandidates.filter(([, file]) => deleted.has(file)));
-    }
     const { reopenCitations } = result;
     delete result.reopenCitations;
     const reopenedClosures = metadata.findingClosures?.length && reopenCitations
       ? await this.reopenedFindingClosures(row.head_sha, metadata.base_sha, metadata.findingClosures, reopenCitations) : undefined;
     return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript, withdrawalEvidence, reopenedClosures,
-      ...(baseDeletionPaths && { baseDeletionPaths }),
       prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings, suggestions, exit,
       diff: await readFile(join(work, 'repo', 'review', 'diff.patch'), 'utf8') };
   }

@@ -6,18 +6,21 @@ import { VerdictService } from './verdict-service.mjs';
 import { Store } from './store.mjs';
 import { callJev, findingsForPublication } from './verdict.mjs';
 import { loadThresholds } from './mirror.mjs';
+import { FIX_EVIDENCE_PROTOCOL } from './fix-evidence.mjs';
 const sha = 'a'.repeat(40), revision = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
   approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 };
 const answers = { blocking_defect: { noul: 0.01 }, most_severe: { probabilities: { blocking: 0.01, non_blocking: 0.01, none: 0.98 } } };
+const headProof = (path, start, end = start) => ({ kind: 'head', path, start, end });
 function fixture({ model = 'jev-1.13.0', failure = false } = {}) {
   const calls = [], logs = [];
   const service = new VerdictService({ token: 'fixture-token', judgeToken: 'fixture-judge-token',
     log: (event) => logs.push(event),
-    mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }) },
+    mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }),
+      fixExcerpt: async (_review, { kind, path, start, end }) => ({ kind, path, start, end, text: 'Require a recorded receipt.' }) },
     judgeImpl: async (request) => { calls.push(request); if (failure) throw new Error('Failure with fixture-judge-token');
       return { model, answers, requestId: 'receipt', latencyMs: 12, usage: { input_tokens: 10 } }; } });
-  const review = { result: { pass: true }, policy: { revision: sha }, reportText: 'No findings.',
+  const review = { fix_evidence_protocol: FIX_EVIDENCE_PROTOCOL, result: { pass: true }, policy: { revision: sha }, reportText: 'No findings.',
     prTitle: 'Change', findings: [], priorFindings: [], replies: [] };
   return { service, calls, review, logs };
 }
@@ -55,6 +58,36 @@ test('Jev max_tokens_exceeded is neutral and logs only safe HTTP diagnostics', a
   }]);
   assert.doesNotMatch(JSON.stringify(logs), /Sensitive provider body|fixture-judge-token/u);
 });
+test('one judge request retains every eligible ID in either order; absent answers and oversize never approve', async () => {
+  const { service, review } = fixture();
+  const ids = ['F1', 'F2', 'F3', 'F4', 'F5'];
+  const priors = ids.map((id) => ({ id, severity: 'blocking', file: `${id}.md` }));
+  review.findings = priors.map((prior) => ({ ...prior, status: 'resolved',
+    fixing_citation: headProof(prior.file, 1), resolution_reason: 'Updated the documented requirement.' }));
+  service.mirror.fixExcerpt = async (_review, { kind, path, start, end }) => ({ kind, path, start, end, text: 'x'.repeat(8000) });
+  service.judgeImpl = callJev;
+  let calls = 0, oversized = false;
+  service.fetchImpl = async (_url, { body }) => {
+    calls++;
+    assert.ok(Buffer.byteLength(body) > 32768);
+    const { state, questions } = JSON.parse(body);
+    assert.deepEqual(Object.keys(state.fix_evidence), review.priorFindings.map(({ id }) => id));
+    assert.deepEqual(Object.keys(questions).slice(2).sort(), ids.map((id) => `prior_resolved_${id}`));
+    return oversized ? Response.json({ detail: { error_type: 'max_tokens_exceeded' } }, { status: 400 })
+      : Response.json({ model: thresholds.model, usage: {}, answers: { ...answers,
+        ...Object.fromEntries(ids.slice(0, -1).map((id) => [`prior_resolved_${id}`, { noul: 1 }])) } });
+  };
+  for (const order of [priors, priors.toReversed()]) {
+    review.priorFindings = order;
+    const result = await service.evaluate(review);
+    assert.equal(result.decision, 'ambiguous');
+    assert.deepEqual(result.validatedCodeFixIds, order.map(({ id }) => id).filter((id) => id !== 'F5'));
+  }
+  oversized = true;
+  assert.equal((await service.evaluate(review)).reason, 'verdict_unavailable');
+  assert.equal(calls, 3);
+});
+
 test('missing hosted credentials never call the judge or approve', async () => {
   const f = fixture(); f.service.judgeToken = undefined;
   const result = await f.service.evaluate(f.review);
@@ -134,15 +167,15 @@ test('a cited specification fix can settle its prior blocker without settling an
   const f = fixture();
   f.review.priorFindings = [{ id: 'F4', severity: 'P3' }, { id: 'F5', severity: 'blocking' }];
   f.review.findings = [{ id: 'F4', severity: 'P3', status: 'still_open' },
-    { id: 'F5', severity: 'blocking', status: 'resolved',
-      resolution_reason: 'docs/spec.md:4 now requires a recorded receipt before retrying an ambiguous request.' }];
+    { id: 'F5', severity: 'blocking', status: 'resolved', fixing_citation: headProof('docs/spec.md', 4),
+      resolution_reason: 'The specification now requires a recorded receipt before retrying an ambiguous request.' }];
   let confidence = 0.03;
   f.service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map((finding) => finding.id), ['F5']);
-    assert.match(body.questions.prior_resolved_F5.instructions, /concrete, cited explanation of how the change addresses the prior finding/u);
+    assert.match(body.questions.prior_resolved_F5.instructions, /documentation, specification, or configuration/u);
     assert.match(body.questions.prior_resolved_F5.instructions, /whether the same defect counts as blocking is not a fix/u);
-    assert.equal(body.state.code_fix_evidence, undefined);
-    assert.equal(body.state.removal_diffs, undefined);
+    assert.deepEqual(body.state.fix_evidence.F5, { explanation: f.review.findings[1].resolution_reason,
+      excerpt: { ...headProof('docs/spec.md', 4), text: 'Require a recorded receipt.' } });
     return { model: 'jev-1.13.0', answers: { ...answers, prior_resolved_F5: { noul: confidence } } };
   };
   f.review.verdict = await f.service.evaluate(f.review);
@@ -165,7 +198,7 @@ test('Email Sherpa #989 F2 asks Jev to assess the cited product guarantee withou
     scenario: "After sync consumes a Sherpa reader action's UNREAD removal, replay leaves the thread snapshot newer than the checkpoint's pass-start timestamp. The next sync can consume an exact Gmail archive without exporting a gmail_unattributed row, even though the reader action was created and dispatched before the checkpoint.",
   };
   review.priorFindings = [original];
-  review.findings = [{ ...original, status: 'resolved', introduced_by_pr: true,
+  review.findings = [{ ...original, status: 'resolved', introduced_by_pr: true, fixing_citation: headProof('docs/decision-training.md', 7, 15),
     resolution_reason: 'The veto is unchanged. The updated capture specification at docs/decision-training.md:7-15 and docs/decision-training.md:149-152 explicitly permits this omission: the snapshot timestamp cannot distinguish checkpoint replay from late Sherpa settlement, so the first archive need not be exported and is not backfilled. The two cases at src/server/gmail-sync.test.ts:704-742 assert omission immediately after replay, capture after a quiet checkpoint, and canonical archive processing in both cases. The reported missing row is therefore outside the documented capture guarantee, not a canonical state divergence.' }];
   review.reportText = JSON.stringify({ findings: review.findings });
   let priorScore = 0.73;
@@ -181,7 +214,7 @@ test('Email Sherpa #989 F2 asks Jev to assess the cited product guarantee withou
 
   const recorded = await service.evaluate(review);
   const [request] = requests;
-  assert.match(request.questions.prior_resolved_F2.instructions, /specification change.+actual product guarantee.+code or tests.+matches that guarantee/u);
+  assert.match(request.questions.prior_resolved_F2.instructions, /runtime behavior.+satisfies the actual guarantee/u);
   assert.match(request.questions.prior_resolved_F2.instructions, /whether the same defect counts as blocking is not a fix/u);
   assert.deepEqual(request.state.prior_findings, [original]);
   assert.deepEqual(request.state.finding_resolutions, review.findings);
@@ -208,7 +241,8 @@ function withdrawalReview() {
   f.review.findings = [{ ...withdrawalEvidence.original, status: 'resolved', disposition: 'withdrawn',
     resolution_reason: 'The guard already predates this PR; see review/base/route.mjs:4-5.',
     withdrawal_citations: [{ path: 'review/base/route.mjs', lines: '4-5' }] },
-  { id: 'F2', severity: 'blocking', status: 'resolved', resolution_reason: 'Fixed in rules.mjs:8.' }];
+  { id: 'F2', severity: 'blocking', status: 'resolved', fixing_citation: headProof('rules.mjs', 8),
+    resolution_reason: 'Added the missing guard.' }];
   f.review.withdrawalEvidence = { F1: structuredClone(withdrawalEvidence) };
   return f;
 }
@@ -289,7 +323,8 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
   review.priorFindings = ['F1', 'F2', 'F3'].map((id) => ({ id, severity: 'blocking' }));
   review.findings = [{ id: 'F1', severity: 'P2', status: 'still_open', resolution_reason: '.github/review-policy.md:32' },
     { id: 'F2', severity: 'P3', status: 'still_open', resolution_reason: '.github/review-policy.md:19' },
-    { id: 'F3', severity: 'blocking', status: 'resolved', resolution_reason: 'Fixed in a.mjs:4' }];
+    { id: 'F3', severity: 'blocking', status: 'resolved', fixing_citation: headProof('a.mjs', 4),
+      resolution_reason: 'Added the missing guard.' }];
   review.result.policyReclassifiedIds = ['F1', 'F2'];
   const relevant = '-Any wrapper blocks\n+Only supported-path defects block';
   const unrelated = '-Style notes\n+Style guidance';
@@ -345,7 +380,7 @@ test('fresh advisory ratings require a valid verdict but only verified fixes set
     const { service, review } = fixture();
     review.priorFindings = store.findings(1, true);
     review.findings = [{ ...blockers[0], severity: 'P2', status: 'still_open' },
-    { ...blockers[1], status: 'resolved', resolution_reason: 'Guarded at a.mjs:4.' }];
+    { ...blockers[1], status: 'resolved', fixing_citation: headProof('a.mjs', 4), resolution_reason: 'Added the missing guard.' }];
     review.result.policyReclassifiedIds = review.result.freshPolicyReclassifiedIds = [blockers[0].id];
     service.judgeImpl = async ({ body }) => {
       assert.deepEqual(Object.keys(body.questions), ['blocking_defect', 'most_severe', 'prior_resolved_F2']);
@@ -445,7 +480,8 @@ test('a blocked round settles only the verified fixes and keeps them settled on 
   const current = store.update(queue().id, { status: 'running' });
   review.priorFindings = store.findings(1, true);
   review.findings = original.map((finding, i) => ({ ...finding, status: i < 2 ? 'resolved' : 'still_open',
-    resolution_reason: i < 2 ? 'Fixed at a.mjs:4' : 'Developer disputes scope; impact still reproduces' }));
+    ...(i < 2 && { fixing_citation: headProof('a.mjs', 4) }),
+    resolution_reason: i < 2 ? 'Added the missing guard.' : 'Developer disputes scope; impact still reproduces' }));
   store.publicationIntent(current, review);
   service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map(({ id }) => id), ['F1', 'F2']);
@@ -524,7 +560,7 @@ test('large PR diff stays out of the actual HTTP body; an unavailable baseline q
   review.findings = [
     { ...baseline, status: 'resolved', baseline_base_line: 3, introduced_by_pr: false,
       resolution_reason: 'Same trigger at review/base/a.mjs:3 and review/head/a.mjs:4 under .github/review-policy.md:1.' },
-    { ...fix, status: 'resolved', resolution_reason: 'Guarded b.mjs:5.' },
+    { ...fix, status: 'resolved', fixing_citation: headProof('b.mjs', 5), resolution_reason: 'Added the missing guard.' },
   ];
   review.reportText = JSON.stringify({ findings: review.findings });
   review.diff = '+raw source line\n'.repeat(14_000);

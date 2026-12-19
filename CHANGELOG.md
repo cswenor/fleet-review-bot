@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.41
+
+- Prior-fix verification now gives the judge exact pinned lines for code, documentation, specification and configuration changes. Missing or invalid evidence keeps that finding open without invalidating the rest of a covered review. Drain older in-progress reviews before upgrading.
+
 ## 0.2.40
 
 - When the comparison base changes, the bot runs a fresh full review instead of reusing a narrowed review or a receipt missing fix evidence. A narrowed review can omit a previously verified fix that still depends on the old base (Fleet TASK-648).
