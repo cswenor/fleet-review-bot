@@ -269,9 +269,10 @@ the check even if trusted `priorResolvedMin` increases. The carry does not
 settle new downgrades; fresh reviews use the current trusted threshold.
 Other carry and approval requirements still apply. For a different PR head,
 the bot also requires proof that the reviewed source and comparison base
-trees are unchanged and that checkout contents cannot change with the commit.
-If proof is missing, the bot runs a fresh full review, even when the PR patch
-is unchanged. Already-persisted carry publication intents are not rechecked
+trees are unchanged, and compares the new checkout with the retained source
+checkout from the original review. If the retained checkout is unavailable
+or continuity cannot be proven, the bot runs a fresh full review, even when
+the PR patch is unchanged. Already-persisted carry publication intents are not rechecked
 by this admission rule.
 
 An unchanged-baseline claim must also match the original blocker under that

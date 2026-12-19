@@ -3,11 +3,11 @@ import { createHash } from 'node:crypto';
 import { canCarryForward, fingerprintDiff, rollbackRemovedPaths } from './carry-forward.mjs';
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { exportWorkspace } from './workspace.mjs';
+import { exportWorkspace, matchesRetainedSource } from './workspace.mjs';
 import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
-import { validJob } from './runner.mjs';
+import { RUN_ID, validJob } from './runner.mjs';
 import { freshDowngradeDirectiveLine, omitDirectiveFromPolicyDiff, reviewCriteriaHash } from './review-policy.mjs';
 
 async function loadTrustedSource({ git, mainSha, path, reason, criteriaHash = false }) {
@@ -67,8 +67,7 @@ export class Mirror {
     this.gitDir = join(stateRoot, 'mirror.git');
     this.chain = Promise.resolve();
   }
-  async command(args, { fetch = false, env = {}, signal: parentSignal, encoding = 'utf8',
-    maxBuffer = 16 * 1024 * 1024, allowNoMatch = false } = {}) {
+  async command(args, { fetch = false, env = {}, signal: parentSignal, encoding = 'utf8', maxBuffer = 16 * 1024 * 1024 } = {}) {
     const timeout = fetch ? this.timeouts.fetch : this.timeouts.git;
     const signal = parentSignal ? AbortSignal.any([AbortSignal.timeout(timeout), parentSignal]) : AbortSignal.timeout(timeout);
     const offset = Number(env.GIT_CONFIG_COUNT ?? 0);
@@ -79,7 +78,6 @@ export class Mirror {
           [`GIT_CONFIG_KEY_${offset}`]: 'http.lowSpeedLimit', [`GIT_CONFIG_VALUE_${offset}`]: '1000',
           [`GIT_CONFIG_KEY_${offset + 1}`]: 'http.lowSpeedTime', [`GIT_CONFIG_VALUE_${offset + 1}`]: '30' } });
     } catch (error) {
-      if (allowNoMatch && !signal.aborted && error.exitCode === 1 && error.stderr === '') return null;
       throw new Error(signal.aborted || error.killed ? 'mirror_timeout' : 'Mirror git command failed');
     }
   }
@@ -167,7 +165,7 @@ export class Mirror {
     return prior;
   }
 
-  async #sameCarrySource(git, headSha, previous, prior, mainSha, baseSha, signal) {
+  async #sameCarrySource(git, { head_sha: headSha, pr }, previous, prior, mainSha, baseSha, signal) {
     const { head_sha: priorHead, base_sha: priorBase } = previous;
     const sourceHead = prior.carried_forward_from ? prior.source_review_head : priorHead;
     const sourceMain = prior.policy?.revision;
@@ -187,12 +185,10 @@ export class Mirror {
       };
       if (!await sameTrees([priorBase, sourceBase, baseSha]) || !await sameTrees([priorHead, sourceHead, headSha])) return false;
 
-      // git archive can substitute commit data in a tracked file even when
-      // its blob is unchanged. No format marker means no substitution,
-      // independent of which attributes selected the file.
-      return await this.command([`--git-dir=${this.gitDir}`, '--no-replace-objects', 'grep', '--quiet', '--text',
-        '--fixed-strings', '--no-textconv', '--no-recurse-submodules', '-e', '$Format:', headSha, '--'],
-      { signal, allowNoMatch: true }) === null;
+      const retained = prior.transcript?.path?.split('/').at(-2);
+      if (!RUN_ID.test(retained ?? '')) return false;
+      return await matchesRetainedSource({ gitDir: this.gitDir, workRoot: this.workRoot, retained,
+        headSha, sourceHead, sourceBase, pr, repo: this.github.repo, signal });
     } catch (error) {
       if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
       return false;
@@ -244,7 +240,7 @@ export class Mirror {
       if (settledBaseline && baseSha !== previous.base_sha) return null;
       if (row.head_sha !== previous.head_sha
         && !await this.#sameCarrySource((...args) => git('--no-replace-objects', ...args),
-          row.head_sha, previous, prior, mainSha, baseSha, signal)) {
+          row, previous, prior, mainSha, baseSha, signal)) {
         return 'full';
       }
       const commits = (await this.git('log', '--reverse', '--format=%H%x00%s', `${baseSha}..${row.head_sha}`)).trimEnd()

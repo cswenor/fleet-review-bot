@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, rm, lstat, symlink, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { exportWorkspace, WorkspaceExportError } from './workspace.mjs';
+import { exportWorkspace, matchesRetainedSource, WorkspaceExportError } from './workspace.mjs';
 import { parseSession, classifyRun } from './transcript.mjs';
 
 function successfulReview(headSha, paths) {
@@ -24,6 +24,10 @@ function successfulReview(headSha, paths) {
     { type: 'custom', customType: 'session_exit', data: { kind: 'normal' } },
   ].map((entry) => JSON.stringify(entry)).join('\n'));
 }
+
+test('source comparison refuses when its existing deadline has expired', async () => {
+  assert.equal(await matchesRetainedSource({ workRoot: '.', retained: 'fixture', signal: AbortSignal.abort() }), false);
+});
 
 test('main policy wins; untrusted head policy remains available as review evidence', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'review-export-'));

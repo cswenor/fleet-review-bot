@@ -1,5 +1,7 @@
 import { executeProcess, SubprocessOutputLimitError } from './subprocess.mjs';
-import { mkdir, writeFile, rm, readdir } from 'node:fs/promises';
+import { mkdir, writeFile, rm, readdir, mkdtemp, lstat, readFile, realpath } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { resolve, dirname } from 'node:path';
 import { buildPrompt } from './prompt.mjs';
 import { Transform, Writable } from 'node:stream';
@@ -23,7 +25,10 @@ async function run(command, args, options = {}) {
   return (await executeProcess(command, args, { ...options, timeout: 30000, encoding: 'buffer', env: gitEnvironment() })).stdout;
 }
 
-async function inspectExportTree(gitDir, headSha, maxExportBytes, maxEntries) {
+const MAX_EXPORT_BYTES = 512 * 1024 * 1024;
+const MAX_EXPORT_ENTRIES = 200000;
+
+async function inspectExportTree(gitDir, headSha, maxExportBytes, maxEntries, signal) {
   let pending = ''; let count = 0; let size = 0; const paths = [];
   const decoder = new StringDecoder('utf8');
   const sink = new Writable({ write(chunk, encoding, callback) {
@@ -44,7 +49,7 @@ async function inspectExportTree(gitDir, headSha, maxExportBytes, maxEntries) {
     } catch (error) { callback(error); }
   } });
   await executeProcess('git', [`--git-dir=${resolve(gitDir)}`, 'ls-tree', '-r', '-t', '-l', '-z', headSha],
-    { stdoutSink: sink, env: gitEnvironment() });
+    { stdoutSink: sink, env: gitEnvironment(), signal });
   return paths;
 }
 
@@ -58,13 +63,13 @@ async function lookupOriginalFile(git, sha, file) {
   }
 }
 
-async function streamArchive(gitDir, headSha, repoDir, budget) {
+async function streamArchive(gitDir, headSha, repoDir, budget, signal) {
   const controller = new AbortController();
   const pipe = new Transform({ transform(chunk, encoding, callback) {
     try { budget.take(chunk.length); callback(null, chunk); }
     catch (error) { callback(error); }
   } });
-  const options = { signal: controller.signal, env: gitEnvironment() };
+  const options = { signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, env: gitEnvironment() };
   const stop = (error) => { controller.abort(error); throw error; };
   // GNU tar otherwise exits at its zero-block end marker, before the producer closes
   // stdout. Consume through actual EOF so pipeline() observes a normal stdin finish.
@@ -105,6 +110,90 @@ async function walkCheckout(root, visit, prefix = '') {
   }
 }
 
+async function materializeSource(gitDir, headSha, repoDir, headPaths, budget, signal) {
+  try { await streamArchive(gitDir, headSha, repoDir, budget, signal); }
+  catch (cause) { throw new WorkspaceExportError(`git archive ${headSha} | tar -x`, cause); }
+  const symlinkPaths = new Set();
+  // Dirents never follow a link, including links to directories outside repo.
+  await walkCheckout(repoDir, async (path, entry) => {
+    signal?.throwIfAborted();
+    if (entry.isSymbolicLink()) {
+      symlinkPaths.add(path);
+      await rm(resolve(repoDir, path));
+    }
+  });
+  const strippedPaths = headPaths.filter((path) => policyRoot(path));
+  const roots = new Set(strippedPaths.map(policyRoot));
+  roots.add('review');
+  for (const path of roots) await rm(resolve(repoDir, path), { recursive: true, force: true });
+  return { symlinkPaths, strippedPaths };
+}
+
+function exportBudget(limit) {
+  return { limit, used: 0, take(bytes) {
+    this.used += bytes;
+    if (this.used > limit) throw new SubprocessOutputLimitError(limit);
+  } };
+}
+
+export async function matchesRetainedSource({ gitDir, workRoot, retained, headSha, sourceHead, sourceBase, pr, repo, signal }) {
+  // The runner mounts this workspace read-only. Retention may remove it,
+  // but no fresh export will write to the same run directory.
+  const prior = resolve(workRoot, retained, 'repo');
+  let scratch;
+  try {
+    signal.throwIfAborted();
+    if (await realpath(prior) !== prior) return false;
+    const receiptPath = resolve(prior, 'review/pr.json');
+    if (await realpath(receiptPath) !== receiptPath) return false;
+    const receiptInfo = await lstat(receiptPath);
+    if (!receiptInfo.isFile() || receiptInfo.size > MAX_EXPORT_BYTES) return false;
+    const receipt = JSON.parse(await readFile(receiptPath, { signal }));
+    if (receipt.head_sha !== sourceHead || receipt.base_sha !== sourceBase || receipt.number !== pr || receipt.repo !== repo) return false;
+    const paths = await inspectExportTree(gitDir, headSha, MAX_EXPORT_BYTES, MAX_EXPORT_ENTRIES, signal);
+    scratch = await mkdtemp(resolve(workRoot, '.carry-'));
+    await materializeSource(gitDir, headSha, scratch, paths, exportBudget(MAX_EXPORT_BYTES), signal);
+    const currentBytes = exportBudget(MAX_EXPORT_BYTES), priorBytes = exportBudget(MAX_EXPORT_BYTES);
+    let entries = 0;
+    async function digest(path, bytes) {
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(path, { signal })) {
+        bytes.take(chunk.length);
+        hash.update(chunk);
+      }
+      return hash.digest('hex');
+    }
+    async function sameDirectory(current, previous, root = false) {
+      signal.throwIfAborted();
+      const names = (await readdir(previous, { encoding: 'buffer' }))
+        .filter((name) => !root || (!name.equals(Buffer.from('review')) && !name.equals(Buffer.from('.omp'))))
+        .sort(Buffer.compare);
+      const actual = (await readdir(current, { encoding: 'buffer' })).sort(Buffer.compare);
+      if (names.length !== actual.length || entries + names.length > MAX_EXPORT_ENTRIES) return false;
+      entries += names.length;
+      for (let i = 0; i < names.length; i++) {
+        signal.throwIfAborted();
+        const name = names[i].toString();
+        if (!names[i].equals(actual[i]) || !names[i].equals(Buffer.from(name))) return false;
+        const a = resolve(current, name), b = resolve(previous, name);
+        const first = await lstat(a), second = await lstat(b);
+        if (first.mode !== second.mode) return false;
+        if (first.isDirectory()) {
+          if (!await sameDirectory(a, b)) return false;
+        } else if (!first.isFile() || first.size !== second.size
+          || await digest(a, currentBytes) !== await digest(b, priorBytes)) return false;
+      }
+      return true;
+    }
+    return await sameDirectory(scratch, prior, true) && !signal.aborted;
+  } catch {
+    // Removed, unreadable, or over-budget evidence cannot authorize carry.
+    return false;
+  } finally {
+    if (scratch) await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 export async function exportWorkspace(options) {
   let ownsCheckout = false;
   try { return await exportWorkspaceData(options, () => { ownsCheckout = true; }); }
@@ -119,11 +208,8 @@ export async function exportWorkspace(options) {
 }
 
 async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, priorFindings, replies, outDir,
-  reviewPolicy, deltaBase, priorBaseSha, maxExportBytes = 512 * 1024 * 1024, maxEntries = 200000 }, onCreated) {
-  const budget = { limit: maxExportBytes, used: 0, take(bytes) {
-    this.used += bytes;
-    if (this.used > this.limit) throw new SubprocessOutputLimitError(this.limit);
-  } };
+  reviewPolicy, deltaBase, priorBaseSha, maxExportBytes = MAX_EXPORT_BYTES, maxEntries = MAX_EXPORT_ENTRIES }, onCreated) {
+  const budget = exportBudget(maxExportBytes);
   const git = async (...args) => {
     try { return await run('git', [`--git-dir=${resolve(gitDir)}`, ...args]); }
     catch (cause) { throw new WorkspaceExportError(`git ${args.join(' ')}`, cause); }
@@ -137,20 +223,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   await mkdir(resolve(outDir), { recursive: true });
   await mkdir(repoDir);
   onCreated();
-  try { await streamArchive(gitDir, headSha, repoDir, budget); }
-  catch (cause) { throw new WorkspaceExportError(`git archive ${headSha} | tar -x`, cause); }
-  const symlinkPaths = new Set();
-  // Dirents never follow a link, including links to directories outside repo.
-  await walkCheckout(repoDir, async (path, entry) => {
-    if (entry.isSymbolicLink()) {
-      symlinkPaths.add(path);
-      await rm(resolve(repoDir, path));
-    }
-  });
-  const strippedPaths = headPaths.filter((path) => policyRoot(path));
-  const roots = new Set(strippedPaths.map(policyRoot));
-  roots.add('review');
-  for (const path of roots) await rm(resolve(repoDir, path), { recursive: true, force: true });
+  const { symlinkPaths, strippedPaths } = await materializeSource(gitDir, headSha, repoDir, headPaths, budget);
   const checkoutFiles = new Set();
   await walkCheckout(repoDir, async (path, entry) => {
     if (entry.isFile()) checkoutFiles.add(path);

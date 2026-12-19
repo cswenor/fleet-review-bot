@@ -376,8 +376,11 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     assert.equal(resumed.verdict.decision, 'block');
     assert.equal(ledger.hasSettledBaseline(7), false);
   });
+  const followupRun = `1-${followup.slice(0, 12)}-00000000`;
+  await prepare(followup, followupRun);
+  const followupTranscript = { path: `/sessions/${followupRun}/fixture.jsonl` };
   const deltaPrior = { ...original, head_sha: followup, result_json: JSON.stringify({
-    ...JSON.parse(original.result_json), ...delta, head_sha: followup,
+    ...JSON.parse(original.result_json), ...delta, head_sha: followup, transcript: followupTranscript,
     result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'medium' } },
   }) };
   mirror.reviewRound1Thinking = 'low';
@@ -457,7 +460,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   function completeReview(report, reason) {
     const row = store.enqueue({ ...rollbackHead, due: 0, reason }, 0);
     const running = store.update(row.id, { status: 'running', base_sha: base });
-    Object.assign(report, { head_sha: rollbackHead.head_sha, base_sha: base });
+    Object.assign(report, { head_sha: rollbackHead.head_sha, base_sha: base, transcript: followupTranscript });
     store.publicationIntent(running, report);
     store.completePublication(running, report, 'success', 3);
     return store.latest(rollbackHead.pr);
@@ -511,7 +514,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     const publish = (head_sha, report, conclusion = 'success', base_sha = base) => {
       const queued = ledger.enqueue({ ...sameHead, head_sha, due: 0, reason: 'synchronize' }, 0);
       const running = ledger.update(queued.id, { status: 'running', base_sha });
-      Object.assign(report, { head_sha, base_sha });
+      Object.assign(report, { head_sha, base_sha, ...(head_sha === followup && { transcript: followupTranscript }) });
       ledger.publicationIntent(running, report);
       ledger.recordVerdict(running, report);
       if (conclusion === 'cancelled') ledger.update(running.id, { status: 'cancelled' });
@@ -1045,13 +1048,17 @@ test('real rebase carry requires unchanged source and trusted review inputs', as
     }
     git('add', '.'); git('commit', '-qm', 'Initial policy');
     const priorBase = git('rev-parse', 'HEAD');
-    const mirror = new Mirror({ github: {}, stateRoot: root });
+    const mirror = new Mirror({ github: { repo: REPOSITORY, paginate: async () => [] },
+      stateRoot: root, workRoot: join(root, '.git', 'work') });
     mirror.gitDir = join(root, '.git'); mirror.fetchHead = async () => {};
     const policy = await mirror.policyReceipt(priorBase);
     git('switch', '-qc', 'feature');
     await writeFile(join(root, 'feature.mjs'), 'export const value = 1;\n');
     git('add', '.'); git('commit', '-qm', 'Feature');
     const priorHead = git('rev-parse', 'HEAD');
+    const pr = { base: { ref: 'main' }, title: 'Feature', body: 'Contract' };
+    const run_id = `1-${priorHead.slice(0, 12)}-00000000`;
+    await mirror.prepare({ pr: 1, base_ref: 'main', head_sha: priorHead, run_id }, pr, [], null, null);
     git('switch', '-q', 'main');
     if (change === 'config') await writeFile(join(root, '.omp/config.yml'), 'modelRoles:\n  review: openai-codex/gpt-6.2-sol:medium\ninstructions: Stricter\n');
     else if (change === 'overlay') await writeFile(join(root, '.omp/unadvised-review.yml'), 'modelFallback: false\ninstructions: Stricter\n');
@@ -1061,9 +1068,9 @@ test('real rebase carry requires unchanged source and trusted review inputs', as
     git('add', '-A'); git('commit', '--allow-empty', '-qm', 'Update trusted main');
     git('switch', '-q', 'feature'); git('rebase', 'main');
     const current = git('rev-parse', 'HEAD'); git('update-ref', 'refs/pull/1/head', current);
-    const pr = { title: 'Feature', body: 'Contract' };
     const prior = { base_ref: 'main', head_sha: priorHead, base_sha: priorBase, bot_revision: 'revision', result_json: JSON.stringify({
       head_sha: priorHead, base_sha: priorBase, policy, pr_context_sha256: prContextDigest(pr),
+      transcript: { path: `/sessions/${run_id}/fixture.jsonl` },
       review_route: { model: mirror.reviewModel, thinking: mirror.reviewRound1Thinking, scope: 'full' },
       result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: mirror.reviewRound1Thinking } },
       verdict: { decision: 'approve' }, reportText: 'No findings.' }) };
@@ -1082,13 +1089,6 @@ test('real rebase carry requires unchanged source and trusted review inputs', as
       }) });
       assert.equal(await mirror.carry(row, withPriorMain('f'.repeat(40)), pr), 'full', 'missing comparison object');
       assert.equal(await mirror.carry(row, withPriorMain(priorHead), pr), 'full', 'stored base is not the actual comparison base');
-      const execute = mirror.execute;
-      mirror.execute = async (command, args, options) => {
-        if (args.includes('grep')) throw Object.assign(new Error('Git read failed'), { exitCode: 1, stderr: 'not a clean miss' });
-        return execute(command, args, options);
-      };
-      assert.equal(await mirror.carry(row, prior, pr), 'full', 'failed source probe');
-      mirror.execute = execute;
       const priorReview = JSON.parse(prior.result_json);
       priorReview.result.policyReclassifiedIds = ['F1', 'F2'];
       priorReview.verdict.validatedPolicyReclassifiedIds = ['F1', 'F3'];
@@ -1109,6 +1109,8 @@ test('real rebase carry requires unchanged source and trusted review inputs', as
       assert.equal((await mirror.carry(next, previousCarry(priorBase), pr))?.source_review_head, priorHead);
       assert.equal(await mirror.carry(next, previousCarry(priorHead), pr), 'full',
         'unchanged reviewed heads do not waive a different original comparison tree');
+      await rm(join(mirror.workRoot, run_id), { recursive: true });
+      assert.equal(await mirror.carry(next, previousCarry(priorBase), pr), 'full', 'retention removed the reviewed checkout');
       mirror.reviewRound1Thinking = 'low';
       assert.equal(await mirror.carry(row, prior, pr), null);
     }
