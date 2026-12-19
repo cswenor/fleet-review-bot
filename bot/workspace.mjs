@@ -112,14 +112,15 @@ export async function exportWorkspace(options) {
     if (ownsCheckout) await rm(resolve(options.outDir, 'repo'), { recursive: true, force: true });
     const error = cause instanceof WorkspaceExportError ? cause : new WorkspaceExportError('git workspace export', cause);
     if (ownsCheckout && options.deltaBase && error.code === 'workspace_too_large') {
-      return exportWorkspace({ ...options, deltaBase: undefined });
+      return exportWorkspace({ ...options, deltaBase: undefined, conflictDelta: undefined });
     }
     throw error;
   }
 }
 
 async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, priorFindings, replies, outDir,
-  reviewPolicy, deltaBase, priorBaseSha, verifyPriorOnly, maxExportBytes = 512 * 1024 * 1024, maxEntries = 200000 }, onCreated) {
+  reviewPolicy, deltaBase, priorBaseSha, verifyPriorOnly, conflictDelta,
+  maxExportBytes = 512 * 1024 * 1024, maxEntries = 200000 }, onCreated) {
   const budget = { limit: maxExportBytes, used: 0, take(bytes) {
     this.used += bytes;
     if (this.used > this.limit) throw new SubprocessOutputLimitError(this.limit);
@@ -187,7 +188,10 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   let deltaPaths;
   let deltaPatch;
   let contextPatch;
-  if (/^[0-9a-f]{40}$/u.test(deltaBase ?? '') && deltaBase !== headSha && /^[0-9a-f]{40}$/u.test(priorBaseSha ?? '')) {
+  if (conflictDelta) {
+    deltaPaths = conflictDelta.paths;
+    deltaPatch = Buffer.from(conflictDelta.patch);
+  } else if (/^[0-9a-f]{40}$/u.test(deltaBase ?? '') && deltaBase !== headSha && /^[0-9a-f]{40}$/u.test(priorBaseSha ?? '')) {
     const revisions = `${deltaBase}..${headSha}`;
     // An unavailable prior object or optional delta that exceeds the budget
     // must not prevent a full review of the current head.
@@ -224,7 +228,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   const allTargets = Object.fromEntries([...currentPaths].map((path) => [path, checkoutFiles.has(path) ? [path] : []]));
   const uninspectablePaths = new Set();
   const sides = [['head', headSha], ['base', baseSha]];
-  if (deltaPaths) sides.push(['prior', deltaBase]);
+  if (deltaPaths && !conflictDelta) sides.push(['prior', deltaBase]);
   // An incorrectly attributed baseline finding may be outside the current diff.
   const blockers = (priorFindings?.findings ?? []).filter(({ severity }) => severity === 'blocking');
   const priorBlockerPaths = blockers.map(({ file }) => file);
@@ -302,8 +306,11 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   for (const path of uninspectablePaths) {
     if (Object.hasOwn(allTargets, path)) allTargets[path] = [];
   }
-  const delta = deltaPaths?.some((path) => allTargets[path].length > 0) === true
-    && deltaPatch.length <= budget.limit - budget.used;
+  const hasTargets = (path) => allTargets[path].length > 0;
+  const delta = (conflictDelta
+    ? deltaPaths.every((path) => allTargets[path].includes(`review/head/${path}`))
+    : deltaPaths?.some(hasTargets) === true) && deltaPatch.length <= budget.limit - budget.used;
+  const conflictScope = delta && Boolean(conflictDelta);
   if (delta) await put('delta.patch', deltaPatch);
   const deltaContext = contextPatch !== undefined && contextPatch.length <= budget.limit - budget.used;
   if (deltaContext) await put('delta.patch', contextPatch);
@@ -322,14 +329,16 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   // Standalone exports must use the same main revision, never a local/image policy.
   if (reviewPolicy === undefined) reviewPolicy = (await git('show', `${mainSha}:.github/review-policy.md`)).toString();
   await put('prompt.md', buildPrompt({ repo: pr.repo, pr, baseSha, headSha, commits,
-    priorFindings: prior, replies: prior.replies, mainSha, reviewPolicy, delta, deltaContext, verifyPriorOnly }));
+    priorFindings: prior, replies: prior.replies, mainSha, reviewPolicy, delta, deltaContext, verifyPriorOnly, conflictScope }));
   const exportedEntries = new Set();
   await walkCheckout(repoDir, async (path, entry) => {
     exportedEntries.add(path);
     if (entry.isDirectory()) exportedEntries.add(`${path}/`);
   });
   exportedEntries.add('review/inspection.json');
-  await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets, exportedEntries: [...exportedEntries].sort() }, null, 2));
+  await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets,
+    ...(conflictScope && { conflictPatchLines: conflictDelta.patch.replace(/\n$/u, '').split('\n').length }),
+    exportedEntries: [...exportedEntries].sort() }, null, 2));
   return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries,
-    originalArtifactIds, unknownOriginalSourceIds, delta };
+    originalArtifactIds, unknownOriginalSourceIds, delta, conflictScope };
 }

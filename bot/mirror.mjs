@@ -1,6 +1,6 @@
 import { executeProcess } from './subprocess.mjs';
 import { createHash } from 'node:crypto';
-import { canCarryForward, fingerprintDiff, rollbackRemovedPaths } from './carry-forward.mjs';
+import { canCarryForward, conflictResolutionDelta, fingerprintDiff, rollbackRemovedPaths } from './carry-forward.mjs';
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
@@ -75,7 +75,8 @@ export class Mirror {
     this.gitDir = join(stateRoot, 'mirror.git');
     this.chain = Promise.resolve();
   }
-  async command(args, { fetch = false, env = {}, signal: parentSignal, encoding = 'utf8', maxBuffer = 16 * 1024 * 1024 } = {}) {
+  async command(args, { fetch = false, env = {}, signal: parentSignal, encoding = 'utf8', maxBuffer = 16 * 1024 * 1024,
+    allowConflict = false } = {}) {
     const timeout = fetch ? this.timeouts.fetch : this.timeouts.git;
     const signal = parentSignal ? AbortSignal.any([AbortSignal.timeout(timeout), parentSignal]) : AbortSignal.timeout(timeout);
     const offset = Number(env.GIT_CONFIG_COUNT ?? 0);
@@ -86,6 +87,7 @@ export class Mirror {
           [`GIT_CONFIG_KEY_${offset}`]: 'http.lowSpeedLimit', [`GIT_CONFIG_VALUE_${offset}`]: '1000',
           [`GIT_CONFIG_KEY_${offset + 1}`]: 'http.lowSpeedTime', [`GIT_CONFIG_VALUE_${offset + 1}`]: '30' } });
     } catch (error) {
+      if (!signal.aborted && allowConflict && error.exitCode === 1) return { stdout: error.stdout, conflicted: true };
       throw new Error(signal.aborted || error.killed ? 'mirror_timeout' : 'Mirror git command failed');
     }
   }
@@ -156,10 +158,14 @@ export class Mirror {
       review_policy_source: reviewPolicy.source, review_policy_text: reviewPolicy.text,
       review_config_sha256: configReceipt.sha256, review_overlay_sha256: overlay.sha256 };
   }
-  async patchFingerprint(baseSha, headSha, signal) {
+  async patchFingerprint(baseSha, headSha, signal, exclude = []) {
+    const compareNet = exclude.length !== 0;
+    const options = compareNet ? ['--unified=0', '--no-indent-heuristic', '--no-renames'] : [];
+    const pathspec = compareNet ? ['--', ...exclude.map((path) => `:(exclude,literal)${path}`)] : [];
     const result = await this.command([`--git-dir=${this.gitDir}`, 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
-      '--full-index', '--binary', baseSha, headSha], { encoding: 'buffer', signal });
-    return fingerprintDiff(result.stdout);
+      '--full-index', '--binary', '--ignore-submodules=none', ...options, baseSha, headSha, ...pathspec],
+      { encoding: 'buffer', signal });
+    return fingerprintDiff(result.stdout, compareNet);
   }
   #matchingPrior(row, previous, pr) {
     if (row.base_ref !== 'main' || previous?.base_ref !== 'main' || !previous.result_json
@@ -173,6 +179,41 @@ export class Mirror {
     return prior;
   }
 
+  #syncGit() {
+    const signal = AbortSignal.timeout(this.timeouts.git);
+    const env = {
+      GIT_AUTHOR_NAME: 'Fleet Review Bot', GIT_AUTHOR_EMAIL: 'fleet-review-bot@example.invalid', GIT_AUTHOR_DATE: '@1 +0000',
+      GIT_COMMITTER_NAME: 'Fleet Review Bot', GIT_COMMITTER_EMAIL: 'fleet-review-bot@example.invalid', GIT_COMMITTER_DATE: '@1 +0000',
+    };
+    const command = (args, options) => this.command([`--git-dir=${this.gitDir}`, ...args], { signal, env, ...options });
+    return {
+      git: async (...args) => (await command(args)).stdout,
+      patchFingerprint: (base, head, exclude) => this.patchFingerprint(base, head, signal, exclude),
+      mergeTree: (left, right) => command(['-c', 'merge.conflictStyle=merge',
+        'merge-tree', '--write-tree', '--name-only', '-z', left, right], { allowConflict: true }),
+    };
+  }
+
+  async #removedSourcesStayRemoved(prior, headSha, git) {
+    const removed = rollbackRemovedPaths(prior);
+    return removed !== null && (!removed.length
+      || !(await git('--literal-pathspecs', 'ls-tree', '-z', headSha, '--', ...removed)).length);
+  }
+
+  async #conflictDelta(row, previous, prior, mainSha, newBase) {
+    if (prior.publication_state !== 'completed' || prior.result.baselineIds?.length
+      || prior.result.policyReclassifiedIds?.some((id) => !prior.verdict.validatedPolicyReclassifiedIds?.includes(id))) return null;
+    const commands = this.#syncGit();
+    try {
+      if (!await this.#removedSourcesStayRemoved(prior, row.head_sha, commands.git)) return null;
+      return await conflictResolutionDelta({ ...commands, mainSha, newBase,
+        priorHead: previous.head_sha, priorBase: previous.base_sha, headSha: row.head_sha });
+    } catch (error) {
+      if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
+      return null;
+    }
+  }
+
   carry(row, previous, pr, settledBaseline = false) {
     const work = this.chain.then(async () => {
       const prior = this.#matchingPrior(row, previous, pr);
@@ -184,23 +225,13 @@ export class Mirror {
       try { await lstat(this.gitDir); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
       await this.fetchHead(row.pr, row.head_sha);
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
-      const signal = AbortSignal.timeout(this.timeouts.git);
-      const env = {
-        GIT_AUTHOR_NAME: 'Fleet Review Bot', GIT_AUTHOR_EMAIL: 'fleet-review-bot@example.invalid', GIT_AUTHOR_DATE: '@1 +0000',
-        GIT_COMMITTER_NAME: 'Fleet Review Bot', GIT_COMMITTER_EMAIL: 'fleet-review-bot@example.invalid', GIT_COMMITTER_DATE: '@1 +0000',
-      };
-      const git = async (...args) => (await this.command([`--git-dir=${this.gitDir}`, ...args], { signal, env })).stdout;
+      const commands = this.#syncGit();
       let proven;
       try {
-        proven = await canCarryForward({ mainSha, priorHead: previous.head_sha, priorBase: previous.base_sha,
-          headSha: row.head_sha, git,
-          patchFingerprint: (base, head) => this.patchFingerprint(base, head, signal) });
-        if (proven && row.head_sha !== previous.head_sha) {
-          // A normalized diff cannot tell whether main restored a file whose removal settled a blocker.
-          const removed = rollbackRemovedPaths(prior);
-          if (removed === null) return null;
-          if (removed.length && (await git('--literal-pathspecs', 'ls-tree', '-z', row.head_sha, '--', ...removed)).length) return null;
-        }
+        proven = await canCarryForward({ ...commands, mainSha, priorHead: previous.head_sha, priorBase: previous.base_sha,
+          headSha: row.head_sha });
+        if (proven && row.head_sha !== previous.head_sha
+          && !await this.#removedSourcesStayRemoved(prior, row.head_sha, commands.git)) return null;
       } catch (error) {
         // A conflict, missing object or expired proof requires a fresh review.
         if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
@@ -293,7 +324,7 @@ export class Mirror {
     return reopened;
   }
   prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false,
-    resolveClosures, advisories = [], verifyPriorOnly = false) {
+    resolveClosures, advisories = [], verifyPriorOnly = false, allowConflictDelta = false) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -312,10 +343,13 @@ export class Mirror {
         return closure ? { ...finding, disposition: closure.kind } : finding;
       });
       const policy = await this.policyReceipt(mainSha);
-      const baselineReview = allowDelta && previous?.status === 'completed' && previous.head_sha !== row.head_sha
-        && (!settledBaseline || baseSha === previous.base_sha)
+      const baselineReview = (allowDelta || allowConflictDelta) && previous?.status === 'completed'
+        && previous.head_sha !== row.head_sha && (!settledBaseline || baseSha === previous.base_sha)
         ? this.#matchingPrior(row, previous, pr) : null;
-      const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
+      const samePolicy = baselineReview && sameReviewPolicy(policy, baselineReview.policy);
+      const conflictDelta = allowConflictDelta && samePolicy && baseSha !== previous.base_sha
+        ? await this.#conflictDelta(row, previous, baselineReview, mainSha, baseSha) : null;
+      const deltaBase = conflictDelta || (allowDelta && samePolicy && !baselineReview.carried_forward_from)
         ? previous.head_sha : undefined;
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
       const prior = { prior_head_sha: previous?.head_sha ?? null, findings, advisories };
@@ -323,12 +357,16 @@ export class Mirror {
       const exported = await exportWorkspace({ gitDir: this.gitDir, mainRef: mainSha, baseSha,
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },
         priorFindings: prior, replies, outDir, reviewPolicy: policy.review_policy_text, deltaBase,
-        priorBaseSha: previous?.base_sha, verifyPriorOnly });
+        priorBaseSha: previous?.base_sha, verifyPriorOnly, conflictDelta });
       const thinking = exported.delta ? this.reviewThinking : this.reviewRound1Thinking;
       const review_route = { model: this.reviewModel, thinking, scope: exported.delta ? 'delta' : 'full' };
       if (exported.delta) review_route.full_review = baselineReview.review_route.full_review ?? {
-        head_sha: previous.head_sha,
+        head_sha: baselineReview.source_review_head ?? previous.head_sha,
         thinking: baselineReview.review_route.thinking,
+      };
+      if (exported.conflictScope) review_route.conflict_replay = {
+        prior_base_sha: previous.base_sha, prior_head_sha: previous.head_sha,
+        patch_sha256: createHash('sha256').update(conflictDelta.patch).digest('hex'),
       };
       await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: this.reviewMaxTime }), { flag: 'wx', mode: 0o644 });
       const { additions, deletions } = pr;
@@ -407,7 +445,14 @@ export class Mirror {
       transcript = { path: `/var/lib/project-alpha-review-bot/sessions/${row.run_id}/${names[0]}`,
         sha256: createHash('sha256').update(text).digest('hex') };
     }
-    const session = parseSession(text);
+    let conflictPatch;
+    if (metadata.review_route.conflict_replay) {
+      conflictPatch = await readFile(join(work, 'repo', 'review', 'delta.patch'), 'utf8');
+      if (createHash('sha256').update(conflictPatch).digest('hex') !== metadata.review_route.conflict_replay.patch_sha256) {
+        throw new Error('Conflict resolution artifact does not match the review receipt');
+      }
+    }
+    const session = parseSession(text, conflictPatch);
     const prefix = `${work}/repo/`;
     session.toolReads = session.toolReads.map((read) => typeof read.path === 'string' && read.path.startsWith(prefix)
       ? { ...read, path: read.path.slice(prefix.length) } : read);

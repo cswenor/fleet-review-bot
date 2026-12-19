@@ -43,6 +43,7 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
     ['policy.source', policy.source],
     ['reviewer.provider/model/effort', `${evidence.servedModel ?? 'unavailable'} ${evidence.thinkingLevel ?? 'unavailable'}`],
     ['reviewer.scope', review.review_route?.scope], ['reviewer.full_review', review.review_route?.full_review],
+    ['reviewer.conflict_replay', review.review_route?.conflict_replay],
     ['reviewer.session_id', evidence.id], ['reviewer.fallback', fallback.length ? fallback : 'none'],
     ['reviewer.account_pin', evidence.credentialPin ?? 'gateway-resolved'],
     ['overlay', 'unadvised-review.yml + reviewer-overlay.yml'], ['advisor', 'disabled'], ['tools', 'read,grep,glob'],

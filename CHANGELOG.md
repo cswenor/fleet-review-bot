@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.22
+
+- After a merge or linear rebase from `main`, review only verified text-conflict resolutions and recheck prior findings when Git replay proves there were no other PR edits. Waivers and withdrawals still reopen when their cited files change. Unproven syncs take the normal review path (Fleet TASK-595).
+
 ## 0.2.21
 
 - Set a per-instance review deadline with `REVIEW_MAX_TIME_SECONDS` (600–1800 seconds, default 600). If a PR with at least 10,000 changed lines times out or the provider refuses it, the review tells authors to split the PR or request a Hestia Override. Review and approval rules are unchanged (Fleet TASK-604).

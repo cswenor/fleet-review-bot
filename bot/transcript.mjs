@@ -38,7 +38,20 @@ export function matchesReviewRoute(review, model, thinking, round1Thinking = thi
     && route?.model === model && route.thinking === thinking
     && review.result?.evidence?.servedModel === model && review.result.evidence.thinkingLevel === thinking;
 }
-export function parseSession(jsonlText) {
+function verifiedConflictRange(started, content, patch) {
+  if (!patch || started.unpinned || started.toolName !== 'read' || typeof started.path !== 'string') return null;
+  const selector = /(?:^|\/)review\/delta\.patch:(?:raw:(\d+)(?:-(\d+))?|(\d+)(?:-(\d+))?:raw)$/u.exec(started.path);
+  if (!selector || content?.length !== 1 || content[0].type !== 'text') return null;
+  const first = Number(selector[1] ?? selector[3]);
+  const last = Number(selector[2] ?? selector[4] ?? first);
+  if (first < 1 || last < first || last > patch.length) return null;
+  // Pinned OMP raw closed ranges return exactly these source lines without
+  // row prefixes. A truncated, evicted or summarized result cannot match.
+  return content[0].text === patch.slice(first - 1, last).join('\n') ? [first, last] : null;
+}
+
+export function parseSession(jsonlText, conflictPatch) {
+  const patch = conflictPatch?.replace(/\n$/u, '').split('\n');
   const session = { id: null, modelChanges: [], thinkingLevel: null, servedModel: null,
     stopReason: null, exitKind: null, credentialPin: null, toolReads: [],
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
@@ -72,7 +85,8 @@ export function parseSession(jsonlText) {
       const started = pendingTools.get(message.toolCallId);
       pendingTools.delete(message.toolCallId);
       if (started && message.toolName === started.toolName && message.isError === false) {
-        session.toolReads.push({ ...started, toolCallId: message.toolCallId });
+        const range = verifiedConflictRange(started, message.content, patch);
+        session.toolReads.push({ ...started, toolCallId: message.toolCallId, ...(range && { conflictRange: range }) });
       }
     }
     if (entry.type === 'custom' && entry.customType === 'provider_refusal' && entry.data) {
@@ -322,7 +336,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
   reviewCriteriaHash, trustedFullReviewPolicy, policyDirectiveLine = freshDowngradeDirectiveLine(trustedFullReviewPolicy), priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true, calibrateNewFindings = false,
-  calibrateSimplicity = false, priorAdvisories = [], verifyPriorOnly = false }) {
+  calibrateSimplicity = false, priorAdvisories = [], verifyPriorOnly = false, conflictPatchLines }) {
   if (session.providerRefused) return { pass: false, reasons: ['provider_refused'] };
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
@@ -366,17 +380,22 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const entries = exportedEntries instanceof Set ? exportedEntries : new Set(exportedEntries);
   const changedTargets = Object.values(inspectionTargets).flat().filter((target) => entries.has(target));
   const reads = session.toolReads.filter((read) => read.toolName === 'read' && typeof read.path === 'string')
-    .map(({ path, unpinned }) => ({ path: path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''), unpinned }));
+    .map(({ path, unpinned, conflictRange }) => ({
+      path: path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''), unpinned, conflictRange,
+    }));
   const inspected = (target) => entries.has(target) && reads.some(({ path }) => path === target
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
-  const readLines = (target, lines) => entries.has(`${target}:${lines}`) ? [] : reads.flatMap(({ path, unpinned }) => {
-    if (unpinned || !path.startsWith(`${target}:`) || entries.has(path)) return [];
-    // A longer literal name can take precedence over a multi-part selector.
-    for (let colon = path.lastIndexOf(':'); colon > target.length; colon = path.lastIndexOf(':', colon - 1)) {
-      if (entries.has(path.slice(0, colon)) && isReadSelector(path.slice(colon))) return [];
+  const readTarget = (path) => {
+    if (entries.has(path)) return path;
+    // A longer literal name takes precedence over a multi-part selector.
+    for (let colon = path.lastIndexOf(':'); colon > 0; colon = path.lastIndexOf(':', colon - 1)) {
+      const prefix = path.slice(0, colon);
+      if (entries.has(prefix) && isReadSelector(path.slice(colon))) return prefix;
     }
-    return readRanges(path.slice(target.length));
-  });
+    return null;
+  };
+  const readLines = (target, lines) => entries.has(`${target}:${lines}`) ? [] : reads.flatMap(({ path, unpinned }) =>
+    !unpinned && path.startsWith(`${target}:`) && readTarget(path) === target ? readRanges(path.slice(target.length)) : []);
   // Workspaces staged before the scope receipt used patch presence to select it.
   const patch = inspectionPatch ?? (entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch');
   const policyReclassifiedIds = [], baselineIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [];
@@ -388,7 +407,28 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
         freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawals, reopens)))) {
     reasons.push('prior_findings_incomplete');
   }
-  if (!inspected(patch) || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
+  let sourceInspection;
+  if (conflictPatchLines !== undefined) {
+    const ranges = [], pinnedTargets = new Set();
+    for (const { path, unpinned, conflictRange } of reads) {
+      if (unpinned) continue;
+      const target = readTarget(path);
+      if (target === patch && conflictRange) ranges.push(conflictRange);
+      if (target?.startsWith('review/head/')) pinnedTargets.add(target);
+    }
+    ranges.sort(([a], [b]) => a - b);
+    let covered = 0;
+    for (const [first, last] of ranges) {
+      if (first > covered + 1) break;
+      covered = Math.max(covered, last);
+    }
+    const paths = Object.keys(inspectionTargets);
+    sourceInspection = entries.has(patch) && conflictPatchLines > 0 && covered >= conflictPatchLines
+      && paths.length > 0 && paths.every((path) => pinnedTargets.has(`review/head/${path}`));
+  } else {
+    sourceInspection = inspected(patch) && changedTargets.some((target) => inspected(target));
+  }
+  if (!sourceInspection) reasons.push('no_source_inspection');
   const allowedFallback = (change) => allowModelFallback && reviewModel === PRIMARY_MODEL && authorizedFallback(change);
   const allowedTurn = (turn) => turn.servedModel === reviewModel
     || (allowModelFallback && reviewModel === PRIMARY_MODEL && turn.servedModel === FALLBACK_MODEL && turn.fallbackAuthorized);

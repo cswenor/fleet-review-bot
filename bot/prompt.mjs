@@ -5,7 +5,7 @@ export const SIMPLICITY_BLOCKING_IMPACTS = Object.freeze([
 ]);
 
 export function buildPrompt({ repo, pr, baseSha, headSha, commits, priorFindings, replies, mainSha,
-  reviewPolicy, delta = false, deltaContext = false, verifyPriorOnly = false }) {
+  reviewPolicy, delta = false, deltaContext = false, verifyPriorOnly = false, conflictScope = false }) {
   if (typeof reviewPolicy !== 'string' || !reviewPolicy.trim()) throw new Error('policy_unavailable');
   const freshDowngrades = delta ? [] : freshDowngradeSeverities(reviewPolicy);
   const untrusted = JSON.stringify({ repo, pr, commits, priorFindings, replies }, null, 2)
@@ -14,7 +14,13 @@ export function buildPrompt({ repo, pr, baseSha, headSha, commits, priorFindings
 introduced by this delta. Code untouched by the delta is closed to new findings unless
 you discover an unambiguous P0 security, data-loss, or outage defect. Use review/diff.patch,
 review/head/, review/base/ and the checkout only as needed for context. For a delta-only
-deletion, review/prior/ (or review/symlinks/prior/) holds historical source, not evidence of a fix.`
+deletion, review/prior/ (or review/symlinks/prior/) holds historical source, not evidence of a fix.${conflictScope ? `
+This delta shows only manual conflict resolutions, comparing Git's automatic merge trees
+(including conflict markers) to the committed resolutions at each replay step. Read
+the entire review/delta.patch with explicit raw line ranges (for example
+review/delta.patch:1-40:raw), continuing if any output is truncated. Inspect every
+affected file in review/head/ at the final head. The marker side
+and intermediate commits are historical context, not evidence of a final-head fix.` : ''}`
     : `Read review/diff.patch first, then review/head/, review/base/ and the checkout for context.${verifyPriorOnly ? '' : `
 On round 1, when you identify a problem, check relevant sibling routes, callers and
 implementations within the review scope. Report all instances of that problem class
