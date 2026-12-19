@@ -223,7 +223,8 @@ export class ApprovalGate {
         receipt.id, pending ? null : conclusion, this.github.appId, this.github.repo, sha);
     } catch (error) {
       const presentation = githubPriority() === 'presentation';
-      if (error.code === 'github_budget_deferred' && (presentation || (state === 'failure' && existing))
+      const cachedDenial = state === 'failure' && existing && this.checks.get(sha) === existing;
+      if (error.code === 'github_budget_deferred' && (presentation || cachedDenial)
         && githubRequestNotDispatched(error, method, path)) {
         // A proven-unsent revocation can retry the same PATCH from reserve,
         // even after restart and while ordinary check lookup is still blocked.

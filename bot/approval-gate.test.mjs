@@ -2235,6 +2235,39 @@ test('revoking a cold replacement does not authorize later PR-only success', asy
   assert.equal(result(f, replacement).conclusion, 'failure', 'unknown group provenance still fences PR success');
 });
 
+test('an unsent cold replacement denial is still found by the next sweep fallback', async (t) => {
+  const replacement = sha('b');
+  const f = fixture({ pulls: [pr(1, replacement)] });
+  await f.gate.reconcile();
+  const checkPath = `${root}/check-runs/${result(f, replacement).id}`;
+  f.pulls[0] = pr(1);
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const budget = new GitHubBudget({ store, scope: 'cold-replacement', now: f.gate.now,
+    limits: { presentation: { charge: 0 }, review: { charge: 0 } } });
+  const app = new GitHubApp({ appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async () => assert.fail('denial must not dispatch') });
+  app.cachedToken = { token: 'fixture-token', expiresAt: f.gate.now() + 1_000_000 };
+  const request = f.github.request;
+  f.github.request = (method, path, body) => {
+    if (method === 'GET' && path === `${root}/pulls/1`) return { ...pr(1, replacement), labels: [{ name: 'hold' }] };
+    if (method === 'PATCH' && path === checkPath) return app.request(method, path, body);
+    return request(method, path, body);
+  };
+  await assert.rejects(gate.reconcile(), { code: 'github_budget_deferred' });
+  assert.equal(result(f, replacement).conclusion, 'success');
+
+  f.advance();
+  f.github.request = (method, path, body) => {
+    if (method === 'GET' && path.startsWith(`${root}/pulls?`)) throw new Error('PR listing unavailable');
+    return request(method, path, body);
+  };
+  await assert.rejects(gate.reconcile());
+  assert.equal(result(f, replacement).conclusion, 'failure');
+});
+
 test('a later exact-head verification supersedes an earlier replacement hold', async () => {
   const replacement = sha('b');
   const f = fixture({ pulls: [pr(1), pr(2, replacement)] });
