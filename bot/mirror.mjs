@@ -184,7 +184,11 @@ export class Mirror {
       await this.fetchHead(row.pr, row.head_sha);
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
       const signal = AbortSignal.timeout(this.timeouts.git);
-      const git = async (...args) => (await this.command([`--git-dir=${this.gitDir}`, ...args], { signal })).stdout;
+      const env = {
+        GIT_AUTHOR_NAME: 'Fleet Review Bot', GIT_AUTHOR_EMAIL: 'fleet-review-bot@example.invalid', GIT_AUTHOR_DATE: '@1 +0000',
+        GIT_COMMITTER_NAME: 'Fleet Review Bot', GIT_COMMITTER_EMAIL: 'fleet-review-bot@example.invalid', GIT_COMMITTER_DATE: '@1 +0000',
+      };
+      const git = async (...args) => (await this.command([`--git-dir=${this.gitDir}`, ...args], { signal, env })).stdout;
       let proven;
       try {
         proven = await canCarryForward({ mainSha, priorHead: previous.head_sha, priorBase: previous.base_sha,
@@ -194,18 +198,11 @@ export class Mirror {
           // A normalized diff cannot tell whether main restored a file whose removal settled a blocker.
           const removed = rollbackRemovedPaths(prior);
           if (removed === null) return null;
-          if (removed.length) {
-            try {
-              if ((await git('--literal-pathspecs', 'ls-tree', '-z', row.head_sha, '--', ...removed)).length) return null;
-            } catch (error) {
-              if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
-              return null;
-            }
-          }
+          if (removed.length && (await git('--literal-pathspecs', 'ls-tree', '-z', row.head_sha, '--', ...removed)).length) return null;
         }
       } catch (error) {
-        // An expired/unavailable old Git object cannot prove reuse; inspect the current head afresh.
-        if (error.message !== 'Mirror git command failed') throw error;
+        // A conflict, missing object or expired proof requires a fresh review.
+        if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
         return null;
       }
       if (!proven) return null;

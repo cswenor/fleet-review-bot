@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, rename, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canCarryForward, fingerprintDiff } from './carry-forward.mjs';
+import { Mirror } from './mirror.mjs';
+import { prContextDigest } from './evidence.mjs';
 
-async function repo(t) {
+async function repo(t, seed = async () => {}) {
   const dir = await mkdtemp(join(tmpdir(), 'carry-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', args, { cwd: dir, input: '', encoding: 'utf8',
@@ -15,6 +17,7 @@ async function repo(t) {
       GIT_COMMITTER_NAME: 'fixture', GIT_COMMITTER_EMAIL: 'fixture' } });
   git('init', '-b', 'main');
   await writeFile(join(dir, 'source.txt'), 'first\nsecond\nthird\n');
+  await seed(dir);
   git('add', '.'); git('commit', '-m', 'base');
   const priorBase = git('rev-parse', 'HEAD').trim();
   git('checkout', '-b', 'change');
@@ -61,6 +64,89 @@ test('indentation-only conflict resolution forces a fresh review', async (t) => 
   f.git('add', '.'); f.git('commit', '--no-edit');
   const headSha = f.git('rev-parse', 'HEAD').trim();
   assert.equal(await canCarryForward({ ...f, mainSha, headSha }), false);
+});
+test('a later main sync does not hide edits in an earlier sync merge', async (t) => {
+  const f = await repo(t);
+  f.git('switch', 'main');
+  await writeFile(join(f.dir, 'main.txt'), 'upstream\n');
+  f.git('add', '.'); f.git('commit', '-m', 'main advances');
+  f.git('switch', 'change'); f.git('merge', '--no-ff', '--no-commit', 'main');
+  await writeFile(join(f.dir, 'main.txt'), 'manual merge edit\n');
+  f.git('add', '.'); f.git('commit', '-m', 'edited merge');
+  f.git('switch', 'main');
+  await writeFile(join(f.dir, 'main.txt'), 'second upstream version\n');
+  f.git('add', '.'); f.git('commit', '-m', 'main advances again');
+  const mainSha = f.git('rev-parse', 'HEAD').trim();
+  f.git('switch', 'change');
+  assert.throws(() => f.git('merge', '--no-ff', 'main'));
+  f.git('restore', '--source=main', '--staged', '--worktree', 'main.txt');
+  f.git('commit', '-m', 'merge restores upstream version');
+  const headSha = f.git('rev-parse', 'HEAD').trim();
+  assert.equal(await f.patchFingerprint(f.priorBase, f.priorHead), await f.patchFingerprint(mainSha, headSha));
+  assert.equal(await canCarryForward({ ...f, mainSha, headSha }), false);
+});
+test('rebasing onto main cannot hide intermediate PR edits that cancel out', async (t) => {
+  const f = await repo(t);
+  f.git('switch', 'main');
+  await writeFile(join(f.dir, 'main.txt'), 'upstream\n');
+  f.git('add', '.'); f.git('commit', '-m', 'main advances');
+  const mainSha = f.git('rev-parse', 'HEAD').trim();
+  f.git('switch', 'change'); f.git('rebase', 'main');
+  await writeFile(join(f.dir, 'temporary.txt'), 'extra PR work\n');
+  f.git('add', '.'); f.git('commit', '-m', 'add code');
+  f.git('rm', 'temporary.txt'); f.git('commit', '-m', 'remove code');
+  const headSha = f.git('rev-parse', 'HEAD').trim();
+  assert.equal(await f.patchFingerprint(f.priorBase, f.priorHead), await f.patchFingerprint(mainSha, headSha));
+  assert.equal(await canCarryForward({ ...f, mainSha, headSha }), false);
+});
+test('a conflict in an intermediate replay forces review even with an unchanged final patch', async (t) => {
+  const f = await repo(t, async (dir) => {
+    await mkdir(join(dir, 'old'));
+    await writeFile(join(dir, 'old', 'guard'), 'guard\n');
+  });
+  await writeFile(join(f.dir, 'old', 'temporary'), 'temporary\n');
+  f.git('add', '.'); f.git('commit', '-m', 'temporarily add a file');
+  f.git('rm', 'old/temporary'); f.git('commit', '-m', 'remove the file');
+  const priorHead = f.git('rev-parse', 'HEAD').trim();
+  f.git('switch', 'main'); f.git('mv', 'old', 'new'); f.git('commit', '-m', 'rename directory');
+  const mainSha = f.git('rev-parse', 'HEAD').trim();
+  f.git('switch', 'change');
+  assert.throws(() => f.git('rebase', 'main'), { status: 1 });
+  f.git('rm', '--cached', 'new/temporary');
+  await mkdir(join(f.dir, 'old'), { recursive: true });
+  await rename(join(f.dir, 'new', 'temporary'), join(f.dir, 'old', 'temporary'));
+  f.git('add', 'old/temporary'); f.git('-c', 'core.editor=true', 'rebase', '--continue');
+  const headSha = f.git('rev-parse', 'HEAD').trim();
+  assert.equal(await f.patchFingerprint(f.priorBase, priorHead), await f.patchFingerprint(mainSha, headSha));
+
+  const mirror = new Mirror({ stateRoot: f.dir, reviewRound1Thinking: 'medium' });
+  mirror.gitDir = join(f.dir, '.git');
+  mirror.fetchHead = async () => {};
+  mirror.policyReceipt = async () => ({});
+  const pr = { title: 'Review fixture' };
+  const previous = { head_sha: priorHead, base_sha: f.priorBase, base_ref: 'main', result_json: JSON.stringify({
+    policy: {}, pr_context_sha256: prContextDigest(pr), reportText: 'Reviewed.', verdict: { decision: 'approve' },
+    review_route: { model: mirror.reviewModel, thinking: 'medium' },
+    result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'medium' } },
+  }) };
+  assert.equal(await mirror.carry({ pr: 1, base_ref: 'main', head_sha: headSha }, previous, pr), null);
+});
+test('a clean replay can preserve the PR patch across distant edits in a transiently touched file', async (t) => {
+  const text = `first\n${'middle\n'.repeat(12)}last\n`;
+  const f = await repo(t, (dir) => writeFile(join(dir, 'shared.txt'), text));
+  await writeFile(join(f.dir, 'shared.txt'), text.replace('first', 'temporary'));
+  f.git('add', '.'); f.git('commit', '-m', 'temporarily edit shared file');
+  await writeFile(join(f.dir, 'shared.txt'), text);
+  f.git('add', '.'); f.git('commit', '-m', 'restore shared file');
+  const priorHead = f.git('rev-parse', 'HEAD').trim();
+  f.git('switch', 'main');
+  await writeFile(join(f.dir, 'shared.txt'), text.replace('last', 'upstream'));
+  f.git('add', '.'); f.git('commit', '-m', 'edit distant line');
+  const mainSha = f.git('rev-parse', 'HEAD').trim();
+  f.git('switch', 'change'); f.git('rebase', 'main');
+  const headSha = f.git('rev-parse', 'HEAD').trim();
+  assert.equal(await f.patchFingerprint(f.priorBase, priorHead), await f.patchFingerprint(mainSha, headSha));
+  assert.equal(await canCarryForward({ ...f, priorHead, mainSha, headSha }), true);
 });
 test('ordinary PR commits never carry forward even when content returns to the old patch', async (t) => {
   const f = await repo(t); f.git('commit', '--allow-empty', '-m', 'ordinary commit');

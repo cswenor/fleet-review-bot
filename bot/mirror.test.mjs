@@ -542,9 +542,12 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   git('switch', '-q', 'main');
   await writeFile(join(source, 'pr-only.txt'), 'original broken entry point\n');
   const restoredBase = commit('Restore the original entry point on main');
-  git('switch', '-qc', 'rollback-file-back', restoredBase);
-  await writeFile(join(source, 'feature.txt'), 'second review\n');
-  const restoredHead = commit('Rebase the unchanged PR patch over the restored file');
+  const rebaseFollowup = (branch, target) => {
+    git('switch', '-qc', branch, followup);
+    git('-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'rebase', '--onto', target, base);
+    return git('rev-parse', 'HEAD');
+  };
+  const restoredHead = rebaseFollowup('rollback-file-back', restoredBase);
   const restored = { ...sameHead, head_sha: restoredHead };
   assert.equal((await mirror.carry(restored, deltaPrior, pr)).base_sha, restoredBase,
     'the normalized patch alone still permits carry');
@@ -620,8 +623,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     await writeFile(join(source, 'entry.js', 'index.js'), 'replacement entry point\n');
     const directoryBase = commit('Replace the file with a directory on main');
     git('update-ref', 'refs/heads/main', directoryBase);
-    await writeFile(join(source, 'feature.txt'), 'second review\n');
-    const head = commit('Rebase the unchanged PR patch over the directory');
+    const head = rebaseFollowup('directory-pr-rebase', directoryBase);
     const directory = { ...sameHead, head_sha: head };
     assert.equal((await mirror.carry(directory, deltaPrior, pr))?.base_sha, directoryBase);
     assert.equal(await mirror.carry(directory, rollbackPrior, pr), null,
@@ -659,8 +661,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     await writeFile(join(source, 'pr-only.txt'), 'original broken entry point\n');
     const restoredAfterDirectoryBase = commit('Restore the file in place of the directory');
     git('update-ref', 'refs/heads/main', restoredAfterDirectoryBase);
-    await writeFile(join(source, 'feature.txt'), 'second review\n');
-    const successor = { ...sameHead, head_sha: commit('Rebase the unchanged PR patch over the restoration') };
+    const successor = { ...sameHead, head_sha: rebaseFollowup('restore-pr-rebase', restoredAfterDirectoryBase) };
     assert.equal((await mirror.carry(successor, deltaPrior, pr))?.base_sha, restoredAfterDirectoryBase,
       'the normalized patch permits reuse absent a recorded dependency');
     assert.equal(await mirror.carry(successor, settlement, pr), null);
@@ -702,8 +703,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await writeFile(join(source, 'other-removed.txt'), 'previously removed auxiliary file\n');
   const auxiliaryBase = commit('Restore only the auxiliary saved path');
   git('update-ref', 'refs/heads/main', auxiliaryBase);
-  await writeFile(join(source, 'feature.txt'), 'second review\n');
-  const auxiliaryHead = commit('Rebase the unchanged PR patch over the auxiliary file');
+  const auxiliaryHead = rebaseFollowup('auxiliary-pr-rebase', auxiliaryBase);
   const auxiliary = { ...sameHead, head_sha: auxiliaryHead };
   assert.equal((await mirror.carry(auxiliary, rollbackPrior, pr)).base_sha, auxiliaryBase,
     'the original citation does not name the restored auxiliary file');

@@ -55,25 +55,39 @@ export async function canCarryForward({ git, patchFingerprint, mainSha, priorHea
       || await patchFingerprint(priorBase, priorHead) === await patchFingerprint(newBase, headSha);
   }
   const newBase = (await git('merge-base', mainSha, headSha)).trim();
+  if (newBase === priorBase || (await git('merge-base', priorBase, newBase)).trim() !== priorBase) return false;
+  if (await patchFingerprint(priorBase, priorHead) !== await patchFingerprint(newBase, headSha)) return false;
+
+  // A matching final diff alone can hide a manually resolved merge or edits
+  // in intermediate commits. Only accept clean Git merges and linear replays.
+  const cleanMerge = async (left, right, head) =>
+    (await git('merge-tree', '--write-tree', '--no-messages', left, right)).trim()
+      === (await git('rev-parse', `${head}^{tree}`)).trim();
   const commonHead = (await git('merge-base', priorHead, headSha)).trim();
   if (commonHead !== priorHead) {
-    // A rewritten branch must actually advance onto main, not merely replace
-    // its history on the old base. Both prior objects must still be available.
-    if (newBase === priorBase || (await git('merge-base', priorBase, newBase)).trim() !== priorBase) return false;
-    return await patchFingerprint(priorBase, priorHead) === await patchFingerprint(newBase, headSha);
-  }
-  const commits = (await git('rev-list', '--first-parent', `${priorHead}..${headSha}`)).trim()
-    .split('\n').filter(Boolean).reverse();
-  if (!commits.length) return false;
-  let expectedParent = priorHead;
-  for (const commit of commits) {
-    const parents = (await git('show', '-s', '--format=%P', commit)).trim().split(' ');
-    if (parents.length < 2 || parents[0] !== expectedParent) return false;
-    for (const incoming of parents.slice(1)) {
-      if ((await git('merge-base', incoming, mainSha)).trim() !== incoming) return false;
+    const before = (await git('rev-list', '--reverse', '--no-merges', `${priorBase}..${priorHead}`)).trim().split('\n');
+    const after = (await git('rev-list', '--reverse', '--parents', `${newBase}..${headSha}`)).trim().split('\n');
+    if (before.length !== after.length) return false;
+    for (let i = 0; i < before.length; i++) {
+      const [commit, parent, extra] = after[i].split(' ');
+      if (!parent || extra) return false;
+      // Model cherry-pick's explicit base on Git 2.39. The synthetic commit
+      // uses the new parent's tree and the old commit's parent as its parent.
+      // No ref or index is changed; the unreferenced object is left to Git GC.
+      const onto = (await git('-c', 'commit.gpgSign=false', 'commit-tree',
+        `${parent}^{tree}`, '-p', `${before[i]}^`, '-m', 'Review carry replay')).trim();
+      if (!await cleanMerge(onto, before[i], commit)) return false;
     }
+    return true;
+  }
+  const commits = (await git('rev-list', '--reverse', '--first-parent', '--parents', `${priorHead}..${headSha}`)).trim().split('\n');
+  let expectedParent = priorHead;
+  for (const line of commits) {
+    const [commit, parent, incoming, extra] = line.split(' ');
+    if (parent !== expectedParent || !incoming || extra
+      || (await git('merge-base', incoming, mainSha)).trim() !== incoming
+      || !await cleanMerge(parent, incoming, commit)) return false;
     expectedParent = commit;
   }
-  if (expectedParent !== headSha) return false;
-  return await patchFingerprint(priorBase, priorHead) === await patchFingerprint(newBase, headSha);
+  return expectedParent === headSha;
 }
