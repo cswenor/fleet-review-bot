@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- After three substantive review rounds on a PR, the bot asks project Main to take over. Subsequent reviews verify prior findings and only report genuinely new high-confidence P0s (Fleet TASK-559).
+
 ## 0.2.17
 
 - New P0/P1 findings block only with high confidence and a checked counterargument. Other blocking claims become advisory P2 findings; new P3 observations appear in the summary only (Fleet TASK-557).
