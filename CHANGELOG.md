@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.29
+
+- After the three-head review cap, new P1 claims become advisory unless the existing judge confirms a policy P0. A confirmed P0 still blocks (Fleet TASK-607).
+
 ## 0.2.28
 
 - The Fleet divergence advisory counts only completed, published fresh reviews. Cancelled and in-flight attempts do not count, even if they posted a findings comment (Fleet TASK-615).

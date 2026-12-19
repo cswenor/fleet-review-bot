@@ -371,11 +371,11 @@ export class Store {
         delete intent.reopenedClosures;
         const proposed = new Set(intent.result.policyReclassifiedIds);
         const blockers = new Set(this.findings(current.pr, true).map(({ id }) => id));
-        const requiresVerdict = (finding) => finding.closure || proposed.has(finding.id) || (blockers.has(finding.id)
+        const requiresVerdict = (finding) => finding.cappedP1 || finding.closure || proposed.has(finding.id) || (blockers.has(finding.id)
           && (finding.status === 'resolved' || finding.severity !== 'blocking'));
         const assigned = this.saveFindings(current, intent.findings.filter((finding) => !requiresVerdict(finding)));
         let index = 0;
-        // Keep proposed closures in the report, not in authoritative blocker history.
+        // Keep pending severity rulings and proposed closures out of authoritative blocker history.
         intent.findings = intent.findings.map((finding) => requiresVerdict(finding) ? finding : assigned[index++]);
         intent.findingsAssigned = true;
       }
@@ -439,7 +439,17 @@ export class Store {
     return { accepted, unverified };
   }
   recordVerdict(row, review) {
-    const current = this.#publishingReview(row);
+    this.transaction(() => this.#recordVerdict(this.#publishingReview(row), review));
+  }
+  #recordVerdict(row, review) {
+    // Capped P1 claims do not get ledger IDs until their effective severity is known.
+    const unratedAtIntent = (finding) => finding.status === 'new' && finding.id == null;
+    const pending = review.findings.filter(unratedAtIntent);
+    if (pending.length) {
+      const assigned = this.saveFindings(row, pending);
+      let index = 0;
+      review.findings = review.findings.map((finding) => unratedAtIntent(finding) ? assigned[index++] : finding);
+    }
     if (review.verdict?.temporaryPolicyIds?.length) {
       review.result.freshPolicyReclassifiedIds = [...new Set([
         ...(review.result.freshPolicyReclassifiedIds ?? []), ...review.verdict.temporaryPolicyIds,
@@ -475,7 +485,7 @@ export class Store {
     }
     if (review.result.pass) {
       review.waitingForHuman = review.verdict?.decision === 'ambiguous'
-        && !review.verdict.reason && current.ambiguous_rereviews >= 1;
+        && !review.verdict.reason && row.ambiguous_rereviews >= 1;
     }
     this.update(row.id, { verdict_json: JSON.stringify(review.verdict ?? null), result_json: JSON.stringify(review) });
   }

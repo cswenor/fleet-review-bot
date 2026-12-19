@@ -44,8 +44,9 @@ do not refile a prior finding as new. For new findings below P0, use advisory P2
 (summary only). Only high-confidence policy P0 findings are new blockers.
 Set \`priority\` to the trusted policy severity (\`P0\` or \`P1\`) for every new
 claim with \`severity: "blocking"\`; missing or contradictory priority evidence
-makes the report non-passing. A P1 claim becomes advisory. Priority is separate
-from the concrete impact required for simplicity findings.
+makes the report non-passing. A P1 claim becomes advisory unless the existing
+judge confirms P0. Priority is separate from the concrete impact required for
+simplicity findings.
 ` : `
 Only high-confidence policy P0/P1 findings are new blockers.
 Put new P3 observations in summary \`suggestions\` only.

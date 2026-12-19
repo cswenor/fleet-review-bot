@@ -1,4 +1,4 @@
-import { buildVerdictRequest, callJev, scoreVerdict } from './verdict.mjs';
+import { buildVerdictRequest, callJev, criticalQuestion, scoreVerdict } from './verdict.mjs';
 import { sanitize } from './evidence.mjs';
 import { substantivePolicy } from './review-policy.mjs';
 
@@ -49,6 +49,20 @@ function authorizedEvidence({ policyChanges, trustedPolicy, withdrawals, withdra
   };
 }
 
+function settleCappedP1s(review, confirms) {
+  review.findings = review.findings.flatMap((finding, index) => {
+    if (!finding.cappedP1) return [finding];
+    const { cappedP1, ...claim } = finding;
+    if (confirms?.(index)) return [{ ...claim, priority: 'P0' }];
+    if (cappedP1 === 'advisory') return [{ ...claim, severity: 'P2' }];
+    if (cappedP1 === 'suggestion') {
+      review.suggestions.push({ file: claim.file, line: claim.line, text: `P2: ${claim.title}\n\n${claim.scenario}` });
+    }
+    return [];
+  });
+  review.reportText = JSON.stringify({ findings: review.findings, suggestions: review.suggestions });
+}
+
 // These fields have already been checked byte-for-byte before authorizing a question.
 const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'trusted_policy', 'withdrawal_evidence']);
 
@@ -59,6 +73,8 @@ export class VerdictService {
   }
   async evaluate(review) {
     if (!review.result.pass) return null;
+    const cappedP1s = [];
+    for (const [index, finding] of review.findings.entries()) if (finding.cappedP1) cappedP1s.push(index);
     try {
       if (typeof review.reportText !== 'string' || !review.reportText.trim() || typeof review.prTitle !== 'string'
         || !Array.isArray(review.priorFindings) || !Array.isArray(review.replies)) throw new Error('Missing verdict inputs');
@@ -70,14 +86,15 @@ export class VerdictService {
       const policyChanges = judgePolicyIds.length ? await this.mirror.policyChanges(review, judgePolicyIds) : {};
       const options = { secrets: [this.token, this.judgeToken, ...this.secrets], limit: Infinity };
       const evidence = authorizedEvidence({ policyChanges, withdrawals, withdrawalEvidence: review.withdrawalEvidence,
-        trustedPolicy: baselineIds.length ? substantivePolicy(review.policy.review_policy_text) : undefined },
+        trustedPolicy: baselineIds.length || cappedP1s.length ? substantivePolicy(review.policy.review_policy_text) : undefined },
       { ...options, neutralizeMentions: false });
+      if (cappedP1s.length && !evidence.trustedPolicy) throw new Error('Missing trusted policy for capped findings');
       const eligibleFixIds = fixIds.filter((id) => !withdrawals.has(id) || Object.hasOwn(evidence.withdrawalEvidence, id));
       const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText,
         priorFindings: priors.filter(({ id }) => eligibleFixIds.includes(id))
           .map((prior) => evidence.withdrawalEvidence[prior.id]?.original ?? prior),
         policyPriors: priors.filter(({ id }) => judgePolicyIds.includes(id)),
-        baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), ...evidence,
+        baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), cappedP1s, ...evidence,
         replies: review.replies, structuredFindings: review.findings, model: thresholds.model });
       const clean = (value) => sanitize(value, options);
       for (const [key, value] of Object.entries(body.state)) {
@@ -86,6 +103,16 @@ export class VerdictService {
       // OMP 18.8.7 rejects pinned judge IDs. Use hosted TypeSafe without an alias
       // fallback; its credential remains in this trusted web process only.
       const response = await this.judgeImpl({ gatewayUrl: 'https://api.typesafe.ai', token: this.judgeToken, body, fetchImpl: this.fetchImpl });
+      if (cappedP1s.length) {
+        const criticality = (index) => response.answers?.[criticalQuestion(index)]?.noul;
+        if (cappedP1s.some((index) => {
+          const value = criticality(index);
+          return !Number.isFinite(value) || value < 0 || value > 1;
+        })) {
+          throw new Error('Invalid verdict for capped findings');
+        }
+        settleCappedP1s(review, (index) => response.model === thresholds.calibratedModel && criticality(index) >= thresholds.block);
+      }
       return { ...response, request_ids: [response.requestId], thresholds,
         ...score(review, response, thresholds, inputs, {
           eligibleFixIds, policy: Object.keys(evidence.policyChanges),
@@ -93,6 +120,7 @@ export class VerdictService {
         }) };
     } catch (error) {
       // Provider/configuration errors are evidence of no verdict, not permission to approve.
+      if (cappedP1s.length) settleCappedP1s(review);
       const options = { secrets: [this.token, this.judgeToken, ...this.secrets], limit: 500 };
       this.log({ event: 'verdict_unavailable', pr: review.pr, head_sha: review.head_sha,
         message: sanitize(error?.message ?? 'Verdict evaluation failed', options),

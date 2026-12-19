@@ -306,20 +306,20 @@ function effectiveReport(report, deltaPaths, calibrateNewFindings, priorAdvisori
   for (let finding of report.findings) {
     // Existing blocker IDs settle through the prior-finding rules, not calibration.
     if (finding.status === 'new') {
-      if (verifyPriorOnly && finding.severity !== 'P2'
-        && !(finding.severity === 'blocking' && finding.priority === 'P0')) {
-        finding = { ...finding, severity: 'P2' };
-      }
+      if (verifyPriorOnly && finding.severity === 'P3') finding = { ...finding, severity: 'P2' };
       if (calibrateNewFindings && finding.severity === 'blocking' && (finding.confidence !== 'high'
         || typeof finding.counterargument_checked !== 'string' || !finding.counterargument_checked.trim())) {
         finding = { ...finding, severity: 'P2' };
       }
       if (deltaPaths && !Object.hasOwn(deltaPaths, finding.file)
         && !(finding.severity === 'blocking' && P0_DELTA_EXCEPTIONS.includes(finding.p0_scope_exception))) continue;
-      if (finding.severity === 'P2' && priorAdvisories.some((prior) =>
+      const cappedP1 = verifyPriorOnly && finding.severity === 'blocking' && finding.priority === 'P1';
+      const repeatedAdvisory = (cappedP1 || finding.severity === 'P2') && priorAdvisories.some((prior) =>
         prior.file === finding.file && prior.category === finding.category
         && (prior.id === finding.repeats_advisory
-          || (prior.title === finding.title && prior.scenario === finding.scenario)))) continue;
+          || (prior.title === finding.title && prior.scenario === finding.scenario)));
+      if (cappedP1) finding = { ...finding, cappedP1: repeatedAdvisory ? 'repeat' : 'advisory' };
+      else if (repeatedAdvisory) continue;
       if (calibrateNewFindings && finding.severity === 'P3') {
         if (suggestions === report.suggestions) suggestions = suggestions.slice();
         suggestions.push({ file: finding.file, line: finding.line, text: `P3: ${finding.title}\n\n${finding.scenario}` });
@@ -373,6 +373,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
       delete finding.disposition;
       delete finding.closure;
       delete finding.withdrawal_citations;
+      delete finding.cappedP1;
     }
   }
   if (session.json && session.json.reviewed_sha !== headSha) reasons.push('sha_mismatch');

@@ -25,6 +25,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     ['large refusal', 'failure'], ['large timeout', 'neutral'], ['large early exit', 'neutral'], ['small timeout', 'neutral'],
     ['legacy full', 'failure'], ['legacy delta', 'failure'], ['capped advisory', 'success'],
     ['capped P0', 'failure'], ['capped prior blocker', 'failure'],
+    ['capped judge-confirmed P0', 'failure'], ['capped missing severity answer', 'neutral'],
   ]) await t.test(kind, async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'calibration-'));
     const store = new Store(':memory:');
@@ -55,6 +56,11 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     const capped = kind.startsWith('capped');
     const priorBlocker = kind === 'capped prior blocker';
     const newP0 = kind === 'capped P0';
+    const confirmedP0 = kind === 'capped judge-confirmed P0';
+    const cappedClaim = { ...finding, confidence: 'high', category: 'data_integrity', priority: 'P1',
+      title: 'Retry deletes accepted records', scenario: 'Retry deletes committed records that were acknowledged to the client.',
+      counterargument_checked: 'The transaction commits the deletes before replay can reconstruct those records.' };
+    const policy = 'New P0 findings include permanent loss of accepted data.';
     const confident = { ...finding, confidence: 'high',
       counterargument_checked: 'The transaction does not restore the saved position.' };
     const priorFindings = priorBlocker
@@ -91,8 +97,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
         ...(delta && { file: 'untouched.mjs', category: 'data_integrity', p0_scope_exception: 'data-loss' }) }] : [
         capped ? { ...confident, priority: 'P1', blocking_impact: 'broken_core_acceptance' } : finding,
         { ...finding, severity: 'P3', title: 'Rename helper' },
-        ...(newP0 ? [{ ...confident, category: 'data_integrity', title: 'Retry deletes accepted records',
-          priority: 'P0' }] : []),
+        ...(newP0 || confirmedP0 ? [{ ...cappedClaim, priority: newP0 ? 'P0' : 'P1' }] : []),
         ...priorFindings.map((prior) => ({ ...prior, status: 'still_open' })),
         ...(kind === 'real blocker' ? [{ ...finding, title: 'Cancellation discards the receipt', confidence: 'high',
           counterargument_checked: 'The transaction commits deletion before checking cancellation.' }] : []),
@@ -117,7 +122,8 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
         priorFindingIds: priorFindings.map(({ id }) => id),
         pr_changed_lines: changedLines,
         ...(kind !== 'small timeout' && { max_time: 1200 }),
-        policy: { revision: mainSha }, review_route: { scope: delta ? 'delta' : 'full', model, thinking: 'medium' },
+        policy: { revision: mainSha, ...(capped && { review_policy_text: policy }) },
+        review_route: { scope: delta ? 'delta' : 'full', model, thinking: 'medium' },
         ...(capped && { verifyPriorOnly: true }),
         ...(!legacy && { finding_calibration: refile || capped ? 2 : 1 }) })),
       writeFile(join(work, 'repo', 'review', 'inspection.json'), JSON.stringify({
@@ -134,17 +140,27 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     const exited = store.executionExited(row, { state: 'exited', exitCode: kind === 'runner failure' ? 1 : 0, durationMs });
     const review = await mirror.result(exited, JSON.parse(exited.execution_exit_json));
     store.publicationIntent(row, review);
+    if (capped) assert.deepEqual(store.findings(row.pr, true).map(({ title }) => title),
+      newP0 ? [cappedClaim.title] : priorBlocker ? ['Prior incomplete write'] : []);
     const verdict = new VerdictService({ mirror: { thresholds: async () => thresholds }, judgeToken: 'fixture-token',
       log: () => {}, judgeImpl: async ({ body }) => {
         if (kind === 'judge unavailable') throw new Error('test outage');
-        const effective = legacy ? ['blocking'] : capped ? ['P2', 'P2', ...(newP0 || priorBlocker ? ['blocking'] : [])]
+        const effective = legacy ? ['blocking'] : capped ? ['blocking', 'P2', ...(newP0 || confirmedP0 || priorBlocker ? ['blocking'] : [])]
           : kind === 'real blocker' ? ['P2', 'blocking'] : ['P2'];
         assert.deepEqual(body.state.finding_resolutions.map(({ severity }) => severity), effective);
         const wireReport = body.state.review_report.replace(/^```json\n|\n```$/gu, '');
         assert.deepEqual(JSON.parse(wireReport).findings.map(({ severity }) => severity), effective);
+        const answers = {};
+        if (capped) {
+          assert.equal(body.state.trusted_policy, policy);
+          assert.deepEqual(Object.keys(body.questions).filter((key) => key.startsWith('capped_p0_')),
+            confirmedP0 ? ['capped_p0_0', 'capped_p0_2'] : ['capped_p0_0']);
+          if (kind !== 'capped missing severity answer') answers.capped_p0_0 = { noul: thresholds.block - 0.01 };
+          if (confirmedP0) answers.capped_p0_2 = { noul: thresholds.block };
+        }
         const blocking = expected === 'failure' ? 0 : 1;
         return { model: thresholds.model, requestId: 'fixture',
-          answers: { blocking_defect: { noul: blocking },
+          answers: { ...answers, blocking_defect: { noul: blocking },
             most_severe: { probabilities: { blocking, non_blocking: 1 - blocking, none: 0 } } } };
       } });
     review.verdict = await verdict.evaluate(review);
@@ -169,13 +185,14 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
       expected === 'success' ? [headSha] : []);
     assert.deepEqual(store.findings(row.pr, true).map(({ title }) => title),
       kind === 'real blocker' ? ['Cancellation discards the receipt'] : legacy ? [finding.title]
-        : newP0 ? ['Retry deletes accepted records'] : priorBlocker ? ['Prior incomplete write'] : []);
+        : newP0 || confirmedP0 ? [cappedClaim.title] : priorBlocker ? ['Prior incomplete write'] : []);
     if (capped) {
       const comment = writes.find(({ body }) => body.event === 'COMMENT').body;
       assert.deepEqual(comment.comments.map(({ body }) => body.split('\n')[1]),
-        newP0 ? ['blocking: Retry deletes accepted records'] : []);
+        newP0 || confirmedP0 ? [`blocking: ${cappedClaim.title}`] : []);
       assert.match(check.output.summary, /\| P2 \| new \| retry\.mjs:1 \| Rename helper \|/u);
-      if (newP0) assert.ok(check.output.summary.includes(`Project Main: triage the new P0 on this exact head (${headSha})`));
+      assert.match(check.output.summary, /\| P2 \| new \| retry\.mjs:1 \| Retry loses saved position \|/u);
+      if (newP0 || confirmedP0) assert.ok(check.output.summary.includes(`Project Main: triage the new P0 on this exact head (${headSha})`));
       else assert.doesNotMatch(check.output.summary, /Project Main: triage/u);
       if (priorBlocker) assert.match(check.output.summary, /\| F1 \| blocking \| still_open \|/u);
     }

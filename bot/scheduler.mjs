@@ -1510,6 +1510,7 @@ export class Scheduler {
     if (review.result.pass && row.reason === 'comment_rereview' && review.sameHeadRereview
       && !this.#unsatisfiedRerequest(row, this.store.latest(row.pr)?.rerequest_watermark)) {
       review.findings = review.findings.filter((finding) => {
+        if (finding.cappedP1 === 'advisory') finding.cappedP1 = 'suggestion';
         if (finding.status !== 'new' || !minorFinding(finding)) return true;
         review.suggestions.push({ file: finding.file, line: finding.line,
           text: `${finding.severity}: ${finding.title}\n\n${finding.scenario}` });
