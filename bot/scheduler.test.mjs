@@ -18,6 +18,7 @@ import { execFileSync } from 'node:child_process';
 import { GitHubApp } from './github-app.mjs';
 import { createWebhookServer } from './server.mjs';
 import { createRunner } from './runner.mjs';
+import { classifyRun } from './transcript.mjs';
 import { GitHubBudget, GitHubBudgetDeferred } from './github-budget.mjs';
 const sha = (letter) => letter.repeat(40);
 const builder = { id: 1003, login: 'builder[bot]' };
@@ -148,7 +149,7 @@ test('signed waivers use the configured human identity and publish a literal dis
   assert.equal(f.store.active(1), undefined);
 });
 
-test('a fresh blocker from changed wiring survives an unchanged waiver and revokes it on cited Git proof', async t => {
+test('a reopened blocker found by a full-file read cannot inherit its old waiver on the next review', async t => {
   const f = await dispositionFixture(t);
   await f.comment(24);
   const old = f.store.active(1);
@@ -156,24 +157,43 @@ test('a fresh blocker from changed wiring survives an unchanged waiver and revok
   f.pr.head.sha = changed;
   const queued = await f.scheduler.enqueue({ pr: 1, head_sha: changed, base_ref: 'main', due: 0, reason: 'synchronize' });
   assert.notEqual(queued.id, old.id);
-  let sources;
-  f.scheduler.mirror.prepare = async (_row, _pr, _prior, _previous, _since, _same, _delta, _baseline, resolveClosures) => {
-    sources = await resolveClosures(f.base);
-    assert.deepEqual(sources.map(({ source }) => source), ['comment:24']);
+  let sources, priors;
+  f.scheduler.mirror.prepare = async (_row, _pr, prior, _previous, _since, _same, _delta, _baseline, resolveClosures) => {
+    sources = resolveClosures ? await resolveClosures(f.base) : [];
+    priors = prior.map((finding) => sources.length ? { ...finding, disposition: 'waived' } : finding);
     return { base_sha: f.base };
   };
-  const citations = { F1: [{ path: 'caller.mjs', lines: '1' }] };
-  f.scheduler.mirror.result = async () => ({ ...verdictReport(f), head_sha: changed, base_sha: f.base,
-    findingClosures: sources, priorFindingIds: ['F1'], priorFindings: f.store.findings(1, true),
-    reopenedClosures: await f.gitMirror.reopenedFindingClosures(changed, f.base, sources, citations),
-    findings: [{ ...f.store.findings(1, true)[0], status: 'still_open',
-      resolution_reason: 'Changed wiring in caller.mjs:1 now bypasses the guard' }] });
-  f.scheduler.verdict.evaluate = async ({ findings }) => ({ decision: findings.some(({ status }) => status !== 'resolved') ? 'block' : 'approve' });
+  f.scheduler.mirror.result = async (row) => {
+    const first = row.id === queued.id;
+    assert.equal(sources.length, first ? 1 : 0);
+    const model = f.scheduler.mirror.reviewModel;
+    const [prior] = priors;
+    const finding = { ...prior, status: 'still_open', scenario: 'Caller now bypasses the guard through its changed wiring',
+      resolution_reason: 'Changed wiring at caller.mjs:1' };
+    const session = { exitKind: 'normal', stopReason: 'stop', servedModel: model, thinkingLevel: 'medium',
+      reportReceipt: { servedModel: model, usage: { totalTokens: 10 } }, modelChanges: [], assistantTurns: [],
+      json: { reviewed_sha: row.head_sha, inputs_sufficient: true, prior_findings_checked: true, findings: [finding], suggestions: [] },
+      toolReads: ['review/diff.patch', 'caller.mjs'].map((path) => ({ toolName: 'read', path })) };
+    const { findings, suggestions, ...result } = classifyRun({ session, exitCode: 0, headSha: row.head_sha,
+      inspectionTargets: { 'caller.mjs': ['caller.mjs'] }, exportedEntries: ['review/diff.patch', 'caller.mjs'],
+      priorFindings: priors });
+    assert.equal(result.pass, true);
+    assert.equal(result.reopenCitations, undefined, 'full-file reads do not produce a ranged reopen proof');
+    return { ...verdictReport(f), head_sha: row.head_sha, base_sha: f.base, priorFindingIds: ['F1'],
+      findingClosures: sources, priorFindings: priors, result, findings, suggestions };
+  };
   await f.scheduler.start(queued);
   f.store.executionExited(f.store.review(queued.id), { state: 'exited', durationMs: 1 });
   await f.scheduler.poll(f.store.review(queued.id));
   assert.equal(f.store.review(queued.id).conclusion, 'failure');
   assert.equal(f.store.findingClosure('comment:24').revocation_head, changed);
+  assert.match(f.checks.at(-1).output.text, /F1 blocking still_open/u);
+  const next = await f.scheduler.enqueue({ pr: 1, head_sha: changed, base_ref: 'main', due: 0, reason: 'synchronize' });
+  assert.notEqual(next.id, queued.id);
+  await f.scheduler.start(next);
+  f.store.executionExited(f.store.review(next.id), { state: 'exited', durationMs: 1 });
+  await f.scheduler.poll(f.store.review(next.id));
+  assert.equal(f.store.review(next.id).conclusion, 'failure');
   assert.match(f.checks.at(-1).output.text, /F1 blocking still_open/u);
 });
 

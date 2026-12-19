@@ -113,9 +113,9 @@ of up to 200 characters. Post it after the current review has settled; if
 posted too early or on a superseded review, post a fresh comment after the
 current one completes. A waiver requests a fresh review, not an approval.
 Reviewers may also withdraw a prior blocker by citing pinned counter-evidence
-that the judge verifies. Both dispositions show in the review. The bot
-reopens the same finding if the cited files change; restoring the old bytes
-does not restore the old disposition.
+that the judge verifies. Both dispositions show in the review. A disposition
+no longer applies if the cited files change or a fresh review reopens the
+finding. Restoring the old bytes does not restore the old disposition.
 
 If the bot loses the first runner for a review, it automatically queues a
 second attempt on the same PR and head, with a new check. If GitHub cannot

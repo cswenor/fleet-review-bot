@@ -1240,20 +1240,31 @@ export class Scheduler {
     const current = new Map((await this.mirror.findingEntries(row.head_sha, baseSha, paths)).map((entry) => [entry.path, entry]));
     // Revoke on the first Git proof, before discussion, export or dispatch can fail.
     return this.store.transaction(() => closures.filter(({ source, entries }) => {
-      const unchanged = entries.every(({ path, head, base }) => current.get(path).head === head && current.get(path).base === base);
+      const unchanged = entries.every(({ path, head, base }) => current.get(path).head === head && current.get(path).base === base)
+        && this.store.isFindingClosureCurrent(source);
       if (!unchanged) this.store.revokeFindingClosure(source, row.head_sha);
-      return unchanged && !this.store.findingClosure(source).revocation_head;
+      return unchanged;
     }));
   }
   #applyFindingClosures(review) {
     const scoped = review.findingClosures;
     delete review.findingClosures;
-    if (!review.result.pass || !review.findings.some(({ status }) => status === 'disposition_unchanged')) return;
+    if (!review.result.pass) return;
     const byId = new Map((scoped ?? []).map((receipt) => [receipt.finding.id, receipt]));
+    // An admitted open finding suspends its old disposition even when the
+    // runner read a small causal file in full instead of using a line selector.
+    for (const { id, status } of review.findings) {
+      const receipt = byId.get(id);
+      if (receipt && status === 'still_open') {
+        const reopens = review.reopenedClosures ??= [];
+        if (!reopens.includes(receipt.source)) reopens.push(receipt.source);
+      }
+    }
+    if (!review.findings.some(({ status }) => status === 'disposition_unchanged')) return;
     review.findings = review.findings.map((fresh) => {
       if (fresh.status !== 'disposition_unchanged') return fresh;
       const receipt = byId.get(fresh.id);
-      if (!receipt || this.store.findingClosure(receipt.source)?.revocation_head !== null) {
+      if (!receipt || !this.store.isFindingClosureCurrent(receipt.source)) {
         return { ...fresh, status: 'still_open' };
       }
       const { finding, source, kind, reason, actor } = receipt;

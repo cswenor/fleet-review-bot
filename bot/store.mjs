@@ -886,8 +886,13 @@ export class Store {
     return Boolean(this.get('SELECT 1 FROM findings WHERE pr=? AND baseline_settled=1 LIMIT 1', pr));
   }
   recordFindingClosure(pr, id, receipt) {
-    return this.run(`INSERT INTO finding_closures(source,pr,finding_id,receipt_json) VALUES(?,?,?,?)
-      ON CONFLICT DO NOTHING`, receipt.source, pr, id, JSON.stringify(receipt)).changes === 1;
+    // The ledger's last review identifies the exact finding revision, not just
+    // the ID. The receipt also preserves its published text and Git evidence.
+    const finding = this.get('SELECT last_review_id FROM findings WHERE pr=? AND finding_id=? AND status<>?',
+      pr, id, 'resolved');
+    return Boolean(finding && this.run(`INSERT INTO finding_closures(source,pr,finding_id,receipt_json) VALUES(?,?,?,?)
+      ON CONFLICT DO NOTHING`, receipt.source, pr, id,
+    JSON.stringify({ ...receipt, finding_revision: finding.last_review_id })).changes === 1);
   }
   findingClosure(source) {
     const row = this.get('SELECT * FROM finding_closures WHERE source=?', source);
@@ -897,8 +902,13 @@ export class Store {
     return this.all('SELECT receipt_json FROM finding_closures WHERE pr=? AND revocation_head IS NULL ORDER BY finding_id', pr)
       .map(({ receipt_json }) => JSON.parse(receipt_json));
   }
+  isFindingClosureCurrent(source) {
+    return Boolean(this.get(`SELECT 1 FROM finding_closures c JOIN findings f ON f.pr=c.pr AND f.finding_id=c.finding_id
+      WHERE c.source=? AND c.revocation_head IS NULL AND f.status<>'resolved'
+        AND f.last_review_id=json_extract(c.receipt_json, '$.finding_revision')`, source));
+  }
   findingClosuresCurrent(review) {
-    const current = (source) => this.findingClosure(source)?.revocation_head === null;
+    const current = (source) => this.isFindingClosureCurrent(source);
     return (review.withdrawalClosures ?? []).every(current)
       && (review.findings ?? []).every(({ closure }) => !closure || current(closure.source));
   }
