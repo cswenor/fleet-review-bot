@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.28
+
+- The Fleet divergence advisory counts only completed, published fresh reviews. Cancelled and in-flight attempts do not count, even if they posted a findings comment (Fleet TASK-615).
+
 ## 0.2.26
 
 - When processing a delayed `/rereview`, the bot accepts a qualifying published review of the current head instead of rescheduling or superseding active work (Fleet TASK-616).

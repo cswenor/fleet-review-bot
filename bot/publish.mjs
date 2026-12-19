@@ -304,7 +304,7 @@ export class Publisher {
       if (!receipt) {
         output ??= this.#checkOutput(review);
         const findingsBody = prose(`${marker}\n${output.summary}\n\n${output.text}`, 65_000);
-        const body = findingsBody + divergenceMarker(this.store, review, 65_000 - findingsBody.length);
+        const body = findingsBody + divergenceMarker(this.store, review.pr, 65_000 - findingsBody.length);
         try {
           receipt = await this.guarded(guard, () => this.github.request('POST', `/repos/${this.github.repo}/pulls/${review.pr}/reviews`, {
             commit_id: review.head_sha, event: 'COMMENT', body, comments }, guard));
