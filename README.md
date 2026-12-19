@@ -287,8 +287,10 @@ Other carry and approval requirements still apply.
 
 After `git rebase --rebase-merges` onto `main`, the bot can carry the prior
 review if the PR patch is unchanged and the preserved two-parent merges
-replay cleanly. Octopus merges (more than two parents) go through fresh
-review instead of carry.
+replay cleanly. If the rebase recreates an octopus merge (more than two
+parents), the bot runs a fresh review instead of carrying the prior one.
+An octopus merge that stays unchanged in already-reviewed history does not
+by itself block carry after a later clean two-parent merge from `main`.
 
 An unchanged-baseline claim must also match the original blocker under that
 finding ID: same file, category, title, and scenario. The cited line may move.
