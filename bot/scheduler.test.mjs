@@ -352,8 +352,9 @@ test('changes to an original secondary citation revoke a waiver before export, e
   assert.deepEqual(f.store.activeFindingClosures(1), []);
 });
 
-for (const validated of [true, false]) test(`withdrawal ${validated ? 'settles only at completion' : 'retains the original blocker'}`, async t => {
-  const f = await dispositionFixture(t);
+for (const outcome of ['changed source', 'missing history', 'not validated']) test(`withdrawal with ${outcome}`, async t => {
+  const validated = outcome !== 'not validated';
+  const f = await dispositionFixture(t, { citation: ' via `review/head/feature.mjs:1`.' });
   const row = f.store.enqueue({ pr: 1, head_sha: f.head, base_ref: 'main', due: 0, reason: 'opened' }, 1007000);
   f.store.update(row.id, { status: 'running', base_sha: f.base, check_run_id: 905 });
   const [original] = f.store.findings(1, true);
@@ -372,6 +373,30 @@ for (const validated of [true, false]) test(`withdrawal ${validated ? 'settles o
   assert.equal(f.store.review(row.id).conclusion, validated ? 'success' : 'failure');
   assert.equal(f.store.activeFindingClosures(1).length, Number(validated));
   assert.equal(f.store.findings(1, true)[0].id, 'F1');
+  if (!validated) return;
+
+  f.git('switch', '--detach', f.head);
+  const unrelated = await f.commit('unrelated.mjs', 'export const unrelated = true;\n');
+  const changed = await f.commit('feature.mjs', 'export const feature = false;\n');
+  const [closure] = f.store.activeFindingClosures(1);
+  assert.deepEqual(await f.gitMirror.findingEntries(changed, f.base, ['guard.mjs', 'caller.mjs']), closure.entries);
+  f.scheduler.mirror.prepare = async (row, _pr, priors, _previous, _since, _same, _delta, _baseline, resolveClosures) => {
+    assert.deepEqual(priors.map(({ id }) => id), ['F1']);
+    assert.deepEqual((await resolveClosures(f.base)).map(({ source }) => source), row.head_sha === unrelated ? [closure.source] : []);
+    return { base_sha: f.base };
+  };
+  for (const head_sha of [unrelated, changed]) {
+    if (head_sha === changed && outcome === 'missing history') {
+      // The persisted evidence is intact, but Git no longer has the old head.
+      f.store.run('UPDATE finding_closures SET receipt_json=? WHERE source=?',
+        JSON.stringify({ ...closure, head_sha: sha('f') }), closure.source);
+    }
+    f.pr.head.sha = head_sha;
+    const queued = await f.scheduler.enqueue({ pr: 1, head_sha, base_ref: 'main', due: 0, reason: 'synchronize' });
+    await f.scheduler.start(queued);
+    assert.equal(f.store.review(queued.id).status, 'running');
+    assert.equal(f.store.findingClosure(closure.source).revocation_head, head_sha === changed ? changed : null);
+  }
 });
 
 const fastRun = (id, name, conclusion = 'success', head_sha = sha('c'), status = 'completed') =>

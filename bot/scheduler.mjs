@@ -31,6 +31,15 @@ const COMMENT_COVERAGE_MARGIN_MS = 30000;
 const CARRY_REASONS = ['synchronize', 'reconcile'];
 const minorFinding = (finding) => ['P2', 'P3'].includes(finding.severity);
 
+function addCitedSourcePaths(paths, { title, scenario, resolution_reason, stock_replacement, counterargument_checked }) {
+  for (const text of [title, scenario, resolution_reason, stock_replacement, counterargument_checked]) {
+    for (const { path } of resolutionCitations(text, { includePrior: true })) {
+      // Original-finding artifacts contain ledger text, not repository source.
+      if (!path.startsWith('review/original/')) paths.add(path.replace(/^review\/(?:symlinks\/)?(?:head|base|prior)\//u, ''));
+    }
+  }
+}
+
 class PriorityDiscoveryUnavailable extends Error {
   constructor(cause) {
     super(cause?.message ?? 'priority_discovery_unavailable', { cause });
@@ -591,14 +600,8 @@ export class Scheduler {
     const origin = this.store.originalFinding(number, finding_id);
     if (!origin) return done('source_unavailable');
     const paths = new Set([finding.file, origin.file]);
-    for (const { title, scenario, resolution_reason, stock_replacement, counterargument_checked } of [origin, finding]) {
-      for (const text of [title, scenario, resolution_reason, stock_replacement, counterargument_checked]) {
-        for (const { path } of resolutionCitations(text, { includePrior: true })) {
-          // Original-finding artifacts contain ledger text, not repository source.
-          if (!path.startsWith('review/original/')) paths.add(path.replace(/^review\/(?:symlinks\/)?(?:head|base|prior)\//u, ''));
-        }
-      }
-    }
+    addCitedSourcePaths(paths, origin);
+    addCitedSourcePaths(paths, finding);
     const entries = await this.mirror.findingEntries(row.head_sha, row.base_sha, [...paths]).catch(() => null);
     if (!entries) return done('source_unavailable');
     const regular = (entry) => /^(?:100644|100755) blob /u.test(entry ?? '');
@@ -1258,15 +1261,46 @@ export class Scheduler {
   }
 
   async #checkFindingClosures(row, baseSha, closures) {
-    const paths = [...new Set(closures.flatMap(({ entries }) => entries.map(({ path }) => path)))];
-    const current = new Map((await this.mirror.findingEntries(row.head_sha, baseSha, paths)).map((entry) => [entry.path, entry]));
-    // Revoke on the first Git proof, before discussion, export or dispatch can fail.
-    return this.store.transaction(() => closures.filter(({ source, entries }) => {
-      const unchanged = entries.every(({ path, head, base }) => current.get(path).head === head && current.get(path).base === base)
-        && this.store.isFindingClosureCurrent(source);
+    const paths = new Set(closures.flatMap(({ entries }) => entries.map(({ path }) => path)));
+    const originalScopes = new Map();
+    for (const { source, kind, head_sha, base_sha, finding, entries } of closures) {
+      if (kind !== 'withdrawn' || (row.head_sha === head_sha && baseSha === base_sha)) continue;
+      const original = this.store.originalFinding(row.pr, finding.id);
+      if (!original) continue;
+      const cited = new Set();
+      addCitedSourcePaths(cited, original);
+      for (const { path } of entries) cited.delete(path);
+      if (!cited.size) continue;
+      originalScopes.set(source, [...cited]);
+      for (const path of cited) paths.add(path);
+    }
+    const current = new Map((await this.mirror.findingEntries(row.head_sha, baseSha, [...paths])).map((entry) => [entry.path, entry]));
+    const matchesCurrent = ({ path, head, base }) => current.get(path).head === head && current.get(path).base === base;
+    // Revoke on the first Git proof, before any historical lookup can fail.
+    const candidates = this.store.transaction(() => closures.filter(({ source, entries }) => {
+      const unchanged = entries.every(matchesCurrent) && this.store.isFindingClosureCurrent(source);
       if (!unchanged) this.store.revokeFindingClosure(source, row.head_sha);
       return unchanged;
     }));
+    const unchanged = [];
+    for (const closure of candidates) {
+      const { source, head_sha, base_sha } = closure;
+      const cited = originalScopes.get(source);
+      if (cited) {
+        // Old PR objects may be gone after a force-push. Re-review rather than
+        // repeatedly failing preparation or carrying an unprovable withdrawal.
+        const prior = await this.mirror.findingEntries(head_sha, base_sha, cited).catch((error) => {
+          if (error.message !== 'Mirror git command failed') throw error;
+          return null;
+        });
+        if (!prior?.every(matchesCurrent)) {
+          this.store.revokeFindingClosure(source, row.head_sha);
+          continue;
+        }
+      }
+      if (this.store.isFindingClosureCurrent(source)) unchanged.push(closure);
+    }
+    return unchanged;
   }
   #applyFindingClosures(review) {
     const scoped = review.findingClosures;

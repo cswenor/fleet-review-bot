@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.34
+
+- Changing source cited by the original finding reopens a reviewer-withdrawn finding even when its primary file and the withdrawal's rebuttal are unchanged (Fleet TASK-606).
+
 ## 0.2.33
 
 - A raw read that selects only a real blank line can now support a citation resolving a prior finding (Fleet TASK-631).
