@@ -5,13 +5,14 @@ import { parseSession, classifyRun } from './transcript.mjs';
 // Sanitized fixtures follow the real JSONL paths documented in transcript.mjs.
 const sha = 'a'.repeat(40);
 const report = { reviewed_sha: sha, inputs_sufficient: true, findings: [], suggestions: [], prior_findings_checked: true };
-function fixture({ result = report, text, fallback = false } = {}) {
+function fixture({ result = report, text, fallback = false,
+  readPaths = ['review/diff.patch', 'review/head/src/example.mjs:1-40'] } = {}) {
   return [
     { type: 'session', version: 3, id: 'review-session' },
     { type: 'model_change', model: 'openai-codex/gpt-6.2-sol', resolvedModelIsFallback: false },
     { type: 'thinking_level_change', thinkingLevel: 'medium', configured: null },
     { type: 'credential_pin', provider: 'openai-codex', hash: '0123456789ab-redacted' },
-    ...['review/diff.patch', 'review/head/src/example.mjs:1-40'].flatMap((path, index) => [
+    ...readPaths.flatMap((path, index) => [
       { type: 'custom', customType: 'tool_execution_start',
         data: { toolCallId: `read-${index}`, toolName: 'read', args: { path } } },
       { type: 'message', message: { role: 'toolResult', toolCallId: `read-${index}`,
@@ -156,33 +157,44 @@ for (const scope of ['full', 'delta']) test(`capped ${scope} review keeps prior 
     file: 'src/example.mjs', line: 4, title: 'Prior exposure', scenario: 'An unauthorized reader sees this record.' };
   const fixed = { ...prior, id: 'F2', status: 'resolved', title: 'Fixed path',
     resolution_reason: 'src/example.mjs:4 closes the old route.' };
+  const headSource = `review/head/${prior.file}`, baseSource = `review/base/${prior.file}`, priorSource = `review/prior/${prior.file}`;
   const p0 = { ...prior, id: null, status: 'new', title: 'New exposure', scenario: 'Every tenant can see the full dataset.',
-    introduced_by_pr: true, p0_scope_exception: 'security', confidence: 'high',
+    introduced_by_pr: true, p0_scope_exception: 'security', confidence: 'high', p0_evidence: headSource,
     counterargument_checked: 'The authorization check only applies to the private route.' };
-  const sameOpenDefect = { ...p0, title: prior.title, scenario: prior.scenario, line: prior.line };
-  const newSiteOfFixedDefect = { ...p0, title: fixed.title, scenario: fixed.scenario, line: 20 };
-  const findings = [prior, fixed, p0, { ...p0 }, sameOpenDefect, newSiteOfFixedDefect,
-    { ...p0, title: 'Uncertain P0', confidence: 'medium' },
-    { ...p0, title: 'Unverified counterargument', counterargument_checked: ' ' },
+  const moved = { ...prior, line: 11 };
+  const duplicateMovedDefect = { ...p0, title: prior.title, scenario: prior.scenario, line: 11 };
+  const ambiguousMovedDefect = { ...duplicateMovedDefect, line: 40 };
+  const newSiteOfFixedDefect = { ...p0, title: fixed.title, scenario: fixed.scenario, line: 20,
+    p0_distinct_from: { F2: `The fixed admin route rejects anonymous requests; the independent bulk route at ${headSource}:20 omits the check.` } };
+  const findings = [moved, fixed, p0, { ...p0 }, duplicateMovedDefect, ambiguousMovedDefect, newSiteOfFixedDefect,
+    { ...p0, title: 'Uncertain blocker', confidence: 'medium', p0_scope_exception: undefined },
     { ...p0, title: 'P1', p0_scope_exception: 'not-p0' },
     { ...p0, title: 'P2', severity: 'P2' }, { ...p0, title: 'P3', severity: 'P3' }];
   const patch = scope === 'delta' ? 'review/delta.patch' : 'review/diff.patch';
   const inspect = inspectionFixture(['src/example.mjs']);
   const extra = { ...inspect, inspectionPatch: patch, exportedEntries: [...inspect.exportedEntries, patch],
-    verifyPriorOnly: true,
+    verifyPriorOnly: true, p0ChangeTargets: inspect.inspectionTargets,
     priorFindings: [prior, { ...fixed, status: 'still_open' }] };
-  const run = (reportFindings, options = {}) => classify(parseSession(fixture({ result: {
-    ...report, findings: reportFindings, suggestions: [{ file: p0.file, line: p0.line, text: 'Advisory observation' }],
-  } }).replace('review/diff.patch', patch)), { ...extra, ...options });
+  const run = (reportFindings, options = {}, readPaths = [...new Set([patch, 'review/diff.patch', `${headSource}:1-40`])]) =>
+    classify(parseSession(fixture({ readPaths, result: {
+      ...report, findings: reportFindings, suggestions: [{ file: p0.file, line: p0.line, text: 'Advisory observation' }],
+    } })), { ...extra, ...options });
   assert.deepEqual(run(findings).findings.map(({ id, line }) => [id, line]),
-    [[prior.id, prior.line], [fixed.id, fixed.line], [null, p0.line], [null, newSiteOfFixedDefect.line]]);
+    [[moved.id, moved.line], [fixed.id, fixed.line], [null, p0.line], [null, newSiteOfFixedDefect.line]]);
+  assert.ok(run([moved, fixed, { ...newSiteOfFixedDefect, p0_distinct_from: {} }]).reasons.includes('p0_evidence_incomplete'));
+  assert.ok(run([moved, fixed, { ...p0, p0_evidence: baseSource }], {}, [patch, 'review/diff.patch', baseSource]).pass);
+  const oldOnly = run([moved, fixed, { ...p0, p0_evidence: priorSource }], {
+    inspectionTargets: { [p0.file]: [priorSource] }, exportedEntries: [...extra.exportedEntries, priorSource],
+  }, [patch, 'review/diff.patch', priorSource]);
+  assert.deepEqual(oldOnly.reasons, ['p0_evidence_incomplete']);
+  if (scope === 'delta') assert.deepEqual(run([moved, fixed, p0], {}, [patch, headSource]).reasons, ['p0_evidence_incomplete']);
   assert.deepEqual(run(findings).suggestions, []);
   assert.ok(run([fixed, p0]).reasons.includes('prior_findings_incomplete'));
   assert.ok(run([prior, { ...fixed, resolution_reason: 'No pinned artifact' }, p0]).reasons.includes('prior_findings_incomplete'));
   assert.ok(run(findings, { headSha: 'b'.repeat(40) }).reasons.includes('sha_mismatch'));
   assert.ok(run(findings, { exportedEntries: [patch] }).reasons.includes('no_source_inspection'));
-  for (const bad of [{ file: 'unread.mjs' }, { introduced_by_pr: false },
-    { p0_scope_exception: undefined }, { p0_scope_exception: 'typo' }]) {
+  for (const bad of [{ file: 'unread.mjs' }, { introduced_by_pr: false }, { confidence: 'medium' },
+    { counterargument_checked: ' ' }, { p0_scope_exception: undefined }, { p0_scope_exception: 'typo' }]) {
     const rejected = run([prior, fixed, { ...p0, ...bad }]);
     assert.equal(rejected.pass, false);
     assert.ok(rejected.reasons.includes('p0_evidence_incomplete'));

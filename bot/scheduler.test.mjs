@@ -79,9 +79,9 @@ test('three distinct published heads pin the cap even on same-head reruns and ch
   ]);
 });
 
-test('reconciliation hands off a capped PR even while another review is active', async t => {
+for (const draft of [false, true]) test(`reconciliation hands off a capped PR once ready (starts draft: ${draft})`, async t => {
   const f = await fixture(t, { mergeLaneEnabled: false });
-  const pr = { number: 1, state: 'open', draft: false,
+  const pr = { number: 1, state: 'open', draft,
     head: { sha: sha('d'), ref: 'feature', repo: { full_name: f.github.repo } }, base: { ref: 'main', sha: sha('a') } };
   f.github.request = async () => pr;
   f.github.paginate = async path => path.endsWith('/pulls?state=open') ? [pr] : [];
@@ -101,12 +101,20 @@ test('reconciliation hands off a capped PR even while another review is active',
     f.store.run(`INSERT INTO reviews (pr,head_sha,base_ref,status,result_json) VALUES (1,?,'main','completed',?)`,
       sha(letter), JSON.stringify({ result: { pass: true }, verdict: { decision: 'block' } }));
     await f.scheduler.reconcile();
-    assert.equal(notices.length, letter === 'c' ? 1 : 0);
+    assert.equal(notices.length, !draft && letter === 'c' ? 1 : 0);
+  }
+  if (draft) {
+    pr.draft = false;
+    f.store.receiveDelivery('ready', 'pull_request', minimalPayload({
+      action: 'ready_for_review', repository: { full_name: f.github.repo }, pull_request: pr,
+    }), f.scheduler.now());
+    await f.scheduler.processDelivery('ready');
+    await f.scheduler.reconcile();
   }
   await f.scheduler.reconcile();
   assert.equal(notices.length, 1);
   assert.match(notices[0].body, /Project Main: please take over/u);
-  assert.notEqual(f.store.active(1), undefined);
+  assert.equal(f.store.active(1)?.head_sha, sha('d'));
   assert.equal(f.store.get('SELECT COUNT(*) AS n FROM approvals').n, 0);
 });
 

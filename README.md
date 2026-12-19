@@ -271,9 +271,11 @@ Other carry and approval requirements still apply.
 
 After three substantive rounds on distinct reviewed heads of a still-open PR,
 the bot asks project Main to take over in the PR conversation. Subsequent fresh
-reviews, even same-head reruns or reviews after a rebase, verify prior findings and only report
-genuinely new, high-confidence P0 security, data-loss, or outage findings supported
-by the pinned sources. Failed or incomplete reviews and carried results do not
+reviews, including same-head reruns and rebases, verify prior findings and only
+report genuinely new, high-confidence P0 security, data-loss, or outage findings
+supported by the pinned current PR change. A draft can reach the cap, but the
+bot delivers the handoff after the PR is marked ready, even without a new head.
+Failed or incomplete reviews and carried results do not
 advance the round count. The cap does not settle blockers, approve a PR, or
 change shadow reviews. The `codex-review` check summary also shows when the cap
 is reached. If GitHub does not confirm the PR comment, the bot looks for the

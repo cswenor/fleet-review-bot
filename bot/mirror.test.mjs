@@ -54,7 +54,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
         { ...finding, severity: 'P3', title: 'Rename helper' },
         ...(['real blocker', 'capped P0', 'capped unclassified'].includes(kind) ? [{ ...finding, title: 'Cancellation discards the receipt', confidence: 'high',
           counterargument_checked: 'The transaction commits deletion before checking cancellation.',
-          ...(kind === 'capped P0' && { p0_scope_exception: 'data-loss', introduced_by_pr: true }) }] : []),
+          ...(kind === 'capped P0' && { p0_scope_exception: 'data-loss', introduced_by_pr: true, p0_evidence: source }) }] : []),
       ] };
     const events = [
       { type: 'model_change', model }, { type: 'thinking_level_change', thinkingLevel: 'medium' },
@@ -77,6 +77,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
         ...(!legacy && { finding_calibration: 1 }), ...(kind.startsWith('capped') && { verifyPriorOnly: true }) })),
       writeFile(join(work, 'repo', 'review', 'inspection.json'), JSON.stringify({
         inspectionPatch: patch, inspectionTargets: { [file]: [source] }, exportedEntries: [patch, source],
+        ...(kind.startsWith('capped') && { p0ChangeTargets: { [file]: [source] } }),
       })),
       writeFile(join(work, 'repo', 'review', 'pr.json'), JSON.stringify({ title: 'Fix retry' })),
       writeFile(join(work, 'repo', 'review', 'prior-findings.json'), JSON.stringify({ findings: [], replies: [] })),
@@ -439,7 +440,22 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal((await mirror.prepare({ ...sameHead, head_sha: rewritten, run_id: 'fresh-rating-baseline' },
     pr, [], ratingPrior, null, null, true)).review_route.scope, 'full');
   assert.equal(await mirror.carry(sameHead, ratingPrior, pr), null, 'even same-head proof may not reuse a fresh rating');
-  git('switch', '-q', 'rebased');
+  await t.test('capped delta exports, but cannot cite, prior-only bytes for a new P0', async () => {
+    git('switch', '-qc', 'capped-deletion', current);
+    await writeFile(join(source, 'temporary.txt'), 'prior-only source\n');
+    const beforeDeletion = commit('Add temporary source');
+    git('rm', 'temporary.txt', 'baseline.txt');
+    const afterDeletion = commit('Remove temporary source and baseline file');
+    const capped = await mirror.prepare({ ...sameHead, head_sha: afterDeletion, run_id: 'capped-deletion' },
+      pr, [], { ...original, head_sha: beforeDeletion }, null, null, true, false, { verifyPriorOnly: true });
+    assert.equal(capped.review_route.scope, 'delta');
+    const dir = join(root, 'work', 'capped-deletion', 'repo', 'review');
+    const inspection = JSON.parse(await readFile(join(dir, 'inspection.json'), 'utf8'));
+    assert.equal(await readFile(join(dir, 'prior', 'temporary.txt'), 'utf8'), 'prior-only source\n');
+    assert.deepEqual(inspection.inspectionTargets['temporary.txt'], ['review/prior/temporary.txt']);
+    assert.equal(Object.hasOwn(inspection.p0ChangeTargets, 'temporary.txt'), false);
+    assert.deepEqual(inspection.p0ChangeTargets['baseline.txt'], ['review/base/baseline.txt']);
+  });
 
   git('switch', '-q', 'main');
   git('-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'commit', '--allow-empty', '-qm', 'Same main tree');

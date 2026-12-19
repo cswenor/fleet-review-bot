@@ -13,7 +13,16 @@ unambiguous P0 security, data-loss, or outage defect you encounter while verifyi
 Do not refile a prior defect under a new ID, even if its location moved. For a new P0,
 read its pinned source, explain the immediate impact and how this PR introduces, exposes,
 or worsens the defect, set \`introduced_by_pr: true\`, and include the high-confidence
-counterargument evidence. Add \`"p0_scope_exception":"security|data-loss|outage"\`
+counterargument evidence. Read \`review/diff.patch\` even in delta mode before
+reporting a new P0. Read the current-head source or exact base-side source for
+a deletion or replacement, and name that read's path in \`p0_evidence\`.
+Prior or original snapshots are only for verifying prior IDs.
+For a P0 with the same defect description as a prior blocker, only report a new
+ID if you can explain what makes it independent or how a demonstrated fix was
+reintroduced. Key \`p0_distinct_from\` by each matching prior ID, explaining the
+distinction and citing \`p0_evidence\` as \`path:line\`. Otherwise keep a still-open
+blocker on its existing ID.
+Add \`"p0_scope_exception":"security|data-loss|outage"\`
 with exactly one of these values, even on a changed path or in a full review.
 If you include a high-confidence new blocking claim that does not meet the P0 bar,
 explicitly label it \`"p0_scope_exception":"not-p0"\` so it can be omitted from publication.
@@ -68,7 +77,7 @@ ${reviewPolicy}
 
 End with exactly one fenced json block, using this schema:
 \`\`\`json
-{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","confidence":"high|medium","counterargument_checked":"","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved","resolution_reason":"","stock_replacement":"required for simplicity","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"${verifyPriorOnly ? ',"p0_scope_exception":"security|data-loss|outage|not-p0 (required for high-confidence new blocking claims)"' : ''}}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
+{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","confidence":"high|medium","counterargument_checked":"","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved","resolution_reason":"","stock_replacement":"required for simplicity","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"${verifyPriorOnly ? ',"p0_scope_exception":"security|data-loss|outage|not-p0 (required for high-confidence new blocking claims)","p0_evidence":"exact current-change artifact path for a new P0","p0_distinct_from":{"F1":"evidence of distinctness when the description matches a prior blocker"}' : ''}}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
 \`\`\`
 Report contract; a report that breaks it cannot pass review:
 - For a new blocking claim, record \`confidence\` in the evidence (not the impact) and

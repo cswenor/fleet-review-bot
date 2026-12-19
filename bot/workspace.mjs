@@ -328,7 +328,12 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     if (entry.isDirectory()) exportedEntries.add(`${path}/`);
   });
   exportedEntries.add('review/inspection.json');
-  await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets, exportedEntries: [...exportedEntries].sort() }, null, 2));
+  const p0ChangeTargets = verifyPriorOnly ? Object.fromEntries([...paths].map((path) => [path,
+    allTargets[path].filter((target) => target === path || target === `review/head/${path}` || target === `review/base/${path}`
+      || target === `review/symlinks/head/${path}` || target === `review/symlinks/base/${path}`),
+  ])) : undefined;
+  await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets, p0ChangeTargets,
+    exportedEntries: [...exportedEntries].sort() }, null, 2));
   return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries,
     originalArtifactIds, unknownOriginalSourceIds, delta };
 }
