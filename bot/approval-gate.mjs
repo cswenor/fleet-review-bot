@@ -222,14 +222,17 @@ export class ApprovalGate {
       this.store?.run('UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
         receipt.id, pending ? null : conclusion, this.github.appId, this.github.repo, sha);
     } catch (error) {
-      if (error.code === 'github_budget_deferred' && githubPriority() === 'presentation'
+      const presentation = githubPriority() === 'presentation';
+      if (error.code === 'github_budget_deferred' && (presentation || (receiptOnly && existing))
         && githubRequestNotDispatched(error, method, path)) {
-        // An unsent receipt-only write must not force a higher-priority read later.
+        // A proven-unsent revocation can retry the same PATCH from reserve,
+        // even after restart and while ordinary check lookup is still blocked.
         if (existing) this.store?.run(
           'UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
           existing.id, ['success', 'failure'].includes(existing.conclusion) ? existing.conclusion : null,
           this.github.appId, this.github.repo, sha);
-        return false;
+        if (presentation) return false;
+        throw error;
       }
       if (invalidated) this.checks.set(sha, undefined); // Reconcile an ambiguous write by reading.
       throw error;

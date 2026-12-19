@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from './store.mjs';
-import { GitHubBudget, githubPriority } from './github-budget.mjs';
+import { GitHubBudget, githubPriority, withGitHubPriority } from './github-budget.mjs';
 import { GitHubApp } from './github-app.mjs';
 import { Publisher } from './publish.mjs';
 import { Scheduler } from './scheduler.mjs';
@@ -346,6 +346,53 @@ test('refusal uses the receipt reserve for known source and queue checks before 
   assert.equal(result(f, group).conclusion, 'failure');
   assert.equal(budget.snapshot().revocationReserve.used, 2);
 });
+
+for (const restart of [false, true]) {
+  test(`refusal can reuse a proven-unsent denial receipt after reserve recovers${restart ? ' and the gate restarts' : ''}`, async (t) => {
+    const f = fixture();
+    const source = sha('a');
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    let gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    await gate.reconcile();
+    const { id } = result(f, source);
+    assert.equal(result(f, source).conclusion, 'success');
+
+    const budget = new GitHubBudget({ store, scope: 'refusal-retry', now: f.gate.now,
+      limits: { presentation: { charge: 1 }, review: { charge: 1 }, merge: { charge: 3 } }, revocationReserve: 1 });
+    budget.settle(budget.reserve('review'), { status: 200 });
+    budget.settle(budget.reserve('review', true), { status: 200 });
+    f.advance(60_000);
+    // Keep an ordinary charge in a later bucket so only the reserve frees up.
+    budget.settle(budget.reserve('merge'), { status: 200 });
+
+    const operations = [];
+    const request = f.github.request;
+    const app = new GitHubApp({ appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+      privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      fetchImpl: async (url, { method, body }) => {
+        const path = new URL(url).pathname;
+        operations.push([method, path]);
+        return Response.json(await request(method, path, JSON.parse(body)));
+      } });
+    app.cachedToken = { token: 'fixture-token', expiresAt: f.gate.now() + 4_000_000 };
+    f.github.request = app.request.bind(app);
+    f.github.paginate = app.paginate.bind(app);
+
+    const revoke = () => withGitHubPriority('review', () => gate.revokeRefusedHead(source));
+    await assert.rejects(revoke(), /could not be fully revoked/u);
+    assert.deepEqual(operations, [], 'neither pool admitted the denial');
+    assert.equal(result(f, source).conclusion, 'success');
+    if (restart) gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+
+    f.advance(60 * 60_000);
+    assert.throws(() => budget.reserve('review'), { code: 'github_budget_deferred' });
+    await revoke();
+    assert.deepEqual(operations, [['PATCH', `${root}/check-runs/${id}`]]);
+    assert.equal(result(f, source).conclusion, 'failure');
+    assert.equal(budget.snapshot().revocationReserve.used, 1);
+  });
+}
 
 test('App approval cannot authorize unsupported base branches or their synthetic heads', async () => {
   const member = pr(1);
