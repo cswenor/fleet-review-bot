@@ -108,8 +108,10 @@ export function parseSession(jsonlText, conflictPatch) {
       if (started && message.toolName === started.toolName && message.isError === false) {
         const range = verifiedConflictRange(started, message.content, patch);
         const displayed = started.toolName === 'read' && !started.unpinned ? displayedReadRanges(message) : [];
+        const rawSourceLines = displayed.length && message.details.raw ? message.details.totalLines : undefined;
         session.toolReads.push({ ...started, toolCallId: message.toolCallId,
-          ...(range && { conflictRange: range }), ...(displayed.length > 0 && { displayed }) });
+          ...(range && { conflictRange: range }), ...(displayed.length > 0 && { displayed }),
+          ...(Number.isSafeInteger(rawSourceLines) && { rawSourceLines }) });
       }
     }
     if (entry.type === 'custom' && entry.customType === 'provider_refusal' && entry.data) {
@@ -411,8 +413,8 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const entries = exportedEntries instanceof Set ? exportedEntries : new Set(exportedEntries);
   const changedTargets = Object.values(inspectionTargets).flat().filter((target) => entries.has(target));
   const reads = session.toolReads.filter((read) => read.toolName === 'read' && typeof read.path === 'string')
-    .map(({ path, unpinned, conflictRange, displayed }) => ({
-      path: path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''), unpinned, conflictRange, displayed,
+    .map(({ path, unpinned, conflictRange, displayed, rawSourceLines }) => ({
+      path: path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''), unpinned, conflictRange, displayed, rawSourceLines,
     }));
   const inspected = (target) => entries.has(target) && reads.some(({ path }) => path === target
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
@@ -430,8 +432,17 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const displayedLines = (target, lines) => {
     const cited = readRanges(`:${lines}`);
     if (cited.length !== lines.split(',').length) return false;
-    const shown = reads.flatMap(({ path, displayed }) => displayed && readTarget(path) === target ? displayed : [])
-      .sort(([a], [b]) => a - b);
+    const shown = [];
+    for (const { path, displayed, rawSourceLines } of reads) {
+      if (!displayed || readTarget(path) !== target) continue;
+      // A whole-file raw row map can include a sentinel after the final LF.
+      const limit = path === `${target}:raw` ? rawSourceLines ?? Infinity : Infinity;
+      for (const range of displayed) {
+        const [first, last] = range;
+        if (first <= limit) shown.push(last <= limit ? range : [first, limit]);
+      }
+    }
+    shown.sort(([a], [b]) => a - b);
     return cited.every(([first, last]) => {
       for (const [start, end] of shown) {
         if (start > first) break;

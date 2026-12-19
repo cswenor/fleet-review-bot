@@ -421,16 +421,17 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
   const head = `review/head/${file}`;
   const base = `review/base/${file}`;
   const other = 'review/head/.omp/skills/fleet/references/review-and-publication.md';
-  const check = ({ cite = file, path = head, rows = [1, 2, 3, 4, 5, 6, 7], raw = false, meta,
-    totalLines = 7, preview, ...args } = {}) => {
+  const check = ({ cite = file, lines = '3-6', path = head, rows = [1, 2, 3, 4, 5, 6, 7], raw = false, meta,
+    totalLines = 7, preview,
+    text = 'Use the local review guard only after an accepted session.\nCheck CI.\nObtain Main GO.\nDo not use the guard for exempt PRs.',
+    ...args } = {}) => {
     const finding = { id: 'F1', severity: 'blocking', category: 'contract', file, line: 3,
       title: 'Manual publication rejects policy-approved PRs without a local review session',
       scenario: 'Publication routes without a local reviewer still invoke the guard.',
-      status: 'resolved', resolution_reason: `The guard is now limited to local sessions at \`${cite}:3-6\`.` };
+      status: 'resolved', resolution_reason: `The guard is now limited to local sessions at \`${cite}:${lines}\`.` };
     return classify(parseSession(rewriteFixture((entries) => {
       entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args = { path, ...args };
       const { message } = entries.find((entry) => entry.message?.toolCallId === 'read-1');
-      const text = 'Use the local review guard only after an accepted session.\nCheck CI.\nObtain Main GO.\nDo not use the guard for exempt PRs.';
       message.details = { displayContent: { text, lineNumbers: rows }, raw, totalLines, meta };
       if (raw || preview) message.content = [{ type: 'text', text: preview ?? text }];
     }, { result: { ...report, findings: [finding] } })), {
@@ -442,6 +443,11 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
   assert.deepEqual(check().reasons, []);
   const rawRead = { cite: head, path: `${head}:3-6:raw`, rows: [3, 4, 5, 6], raw: true };
   assert.deepEqual(check(rawRead).reasons, []);
+  assert.deepEqual(check({ ...rawRead, text: 'Check CI.\nObtain Main GO.\nUse the guard here.\n' }).reasons, []);
+  const wholeRawRead = { cite: head, path: `${head}:raw`, raw: true, rows: [1, 2, 3], totalLines: 2,
+    text: 'Use the local review guard only after an accepted session.\n\n' };
+  assert.deepEqual(check({ ...wholeRawRead, lines: '2' }).reasons, [], 'last source line is blank but real');
+  assert.deepEqual(check({ ...wholeRawRead, lines: '3' }).reasons, ['prior_findings_incomplete'], 'past EOF');
   for (const input of [{ rows: [] }, { rows: [1, 2, 3, null, null, 6, 7] }, { rows: [1, 2, 3, 4, 5] },
     { path: other }, { path: base }, { rev: 'HEAD' }, { cite: head, path: other },
     { ...rawRead, preview: 'A preview of the source.\n\n[File not scanned to EOF]' },
