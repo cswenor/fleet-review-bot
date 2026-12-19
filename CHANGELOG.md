@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.34
 
 - When the review provider refuses a review, older approvals for that PR and commit no longer satisfy the bot's merge gates. A fresh full review and a new App approval are required (Fleet TASK-566).
 
