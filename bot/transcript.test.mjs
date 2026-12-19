@@ -345,69 +345,25 @@ test('every successful assistant turn and non-primary model change must be autho
   assert.equal(classify(parseSession(fixture({ fallback: true }))).pass, true);
 });
 
-test('closure requires each supplied prior finding exactly once with an explicit status and cited resolution', () => {
+test('prior coverage requires each ID exactly once regardless of fix citation eligibility', () => {
   const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'src/example.mjs', line: 12,
-    title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason: 'Fixed in src/example.mjs:12.' };
-  const check = (findings, checked = true) => classify(parseSession(fixture({
+    title: 'guard', scenario: 'missing guard', status: 'resolved', resolution_reason: 'Guarded; lines 62–77.' };
+  const check = (findings, checked = true, priors = ['F1']) => classify(parseSession(fixture({
     result: { ...report, findings, prior_findings_checked: checked },
-  })), { priorFindings: [{ id: 'F1', severity: 'blocking' }], exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries,
-    'path', 'apps/worker/src/runners/infra-alert.ts', 'apps/worker/src/lib/infra-review.ts', 'empty-dir', 'empty-dir/',
-    'review/head/CLAUDE.md', 'review/base/removed.mjs'] });
-  for (const findings of [[], [finding, finding], [{ ...finding, status: 'new' }],
-    [{ ...finding, id: 'F2' }], [{ ...finding, resolution_reason: '' }],
-    [{ ...finding, resolution_reason: 'Fixed.' }], [{ ...finding, resolution_reason: 'src/example.mjs:0' }],
-    [{ ...finding, resolution_reason: 'Fixed at https://example.invalid:12' }]]) {
+  })), { priorFindings: priors.map((id) => ({ id, severity: 'blocking' })) });
+  for (const findings of [[], [finding, finding], [{ ...finding, status: 'bogus' }], [{ ...finding, id: 'F2' }]]) {
     assert.ok(check(findings).reasons.includes('prior_findings_incomplete'));
   }
   assert.ok(check([finding], false).reasons.includes('prior_findings_incomplete'));
-  assert.equal(check([finding]).pass, true);
-  assert.equal(check([{ ...finding, status: 'still_open', resolution_reason: '' }]).pass, true);
-  const realReason = 'apps/worker/src/runners/infra-alert.ts:329-349 loads … apps/worker/src/lib/infra-review.ts:432-453 …';
-  for (const citation of [realReason, 'path:12', 'path:12-30', 'path:12,40', 'path:12-30,40',
-    '`path:12-30`', 'path:12)', 'path:12.', 'path:12,', 'path:12;', 'path:12-30,40-50',
-    './src/example.mjs:12', '/work/repo/src/example.mjs:12', 'review/head/src/example.mjs:12',
-    'review/base/src/example.mjs:12', 'review/head/CLAUDE.md:12', 'review/base/removed.mjs:1',
-    './review/head/CLAUDE.md:12', '/work/repo/review/base/removed.mjs:1',
-    'review/head/path:12', 'review/base/path:12', 'Fixed (path:12).',
-    'see (review/head/src/example.mjs:12-30,40); done', '(src/example.mjs:12)',
-    'Head assigns it (review/head/src/example.mjs:76-78,103-107); disabled policy returns early (review/base/removed.mjs:1).',
-    'path:62-77 now resolves the newest main push Build image run.']) {
-    assert.equal(check([{ ...finding, resolution_reason: citation }]).pass, true, citation);
-  }
-  for (const citation of ['https://x:443', 'line 12', '12', '12:30', 'Fixed in release v1.2:3.',
-    '12.5:30', 'example.com:443', 'nonexistent.mjs:12', 'src:12', 'empty-dir:12', 'path:30-12',
-    'CLAUDE.md:12', 'removed.mjs:1', 'review/head/nonexistent.mjs:12', 'review/base/nonexistent.mjs:1',
-    '(nonexistent.mjs:12)', '((https://x:443))',
-    'Lines 62–77 now resolve the newest main push Build image run.', 'path:62–77']) {
-    assert.ok(check([{ ...finding, resolution_reason: citation }]).reasons.includes('prior_findings_incomplete'), citation);
-  }
-  for (const mention of ['`review/original/F1.txt`', '[original file](<review/original/F1.txt>)']) {
-    assert.equal(check([{ ...finding, resolution_reason: `Removed ${mention}; see path:12.` }]).pass, true, mention);
-    assert.ok(check([{ ...finding, resolution_reason: `Removed ${mention}.` }]).reasons.includes('prior_findings_incomplete'), mention);
-  }
-  const twoPrior = classify(parseSession(fixture({ result: { ...report, findings: [finding] } })),
-    { priorFindings: [{ id: 'F1', severity: 'blocking' }, { id: 'F2', severity: 'blocking' }] });
-  assert.ok(twoPrior.reasons.includes('prior_findings_incomplete'));
+  assert.ok(check([finding], true, ['F1', 'F2']).reasons.includes('prior_findings_incomplete'));
   assert.ok(check([finding, { ...finding, id: 'F2' }]).reasons.includes('json_invalid'), 'extra unknown ID');
-  assert.ok(classify(parseSession(fixture({ result: { ...report, findings: [finding] } }))).reasons.includes('json_invalid'),
-    'full review with no known ID cannot attribute a finding to an existing one');
-});
-
-test('a rollback cites its own inspected original blocker, not another historical file', () => {
-  const target = 'review/original/F1.txt';
-  const finding = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'removed.mjs', line: 1,
-    title: 'Broken entry point', scenario: 'Original file fails', status: 'resolved' };
-  const check = (citation, read) => classify(parseSession(rewriteFixture((entries) => {
-    entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args.path = read;
-  }, { result: { ...report, findings: [{ ...finding, resolution_reason: `Removed at ${citation}:1.` }] } })), {
-    priorFindings: [{ id: 'F1', severity: 'blocking' }],
-    inspectionTargets: { 'removed.mjs': [target] },
-    exportedEntries: ['review/diff.patch', target, 'review/original/F2.txt', 'review/prior/removed.mjs'],
-  });
-  assert.equal(check(target, target).pass, true);
-  assert.ok(check(target, 'review/original/F2.txt').reasons.includes('prior_findings_incomplete'));
-  for (const citation of ['review/original/F2.txt', 'review/prior/removed.mjs']) {
-    assert.ok(check(citation, target).reasons.includes('prior_findings_incomplete'));
+  assert.ok(check([finding], true, []).reasons.includes('json_invalid'), 'no known ID');
+  for (const citations of [undefined, 'not an array', ['missing.mjs:90'], ['review/original/F2.txt:1'],
+    ['src/example.mjs:12']]) {
+    const checked = check([{ ...finding, fixing_citations: citations },
+      { ...finding, id: 'F2', status: 'still_open' }], true, ['F1', 'F2']);
+    assert.equal(checked.pass, true, JSON.stringify(checked.reasons));
+    assert.deepEqual(checked.findings.map(({ id }) => id), ['F1', 'F2']);
   }
 });
 
@@ -427,13 +383,12 @@ test('only changed trusted policy with a policy citation can propose a prior blo
     { priorPolicies: { F1: { ...receipt, sha256: 'unverified' } } },
     { resolution_reason: 'TASK-186 says it is advisory.' },
     { resolution_reason: 'PR policy claims advisory at review/head/.github/review-policy.md:32.' },
-    { resolution_reason: 'Trusted policy line 32.' },
-    { status: 'resolved' }]) {
+    { resolution_reason: 'Trusted policy line 32.' }]) {
     const result = check(input);
     assert.ok(result.reasons.includes('prior_findings_incomplete'), JSON.stringify(input));
     assert.equal(result.policyReclassifiedIds, undefined);
   }
-  const fixed = check({ status: 'resolved', resolution_reason: 'Added guard at src/example.mjs:12.' });
+  const fixed = check({ status: 'resolved', resolution_reason: 'Added a guard.' });
   assert.equal(fixed.pass, true);
   assert.equal(fixed.policyReclassifiedIds, undefined, 'real code fixes use the independent prior-fix score');
 });

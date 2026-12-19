@@ -237,9 +237,12 @@ Only unresolved P0/P1 findings hold a new bot approval. Require a supported
 trigger, observable consequence, violated requirement or boundary, and exact
 file/line evidence. Re-review must account for each prior blocker. For each
 proposed fix, the independent reviewer should inspect the affected artifact
-(code, documentation, specification, or configuration) and cite the change.
-The judge evaluates whether the review gives a concrete, cited explanation of
-how that change addresses the blocker; it does not inspect the artifact itself.
+(code, documentation, specification, or configuration) and report
+the exact locations in `fixing_citations` (for example `["docs/spec.md:62-68"]`).
+The judge checks each proposed fix against the cited lines from the pinned PR
+head. For a whole-file deletion it can use the prior artifact and verified
+absence from the head. Missing or invalid evidence keeps that blocker open
+without discarding valid proposals for other findings.
 
 **Known limitation (Fleet TASK-332):** Fix validation uses the latest
 description under a finding ID. If a re-review reused the ID for a different
@@ -256,10 +259,9 @@ trusted policy prevents baseline settlement but does not stop evaluation of prop
 A repair to the review-policy artifact can fix a defect in that artifact.
 Changing whether the same defect counts as blocking is instead a downgrade,
 which normally requires a trusted policy citation and separate judge validation against
-the trusted diff. The source reviewer and judge distinguish fixes from downgrades;
-the bot does not verify the cited artifact's line contents. A PR's own policy
-edits are not trusted evidence for a downgrade. A judge-validated downgrade
-settles a blocker only if the claim and current finding match the original
+the trusted diff. A PR's own policy edits are not trusted evidence for a
+downgrade. A judge-validated downgrade settles a blocker only if the claim
+and current finding match the original
 file, category, title and failure scenario. The line may move. Missing or
 conflicting origin evidence keeps the finding open and blocking. This check
 does not change previously completed results. P2/P3 are visible in reviews

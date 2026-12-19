@@ -190,14 +190,9 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
       baselineIds.push(id);
       return true;
     }
-    if (finding?.status === 'resolved') {
-      for (const { path } of resolutionCitations(finding.resolution_reason)) {
-        if (path.startsWith('review/original/')) {
-          if (path === `review/original/${id}.txt` && inspected(path)) return true;
-        } else if (files.has(path) || files.has(path.replace(/^review\/(?:head|base)\//u, ''))) return true;
-      }
-      return false;
-    }
+    // An ordinary fix proposal accounts for this ID. Pinned citation evidence
+    // is checked separately before its judge question can authorize settlement.
+    if (finding?.status === 'resolved') return true;
     if (finding?.status !== 'still_open') return false;
     if (severity !== 'blocking' || finding.severity === 'blocking') return true;
     const receipt = priorPolicies[id];

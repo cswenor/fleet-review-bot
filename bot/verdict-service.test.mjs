@@ -14,7 +14,10 @@ function fixture({ model = 'jev-1.13.0', failure = false } = {}) {
   const calls = [], logs = [];
   const service = new VerdictService({ token: 'fixture-token', judgeToken: 'fixture-judge-token',
     log: (event) => logs.push(event),
-    mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }) },
+    mirror: { thresholds: async () => ({ ...thresholds, source: 'main@' + sha }),
+      fixEvidence: async (review, ids) => Object.fromEntries(review.findings
+        .filter(({ id, fixing_citations }) => ids.includes(id) && fixing_citations)
+        .map(({ id, fixing_citations: [path] }) => [id, { excerpts: [{ path, text: 'Guarded source.' }] }])) },
     judgeImpl: async (request) => { calls.push(request); if (failure) throw new Error('Failure with fixture-judge-token');
       return { model, answers, requestId: 'receipt', latencyMs: 12, usage: { input_tokens: 10 } }; } });
   const review = { result: { pass: true }, policy: { revision: sha }, reportText: 'No findings.',
@@ -135,13 +138,11 @@ test('a cited specification fix can settle its prior blocker without settling an
   f.review.priorFindings = [{ id: 'F4', severity: 'P3' }, { id: 'F5', severity: 'blocking' }];
   f.review.findings = [{ id: 'F4', severity: 'P3', status: 'still_open' },
     { id: 'F5', severity: 'blocking', status: 'resolved',
-      resolution_reason: 'docs/spec.md:4 now requires a recorded receipt before retrying an ambiguous request.' }];
+      fixing_citations: ['docs/spec.md:4'], resolution_reason: 'The spec now requires a receipt before retrying.' }];
   let confidence = 0.03;
   f.service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map((finding) => finding.id), ['F5']);
-    assert.match(body.questions.prior_resolved_F5.instructions, /concrete, cited explanation of how the change addresses the prior finding/u);
-    assert.match(body.questions.prior_resolved_F5.instructions, /whether the same defect counts as blocking is not a fix/u);
-    assert.equal(body.state.code_fix_evidence, undefined);
+    assert.deepEqual(body.state.prior_fix_evidence.F5.excerpts, [{ path: 'docs/spec.md:4', text: 'Guarded source.' }]);
     assert.equal(body.state.removal_diffs, undefined);
     return { model: 'jev-1.13.0', answers: { ...answers, prior_resolved_F5: { noul: confidence } } };
   };
@@ -159,7 +160,7 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
   review.priorFindings = ['F1', 'F2', 'F3'].map((id) => ({ id, severity: 'blocking' }));
   review.findings = [{ id: 'F1', severity: 'P2', status: 'still_open', resolution_reason: '.github/review-policy.md:32' },
     { id: 'F2', severity: 'P3', status: 'still_open', resolution_reason: '.github/review-policy.md:19' },
-    { id: 'F3', severity: 'blocking', status: 'resolved', resolution_reason: 'Fixed in a.mjs:4' }];
+    { id: 'F3', severity: 'blocking', status: 'resolved', fixing_citations: ['a.mjs:4'], resolution_reason: 'Fixed in a.mjs:4' }];
   review.result.policyReclassifiedIds = ['F1', 'F2'];
   const relevant = '-Any wrapper blocks\n+Only supported-path defects block';
   const unrelated = '-Style notes\n+Style guidance';
@@ -215,7 +216,7 @@ test('fresh advisory ratings require a valid verdict but only verified fixes set
     const { service, review } = fixture();
     review.priorFindings = store.findings(1, true);
     review.findings = [{ ...blockers[0], severity: 'P2', status: 'still_open' },
-    { ...blockers[1], status: 'resolved', resolution_reason: 'Guarded at a.mjs:4.' }];
+    { ...blockers[1], status: 'resolved', fixing_citations: ['a.mjs:4'], resolution_reason: 'Guarded at a.mjs:4.' }];
     review.result.policyReclassifiedIds = review.result.freshPolicyReclassifiedIds = [blockers[0].id];
     service.judgeImpl = async ({ body }) => {
       assert.deepEqual(Object.keys(body.questions), ['blocking_defect', 'most_severe', 'prior_resolved_F2']);
@@ -315,14 +316,15 @@ test('a blocked round settles only the verified fixes and keeps them settled on 
   const current = store.update(queue().id, { status: 'running' });
   review.priorFindings = store.findings(1, true);
   review.findings = original.map((finding, i) => ({ ...finding, status: i < 2 ? 'resolved' : 'still_open',
+    ...(i === 0 && { fixing_citations: ['a.mjs:4'] }),
     resolution_reason: i < 2 ? 'Fixed at a.mjs:4' : 'Developer disputes scope; impact still reproduces' }));
   store.publicationIntent(current, review);
   service.judgeImpl = async ({ body }) => {
     assert.deepEqual(body.state.prior_findings.map(({ id }) => id), ['F1', 'F2']);
     assert.equal(body.questions.prior_resolved_F3, undefined);
-    assert.match(body.questions.prior_resolved_F2.instructions, /Evaluate only F2\b/u);
+    assert.equal(body.questions.prior_resolved_F2, undefined);
     return { model: thresholds.model, answers: { ...answers,
-      prior_resolved_F1: { noul: 0.98 }, prior_resolved_F2: { noul: 0.41 }, prior_resolved_F3: { noul: 1 },
+      prior_resolved_F1: { noul: 0.98 }, prior_resolved_F2: { noul: 1 }, prior_resolved_F3: { noul: 1 },
       prior_resolved: { noul: 0.32 } } };
   };
   review.verdict = await service.evaluate(review);
@@ -394,7 +396,7 @@ test('large PR diff stays out of the actual HTTP body; an unavailable baseline q
   review.findings = [
     { ...baseline, status: 'resolved', baseline_base_line: 3, introduced_by_pr: false,
       resolution_reason: 'Same trigger at review/base/a.mjs:3 and review/head/a.mjs:4 under .github/review-policy.md:1.' },
-    { ...fix, status: 'resolved', resolution_reason: 'Guarded b.mjs:5.' },
+    { ...fix, status: 'resolved', fixing_citations: ['b.mjs:5'], resolution_reason: 'Guarded b.mjs:5.' },
   ];
   review.reportText = JSON.stringify({ findings: review.findings });
   review.diff = '+raw source line\n'.repeat(14_000);

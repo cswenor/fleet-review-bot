@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Prior findings can be resolved by a verified fix in code, documentation, a specification, or configuration. The judge checks the cited lines from the reviewed commit; an invalid citation keeps only that finding open (Fleet TASK-560).
+
 ## 0.2.17
 
 - New P0/P1 findings block only with high confidence and a checked counterargument. Other blocking claims become advisory P2 findings; new P3 observations appear in the summary only (Fleet TASK-557).

@@ -42,7 +42,7 @@ function authorizedEvidence({ policyChanges, trustedPolicy }, options) {
 }
 
 // These fields have already been checked byte-for-byte before authorizing a question.
-const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'trusted_policy']);
+const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'trusted_policy', 'prior_fix_evidence']);
 
 export class VerdictService {
   constructor({ mirror, token, judgeToken, log = (entry) => console.error(JSON.stringify(entry)),
@@ -64,8 +64,10 @@ export class VerdictService {
       const evidence = authorizedEvidence({ policyChanges,
         trustedPolicy: baselineIds.length ? substantivePolicy(review.policy.review_policy_text) : undefined },
       { ...options, neutralizeMentions: false });
+      const fixEvidence = fixIds.length ? await this.mirror.fixEvidence(review, fixIds,
+        (value) => verificationIntact(value, { ...options, neutralizeMentions: false })) : {};
       const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText,
-        priorFindings: priors.filter(({ id }) => fixIds.includes(id)),
+        priorFindings: priors.filter(({ id }) => fixIds.includes(id)), fixEvidence,
         policyPriors: priors.filter(({ id }) => judgePolicyIds.includes(id)),
         baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), ...evidence,
         replies: review.replies, structuredFindings: review.findings, model: thresholds.model });
@@ -78,7 +80,7 @@ export class VerdictService {
       const response = await this.judgeImpl({ gatewayUrl: 'https://api.typesafe.ai', token: this.judgeToken, body, fetchImpl: this.fetchImpl });
       return { ...response, request_ids: [response.requestId], thresholds,
         ...score(review, response, thresholds, inputs, {
-          policy: Object.keys(evidence.policyChanges),
+          eligibleFixIds: Object.keys(fixEvidence), policy: Object.keys(evidence.policyChanges),
           baselines: evidence.trustedPolicy ? baselineIds : [],
         }) };
     } catch (error) {

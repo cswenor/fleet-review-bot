@@ -18,6 +18,100 @@ const headSha = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
   approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 };
 
+test('judge evaluates only eligible per-ID citations from the pinned Git head and verified deletions', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'judge-fix-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, 'source');
+  await mkdir(join(source, 'docs'), { recursive: true });
+  const git = (...args) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' }).trim();
+  const commit = (title) => {
+    git('add', '-A');
+    git('-c', 'user.name=Bot test', '-c', 'user.email=bot@example.invalid', 'commit', '-qm', title);
+    return git('rev-parse', 'HEAD');
+  };
+  git('init', '-qb', 'main');
+  const files = {
+    'docs/spec.md': 'Spec\nRetry must persist the receipt.\nNo blind resends.\n',
+    'docs/guide.md': 'Instructions\nConfirm before retrying.\n',
+    'config.yml': 'retries: 0\n',
+    'worker.mjs': 'return guarded();',
+  };
+  await writeFile(join(source, 'removed.yml'), 'unsafe_default: true\n');
+  for (const file of Object.keys(files)) await writeFile(join(source, file), 'broken\nstale line\nthird stale line\n');
+  const base = commit('before fixes');
+  await writeFile(join(source, 'short-lived.yml'), 'same unsupported path\n');
+  const origin = commit('introduce short-lived artifact');
+  await rm(join(source, 'removed.yml'));
+  await rm(join(source, 'short-lived.yml'));
+  for (const [file, text] of Object.entries(files)) await writeFile(join(source, file), text);
+  await writeFile(join(source, 'private.txt'), '-----BEGIN PRIVATE KEY-----\nfixture-key-line\n-----END PRIVATE KEY-----\n');
+  await writeFile(join(source, 'binary.txt'), Buffer.from([255, 10]));
+  await writeFile(join(source, 'long.txt'), 'x'.repeat(4097));
+  const head = commit('pin fixes');
+  await writeFile(join(source, 'docs/spec.md'), 'moving branch is not evidence\n');
+  await writeFile(join(source, 'removed.yml'), 'restored after review\n');
+  const moved = commit('move live main');
+  git('clone', '-q', '--bare', source, join(root, 'mirror.git'));
+  const mirror = new Mirror({ github: {}, stateRoot: root });
+  mirror.thresholds = async () => thresholds;
+  const cases = [
+    ['docs/spec.md', ['docs/spec.md:2-3']], ['docs/guide.md', ['review/head/docs/guide.md:2']],
+    ['config.yml', ['config.yml:1']], ['worker.mjs', ['worker.mjs:1']],
+    ['removed.yml', ['review/base/removed.yml:1']],
+    ['short-lived.yml', ['review/original/F6.txt:1']],
+    ['docs/guide.md', ['docs/guide.md:3']], // only present on base
+    ['config.yml', ['missing.yml:1']], ['worker.mjs', undefined],
+    ['config.yml', ['review/base/config.yml:2']], // still exists at head
+    ['short-lived.yml', ['review/original/F5.txt:1']],
+    ['private.txt', ['private.txt:2']], ['binary.txt', ['binary.txt:1']], ['long.txt', ['long.txt:1']],
+    ['config.yml', ['config.yml:1', 'config.yml:0']], ['config.yml', ['../config.yml:1']],
+    ['docs/spec.md', ['docs/spec.md:1']], // in range but unrelated; judge denies it
+    ['worker.mjs', ['worker.mjs:1']], // provider omits this answer
+    ['docs/spec.md', ['docs/spec.md:1-17']], ['docs/spec.md', ['docs/spec.md:3-2']],
+  ];
+  const priorFindings = cases.map(([file], index) => ({ id: `F${index + 1}`, file, severity: 'blocking',
+    ...(index === 4 && { blocker_origin: { file, sha: base } }),
+    ...(index === 5 && { blocker_origin: { file, sha: origin, base_sha: base } }) }));
+  const review = { head_sha: head, base_sha: base, result: { pass: true }, policy: { revision: base },
+    originalArtifactIds: ['F5', 'F6'], priorFindings, prTitle: 'Repair retries', reportText: 'Explained without prose citations.',
+    replies: [], findings: priorFindings.map((prior, index) => ({ ...prior, status: 'resolved',
+      fixing_citations: cases[index][1], resolution_reason: 'The artifact now prevents a blind retry.' })) };
+  let body;
+  const service = new VerdictService({ mirror, judgeToken: 'fixture-token', log: () => {},
+    judgeImpl: async (request) => {
+      body = request.body;
+      const scores = Object.fromEntries(priorFindings.filter(({ id }) => id !== 'F18')
+        .map(({ id }) => [`prior_resolved_${id}`, { noul: 1 }]));
+      scores.prior_resolved_F17 = { noul: 0.1 };
+      return { model: thresholds.model, answers: { ...scores, blocking_defect: { noul: 0 },
+        most_severe: { probabilities: { blocking: 0, non_blocking: 0, none: 1 } } } };
+    } });
+  const verdict = await service.evaluate(review);
+  const evidence = body.state.prior_fix_evidence;
+  assert.deepEqual(Object.keys(evidence), ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F17', 'F18']);
+  assert.deepEqual(evidence.F1, { head_sha: head, excerpts: [{
+    path: 'docs/spec.md', revision: head, start: 2, end: 3, text: 'Retry must persist the receipt.\nNo blind resends.',
+  }] });
+  assert.deepEqual(['F2', 'F3', 'F4'].map((id) => evidence[id].excerpts[0].text),
+    ['Confirm before retrying.', 'retries: 0', 'return guarded();']);
+  assert.deepEqual(['F5', 'F6'].map((id) => {
+    const { revision, removed_from_head, text } = evidence[id].excerpts[0];
+    return [revision, removed_from_head, text];
+  }), [[base, 'removed.yml', 'unsafe_default: true'], [origin, 'short-lived.yml', 'same unsupported path']]);
+  assert.deepEqual(Object.keys(body.questions).slice(2), Object.keys(evidence).map((id) => `prior_resolved_${id}`));
+  assert.doesNotMatch(JSON.stringify(body), /fixture-key-line|moving branch is not evidence/u);
+  assert.deepEqual(verdict.validatedCodeFixIds, ['F1', 'F2', 'F3', 'F4', 'F5', 'F6']);
+  assert.equal(verdict.decision, 'ambiguous', 'unsolicited high scores cannot clear evidence-ineligible findings');
+  const present = review.findings.find(({ id }) => id === 'F5');
+  const restored = await service.evaluate({ ...review, head_sha: moved, findings: [present], priorFindings: [priorFindings[4]] });
+  assert.equal(body.questions.prior_resolved_F5, undefined, 'restored file is not a deletion');
+  assert.deepEqual(restored.validatedCodeFixIds, []);
+  assert.equal(restored.decision, 'ambiguous');
+  service.judgeImpl = async () => { throw new Error('test outage'); };
+  assert.deepEqual(await service.evaluate(review),
+    { decision: 'ambiguous', reason: 'verdict_unavailable', request_ids: [] });
+});
+
 test('calibrated runner evidence controls the ledger, check and exact-head approval', async (t) => {
   for (const [kind, expected] of [
     ['advisory', 'success'], ['real blocker', 'failure'], ['missing inspection', 'neutral'],
@@ -819,12 +913,6 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.notEqual(rejected.policy.review_policy_sha256, trusted.policy.review_policy_sha256, 'the policy receipt still pins exact content');
   assert.equal(rejected.policy.review_policy_criteria_sha256, trusted.policy.review_policy_criteria_sha256, 'removing only the directive leaves criteria unchanged');
   assert.ok(rejected.result.reasons.includes('prior_findings_incomplete'), 'withdrawal applies to the next review of the same head');
-  const unrecognizedCitation = await rerate('unrecognized-fix-citation', {
-    severity: 'blocking', status: 'resolved', resolution_reason: 'Fixed in nonexistent.mjs:12.',
-  });
-  assert.ok(unrecognizedCitation.result.reasons.includes('prior_findings_incomplete'));
-  assert.deepEqual(unrecognizedCitation.findings, [], 'validation discarded the structured findings');
-  assert.equal((await publishRating(unrecognizedCitation)).conclusion, 'failure');
   assert.equal((await publishRating(rejected)).conclusion, 'failure', 'incomplete evidence does not clear the open blocker');
   const oldReceiptChanged = await rerate('old-receipt-changed-full-hash', { ledger: oldStore,
     resolution_reason: 'See .github/review-policy.md:1.' });
