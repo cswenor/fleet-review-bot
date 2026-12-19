@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.31
+
+- A whole-file raw read no longer lets the reviewer resolve a prior finding by citing a nonexistent line after the file's final newline (Fleet TASK-626).
+
 ## 0.2.30
 
 - A prior finding can be resolved by citing lines the reviewer read in a head-only export, such as a vendored `.omp` runbook absent from the review checkout (Fleet TASK-623).
