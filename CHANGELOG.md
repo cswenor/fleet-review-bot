@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.35
 
-- When both GitHub API budgets block revoking an older approval after a review refusal, the bot can retry the revocation as soon as its reserve recovers, without waiting for ordinary API capacity (Fleet TASK-635).
+- When both GitHub API budgets block revoking an older approval after a review refusal, the bot keeps the check receipt. An already-authenticated client can retry using recovered reserve without waiting for ordinary API capacity. A cold client still needs ordinary capacity to authenticate (Fleet TASK-635).
 
 ## 0.2.34
 

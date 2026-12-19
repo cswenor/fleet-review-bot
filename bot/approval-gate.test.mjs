@@ -348,7 +348,7 @@ test('refusal uses the receipt reserve for known source and queue checks before 
 });
 
 for (const restart of [false, true]) {
-  test(`refusal reuses a proven-unsent denial receipt${restart ? ' after a deferred sweep and restart' : ''}`, async (t) => {
+  test(`refusal reuses a proven-unsent denial receipt${restart ? ' after a deferred sweep and cold auth deferral' : ''}`, async (t) => {
     const f = fixture();
     const source = sha('a');
     const store = new Store(':memory:');
@@ -368,16 +368,20 @@ for (const restart of [false, true]) {
 
     const operations = [];
     const request = f.github.request;
-    const app = new GitHubApp({ appId: f.github.appId, repo: repository, budget, now: f.gate.now,
-      privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
-      fetchImpl: async (url, { method, body }) => {
+    const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+    const makeClient = () => new GitHubApp({ appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+      privateKey, fetchImpl: async (url, { method, body }) => {
         const path = new URL(url).pathname;
         operations.push([method, path]);
         return Response.json(await request(method, path, JSON.parse(body)));
       } });
-    app.cachedToken = { token: 'fixture-token', expiresAt: f.gate.now() + 4_000_000 };
-    f.github.request = app.request.bind(app);
-    f.github.paginate = app.paginate.bind(app);
+    const useClient = (app) => {
+      f.github.request = app.request.bind(app);
+      f.github.paginate = app.paginate.bind(app);
+    };
+    const authenticated = makeClient();
+    authenticated.cachedToken = { token: 'fixture-token', expiresAt: f.gate.now() + 4_000_000 };
+    useClient(authenticated);
 
     const revoke = () => withGitHubPriority('review', () => gate.revokeRefusedHead(source));
     await assert.rejects(revoke(), /could not be fully revoked/u);
@@ -389,6 +393,12 @@ for (const restart of [false, true]) {
       // The sweep cannot read the PR list or spend reserve on its fallback denial.
       await assert.rejects(withGitHubPriority('review', () => gate.reconcile()), /could not be fully revoked/u);
       assert.deepEqual(operations, [], 'the sweep does not spend the recovered reserve');
+      useClient(makeClient());
+      gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+      await assert.rejects(revoke(), /could not be fully revoked/u);
+      assert.deepEqual(operations, [], 'a cold client cannot spend reserve on authentication');
+      assert.equal(result(f, source).conclusion, 'success');
+      useClient(authenticated);
       gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
     }
     await revoke();
