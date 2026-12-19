@@ -524,9 +524,28 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     reasons.push('effort_mismatch');
   }
   const pass = reasons.length === 0;
+  const effective = pass && effectiveReport(session.json, patch === 'review/delta.patch' ? inspectionTargets : null,
+    calibrateNewFindings, priorAdvisories, withdrawals, verifyPriorOnly);
+  const baseDeletionCandidates = [];
+  if (effective && priorFindings.length) {
+    const paths = new Map(priorFindings.filter(({ severity }) => severity === 'blocking')
+      .map(({ id, file }) => [id, file]));
+    for (const { id, status, disposition, resolution_reason } of effective.findings) {
+      const file = paths.get(id);
+      if (!file || status !== 'resolved' || disposition || baselineIds.includes(id)) continue;
+      const target = `review/base/${file}`;
+      if (!entries.has(target) || entries.has(`${target}/`)) continue;
+      for (const { path, lines } of resolutionCitations(resolution_reason)) {
+        if (path === target && displayedLines(path, lines)) {
+          baseDeletionCandidates.push([id, file]);
+          break;
+        }
+      }
+    }
+  }
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired },
-    ...(pass && effectiveReport(session.json, patch === 'review/delta.patch' ? inspectionTargets : null,
-      calibrateNewFindings, priorAdvisories, withdrawals, verifyPriorOnly)),
+    ...effective,
+    ...(baseDeletionCandidates.length > 0 && { baseDeletionCandidates }),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),
     ...(pass && freshPolicyFallbackIds.length > 0 && { freshPolicyFallbackIds }),

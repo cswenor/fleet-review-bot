@@ -459,7 +459,7 @@ export class Store {
       } else if (!review.unknownOriginalSourceIds?.includes(id) && verifiesCodeFix(verdict, id)) accepted.push(finding);
       else unverified.push(id);
     }
-    return { accepted, unverified };
+    return { accepted, unverified, blockers };
   }
   recordVerdict(row, review) {
     const current = this.#publishingReview(row);
@@ -526,7 +526,7 @@ export class Store {
   completePublication(row, review, conclusion, now) {
     this.transaction(() => {
       const current = this.#publishingReview(row);
-      const { accepted } = this.#priorSettlements(review, row.pr);
+      const { accepted, blockers } = this.#priorSettlements(review, row.pr);
       // Publication can still be superseded after the verdict checkpoint.
       // Settle blockers only with the finally guarded completion.
       const removed = [];
@@ -543,8 +543,14 @@ export class Store {
             }
           } else if (baselines.has(id)) {
             this.run('UPDATE findings SET baseline_settled=1 WHERE pr=? AND finding_id=?', row.pr, id);
-          } else if (status === 'resolved' && review.originalArtifactIds?.includes(id)) {
-            removed.push(review.priorFindings?.find((prior) => prior.id === id)?.blocker_origin?.file);
+          } else if (status === 'resolved') {
+            if (review.originalArtifactIds?.includes(id)) {
+              removed.push(review.priorFindings?.find((prior) => prior.id === id)?.blocker_origin?.file);
+            }
+            const basePath = review.baseDeletionPaths?.[id];
+            if (basePath && basePath === blockers.get(id)?.file && review.verdict?.validatedCodeFixIds?.includes(id)) {
+              removed.push(basePath);
+            }
           }
         }
       }
@@ -554,6 +560,7 @@ export class Store {
         : this.#rollbackHistory(row.pr, review);
       review.rollback_history_seeded = true;
       delete review.withdrawalEvidence;
+      delete review.baseDeletionPaths;
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
     });
   }

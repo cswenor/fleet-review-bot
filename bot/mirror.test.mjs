@@ -720,6 +720,104 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await t.test('superseded original-artifact proposal does not settle', (t) =>
     checkStructuredSettlement(t, { reason: `Removed at ${originPath}:1.`, cancel: true }));
 
+  await t.test('accepted base deletion fences restoration of the current path, not the surviving origin', async (t) => {
+    t.after(() => git('update-ref', 'refs/heads/main', equivalentBase));
+    git('switch', '-qc', 'moved-blocker-base', equivalentBase);
+    await writeFile(join(source, 'old.yml'), 'original location\n');
+    const old = commit('Original blocker location');
+    await writeFile(join(source, 'new.yml'), 'current location\n');
+    const moved = commit('Blocker now reported at new.yml');
+    git('update-ref', 'refs/heads/main', moved);
+    git('switch', '-qc', 'delete-moved-blocker');
+    await rm(join(source, 'new.yml'));
+    const deleted = commit('Delete current blocker path');
+    git('switch', '-qc', 'replace-moved-blocker', deleted);
+    await mkdir(join(source, 'new.yml'));
+    await writeFile(join(source, 'new.yml', 'child.txt'), 'replacement\n');
+    const directory = commit('Path still exists as a directory');
+
+    const ledgers = new Map();
+    const publish = (ledger, head_sha, base_sha, review, conclusion = 'success', run_id = null) => {
+      const row = ledger.enqueue({ ...sameHead, head_sha, due: 0, reason: 'synchronize' }, 0);
+      const running = ledger.update(row.id, { status: 'running', base_sha, run_id });
+      ledger.publicationIntent(running, review);
+      ledger.recordVerdict(running, review);
+      // Exercise recovery from the saved intent, including its verdict.
+      const saved = JSON.parse(ledger.review(row.id).result_json);
+      if (conclusion === 'cancelled') ledger.update(row.id, { status: 'cancelled' });
+      ledger.completePublication(running, saved, conclusion, 3);
+      return ledger.latest(row.pr);
+    };
+    for (const kind of ['accepted', 'cancelled', 'unverified', 'uncited-line', 'directory']) {
+      const ledger = new Store(':memory:');
+      t.after(() => ledger.close());
+      ledgers.set(kind, ledger);
+      const original = { ...originalBlocker, file: 'old.yml', category: 'correctness' };
+      publish(ledger, old, equivalentBase, { ...cleanReview, findings: [original] }, 'failure');
+      const [origin] = ledger.findings(sameHead.pr, true);
+      publish(ledger, moved, old, { ...cleanReview, findings: [{ ...original, id: origin.id, file: 'new.yml',
+        status: 'still_open' }] }, 'failure');
+      const priors = ledger.findings(sameHead.pr, true);
+      assert.equal(priors[0].file, 'new.yml');
+      assert.equal(priors[0].blocker_origin.file, 'old.yml');
+      const row = { ...sameHead, head_sha: kind === 'directory' ? directory : deleted, run_id: `base-deletion-${kind}` };
+      const metadata = await mirror.prepare(row, pr, priors, null, null);
+      assert.deepEqual(metadata.originalArtifactIds, []);
+      assert.deepEqual(metadata.unknownOriginalSourceIds, []);
+      const citation = 'review/base/new.yml';
+      const text = await readFile(join(root, 'work', row.run_id, 'repo', citation), 'utf8');
+      const sessionDir = join(root, 'sessions', row.run_id);
+      await mkdir(sessionDir, { recursive: true });
+      const report = { reviewed_sha: row.head_sha, inputs_sufficient: true, prior_findings_checked: true, suggestions: [],
+        findings: [{ ...original, id: origin.id, file: 'new.yml', status: 'resolved',
+          resolution_reason: `Removed the defective entry at ${citation}:${kind === 'uncited-line' ? 2 : 1}.` }] };
+      const events = [
+        { type: 'model_change', model: metadata.review_route.model },
+        { type: 'thinking_level_change', thinkingLevel: metadata.review_route.thinking },
+        ...['review/diff.patch', citation].flatMap((path) => [
+          { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: path, toolName: 'read', args: { path } } },
+          { type: 'message', message: { role: 'toolResult', toolCallId: path, toolName: 'read', isError: false,
+            ...(path === citation && { details: { displayContent: { text, lineNumbers: [1] }, totalLines: 1 } }) } },
+        ]),
+        { type: 'message', message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-6.2-sol', stopReason: 'stop',
+          usage: { totalTokens: 10 }, content: [{ type: 'text', text: `\`\`\`json\n${JSON.stringify(report)}\n\`\`\`` }] } },
+        { type: 'custom', customType: 'session_exit', data: { kind: 'normal' } },
+      ];
+      await writeFile(join(sessionDir, 'fixture.jsonl'), events.map((event) => JSON.stringify(event)).join('\n'));
+      const review = await mirror.result(row, { exitCode: 0 });
+      assert.equal(review.result.pass, true, JSON.stringify(review.result.reasons));
+      review.verdict = kind === 'unverified' ? { decision: 'ambiguous', validatedCodeFixIds: [] }
+        : { decision: 'approve', validatedCodeFixIds: [origin.id] };
+      const finish = () => publish(ledger, row.head_sha, moved, review, kind === 'unverified' ? 'neutral'
+        : kind === 'cancelled' ? 'cancelled' : 'success', row.run_id);
+      if (kind === 'cancelled') assert.throws(finish, /publication_cancelled/u);
+      else finish();
+      const completed = JSON.parse(ledger.latest(row.pr).result_json);
+      assert.deepEqual(completed.rollback_removed_paths, kind === 'accepted' ? ['new.yml'] : [], kind);
+      assert.equal(ledger.findings(row.pr, true).length, ['cancelled', 'unverified'].includes(kind) ? 1 : 0, kind);
+    }
+
+    git('update-ref', 'refs/heads/main', deleted);
+    git('switch', '-qc', 'clean-after-base-deletion', deleted);
+    await writeFile(join(source, 'feature.txt'), 'unrelated PR change\n');
+    const cleanHead = commit('Follow-up without the deleted path');
+    const fresh = await mirror.prepare({ ...sameHead, head_sha: cleanHead, run_id: 'base-deletion-clean' }, pr, [], null, null);
+    git('switch', '-qc', 'restore-moved-blocker', deleted);
+    await writeFile(join(source, 'new.yml'), 'current location\n');
+    const restored = commit('Restore the current path on main');
+    git('update-ref', 'refs/heads/main', restored);
+    git('switch', '-q', 'clean-after-base-deletion');
+    git('-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'rebase', '--onto', restored, deleted);
+    const successor = { ...sameHead, head_sha: git('rev-parse', 'HEAD') };
+    assert.equal(git('diff', `${deleted}..${cleanHead}`), git('diff', `${restored}..${successor.head_sha}`));
+    for (const [kind, ledger] of ledgers) {
+      const clean = publish(ledger, cleanHead, deleted, { ...cleanReview, ...fresh, priorFindings: [], findings: [],
+        verdict: { decision: 'approve' } });
+      assert.equal((await mirror.carry(successor, clean, pr))?.base_sha,
+        kind === 'accepted' ? undefined : restored, kind);
+    }
+  });
+
   git('switch', '-qc', 'auxiliary-restore', equivalentBase);
   await writeFile(join(source, 'other-removed.txt'), 'previously removed auxiliary file\n');
   const auxiliaryBase = commit('Restore only the auxiliary saved path');
