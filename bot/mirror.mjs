@@ -441,7 +441,14 @@ export class Mirror {
       transcript = { path: `/var/lib/project-alpha-review-bot/sessions/${row.run_id}/${names[0]}`,
         sha256: createHash('sha256').update(text).digest('hex') };
     }
-    const session = parseSession(text);
+    let conflictPatch;
+    if (metadata.review_route.conflict_replay) {
+      conflictPatch = await readFile(join(work, 'repo', 'review', 'delta.patch'), 'utf8');
+      if (createHash('sha256').update(conflictPatch).digest('hex') !== metadata.review_route.conflict_replay.patch_sha256) {
+        throw new Error('Conflict resolution artifact does not match the review receipt');
+      }
+    }
+    const session = parseSession(text, conflictPatch);
     const prefix = `${work}/repo/`;
     session.toolReads = session.toolReads.map((read) => typeof read.path === 'string' && read.path.startsWith(prefix)
       ? { ...read, path: read.path.slice(prefix.length) } : read);

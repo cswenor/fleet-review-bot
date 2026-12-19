@@ -337,7 +337,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   });
   exportedEntries.add('review/inspection.json');
   await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets,
-    ...(conflictScope && { conflictPatchLines: conflictDelta.patch.trimEnd().split('\n').length }),
+    ...(conflictScope && { conflictPatchLines: conflictDelta.patch.replace(/\n$/u, '').split('\n').length }),
     exportedEntries: [...exportedEntries].sort() }, null, 2));
   return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries,
     originalArtifactIds, unknownOriginalSourceIds, delta, conflictScope };

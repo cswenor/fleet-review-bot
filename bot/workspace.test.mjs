@@ -7,22 +7,25 @@ import { join, dirname } from 'node:path';
 import { exportWorkspace, WorkspaceExportError } from './workspace.mjs';
 import { parseSession, classifyRun } from './transcript.mjs';
 
-function successfulReview(headSha, paths) {
+function successfulReview(headSha, paths, conflictPatch) {
   const report = { reviewed_sha: headSha, inputs_sufficient: true, findings: [], suggestions: [], prior_findings_checked: true };
   return parseSession([
     { type: 'session', id: 'inspection-session' },
     { type: 'model_change', model: 'openai-codex/gpt-6.2-sol', resolvedModelIsFallback: false },
     { type: 'thinking_level_change', thinkingLevel: 'medium' },
-    ...paths.flatMap((path, index) => [
-      { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: `read-${index}`, toolName: 'read', args: { path } } },
-      { type: 'message', message: { role: 'toolResult', toolCallId: `read-${index}`, toolName: 'read',
-        isError: false, content: [{ type: 'text', text: 'source' }] } },
-    ]),
+    ...paths.flatMap((read, index) => {
+      const [path, text = 'source'] = Array.isArray(read) ? read : [read];
+      return [
+        { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: `read-${index}`, toolName: 'read', args: { path } } },
+        { type: 'message', message: { role: 'toolResult', toolCallId: `read-${index}`, toolName: 'read',
+          isError: false, content: [{ type: 'text', text }] } },
+      ];
+    }),
     { type: 'message', message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-6.2-sol',
       stopReason: 'stop', usage: { input: 8, output: 2, totalTokens: 10 },
       content: [{ type: 'text', text: `\`\`\`json\n${JSON.stringify(report)}\n\`\`\`` }] } },
     { type: 'custom', customType: 'session_exit', data: { kind: 'normal' } },
-  ].map((entry) => JSON.stringify(entry)).join('\n'));
+  ].map((entry) => JSON.stringify(entry)).join('\n'), conflictPatch);
 }
 
 test('main policy wins; untrusted head policy remains available as review evidence', async (t) => {
@@ -290,13 +293,17 @@ test('delta inspection credits changed source, including deletions absent from b
     outDir: join(source, 'inspect-conflict'),
     conflictDelta: { paths: ['unchanged.mjs', 'deleted.mjs'], patch: 'first hunk\nsecond hunk\n' } });
   const conflictInspection = JSON.parse(await readFile(join(conflict.reviewDir, 'inspection.json'), 'utf8'));
-  const checkConflict = (...reads) => classifyRun({ session: successfulReview(deltaBase, reads),
+  const conflictPatch = await readFile(join(conflict.reviewDir, 'delta.patch'), 'utf8');
+  const checkConflict = (...reads) => classifyRun({ session: successfulReview(deltaBase, reads, conflictPatch),
     stdout: '', exitCode: 0, headSha: deltaBase, ...conflictInspection });
-  assert.equal(checkConflict('review/delta.patch:1:raw', 'review/delta.patch:2:raw',
-    'review/head/unchanged.mjs', 'review/head/deleted.mjs').pass, true);
-  assert.ok(checkConflict('review/delta.patch:1:raw', 'review/head/unchanged.mjs',
-    'review/head/deleted.mjs').reasons.includes('no_source_inspection'));
-  assert.ok(checkConflict('review/delta.patch:1-2:raw', 'review/head/unchanged.mjs').reasons.includes('no_source_inspection'));
+  const first = ['review/delta.patch:1:raw', 'first hunk'];
+  const second = ['review/delta.patch:raw:2-2', 'second hunk'];
+  const sources = ['review/head/unchanged.mjs', 'review/head/deleted.mjs'];
+  assert.equal(checkConflict(first, second, ...sources).pass, true);
+  assert.ok(checkConflict(first, ...sources).reasons.includes('no_source_inspection'));
+  assert.ok(checkConflict(first, second, sources[0]).reasons.includes('no_source_inspection'));
+  assert.ok(checkConflict(['review/delta.patch:1-2:raw', 'first hunk\n\n[Output truncated]'], ...sources)
+    .reasons.includes('no_source_inspection'));
 
   const fallback = await exportWorkspace({ ...options, deltaBase: 'f'.repeat(40), outDir: join(source, 'fallback') });
   assert.match(await readFile(join(fallback.reviewDir, 'prompt.md'), 'utf8'), /Read review\/diff\.patch first/u);

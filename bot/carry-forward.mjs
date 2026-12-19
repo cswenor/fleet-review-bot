@@ -48,23 +48,22 @@ async function replaySync({ git, mainSha, priorHead, priorBase, newBase, headSha
   if (newBase === priorBase || (await git('merge-base', priorBase, newBase)).trim() !== priorBase) return false;
   const commonHead = (await git('merge-base', priorHead, headSha)).trim();
   if (commonHead !== priorHead) {
-    const before = (await git('rev-list', '--reverse', ...(strict ? ['--parents'] : ['--no-merges']),
-      `${priorBase}..${priorHead}`)).trim().split('\n');
+    const before = strict
+      ? await priorLinearPatches(git, priorBase, priorHead)
+      : (await git('rev-list', '--reverse', '--no-merges', `${priorBase}..${priorHead}`)).trim().split('\n');
     const after = (await git('rev-list', '--reverse', '--parents', `${newBase}..${headSha}`)).trim().split('\n');
-    if (before.length !== after.length) return false;
-    let oldParent = priorBase;
+    if (!before || before.length !== after.length) return false;
     let newParent = newBase;
     for (let i = 0; i < before.length; i++) {
-      const [old, parentBefore, extraBefore] = before[i].split(' ');
+      const old = before[i];
       const [commit, parent, extra] = after[i].split(' ');
-      if (!parent || extra || (strict && (parentBefore !== oldParent || extraBefore || parent !== newParent))) return false;
+      if (!parent || extra || (strict && parent !== newParent)) return false;
       // Model cherry-pick's explicit base on Git 2.39. The synthetic commit
       // uses the new parent's tree and the old commit's parent as its parent.
       // No ref or index is changed; the unreferenced object is left to Git GC.
       const onto = (await git('-c', 'commit.gpgSign=false', 'commit-tree',
         `${parent}^{tree}`, '-p', `${old}^`, '-m', 'Review carry replay')).trim();
       if (!await checkMerge(onto, old, commit)) return false;
-      oldParent = old;
       newParent = commit;
     }
     return true;
@@ -79,6 +78,25 @@ async function replaySync({ git, mainSha, priorHead, priorBase, newBase, headSha
     expectedParent = commit;
   }
   return expectedParent === headSha;
+}
+
+async function priorLinearPatches(git, base, head) {
+  const steps = (await git('rev-list', '--reverse', '--first-parent', '--parents', `${base}..${head}`)).trim().split('\n');
+  const patches = [];
+  for (const step of steps) {
+    const [sha, parent, incoming, extra] = step.split(' ');
+    if (!parent || extra) return null;
+    if (!incoming) {
+      patches.push(sha);
+      continue;
+    }
+    // A previous main merge may be flattened by rebase. Skip it only if its
+    // other parent is covered by the old base and it added no manual edits.
+    if ((await git('merge-base', incoming, base)).trim() !== incoming
+      || (await git('merge-tree', '--write-tree', '--no-messages', parent, incoming)).trim()
+        !== (await git('rev-parse', `${sha}^{tree}`)).trim()) return null;
+  }
+  return patches;
 }
 
 // --verbatim implies --stable but preserves whitespace, including indentation.
@@ -105,7 +123,7 @@ function conflictPaths(fields) {
   for (let i = end + 1; i < fields.length - 1;) {
     const [count, path, type] = fields.slice(i, i + 3);
     if (count !== '1') return null;
-    if (type === 'CONFLICT (contents)' && paths.has(path)) content.add(path);
+    if (['CONFLICT (contents)', 'CONFLICT (add/add)'].includes(type) && paths.has(path)) content.add(path);
     else if (type !== 'Auto-merging') return null;
     i += 4; // count, path, stable message type, human message
   }
@@ -141,9 +159,13 @@ export async function conflictResolutionDelta({ git, mergeTree, patchFingerprint
   const patches = [];
   const paths = new Set();
   let patchBytes = 0;
+  let lastResolution;
   const diff = (from, to, ...args) => git('--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff',
     '--no-textconv', '--no-renames', from, to, ...args);
   const proven = await replaySync({ git, mainSha, priorHead, priorBase, newBase, headSha }, async (left, right, head) => {
+    // A clean later step may rename or replace resolved source. Do not review
+    // the old path as if its final bytes still represented that resolution.
+    if (lastResolution && (await diff(lastResolution, head, '--name-only', '--', ...paths)).length) return false;
     const { stdout, conflicted } = await mergeTree(left, right);
     const [tree, ...fields] = stdout.split('\0');
     if (!isSha(tree)) return false;
@@ -161,7 +183,7 @@ export async function conflictResolutionDelta({ git, mergeTree, patchFingerprint
       const ranges = markerRanges(before, left, right);
       const patch = await diff(tree, head, '--text', '--unified=0', '--no-indent-heuristic', '--', path);
       patchBytes += Buffer.byteLength(patch);
-      if (patchBytes > 1024 * 1024) return false;
+      if (patchBytes > 1024 * 1024 || patch.includes('\uFFFD')) return false;
       const hunks = [...patch.matchAll(/^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/gmu)];
       if (!hunks.length || !hunks.every(([, start, count = '1']) => {
         const first = Number(start);
@@ -171,6 +193,7 @@ export async function conflictResolutionDelta({ git, mergeTree, patchFingerprint
       paths.add(path);
       patches.push(`Conflict resolution in ${head}\n${patch}`);
     }
+    lastResolution = head;
     return true;
   }, true);
   if (!proven || !paths.size || await patchFingerprint(priorBase, priorHead) === await patchFingerprint(newBase, headSha)) return null;

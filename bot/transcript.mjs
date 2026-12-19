@@ -38,7 +38,20 @@ export function matchesReviewRoute(review, model, thinking, round1Thinking = thi
     && route?.model === model && route.thinking === thinking
     && review.result?.evidence?.servedModel === model && review.result.evidence.thinkingLevel === thinking;
 }
-export function parseSession(jsonlText) {
+function verifiedConflictRange(started, content, patch) {
+  if (!patch || started.unpinned || started.toolName !== 'read' || typeof started.path !== 'string') return null;
+  const selector = /(?:^|\/)review\/delta\.patch:(?:raw:(\d+)(?:-(\d+))?|(\d+)(?:-(\d+))?:raw)$/u.exec(started.path);
+  if (!selector || content?.length !== 1 || content[0].type !== 'text') return null;
+  const first = Number(selector[1] ?? selector[3]);
+  const last = Number(selector[2] ?? selector[4] ?? first);
+  if (first < 1 || last < first || last > patch.length) return null;
+  // Pinned OMP raw closed ranges return exactly these source lines without
+  // row prefixes. A truncated, evicted or summarized result cannot match.
+  return content[0].text === patch.slice(first - 1, last).join('\n') ? [first, last] : null;
+}
+
+export function parseSession(jsonlText, conflictPatch) {
+  const patch = conflictPatch?.replace(/\n$/u, '').split('\n');
   const session = { id: null, modelChanges: [], thinkingLevel: null, servedModel: null,
     stopReason: null, exitKind: null, credentialPin: null, toolReads: [],
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
@@ -72,7 +85,8 @@ export function parseSession(jsonlText) {
       const started = pendingTools.get(message.toolCallId);
       pendingTools.delete(message.toolCallId);
       if (started && message.toolName === started.toolName && message.isError === false) {
-        session.toolReads.push({ ...started, toolCallId: message.toolCallId });
+        const range = verifiedConflictRange(started, message.content, patch);
+        session.toolReads.push({ ...started, toolCallId: message.toolCallId, ...(range && { conflictRange: range }) });
       }
     }
     if (entry.type === 'custom' && entry.customType === 'provider_refusal' && entry.data) {
@@ -366,7 +380,9 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const entries = exportedEntries instanceof Set ? exportedEntries : new Set(exportedEntries);
   const changedTargets = Object.values(inspectionTargets).flat().filter((target) => entries.has(target));
   const reads = session.toolReads.filter((read) => read.toolName === 'read' && typeof read.path === 'string')
-    .map(({ path, unpinned }) => ({ path: path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''), unpinned }));
+    .map(({ path, unpinned, conflictRange }) => ({
+      path: path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''), unpinned, conflictRange,
+    }));
   const inspected = (target, pinned = false) => entries.has(target) && reads.some(({ path, unpinned }) =>
     (!pinned || !unpinned) && (path === target
       || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length)))));
@@ -391,7 +407,8 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   }
   let sourceInspection;
   if (conflictPatchLines !== undefined) {
-    const ranges = readLines(patch, 'raw').sort(([a], [b]) => a - b);
+    const ranges = reads.filter(({ path, conflictRange }) => conflictRange && path.startsWith(`${patch}:`) && !entries.has(path))
+      .map(({ conflictRange }) => conflictRange).sort(([a], [b]) => a - b);
     let covered = 0;
     for (const [first, last] of ranges) {
       if (first > covered + 1) break;

@@ -54,15 +54,14 @@ for (const drift of [false, true]) {
     assert.equal(await canCarryForward({ ...f, mainSha, headSha }), !drift);
   });
 }
-for (const shape of ['merge', 'rebase']) {
-  test(`conflict-only ${shape} stages a pinned delta; extra same-file edits require full review`, async (t) => {
-    const notes = 'section\nold requirement\nfooter\n';
+for (const shape of ['merge', 'rebase', 'rename']) {
+  test(`conflict replay ${shape}: only resolutions that still bind final source use delta review`, async (t) => {
+    const notes = `section\nold requirement\n${'unchanged context for rename detection\n'.repeat(8)}footer\n`;
     const f = await repo(t, async (dir) => {
       await mkdir(join(dir, '.omp'));
       await writeFile(join(dir, '.omp/config.yml'), 'modelRoles:\n  review: fixture\n');
       await writeFile(join(dir, '.omp/unadvised-review.yml'), 'fixture overlay\n');
       await writeFile(join(dir, 'spec.md'), notes);
-      await writeFile(join(dir, 'second.md'), notes);
     });
     const set = (path, text) => writeFile(join(f.dir, path), text);
     await set('spec.md', notes.replace('old requirement', 'PR requirement'));
@@ -70,9 +69,20 @@ for (const shape of ['merge', 'rebase']) {
     f.git('add', '.'); f.git('commit', '-m', 'edit the specification');
     if (shape === 'rebase') {
       await set('second.md', notes.replace('old requirement', 'second PR requirement'));
-      f.git('commit', '-am', 'edit a second specification');
+      f.git('add', 'second.md'); f.git('commit', '-m', 'add a second specification');
+      f.git('switch', 'main');
+      await set('old-main.txt', 'earlier upstream change\n');
+      f.git('add', 'old-main.txt'); f.git('commit', '-m', 'earlier upstream');
+      f.git('switch', 'change'); f.git('merge', '--no-ff', 'main', '-m', 'earlier clean sync');
+      await set('tail.md', 'a pre-reviewed change on a different path\n');
+      f.git('add', 'tail.md'); f.git('commit', '-m', 'add independent documentation');
+    } else if (shape === 'rename') {
+      f.git('mv', 'spec.md', 'renamed.md'); f.git('commit', '-m', 'move the specification');
+      await set('spec.md', 'compatibility stub\n');
+      f.git('add', 'spec.md'); f.git('commit', '-m', 'restore old entry point');
     }
     const priorHead = f.git('rev-parse', 'HEAD').trim();
+    const priorBase = f.git('merge-base', 'main', priorHead).trim();
     f.git('switch', 'main');
     await set('spec.md', notes.replace('old requirement', 'main requirement'));
     await set('second.md', notes.replace('old requirement', 'main requirement'));
@@ -80,15 +90,17 @@ for (const shape of ['merge', 'rebase']) {
     f.git('add', '.'); f.git('commit', '-m', 'main advances');
     const baseSha = f.git('rev-parse', 'HEAD').trim();
     f.git('switch', 'change');
-    assert.throws(() => f.git(shape, 'main'), { status: 1 });
+    assert.throws(() => f.git(shape === 'merge' ? 'merge' : 'rebase', 'main'), { status: 1 });
     await set('spec.md', notes.replace('old requirement', 'reconciled requirement'));
     f.git('add', 'spec.md');
     if (shape === 'merge') {
       f.git('commit', '--no-edit');
-    } else {
+    } else if (shape === 'rebase') {
       assert.throws(() => f.git('-c', 'core.editor=true', 'rebase', '--continue'), { status: 1 });
       await set('second.md', notes.replace('old requirement', 'second reconciled requirement'));
       f.git('add', 'second.md'); f.git('-c', 'core.editor=true', 'rebase', '--continue');
+    } else {
+      f.git('-c', 'core.editor=true', 'rebase', '--continue');
     }
     const head_sha = f.git('rev-parse', 'HEAD').trim();
     const mirror = new Mirror({ github: { repo: 'fixture/repo' }, stateRoot: f.dir, workRoot: join(f.dir, 'reviews') });
@@ -98,7 +110,7 @@ for (const shape of ['merge', 'rebase']) {
     const policy = { review_policy_text: 'Fixture review criteria.', review_policy_sha256: 'policy-v1' };
     mirror.policyReceipt = async () => policy;
     const pr = { title: 'Review fixture', base: { ref: 'main' } };
-    const previous = { head_sha: priorHead, base_sha: f.priorBase, base_ref: 'main', status: 'completed',
+    const previous = { head_sha: priorHead, base_sha: priorBase, base_ref: 'main', status: 'completed',
       check_run_id: 7, result_json: JSON.stringify({ policy, publication_state: 'completed',
         pr_context_sha256: prContextDigest(pr), reportText: 'Reviewed.', verdict: { decision: 'approve' },
         review_route: { model: mirror.reviewModel, thinking: 'high', scope: 'full' },
@@ -109,6 +121,11 @@ for (const shape of ['merge', 'rebase']) {
       pr, [], previous, null, null, true, false, undefined, [], false, true);
     assert.equal(await mirror.carry(row, previous, pr), null);
     const review = await prepare('conflict');
+    if (shape === 'rename') {
+      assert.match(await readFile(join(f.dir, 'renamed.md'), 'utf8'), /reconciled requirement/u);
+      assert.equal(review.review_route.scope, 'full');
+      return;
+    }
     assert.equal(review.review_route.scope, 'delta');
     assert.equal(review.review_route.thinking, 'medium');
     assert.equal(review.review_route.conflict_replay.prior_head_sha, priorHead);
