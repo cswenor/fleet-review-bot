@@ -93,7 +93,7 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
       ? 'PR too large to review in one pass: split it, or request a Hestia Override.\nSize is a heuristic, not a confirmed cause.\n\n'
       : refused ? 'provider refused; no review performed\n\n' : '')
       + (review.verifyPriorOnly && !review.carried_forward_from
-        ? 'Three published review heads reached: new findings below P0 are advisory.\n'
+        ? 'Review round cap reached: new findings below P0 are advisory.\n'
           + (findings.some(({ status, severity }) => status === 'new' && severity === 'blocking')
             ? `Project Main: triage the new P0 on this exact head (${review.head_sha}).\n\n` : '\n') : '')
       + fields.map(([key, value]) => `${key}: ${clean(value)}`).join('\n')

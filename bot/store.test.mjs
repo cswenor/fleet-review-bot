@@ -32,7 +32,7 @@ test('review cap counts distinct durable, scored fresh heads in the source PR se
     const pr = index + 1;
     publish(pr, heads[0]);
     publish(pr, heads[0]); // same-head retry/redelivery
-    publish(pr, heads[1]);
+    assert.equal(store.hasReachedReviewCap(pr), false, 'a retried first head counts only once');
     for (const [status, report] of [
       ['failed', receipt],
       ['cancelled', receipt],
@@ -40,19 +40,19 @@ test('review cap counts distinct durable, scored fresh heads in the source PR se
       ['completed', { ...receipt, result: { pass: false, reasons: ['provider_refused'] } }],
       ['completed', { ...receipt, result: { pass: false, reasons: ['max_time'] } }],
     ]) {
-      publish(pr, heads[2], report, status);
+      publish(pr, heads[1], report, status);
       assert.equal(store.hasReachedReviewCap(pr), false, `${status}: ${report.result.reasons ?? 'no terminal publication'}`);
     }
-    publish(pr, heads[2], { ...receipt, publication_state: 'pending' });
-    publish(pr, heads[2], { ...receipt, verdict: { decision: 'ambiguous', reason: 'verdict_unavailable' } });
-    publish(pr, heads[2], { ...receipt, verdict: { decision: 'ambiguous' } });
-    publish(pr, heads[2], { ...receipt, carried_forward_from: heads[1] });
-    publish(pr, heads[2], receipt, 'completed', null);
-    assert.equal(store.hasReachedReviewCap(pr), false, 'no non-substantive attempt adds the third head');
-    publish(pr, heads[2]);
+    publish(pr, heads[1], { ...receipt, publication_state: 'pending' });
+    publish(pr, heads[1], { ...receipt, verdict: { decision: 'ambiguous', reason: 'verdict_unavailable' } });
+    publish(pr, heads[1], { ...receipt, verdict: { decision: 'ambiguous' } });
+    publish(pr, heads[1], { ...receipt, carried_forward_from: heads[0] });
+    publish(pr, heads[1], receipt, 'completed', null);
+    assert.equal(store.hasReachedReviewCap(pr), false, 'no non-substantive attempt adds a second head');
+    publish(pr, heads[1]);
     store.close();
     store = new Store(path);
-    for (const head of heads.slice(3)) {
+    for (const head of heads.slice(2)) {
       assert.equal(store.hasReachedReviewCap(pr), true, `next fresh review on ${head} is capped`);
       publish(pr, head);
     }

@@ -130,7 +130,7 @@ post an authorized `/rereview` comment to start another review.
 For ready PRs, delayed push notifications for older commits do not replace
 the review of the current commit.
 
-After three distinct heads on a PR get completed, scored, fresh reviews, a
+After two distinct heads on a PR get completed, scored, fresh reviews, a
 new review still verifies prior finding IDs but reports new findings below
 P0 as advisory P2 in the summary. Retries on the same head, failed or
 unpublished attempts, and carried reviews do not add rounds. A new P0 still
@@ -148,7 +148,7 @@ The marker is included only in findings COMMENT reviews the bot already posts,
 with zero additional GitHub calls. A clean divergent round with no findings
 COMMENT emits no marker; Fleet's own PR churn thresholds still apply.
 Only completed, scored, published fresh reviews count, using the same rule as
-the three-head review cap. A saved findings COMMENT alone does not count, and
+the two-head review cap. A saved findings COMMENT alone does not count, and
 the current head does not add a round until a qualifying review is published.
 
 Pre-upgrade checks with numeric external IDs cannot be rerun after upgrading,

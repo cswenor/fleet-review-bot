@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.39
+
+- After two published substantive review heads, the bot verifies prior findings and only accepts new P0 blockers. The reviewer prompt now includes examples from owner overrides that distinguish advisory edge cases from material harm (Fleet TASK-649).
+
 ## 0.2.38
 
 - After a rebase onto a different comparison base, the bot runs a full review instead of reusing verified blocker-fix scores. This applies even when the PR diff is unchanged, since a fix can depend on source outside that diff (Fleet TASK-587).
