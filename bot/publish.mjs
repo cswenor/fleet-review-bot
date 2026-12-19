@@ -194,7 +194,7 @@ export class Publisher {
         check = await this.guarded(guard, () => this.github.request('POST', path, {
           name: REVIEW_CHECK_NAME, head_sha: row.head_sha, external_id: row.check_external_id,
           ...(completion ? completion(row) : { status: 'queued',
-            output: { title: `codex-review queued · ${row.head_sha.slice(0, 12)}`, summary: 'Review queued.' } }),
+            output: this.#visibleOutput(row, { title: `codex-review queued · ${row.head_sha.slice(0, 12)}`, summary: 'Review queued.' }) }),
         }, guard, reconcilePost ? { onDispatch: markDispatch } : undefined));
         firstPostConfirmed = firstUncertainPost;
       } catch (error) {
@@ -246,7 +246,9 @@ export class Publisher {
     }
     const title = summary === 'runner_lost' ? 'runner lost' : conclusion;
     const body = { status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(),
-      output: { title: `codex-review ${title} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }) } };
+      output: this.#visibleOutput(row, {
+        title: `codex-review ${title} · ${row.head_sha.slice(0, 12)}`, summary: sanitize(summary, { secrets: this.secrets }),
+      }) };
     const deferRequestFailure = options?.deferRequestFailure;
     const path = `/repos/${this.github.repo}/check-runs/${row.check_run_id}`;
     try {
@@ -407,6 +409,9 @@ export class Publisher {
   #forgetOutput(row) {
     this.store.run('DELETE FROM check_output_receipts WHERE app_id=? AND repo=? AND check_run_id=?',
       Number(this.github.appId ?? REVIEW_APP_ID), this.github.repo, row.check_run_id);
+  }
+  #visibleOutput(row, output) {
+    return row.allow_draft || row.base_ref !== 'main' ? output : this.#roundCapOutput(row, output);
   }
   #roundCapOutput(row, output, review) {
     if (SHADOW_REVIEW) return output;

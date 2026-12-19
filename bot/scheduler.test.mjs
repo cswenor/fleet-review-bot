@@ -134,6 +134,56 @@ test('same-head reruns cannot clear capped triage after SQLite restart; a change
   assert.doesNotMatch(writes.at(-1).output.summary, /possible new P0/u);
 });
 
+test('a same-head rerun during the CI read preserves runner triage and failed setup does not pass', async t => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  seedSubstantive(f.store, 1, ['a', 'b', 'c'].map(sha));
+  const row = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+  const running = f.store.update(row.id, { status: 'running', run_id: 'candidate', check_run_id: 17 });
+  const exit = f.store.executionExited(running, { state: 'exited', exitCode: 0 });
+  f.scheduler.mirror.result = async () => ({ verifyPriorOnly: true, result: { possibleNewP0: true } });
+  const ci = Promise.withResolvers(), resume = Promise.withResolvers();
+  f.scheduler.attachCi = async () => { ci.resolve(); await resume.promise; };
+  const poll = f.scheduler.pollNow(exit);
+  await ci.promise;
+  try {
+    await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'comment_rereview' });
+    const retry = f.store.active(1);
+    await f.scheduler.fail(retry, 'workspace_export_failed');
+    assert.equal(f.store.review(retry.id).conclusion, 'failure');
+    assert.deepEqual(f.calls.find(entry => entry[1] === retry.id), ['check', retry.id, 'failure', 'workspace_export_failed']);
+    assert.deepEqual(f.store.findings(1), []);
+  } finally { resume.resolve(); await poll; }
+});
+
+test('the actual ready delivery puts the notice on the ordinary check before fast CI admission', async t => {
+  const f = await fixture(t, { fastCiChecks: ['Fast / lint'], mergeLaneEnabled: false });
+  const pr = { number: 1, state: 'open', draft: false,
+    head: { sha: sha('c'), repo: { full_name: f.github.repo } },
+    base: { ref: 'main', sha: sha('d'), repo: { full_name: f.github.repo } } };
+  seedSubstantive(f.store, 1, ['a', 'b', 'c'].map(sha));
+  f.store.update(f.store.latest(1).id, { check_external_id: 'review:1:previous-draft', check_run_id: 10 });
+  const created = [];
+  f.github.request = async (method, path, body, guard) => {
+    if (method === 'GET') return pr;
+    assert.equal(method, 'POST');
+    assert.match(path, /\/check-runs$/u);
+    await guard();
+    created.push(body);
+    return { id: 21, ...body };
+  };
+  f.scheduler.publisher = new Publisher({ github: f.github, store: f.store });
+  f.store.receiveDelivery('ready', 'pull_request', minimalPayload({
+    action: 'ready_for_review', repository: { full_name: f.github.repo }, pull_request: pr,
+  }), f.scheduler.now());
+  await f.scheduler.processDelivery('ready');
+  assert.equal(f.store.active(1).status, 'queued');
+  assert.equal(f.store.active(1).check_run_id, 21);
+  assert.equal(created.length, 1);
+  assert.equal(created[0].status, 'queued');
+  assert.match(created[0].output.summary, /^Review round limit reached\./u);
+  assert.deepEqual(f.calls, []);
+});
+
 test('ready reconciliation refreshes an existing capped check without a new head or verdict', async (t) => {
   const f = await fixture(t, { mergeLaneEnabled: false });
   const pr = { number: 1, state: 'open', draft: true,

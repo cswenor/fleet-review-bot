@@ -17,12 +17,11 @@ export function substantiveRounds(store, number, excludeHead = '') {
 }
 
 export function needsManualTriage(store, { pr, head_sha }) {
-  // A verified runner report is durable at publication intent, before any
-  // GitHub write. Superseding an attempt does not erase the same-head evidence.
+  // Superseding an attempt does not erase independently verified same-head evidence.
   return Boolean(store.get(`SELECT 1 FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
-    AND CASE WHEN json_valid(result_json) THEN
+    AND (json_extract(execution_exit_json, '$.roundCapStop')=1 OR CASE WHEN json_valid(result_json) THEN
       json_extract(result_json, '$.verifyPriorOnly')=1 AND json_extract(result_json, '$.result.possibleNewP0')=1
-    ELSE 0 END LIMIT 1`, pr, head_sha));
+    ELSE 0 END) LIMIT 1`, pr, head_sha));
 }
 
 export function divergenceMarker(store, { pr, head_sha }, available) {

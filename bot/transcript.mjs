@@ -314,9 +314,11 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     reasons.push('effort_mismatch');
   }
   // A trusted candidate is a stop signal, not proof of an issue or its identity.
-  const possibleNewP0 = verifyPriorOnly && reasons.every((reason) =>
-    ['inputs_insufficient', 'prior_findings_incomplete', 'no_source_inspection'].includes(reason))
-    && (session.json.possible_new_p0 === true || session.json.findings.some(({ status, severity, p0_scope_exception }) =>
+  const explicitStop = !session.malformed && session.jsonState === 'parsed' && session.json?.possible_new_p0 === true;
+  const possibleNewP0 = verifyPriorOnly && session.json?.reviewed_sha === headSha && reasons.every((reason) =>
+    ['inputs_insufficient', 'prior_findings_incomplete', 'no_source_inspection'].includes(reason)
+    || (explicitStop && reason === 'json_invalid'))
+    && (explicitStop || session.json.findings.some(({ status, severity, p0_scope_exception }) =>
       status === 'new' && (severity === 'blocking' || ['security', 'data-loss', 'outage'].includes(p0_scope_exception))));
   if (verifyPriorOnly && !possibleNewP0 && typeof session.json?.possible_new_p0 !== 'boolean') {
     reasons.push('round_cap_triage_missing');

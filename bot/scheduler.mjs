@@ -1181,7 +1181,8 @@ export class Scheduler {
   }
   #failureConclusion(row) {
     // Retry eligibility does not change whether the current check may pass.
-    return this.store.findings(row.pr, true).length ? 'failure' : 'neutral';
+    return (!SHADOW_REVIEW && needsManualTriage(this.store, row)) || this.store.findings(row.pr, true).length
+      ? 'failure' : 'neutral';
   }
   async fail(row, reason, retry = false) {
     if (this.frozenCarrier(row.pr)) return;
@@ -1360,8 +1361,12 @@ export class Scheduler {
       if (['github_timeout', 'mirror_timeout'].includes(error.message) || error.retryAt) throw error;
       return this.serialize(() => this.fail(row, 'review_evidence_failed'));
     }
-    // Read-only fences during evidence preparation; all authority mutations below
-    // remain on the publication/maintenance queue.
+    // Mirror has verified the runner receipt and exact head. Revocation-only evidence
+    // survives even when this attempt is superseded before it can publish findings.
+    if (!SHADOW_REVIEW && review.verifyPriorOnly && review.result.possibleNewP0) {
+      this.store.recordRoundCapStop(row);
+    }
+    // Publication authority mutations below remain on the publication/maintenance queue.
     if (this.store.review(row.id)?.status !== 'publishing' || this.pendingCancels.has(row.id) || this.mode === 'off') return;
     await this.attachCi(row, review);
     if (!await this.executionFence(row)) return;
@@ -1654,7 +1659,6 @@ export class Scheduler {
     if (review.result.pass && !review.verifyPriorOnly && this.#roundCapped(row.pr)) {
       return this.fail(row, 'review_policy_changed', true);
     }
-    const manualTriage = !SHADOW_REVIEW && needsManualTriage(this.store, row);
     if (review.result.pass && this.revision !== null && row.bot_revision !== this.revision) {
       // Old pending results may omit or relabel restored blockers without a policy proposal.
       const priorBlockers = new Set((review.priorFindings ?? [])
@@ -1674,7 +1678,7 @@ export class Scheduler {
       if (review.verdict?.reason === 'verdict_unavailable') review.result.reasons = ['verdict_unavailable'];
     }
     await guard();
-    if (manualTriage) {
+    if (!SHADOW_REVIEW && needsManualTriage(this.store, row)) {
       review.result.possibleNewP0 = true;
       // Preserve the actual judge-backed prior settlements without granting
       // an approval or triggering the automatic ambiguous rereview.

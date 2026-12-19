@@ -59,6 +59,13 @@ test('capped review retains prior IDs without admitting a new finding or trustin
   assert.deepEqual(clean.suggestions, []);
   assert.ok(evaluate({ findings: [moved, fixed] }).reasons.includes('round_cap_triage_missing'));
   assert.ok(evaluate({ possible_new_p0: true, findings: [moved] }).reasons.includes('prior_findings_incomplete'));
+  const malformedFinding = [moved, fixed, { ...candidate, severity: 'P0' }];
+  const stop = evaluate({ possible_new_p0: true, findings: malformedFinding });
+  assert.equal(stop.pass, false);
+  assert.equal(stop.possibleNewP0, true);
+  assert.equal(stop.findings, undefined);
+  assert.ok(stop.reasons.includes('json_invalid'));
+  assert.equal(evaluate({ possible_new_p0: false, findings: malformedFinding }).possibleNewP0, undefined);
   const partial = evaluate({ possible_new_p0: true, findings: [moved, fixed] }, (events) => {
     events.find((event) => event.data?.toolCallId === 'read-0').data.args.path = 'review/diff.patch:1';
     events.find((event) => event.data?.toolCallId === 'read-1').data.args.path = 'review/prior/src/example.mjs:1-4';

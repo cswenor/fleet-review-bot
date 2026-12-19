@@ -320,7 +320,9 @@ export class Store {
     if (!exit || Object.getPrototypeOf(exit) !== Object.prototype || exit.state !== 'exited') {
       throw new Error('Invalid execution exit receipt');
     }
-    const receipt = JSON.stringify(jsonCopy(exit));
+    const copied = jsonCopy(exit);
+    delete copied.roundCapStop; // Only verified local classification can set this bit.
+    const receipt = JSON.stringify(copied);
     return this.transaction(() => {
       const current = this.review(row.id);
       if (!current || current.pr !== row.pr || current.head_sha !== row.head_sha || current.run_id !== row.run_id
@@ -335,6 +337,11 @@ export class Store {
       this.run("UPDATE reviews SET status='publishing',execution_exit_json=? WHERE id=?", receipt, current.id);
       return this.review(current.id);
     });
+  }
+  recordRoundCapStop(row) {
+    this.run(`UPDATE reviews SET execution_exit_json=json_set(execution_exit_json,'$.roundCapStop',1)
+      WHERE id=? AND run_id=? AND head_sha=? AND base_ref='main' AND status='publishing' AND execution_exit_json IS NOT NULL`,
+    row.id, row.run_id, row.head_sha);
   }
   publicationIntent(row, review) {
     return this.transaction(() => {
