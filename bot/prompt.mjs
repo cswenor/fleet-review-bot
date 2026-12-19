@@ -112,16 +112,17 @@ Report contract; a report that breaks it cannot pass review:
   machinery, maintenance cost, and test-only duplication are not by themselves P0/P1.
   For a new blocking simplicity claim, name the concrete failure in \`scenario\` and add
   the string field \`blocking_impact\` to that finding. Its allowed values are:
-  ${SIMPLICITY_BLOCKING_IMPACTS.join(', ')}, or \`none\`.
+  ${SIMPLICITY_BLOCKING_IMPACTS.join(', ')}.
   Use these for actual secret leakage, cross-user data exposure, data loss or
   corruption, broken core acceptance, or broken build/CI, respectively. A
   supported trigger and consequence must meet the trusted policy as well.
   A preference for the stock replacement is not evidence that it prevents the failure.
   Without that impact, record a concrete new simplicity concern as P2 in \`findings\`
   for summary-only publication, even if the repository would otherwise use
-  suggestions for it. The bot demotes a blocking claim with explicit \`none\` to
-  P2; a missing or invalid rating on a new blocking simplicity claim invalidates
-  the report. Put unrelated existing-code complexity notes in \`suggestions\`.
+  suggestions for it. Do not mark an advisory as blocking. A missing or invalid
+  impact on a new blocking simplicity claim invalidates the report; the bot does
+  not downgrade it or discard it on delta. Put unrelated existing-code complexity
+  notes in \`suggestions\`.
 - \`priorFindings.advisories\` lists already reported P2 findings as read-only context.
   Do not repeat them in findings or suggestions. Match the root cause and consequence,
   even when wording or lines change. If a candidate P2 paraphrases one at the same

@@ -113,7 +113,7 @@ function validReport(report, calibrateSimplicity) {
         && finding.stock_replacement.trim().length > 0 && typeof finding.introduced_by_pr === 'boolean'
         && (finding.introduced_by_pr || finding.severity === 'P3' || finding.status === 'resolved')
         && (!calibrateSimplicity || finding.status !== 'new' || finding.severity !== 'blocking'
-          || finding.blocking_impact === 'none' || SIMPLICITY_BLOCKING_IMPACTS.includes(finding.blocking_impact))))
+          || SIMPLICITY_BLOCKING_IMPACTS.includes(finding.blocking_impact))))
       && ['new', 'still_open', 'resolved'].includes(finding.status)
       && (finding.baseline_base_line == null || (finding.status === 'resolved'
         && finding.severity === 'blocking' && finding.introduced_by_pr === false
@@ -220,16 +220,14 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
   });
 }
 
-function effectiveReport(report, deltaPaths, calibrateNewFindings, calibrateSimplicity, priorAdvisories) {
+function effectiveReport(report, deltaPaths, calibrateNewFindings, priorAdvisories) {
   const findings = [];
   let { suggestions } = report;
   for (let finding of report.findings) {
     // Existing blocker IDs settle through the prior-finding rules, not calibration.
     if (finding.status === 'new') {
-      if (finding.severity === 'blocking' && ((calibrateNewFindings && (finding.confidence !== 'high'
-        || typeof finding.counterargument_checked !== 'string' || !finding.counterargument_checked.trim()))
-        || (calibrateSimplicity && finding.category === 'simplicity'
-          && finding.blocking_impact === 'none'))) {
+      if (calibrateNewFindings && finding.severity === 'blocking' && (finding.confidence !== 'high'
+        || typeof finding.counterargument_checked !== 'string' || !finding.counterargument_checked.trim())) {
         finding = { ...finding, severity: 'P2' };
       }
       if (deltaPaths && !Object.hasOwn(deltaPaths, finding.file)
@@ -325,7 +323,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const pass = reasons.length === 0;
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired },
     ...(pass && effectiveReport(session.json, patch === 'review/delta.patch' ? inspectionTargets : null,
-      calibrateNewFindings, calibrateSimplicity, priorAdvisories)),
+      calibrateNewFindings, priorAdvisories)),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),
     ...(pass && freshPolicyFallbackIds.length > 0 && { freshPolicyFallbackIds }),

@@ -501,8 +501,8 @@ test('simplicity requires a replacement and introduction flag; open existing cod
 
 test('Email Sherpa #819 F10/F11: complexity alone stays advisory; proved Home breakage can block', () => {
   const file = 'src/server/pipeline/owner-read.ts';
-  const base = { id: null, status: 'new', severity: 'blocking', category: 'simplicity', file,
-    confidence: 'high', introduced_by_pr: true, blocking_impact: 'none' };
+  const base = { id: null, status: 'new', severity: 'P2', category: 'simplicity', file,
+    confidence: 'high', introduced_by_pr: true };
   const savepoint = { ...base, line: 1095, title: 'Use Drizzle nested transactions for optional-read savepoints',
     scenario: 'An optional query timeout rolls back the manual savepoint; a rollback error would leave the outer transaction unrecovered.',
     stock_replacement: 'Use the existing nested transaction API.',
@@ -518,7 +518,7 @@ test('Email Sherpa #819 F10/F11: complexity alone stays advisory; proved Home br
   };
   const severities = (result) => result.findings.map(({ severity }) => severity);
   assert.deepEqual(severities(check([savepoint, overload], true)), ['P2', 'P2']);
-  const coreFailure = { ...savepoint,
+  const coreFailure = { ...savepoint, severity: 'blocking',
     scenario: 'An ordinary optional statement timeout leaves the outer transaction aborted because the new helper never rolls back; Home then cannot load its required reads.',
     counterargument_checked: 'Catching the timeout in the page does not clear PostgreSQL’s aborted state.',
     blocking_impact: 'broken_core_acceptance' };
@@ -528,6 +528,21 @@ test('Email Sherpa #819 F10/F11: complexity alone stays advisory; proved Home br
   }
   assert.deepEqual(severities(check([{ ...coreFailure, blocking_impact: undefined }], false)), ['blocking'],
     'old prompt attempts retain their contract');
+});
+
+test('a delta P0 cannot disappear when the simplicity impact is explicitly rated none', () => {
+  const finding = { id: null, status: 'new', severity: 'blocking', category: 'simplicity', file: 'untouched.mjs',
+    line: 42, title: 'The secondary write deletes the only copy', scenario: 'Normal cleanup deletes the live record.',
+    stock_replacement: 'Use the existing transactional retention path.', introduced_by_pr: true,
+    confidence: 'high', counterargument_checked: 'The backup excludes this record.', p0_scope_exception: 'data-loss' };
+  const check = (blocking_impact) => {
+    const session = parseSession(fixture({ result: { ...report, findings: [{ ...finding, blocking_impact }] } }));
+    session.toolReads.push({ toolName: 'read', path: 'review/delta.patch' });
+    return classify(session, { inspectionPatch: 'review/delta.patch', calibrateSimplicity: true,
+      exportedEntries: ['review/delta.patch', 'review/head/src/example.mjs'] });
+  };
+  assert.deepEqual(check('none').reasons, ['json_invalid']);
+  assert.deepEqual(check('data_loss_or_corruption').findings.map(({ severity }) => severity), ['blocking']);
 });
 
 test('a baseline disposition requires an existing blocker, both scoped reads, and a trusted policy citation', () => {
