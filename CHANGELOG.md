@@ -1,8 +1,12 @@
 # Changelog
 
+## 0.2.26
+
+- When processing a delayed `/rereview`, the bot accepts a qualifying published review of the current head instead of rescheduling or superseding active work (Fleet TASK-616).
+
 ## 0.2.25
 
-- A delayed `/rereview` stays pending while a review that may have read it is in progress. Failed, refused, timed-out, and cancelled attempts do not satisfy the command or count toward the three-head review cap (Fleet TASK-571).
+- The bot decides `/rereview` when it processes the comment; it does not wait for a running review to publish. Failed, refused, timed-out, and cancelled attempts do not satisfy the command or count toward the three-head review cap (Fleet TASK-571).
 
 ## 0.2.24
 

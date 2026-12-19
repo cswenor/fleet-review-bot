@@ -638,6 +638,10 @@ export class Scheduler {
       || builderUser(commenter);
     if (!authorized) return done('unauthorized');
     const head = pr.head.sha;
+    if (!waiver && Number.isFinite(operation.created_at)
+      && this.store.hasPublishedCommentCoverage(pr.number, head, operation.created_at + COMMENT_COVERAGE_MARGIN_MS)) {
+      return done('covered');
+    }
     this.fastCiRetry.delete(head);
     let active = this.store.active(pr.number);
     if (active?.head_sha === head && (waiver || !this.#commentMayBeSeen(operation, active))) active = this.#requeuePreparation(active);
@@ -655,10 +659,6 @@ export class Scheduler {
         ...(!this.#canRerunDraft(active) ? { reason: 'comment_rereview', allow_draft: 0 } : {}) });
       if (this.shepherd) this.statusDue.add(pr.number);
       return done('absorbed');
-    }
-    if (!waiver && !active && Number.isFinite(operation.created_at)
-      && this.store.hasPublishedCommentCoverage(pr.number, head, operation.created_at + COMMENT_COVERAGE_MARGIN_MS)) {
-      return done('covered');
     }
     await this.enqueue({ pr: pr.number, head_sha: head, base_ref: 'main', due: operation.due, reason: 'comment_rereview' });
     if (this.shepherd) this.statusDue.add(pr.number);
