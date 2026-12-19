@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApprovalGate, APPROVAL_GATE } from './approval-gate.mjs';
-import { REPOSITORY, REVIEW_BOT } from './identity.mjs';
+import { REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
+import { Approval } from './approval.mjs';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -23,7 +24,7 @@ const pr = (number, head = sha('a')) => ({ number, state: 'open', draft: false, 
 const approved = (head = sha('a')) => [{ id: 1, user: bot, state: 'APPROVED', commit_id: head,
   submitted_at: '2026-11-12T12:00:00Z' }];
 
-function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository } = {}) {
+function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository, appId = 1007 } = {}) {
   const root = `/repos/${repo}`;
   const checks = [];
   const writes = [];
@@ -32,7 +33,7 @@ function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository } =
   let clock = 100000;
   let sequence = 0;
   const github = {
-    repo, appId: 1007,
+    repo, appId,
     graphql: async (_query, { branch }) => ({ repository: { mergeQueue: branch === 'main' && queue.length ? { entries: {
       nodes: queue, totalCount: queue.length, pageInfo: { hasNextPage: false, endCursor: null },
     } } : null } }),
@@ -102,7 +103,14 @@ test('delayed events cannot authorize a new head using an older approved review'
 
 test('missed webhooks are repaired by periodic live approval and hold reconciliation', async () => {
   const f = fixture();
+  f.reviews.set(1, []);
   await f.gate.reconcile();
+  const failed = result(f);
+  assert.equal(failed.conclusion, 'failure');
+  f.reviews.set(1, approved());
+  f.advance();
+  await f.gate.reconcile();
+  assert.equal(result(f).id, failed.id);
   assert.equal(result(f).conclusion, 'success');
   f.pulls[0].labels = [{ name: 'hold' }];
   f.advance();
@@ -153,10 +161,13 @@ test('review API loss cannot preserve prior success', async () => {
   assert.equal(result(f).conclusion, 'failure');
 });
 
-test('signed webhook reaches durable scheduler and revokes live App check; unsigned input cannot', async (t) => {
+test('signed App review webhooks refresh and revoke the live check; unsigned input cannot', async (t) => {
   const f = fixture();
-  await f.delivery('pull_request_review', 'submitted');
-  f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+  f.reviews.set(1, []);
+  await f.delivery('pull_request', 'opened');
+  const failed = result(f);
+  assert.equal(failed.conclusion, 'failure');
+  f.reviews.set(1, approved());
   const directory = await mkdtemp(join(tmpdir(), 'approval-webhook-'));
   const store = new Store(join(directory, 'state.sqlite'));
   const publisher = new Publisher({ github: f.github, store });
@@ -170,18 +181,95 @@ test('signed webhook reaches durable scheduler and revokes live App check; unsig
     store.close();
     await rm(directory, { recursive: true, force: true });
   });
-  const body = JSON.stringify({ repository: { full_name: repository },
-    action: 'dismissed', pull_request: f.pulls[0] });
   const url = `http://127.0.0.1:${server.address().port}/github`;
-  const headers = { 'x-github-event': 'pull_request_review', 'x-github-delivery': 'dismiss-fixture' };
-  assert.equal((await fetch(url, { method: 'POST', headers, body })).status, 401);
+  const deliver = (action, signed = true) => {
+    const body = JSON.stringify({ repository: { full_name: repository },
+      action, pull_request: f.pulls[0], review: f.reviews.get(1)[0] });
+    const headers = { 'x-github-event': 'pull_request_review', 'x-github-delivery': action };
+    if (signed) headers['x-hub-signature-256'] = `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
+    return fetch(url, { method: 'POST', headers, body });
+  };
+  assert.equal((await deliver('submitted', false)).status, 401);
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal((await deliver('submitted')).status, 202);
+  await scheduler.operations;
+  assert.equal(result(f).id, failed.id);
   assert.equal(result(f).conclusion, 'success');
-  headers['x-hub-signature-256'] = `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
-  assert.equal((await fetch(url, { method: 'POST', headers, body })).status, 202);
+  f.reviews.set(1, [{ ...approved()[0], state: 'DISMISSED' }]);
+  assert.equal((await deliver('dismissed', false)).status, 401);
+  assert.equal(result(f).conclusion, 'success');
+  assert.equal((await deliver('dismissed')).status, 202);
   await scheduler.operations;
   assert.equal(result(f).conclusion, 'failure');
-  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', 'dismiss-fixture').state, 'processed');
+  assert.equal(store.get('SELECT state FROM deliveries WHERE id=?', 'dismissed').state, 'processed');
 });
+
+for (const scenario of ['live approval', 'delayed review visibility', 'check write unavailable', 'new hold', 'new head']) {
+  test(`refresh a failing App check immediately after publishing approval: ${scenario}`, async (t) => {
+    const f = fixture({ repo: REPOSITORY, appId: REVIEW_APP_ID });
+    const [pull] = f.pulls;
+    pull.node_id = 'PR_fixture';
+    pull.head.repo = pull.base.repo = { full_name: REPOSITORY };
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const approvalGate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    const approval = new Approval({ github: f.github, store, mode: 'approve', mergeLaneEnabled: false,
+      admit: async () => true, now: f.gate.now });
+    const model = 'openai-codex/gpt-6.2-sol';
+    let evidence;
+    const scheduler = new Scheduler({ github: f.github, store, approvalGate, approval, mode: 'approve',
+      mergeLaneEnabled: false, now: f.gate.now, mirror: { reviewModel: model, reviewThinking: 'medium' },
+      publisher: { updateEvidence: async (_row, review) => { evidence = review.approval; } } });
+    f.reviews.set(1, []);
+    await approvalGate.reconcile();
+    const failed = result(f);
+    assert.equal(failed.conclusion, 'failure');
+
+    const request = f.github.request, paginate = f.github.paginate;
+    let posts = 0, successWrites = 0, unavailable = scenario === 'check write unavailable';
+    f.github.paginate = async (path, ...args) => path.endsWith('/pulls/1/reviews')
+      ? f.reviews.get(1) : paginate(path, ...args);
+    f.github.request = async (method, path, body, guard, options) => {
+      if (method === 'POST' && path.endsWith('/pulls/1/reviews') && body.event === 'APPROVE') {
+        await guard('before_send');
+        assert.equal(body.commit_id, failed.head_sha);
+        posts++;
+        if (scenario !== 'delayed review visibility') f.reviews.set(1, approved());
+        if (scenario === 'new hold') pull.labels = [{ name: 'hold' }];
+        if (scenario === 'new head') pull.head.sha = sha('b');
+        return approved()[0];
+      }
+      if (method === 'PATCH' && body.conclusion === 'success') {
+        successWrites++;
+        if (unavailable) throw new Error('check write unavailable');
+      }
+      return request(method, path, body, guard, options);
+    };
+    const queued = store.enqueue({ pr: 1, head_sha: failed.head_sha, base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    const review = { findings: [], review_route: { model, thinking: 'medium', scope: 'full' },
+      result: { pass: true, evidence: { servedModel: model, thinkingLevel: 'medium' } }, verdict: { decision: 'approve' } };
+    const running = store.update(queued.id, { status: 'running' });
+    store.publicationIntent(running, review);
+    const row = store.update(queued.id, { status: 'completed', conclusion: 'success' });
+    const expected = scenario === 'live approval' ? 'success' : 'failure';
+    await scheduler.approveCompleted(row, review);
+    assert.equal(evidence?.outcome, 'approved');
+    assert.equal(result(f).id, failed.id);
+    assert.equal(result(f).conclusion, expected);
+    if (scenario === 'new head') assert.equal(result(f, sha('b')).conclusion, 'failure');
+    assert.equal(successWrites, ['live approval', 'check write unavailable'].includes(scenario) ? 1 : 0);
+
+    if (scenario === 'delayed review visibility' || scenario === 'check write unavailable') {
+      f.reviews.set(1, approved());
+      unavailable = false;
+      f.advance();
+      await approvalGate.reconcile();
+      assert.equal(result(f).conclusion, 'success');
+    }
+    await scheduler.approveCompleted(row, review);
+    assert.equal(posts, 1, 'a successful native approval must not be posted again');
+  });
+}
 
 test('periodic group evaluation cannot restore authority revoked by an unapproved shared-head PR', async () => {
   const pulls = [pr(1), pr(2)];

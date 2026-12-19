@@ -1734,6 +1734,20 @@ export class Scheduler {
     review.approval = { ...receipt, branch_update: this.mergeLaneEnabled
       ? this.store.failedUpdate(row.pr, row.head_sha)?.outcome ?? null : null };
     this.store.update(row.id, { result_json: JSON.stringify(review) });
+    if (this.approvalGate && !alreadyApproved && receipt.outcome === 'approved') {
+      // Reuse the review-submitted path: the receipt triggers fresh reads,
+      // but only live exact-head approval and hold checks can turn the gate green.
+      try {
+        await this.approvalGate.delivery('pull_request_review', {
+          action: 'submitted', repository: { full_name: this.github.repo },
+          pull_request: { number: row.pr, head: { sha: row.head_sha } },
+        });
+      } catch (error) {
+        // A missing check update must not replay publication or suppress evidence.
+        // Signed review deliveries and the periodic gate sweep can still recover it.
+        this.recordPollFailure(row, error, 'app_approval_refresh_failed');
+      }
+    }
     // A completed review/approval is lane work, not a request to wait behind
     // informational status updates and an unrelated full-repository sweep.
     if (this.mergeLaneEnabled && !alreadyApproved && receipt.outcome === 'approved' && this.shepherd) {
