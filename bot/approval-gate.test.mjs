@@ -2274,6 +2274,47 @@ test('periodic sweep denies a held replacement when the listed-head write fails'
   assert.equal(result(f, replacement).conclusion, 'failure');
 });
 
+test('a lost listed-head denial response cannot spend a held replacement’s revocation budget on the queue', async () => {
+  const replacement = sha('b');
+  const f = fixture({ pulls: [pr(1), pr(2, replacement)] });
+  await f.gate.reconcile();
+  assert.equal(result(f).conclusion, 'success');
+  assert.equal(result(f, replacement).conclusion, 'success');
+  f.pulls.pop();
+  f.advance();
+  const listedCheck = `${root}/check-runs/${result(f).id}`;
+  const { request, paginate, graphql } = f.github;
+  let lost = false, remaining = 2;
+  const spend = () => {
+    if (lost && remaining-- <= 0) throw new Error('Revocation budget exhausted');
+  };
+  f.github.request = async (method, endpoint, ...args) => {
+    spend();
+    if (method === 'GET' && endpoint === `${root}/pulls/1`) {
+      return { ...pr(1, replacement), body: '- [ ] Gate: owner sign-off' };
+    }
+    const response = await request(method, endpoint, ...args);
+    if (!lost && method === 'PATCH' && endpoint === listedCheck) {
+      lost = true;
+      throw new Error('Listed-head denial accepted but response lost');
+    }
+    return response;
+  };
+  f.github.paginate = (...args) => {
+    spend();
+    return paginate(...args);
+  };
+  f.github.graphql = (...args) => {
+    spend();
+    return graphql(...args);
+  };
+
+  await assert.rejects(() => f.gate.reconcile());
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal(result(f, replacement).conclusion, 'failure');
+  assert.equal(f.gate.sweep.failure, 'error');
+});
+
 test('periodic sweep preserves the last denial write for a newly held queue member', async () => {
   const listed = sha('a');
   const replacement = sha('b');

@@ -270,6 +270,7 @@ export class ApprovalGate {
 
   async evaluate(eventName, payload, {
     noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, onHeadVerified, onInitialListFailure,
+    denyHeldReplacements,
   } = {}) {
     let failed = false;
     let groupVerified = false;
@@ -280,6 +281,8 @@ export class ApprovalGate {
     const pass = await runHoldCheck({ github: this.adapter, onInitialListFailure,
       onPullEvaluationFailure: async (number, head) => {
         pullEvaluationFailed = true;
+        // Preserve the live veto before spending requests on receipts or discovery.
+        await denyHeldReplacements?.();
         // A denial may not have landed. Retry before using budget on later PRs.
         try { await this.revokeKnown(this.affectedPull(number, head)); }
         catch (error) { revocationError ??= error; }
@@ -564,6 +567,13 @@ export class ApprovalGate {
     let until;
     let failure;
     const heldReplacements = new Set();
+    const denyHeldReplacements = async () => {
+      for (const sha of heldReplacements) {
+        heldReplacements.delete(sha);
+        try { await this.#denyExistingGreen(sha); }
+        catch (error) { failure ??= error; }
+      }
+    };
     try {
       try {
         await this.#reconcileDue((error) => {
@@ -574,16 +584,12 @@ export class ApprovalGate {
             && !inspectPull(pull, { number: pull.number, base: pull.base.ref }).gate.pass) {
             heldReplacements.add(pull.head.sha);
           }
-        }, (sha) => heldReplacements.delete(sha));
+        }, (sha) => heldReplacements.delete(sha), denyHeldReplacements);
       } catch (error) {
         failure = error;
       }
-      // Spend the sweep's budget on existing denials first. A failed
-      // listed-head write must not discard a hold already confirmed on its replacement.
-      for (const sha of heldReplacements) {
-        try { await this.#denyExistingGreen(sha); }
-        catch (error) { failure ??= error; }
-      }
+      // In an ordinary sweep, existing denials keep priority over this pass.
+      await denyHeldReplacements();
       if (failure) throw failure;
     } catch (error) {
       this.sweep = { lastReturnedAt: this.sweep.lastReturnedAt,
@@ -594,7 +600,7 @@ export class ApprovalGate {
     this.sweep = { lastReturnedAt: this.now(), failure: null };
   }
 
-  async #reconcileDue(onInitialListFailure, onLiveReplacement, onHeadVerified) {
+  async #reconcileDue(onInitialListFailure, onLiveReplacement, onHeadVerified, denyHeldReplacements) {
     this.observed = new Set();
     let complete = false;
     let entries;
@@ -604,7 +610,7 @@ export class ApprovalGate {
       try {
         try {
           await this.evaluate('approval_reconcile', { action: 'reconcile' }, {
-            onInitialListFailure, onLiveReplacement, onHeadVerified,
+            onInitialListFailure, onLiveReplacement, onHeadVerified, denyHeldReplacements,
           });
         } catch (error) {
           if (!error.scopedApproval) throw error;
