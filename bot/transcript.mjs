@@ -50,6 +50,27 @@ function verifiedConflictRange(started, content, patch) {
   return content[0].text === patch.slice(first - 1, last).join('\n') ? [first, last] : null;
 }
 
+// OMP can preserve the original row map when it spills or clips the output.
+function displayedReadRanges(message) {
+  const { displayContent, summary, meta, raw, totalLines } = message.details ?? {};
+  const rows = displayContent?.lineNumbers;
+  if (summary || meta?.truncation || meta?.limits?.columnTruncated || !Array.isArray(rows)) return [];
+  if (raw) {
+    // A one-range raw read has no row prefixes; the rendered text must match
+    // the row map's text without a preview notice appended.
+    if (message.content?.length !== 1 || message.content[0].type !== 'text'
+      || message.content[0].text !== displayContent.text) return [];
+  } else if (rows.length !== totalLines) return [];
+  const ranges = [];
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row) || row < 1) continue;
+    const last = ranges.at(-1);
+    if (last && row === last[1] + 1) last[1] = row;
+    else ranges.push([row, row]);
+  }
+  return ranges;
+}
+
 export function parseSession(jsonlText, conflictPatch) {
   const patch = conflictPatch?.replace(/\n$/u, '').split('\n');
   const session = { id: null, modelChanges: [], thinkingLevel: null, servedModel: null,
@@ -86,7 +107,9 @@ export function parseSession(jsonlText, conflictPatch) {
       pendingTools.delete(message.toolCallId);
       if (started && message.toolName === started.toolName && message.isError === false) {
         const range = verifiedConflictRange(started, message.content, patch);
-        session.toolReads.push({ ...started, toolCallId: message.toolCallId, ...(range && { conflictRange: range }) });
+        const displayed = started.toolName === 'read' && !started.unpinned ? displayedReadRanges(message) : [];
+        session.toolReads.push({ ...started, toolCallId: message.toolCallId,
+          ...(range && { conflictRange: range }), ...(displayed.length > 0 && { displayed }) });
       }
     }
     if (entry.type === 'custom' && entry.customType === 'provider_refusal' && entry.data) {
@@ -227,7 +250,7 @@ function citesPolicyCriterion(text, directiveLine) {
   return false;
 }
 
-function completePriorFindings(report, priors, entries, inspected, readLines, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine,
+function completePriorFindings(report, priors, entries, inspected, readLines, displayedLines, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine,
   priorPolicies, policyReclassifiedIds, baselineIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawals, reopens) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
@@ -270,10 +293,18 @@ function completePriorFindings(report, priors, entries, inspected, readLines, re
       return true;
     }
     if (finding?.status === 'resolved') {
-      for (const { path } of resolutionCitations(finding.resolution_reason)) {
+      for (const { path, lines } of resolutionCitations(finding.resolution_reason)) {
         if (path.startsWith('review/original/')) {
           if (path === `review/original/${id}.txt` && inspected(path)) return true;
-        } else if (files.has(path) || files.has(path.replace(/^review\/(?:head|base)\//u, ''))) return true;
+          continue;
+        }
+        const relative = path.replace(/^review\/(?:head|base)\//u, '');
+        const head = `review/head/${relative}`;
+        // Policy/context files stripped from the checkout are head evidence only
+        // when the reviewer actually saw the cited lines in their exported copy.
+        if (!files.has(relative) && files.has(head) && (path === relative || path === head)) {
+          if (displayedLines(head, lines)) return true;
+        } else if (files.has(path) || files.has(relative)) return true;
       }
       return false;
     }
@@ -380,8 +411,8 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const entries = exportedEntries instanceof Set ? exportedEntries : new Set(exportedEntries);
   const changedTargets = Object.values(inspectionTargets).flat().filter((target) => entries.has(target));
   const reads = session.toolReads.filter((read) => read.toolName === 'read' && typeof read.path === 'string')
-    .map(({ path, unpinned, conflictRange }) => ({
-      path: path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''), unpinned, conflictRange,
+    .map(({ path, unpinned, conflictRange, displayed }) => ({
+      path: path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''), unpinned, conflictRange, displayed,
     }));
   const inspected = (target) => entries.has(target) && reads.some(({ path }) => path === target
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
@@ -396,13 +427,27 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   };
   const readLines = (target, lines) => entries.has(`${target}:${lines}`) ? [] : reads.flatMap(({ path, unpinned }) =>
     !unpinned && path.startsWith(`${target}:`) && readTarget(path) === target ? readRanges(path.slice(target.length)) : []);
+  const displayedLines = (target, lines) => {
+    const cited = readRanges(`:${lines}`);
+    if (cited.length !== lines.split(',').length) return false;
+    const shown = reads.flatMap(({ path, displayed }) => displayed && readTarget(path) === target ? displayed : [])
+      .sort(([a], [b]) => a - b);
+    return cited.every(([first, last]) => {
+      for (const [start, end] of shown) {
+        if (start > first) break;
+        if (end >= last) return true;
+        if (end >= first) first = end + 1;
+      }
+      return false;
+    });
+  };
   // Workspaces staged before the scope receipt used patch presence to select it.
   const patch = inspectionPatch ?? (entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch');
   const policyReclassifiedIds = [], baselineIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [];
   const withdrawals = new Map(), reopens = new Map();
   if (session.json?.prior_findings_checked === false
       || (priorFindings.length > 0 && (!reportValid || !completePriorFindings(session.json, priorFindings, entries,
-        inspected, readLines, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies,
+        inspected, readLines, displayedLines, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies,
         policyReclassifiedIds, baselineIds, inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined,
         freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawals, reopens)))) {
     reasons.push('prior_findings_incomplete');

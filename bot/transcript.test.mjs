@@ -376,7 +376,7 @@ test('closure requires each supplied prior finding exactly once with an explicit
     result: { ...report, findings, prior_findings_checked: checked },
   })), { priorFindings: [{ id: 'F1', severity: 'blocking' }], exportedEntries: [...inspectionFixture(['src/example.mjs']).exportedEntries,
     'path', 'apps/worker/src/runners/infra-alert.ts', 'apps/worker/src/lib/infra-review.ts', 'empty-dir', 'empty-dir/',
-    'review/head/CLAUDE.md', 'review/base/removed.mjs'] });
+    'review/base/removed.mjs'] });
   for (const findings of [[], [finding, finding], [{ ...finding, status: 'new' }],
     [{ ...finding, id: 'F2' }], [{ ...finding, resolution_reason: '' }],
     [{ ...finding, resolution_reason: 'Fixed.' }], [{ ...finding, resolution_reason: 'src/example.mjs:0' }],
@@ -390,8 +390,7 @@ test('closure requires each supplied prior finding exactly once with an explicit
   for (const citation of [realReason, 'path:12', 'path:12-30', 'path:12,40', 'path:12-30,40',
     '`path:12-30`', 'path:12)', 'path:12.', 'path:12,', 'path:12;', 'path:12-30,40-50',
     './src/example.mjs:12', '/work/repo/src/example.mjs:12', 'review/head/src/example.mjs:12',
-    'review/base/src/example.mjs:12', 'review/head/CLAUDE.md:12', 'review/base/removed.mjs:1',
-    './review/head/CLAUDE.md:12', '/work/repo/review/base/removed.mjs:1',
+    'review/base/src/example.mjs:12', 'review/base/removed.mjs:1', '/work/repo/review/base/removed.mjs:1',
     'review/head/path:12', 'review/base/path:12', 'Fixed (path:12).',
     'see (review/head/src/example.mjs:12-30,40); done', '(src/example.mjs:12)',
     'Head assigns it (review/head/src/example.mjs:76-78,103-107); disabled policy returns early (review/base/removed.mjs:1).',
@@ -415,6 +414,43 @@ test('closure requires each supplied prior finding exactly once with an explicit
   assert.ok(check([finding, { ...finding, id: 'F2' }]).reasons.includes('json_invalid'), 'extra unknown ID');
   assert.ok(classify(parseSession(fixture({ result: { ...report, findings: [finding] } }))).reasons.includes('json_invalid'),
     'full review with no known ID cannot attribute a finding to an existing one');
+});
+
+test('matters#151: a resolution can cite lines read in a head-only export', () => {
+  const file = '.omp/skills/fleet/references/manual-publication.md';
+  const head = `review/head/${file}`;
+  const base = `review/base/${file}`;
+  const other = 'review/head/.omp/skills/fleet/references/review-and-publication.md';
+  const check = ({ cite = file, path = head, rows = [1, 2, 3, 4, 5, 6, 7], raw = false, meta,
+    totalLines = 7, preview, ...args } = {}) => {
+    const finding = { id: 'F1', severity: 'blocking', category: 'contract', file, line: 3,
+      title: 'Manual publication rejects policy-approved PRs without a local review session',
+      scenario: 'Publication routes without a local reviewer still invoke the guard.',
+      status: 'resolved', resolution_reason: `The guard is now limited to local sessions at \`${cite}:3-6\`.` };
+    return classify(parseSession(rewriteFixture((entries) => {
+      entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args = { path, ...args };
+      const { message } = entries.find((entry) => entry.message?.toolCallId === 'read-1');
+      const text = 'Use the local review guard only after an accepted session.\nCheck CI.\nObtain Main GO.\nDo not use the guard for exempt PRs.';
+      message.details = { displayContent: { text, lineNumbers: rows }, raw, totalLines, meta };
+      if (raw || preview) message.content = [{ type: 'text', text: preview ?? text }];
+    }, { result: { ...report, findings: [finding] } })), {
+      priorFindings: [{ id: 'F1', severity: 'blocking' }],
+      inspectionTargets: { [file]: [head], other: [other] },
+      exportedEntries: ['review/diff.patch', head, base, other],
+    });
+  };
+  assert.deepEqual(check().reasons, []);
+  const rawRead = { cite: head, path: `${head}:3-6:raw`, rows: [3, 4, 5, 6], raw: true };
+  assert.deepEqual(check(rawRead).reasons, []);
+  for (const input of [{ rows: [] }, { rows: [1, 2, 3, null, null, 6, 7] }, { rows: [1, 2, 3, 4, 5] },
+    { path: other }, { path: base }, { rev: 'HEAD' }, { cite: head, path: other },
+    { ...rawRead, preview: 'A preview of the source.\n\n[File not scanned to EOF]' },
+    { meta: { truncation: { direction: 'middle', truncatedBy: 'middle', artifactId: 'fixture-spill' } },
+      preview: '1:Title\n2:\n…\n7:Next section' },
+    { meta: { limits: { columnTruncated: { maxColumn: 768, lines: { first: 4, last: 4 } } } },
+      preview: '4:The guard applies…' }]) {
+    assert.ok(check(input).reasons.includes('prior_findings_incomplete'), JSON.stringify(input));
+  }
 });
 
 test('a rollback cites its own inspected original blocker, not another historical file', () => {
