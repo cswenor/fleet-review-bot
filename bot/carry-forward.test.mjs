@@ -54,6 +54,66 @@ for (const drift of [false, true]) {
     assert.equal(await canCarryForward({ ...f, mainSha, headSha }), !drift);
   });
 }
+test('preserved merges carry only when every replay is clean and the PR patch is unchanged', async (t) => {
+  const f = await repo(t, async (dir) => {
+    await mkdir(join(dir, '.omp'));
+    await writeFile(join(dir, '.omp/config.yml'), 'modelRoles:\n  review: fixture\n');
+    await writeFile(join(dir, '.omp/unadvised-review.yml'), 'fixture overlay\n');
+  });
+  const commit = async (path, text) => {
+    await writeFile(join(f.dir, path), text);
+    f.git('add', path); f.git('commit', '-m', path);
+  };
+  f.git('switch', '-c', 'side');
+  await commit('side.txt', 'side branch\n');
+  f.git('switch', 'change');
+  await commit('feature.txt', 'feature branch\n');
+  f.git('merge', '--no-ff', '--no-edit', 'side');
+  await commit('tail.txt', 'after the merge\n');
+  const priorHead = f.git('rev-parse', 'HEAD').trim();
+  f.git('switch', 'main');
+  await commit('main.txt', 'main-only\n');
+  const mainSha = f.git('rev-parse', 'HEAD').trim();
+  f.git('switch', 'change'); f.git('rebase', '--rebase-merges', 'main');
+  const head_sha = f.git('rev-parse', 'HEAD').trim();
+  assert.equal(f.git('rev-list', '--count', '--merges', `${mainSha}..${head_sha}`).trim(), '1');
+
+  const mirror = new Mirror({ github: { repo: 'fixture/repo' }, stateRoot: f.dir, workRoot: join(f.dir, 'reviews') });
+  mirror.gitDir = join(f.dir, '.git');
+  mirror.fetchHead = async () => {};
+  mirror.closure = async () => [];
+  const policy = { review_policy_text: 'Fixture review criteria.', review_policy_sha256: 'policy-v1' };
+  mirror.policyReceipt = async () => policy;
+  const pr = { title: 'Review fixture', base: { ref: 'main' } };
+  const previous = { head_sha: priorHead, base_sha: f.priorBase, base_ref: 'main', status: 'completed',
+    check_run_id: 7, result_json: JSON.stringify({ policy, publication_state: 'completed',
+      pr_context_sha256: prContextDigest(pr), reportText: 'Reviewed.', verdict: { decision: 'approve' },
+      review_route: { model: mirror.reviewModel, thinking: 'high', scope: 'full' },
+      result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'high' } },
+    }) };
+  const row = { pr: 1, base_ref: 'main', head_sha };
+  const carried = await mirror.carry(row, previous, pr);
+  assert.equal(carried?.carried_forward_from, priorHead);
+  assert.equal(carried.base_sha, mainSha);
+
+  // Amend the recreated merge, then show that restoring the final patch
+  // doesn't hide its manual edit.
+  f.git('switch', '-c', 'edited-merge', `${head_sha}^`);
+  await writeFile(join(f.dir, 'side.txt'), 'edited during merge\n');
+  f.git('commit', '-am', 'edited merge', '--amend');
+  f.git('cherry-pick', head_sha);
+  const edited = { ...row, head_sha: f.git('rev-parse', 'HEAD').trim(), run_id: 'changed-merge' };
+  assert.equal(await mirror.carry(edited, previous, pr), null);
+  const review = await mirror.prepare(edited, pr, [], previous, null, null, true, false, undefined, [], false, true);
+  assert.equal(review.review_route.scope, 'full');
+
+  await writeFile(join(f.dir, 'side.txt'), 'side branch\n');
+  f.git('commit', '-am', 'restore final patch', '--amend');
+  const restored = f.git('rev-parse', 'HEAD').trim();
+  assert.equal(await f.patchFingerprint(mainSha, restored), await f.patchFingerprint(f.priorBase, priorHead));
+  assert.equal(await mirror.carry({ ...row, head_sha: restored }, previous, pr), null);
+});
+
 for (const shape of ['merge', 'rebase', 'rename', 'gitlink']) {
   test(`conflict replay ${shape}: only resolutions that still bind final source use delta review`, async (t) => {
     const notes = `section\nold requirement\n${'unchanged context for rename detection\n'.repeat(8)}footer\n`;
