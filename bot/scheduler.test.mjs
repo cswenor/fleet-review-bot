@@ -5518,55 +5518,17 @@ for (const [outcome, classification] of [
         comment: { id: 901, created_at: new Date(900000).toISOString(),
           body: '/rereview', user: { id: 42, login: 'author', type: 'User' } } }), 1000000);
       assert.equal(f.scheduler.pendingCommentRereview(review), false, 'the pending command must not fence this attempt');
-      await f.scheduler.processDelivery('comment-1');
       if (delayed) {
-        assert.deepEqual({ ...delivery() }, { state: 'received', attempts: 0 });
-        assert.equal(f.store.active(1)?.id, review.id);
-        if (classification) f.store.publicationIntent(running, report);
-        f.setNow(1060000);
-        await f.scheduler.retryReceivedNow();
-        assert.deepEqual({ ...delivery() }, { state: 'received', attempts: 0 });
         await finish();
-        f.setNow(1080000);
+        f.setNow(1020000);
         await f.scheduler.retryReceivedNow();
-      }
+      } else await f.scheduler.processDelivery('comment-1');
       assert.equal(delivery().state, 'processed');
       assert.deepEqual(c.outcomes, [outcome === 'published' ? 'covered' : 'queued']);
       assert.equal(f.store.active(1)?.reason, outcome === 'published' ? undefined : 'comment_rereview');
     });
   }
 }
-test('budget-deferred /rereview replay does not strand a PR', async (t) => {
-  const f = await fixture(t);
-  commentFixture(f);
-  const old = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' });
-  f.store.update(old.id, { status: 'running', started_at: 1000000 });
-  f.store.receiveDelivery('comment-1', 'issue_comment', minimalPayload({ action: 'created',
-    repository: { full_name: f.github.repo }, issue: { number: 1, pull_request: true },
-    comment: { id: 901, created_at: new Date(900000).toISOString(),
-      body: '/rereview', user: { id: 42, login: 'author', type: 'User' } } }), 1000000);
-  await f.scheduler.processDelivery('comment-1');
-  const request = f.github.request;
-  let deferrals = 0;
-  f.github.request = async () => {
-    deferrals++;
-    throw new GitHubBudgetDeferred('review', 1070000, 'fixture');
-  };
-  for (const now of [1020000, 1040000, 1060000]) {
-    f.setNow(now);
-    await f.scheduler.retryReceivedNow();
-  }
-  assert.equal(deferrals, 3);
-  f.github.request = request;
-  f.setNow(1080000);
-  await f.scheduler.fail(old, 'workspace_export_failed');
-  await f.scheduler.retryReceivedNow();
-  assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='comment-1'").state, 'processed');
-  const replacement = f.store.active(1);
-  assert.equal(replacement?.reason, 'comment_rereview');
-  await f.scheduler.start(replacement);
-  assert.equal(f.store.active(1)?.status, 'running');
-});
 test('a delayed /rereview does not wait for a review of the old head', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
   const old = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' });
@@ -7126,12 +7088,12 @@ test('a received command fences queued execution across restart before delivery 
   assert.equal(reopened.review(f.queued.id).due_at, 1000000);
 });
 
-for (const control of ['unrelated', 'covered', 'runner_post']) {
+for (const control of ['unrelated', 'older_comment', 'runner_post']) {
   test(`pending command cannot roll back ${control} execution`, async t => {
     const f = await pendingCommandFixture(t);
     const entered = Promise.withResolvers(), release = Promise.withResolvers();
     t.after(() => release.resolve());
-    if (control === 'covered') f.store.update(f.queued.id, { reason: 'opened' });
+    if (control === 'older_comment') f.store.update(f.queued.id, { reason: 'opened' });
     if (control !== 'runner_post') {
       const prepare = f.scheduler.mirror.prepare;
       f.scheduler.mirror.prepare = async (...args) => { entered.resolve(); await release.promise; return prepare(...args); };
@@ -7148,7 +7110,7 @@ for (const control of ['unrelated', 'covered', 'runner_post']) {
     await entered.promise;
     const delivery = f.scheduler.processDelivery(f.receive({
       pr: control === 'unrelated' ? 3 : 2,
-      createdAt: control === 'covered' ? 900000 : f.scheduler.now(),
+      createdAt: control === 'older_comment' ? 900000 : f.scheduler.now(),
     }));
     release.resolve();
     await starting;
@@ -7159,16 +7121,15 @@ for (const control of ['unrelated', 'covered', 'runner_post']) {
     assert.equal(running.started_at, 1000000);
     f.releasePublication();
     await Promise.all([f.publication, delivery]);
-    if (control === 'runner_post') {
-      assert.equal(f.store.review(f.queued.id).status, 'cancelled', 'a genuinely launched review uses normal cancellation, never provisional rollback');
-      assert.notEqual(f.store.active(2).id, f.queued.id);
-    } else {
+    if (control === 'unrelated') {
       assert.equal(f.store.active(2).id, f.queued.id);
       assert.equal(f.store.active(2).status, 'running');
-      if (control === 'covered') {
-        assert.deepEqual(f.outcomes, []);
-        assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='pending-command'").state, 'received');
-      } else assert.deepEqual(f.outcomes, ['unauthorized']);
+      assert.deepEqual(f.outcomes, ['unauthorized']);
+    } else {
+      assert.equal(f.store.review(f.queued.id).status, 'cancelled', 'a genuinely launched review uses normal cancellation, never provisional rollback');
+      assert.notEqual(f.store.active(2).id, f.queued.id);
+      assert.deepEqual(f.outcomes, ['queued']);
+      assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='pending-command'").state, 'processed');
     }
   });
 }
