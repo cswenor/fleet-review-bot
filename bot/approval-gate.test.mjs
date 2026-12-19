@@ -348,7 +348,7 @@ test('refusal uses the receipt reserve for known source and queue checks before 
 });
 
 for (const restart of [false, true]) {
-  test(`refusal can reuse a proven-unsent denial receipt after reserve recovers${restart ? ' and the gate restarts' : ''}`, async (t) => {
+  test(`refusal reuses a proven-unsent denial receipt${restart ? ' after a deferred sweep and restart' : ''}`, async (t) => {
     const f = fixture();
     const source = sha('a');
     const store = new Store(':memory:');
@@ -383,10 +383,14 @@ for (const restart of [false, true]) {
     await assert.rejects(revoke(), /could not be fully revoked/u);
     assert.deepEqual(operations, [], 'neither pool admitted the denial');
     assert.equal(result(f, source).conclusion, 'success');
-    if (restart) gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
-
     f.advance(60 * 60_000);
     assert.throws(() => budget.reserve('review'), { code: 'github_budget_deferred' });
+    if (restart) {
+      // The sweep cannot read the PR list or spend reserve on its fallback denial.
+      await assert.rejects(withGitHubPriority('review', () => gate.reconcile()), /could not be fully revoked/u);
+      assert.deepEqual(operations, [], 'the sweep does not spend the recovered reserve');
+      gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    }
     await revoke();
     assert.deepEqual(operations, [['PATCH', `${root}/check-runs/${id}`]]);
     assert.equal(result(f, source).conclusion, 'failure');

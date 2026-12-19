@@ -1,9 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- When both GitHub API budgets block revoking an older approval after a review refusal, the bot can retry the revocation as soon as its reserve recovers, without waiting for ordinary API capacity (Fleet TASK-635).
+
 ## 0.2.34
 
 - When the review provider refuses a review, older approvals for that PR and commit no longer satisfy the bot's merge gates. A fresh full review and a new App approval are required (Fleet TASK-566).
-- When both GitHub API budgets block revoking an older approval after a review refusal, the bot can retry the revocation as soon as its reserve recovers, without waiting for ordinary API capacity (Fleet TASK-635).
 
 ## 0.2.33
 
