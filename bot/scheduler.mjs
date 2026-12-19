@@ -16,7 +16,7 @@ import { invalidateInformational } from './informational-cache.mjs';
 import { prepareInOrder } from './read-preparation.mjs';
 import { withGitHubPriority, withGitHubReplayBudget } from './github-budget.mjs';
 import { githubRequestRejected } from './github-app.mjs';
-import { matchesReviewRoute } from './transcript.mjs';
+import { matchesReviewRoute, resolutionCitations } from './transcript.mjs';
 import { findingsForPublication } from './verdict.mjs';
 import { SHADOW_REVIEW } from './identity.mjs';
 
@@ -588,9 +588,18 @@ export class Scheduler {
     if (!finding || !this.store.findings(number).some(({ id, status }) => id === finding_id && status !== 'resolved')) {
       return done('finding_not_open');
     }
-    const origin = finding.severity === 'blocking' && this.store.blockerDescription(number, finding_id);
-    const paths = [...new Set([finding.file, ...(origin ? [origin.file] : [])])];
-    const entries = await this.mirror.findingEntries(row.head_sha, row.base_sha, paths).catch(() => null);
+    const origin = this.store.originalFinding(number, finding_id);
+    if (!origin) return done('source_unavailable');
+    const paths = new Set([finding.file, origin.file]);
+    for (const { title, scenario, resolution_reason, stock_replacement, counterargument_checked } of [origin, finding]) {
+      for (const text of [title, scenario, resolution_reason, stock_replacement, counterargument_checked]) {
+        for (const { path } of resolutionCitations(text, { includePrior: true })) {
+          // Original-finding artifacts contain ledger text, not repository source.
+          if (!path.startsWith('review/original/')) paths.add(path.replace(/^review\/(?:symlinks\/)?(?:head|base|prior)\//u, ''));
+        }
+      }
+    }
+    const entries = await this.mirror.findingEntries(row.head_sha, row.base_sha, [...paths]).catch(() => null);
     if (!entries) return done('source_unavailable');
     const regular = (entry) => /^(?:100644|100755) blob /u.test(entry ?? '');
     if (!entries.every(({ head, base }) => regular(head) || regular(base))) return done('source_unavailable');

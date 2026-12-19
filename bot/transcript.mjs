@@ -147,11 +147,11 @@ function isReadSelector(suffix) {
 
 const citationMatches = (text) => text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu);
 
-export function* resolutionCitations(text) {
+export function* resolutionCitations(text, { includePrior = false } = {}) {
   if (typeof text !== 'string') return;
   for (const match of citationMatches(text)) {
     const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
-    if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${match[2]}`)) {
+    if (!path.includes('://') && (includePrior || !/^review\/(?:symlinks\/)?prior\//u.test(path)) && isReadSelector(`:${match[2]}`)) {
       yield { path, lines: match[2] };
     }
   }

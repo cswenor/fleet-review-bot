@@ -43,7 +43,7 @@ async function fixture(t, options = {}) {
   return { root, store, scheduler, calls, github, setNow: (value) => { now = value; } };
 }
 
-async function dispositionFixture(t, severity = 'blocking') {
+async function dispositionFixture(t, { severity = 'blocking', citation = '' } = {}) {
   const f = await fixture(t);
   const git = (...args) => execFileSync('git', ['-C', f.root, '-c', 'user.name=Fixture',
     '-c', 'user.email=fixture@example.invalid', ...args], { encoding: 'utf8' }).trim();
@@ -81,7 +81,7 @@ async function dispositionFixture(t, severity = 'blocking') {
   const first = { ...verdictReport(f), head_sha: head, base_sha: base,
     verdict: { decision: severity === 'blocking' ? 'block' : 'approve' },
     findings: [{ severity, status: 'new', file: 'guard.mjs', line: 1,
-      title: 'Guard disabled', scenario: 'Caller continues without guard', category: 'correctness' }] };
+      title: 'Guard disabled', scenario: `Caller continues without guard${citation}`, category: 'correctness' }] };
   f.store.publicationIntent(row, first);
   f.store.completePublication(row, first, severity === 'blocking' ? 'failure' : 'success', 1000200);
   f.setNow(1005000);
@@ -178,7 +178,7 @@ test('a fresh blocker from changed wiring survives an unchanged waiver and revok
 });
 
 test('a waived advisory retains its ID both in the waiver review and after a cited change', async t => {
-  const f = await dispositionFixture(t, 'P2');
+  const f = await dispositionFixture(t, { severity: 'P2' });
   await f.comment(25);
   let sources, priors;
   f.scheduler.mirror.prepare = async (_row, _pr, prior, _previous, _since, _same, _delta, _baseline, resolveClosures) => {
@@ -204,16 +204,23 @@ test('a waived advisory retains its ID both in the waiver review and after a cit
   assert.equal(f.store.findingClosure('comment:25').revocation_head, changed);
 });
 
-test('Git-proven cited file changes revoke a waiver before export; restoration and failed fresh runs cannot pass', async t => {
-  const f = await dispositionFixture(t);
+test('changes to an original secondary citation revoke a waiver before export, even if a later review omitted the citation', async t => {
+  const f = await dispositionFixture(t, { citation: ' via `review/head/caller.mjs:1` and `review/prior/feature.mjs:1`.' });
+  const rerun = f.store.enqueue({ pr: 1, head_sha: f.head, base_ref: 'main', due: 0, reason: 'synchronize' }, 1000300);
+  f.store.update(rerun.id, { status: 'running', base_sha: f.base, check_run_id: 906 });
+  const report = { ...verdictReport(f), head_sha: f.head, base_sha: f.base, verdict: { decision: 'block' },
+    findings: [{ ...f.store.findings(1, true)[0], status: 'still_open', scenario: 'Caller still continues without guard' }] };
+  f.store.publicationIntent(rerun, report);
+  f.store.completePublication(rerun, report, 'failure', 1000400);
   await f.comment(21);
   const sameFiles = await f.commit('unrelated.mjs', 'export const unrelated = true;\n');
   const entries = f.store.findingClosure('comment:21').receipt.entries;
-  assert.deepEqual(await f.gitMirror.findingEntries(sameFiles, f.base, ['guard.mjs']), entries);
+  const paths = ['guard.mjs', 'caller.mjs', 'feature.mjs'];
+  assert.deepEqual(await f.gitMirror.findingEntries(sameFiles, f.base, paths), entries);
   f.git('commit', '--amend', '-q', '--allow-empty', '-m', 'identical tree with a different commit');
   const rebased = f.git('rev-parse', 'HEAD');
   assert.notEqual(rebased, sameFiles);
-  assert.deepEqual(await f.gitMirror.findingEntries(rebased, f.base, ['guard.mjs']), entries);
+  assert.deepEqual(await f.gitMirror.findingEntries(rebased, f.base, paths), entries);
 
   // With the only blocker waived, an invalid fresh runner report still fails.
   let closures;
@@ -234,7 +241,7 @@ test('Git-proven cited file changes revoke a waiver before export; restoration a
   assert.equal(f.checks.at(-1).conclusion, 'failure');
   f.pr.draft = false;
 
-  const changed = await f.commit('guard.mjs', 'export const guard = true;\n');
+  const changed = await f.commit('caller.mjs', 'export const callsGuard = false;\n');
   f.pr.head.sha = changed;
   f.gitMirror.fetchHead = async () => {};
   f.gitMirror.policyReceipt = async () => ({});
@@ -245,7 +252,7 @@ test('Git-proven cited file changes revoke a waiver before export; restoration a
   assert.equal(f.store.review(second.id).conclusion, 'failure');
   assert.equal(f.store.findingClosure('comment:21').revocation_head, changed);
 
-  const restored = await f.commit('guard.mjs', 'export const guard = false;\n');
+  const restored = await f.commit('caller.mjs', 'export const callsGuard = true;\n');
   f.pr.head.sha = restored;
   f.scheduler.mirror.prepare = async (_row, _pr, priors, _previous, _since, _same, _delta, _baseline, resolveClosures) => {
     assert.equal(resolveClosures, undefined);

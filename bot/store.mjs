@@ -905,10 +905,15 @@ export class Store {
   revokeFindingClosure(source, headSha) {
     this.run('UPDATE finding_closures SET revocation_head=? WHERE source=? AND revocation_head IS NULL', headSha, source);
   }
-  blockerDescription(pr, id) {
+  originalFinding(pr, id) {
     const first = this.get(`SELECT r.result_json FROM findings f
       JOIN reviews r ON r.pr=f.pr AND r.id=f.first_review_id WHERE f.pr=? AND f.finding_id=?`, pr, id);
-    return originalBlocker(first?.result_json, id);
+    return first?.result_json ? JSON.parse(first.result_json).findings?.find((finding) =>
+      finding.id === id && finding.status === 'new') : undefined;
+  }
+  blockerDescription(pr, id) {
+    const original = this.originalFinding(pr, id);
+    return original?.severity === 'blocking' ? original : undefined;
   }
   #blockerOrigin(row) {
     const first = this.get('SELECT head_sha, base_sha, result_json FROM reviews WHERE pr=? AND id=?', row.pr, row.first_review_id);
