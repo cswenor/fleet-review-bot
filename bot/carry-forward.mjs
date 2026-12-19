@@ -168,7 +168,7 @@ export async function conflictResolutionDelta({ git, mergeTree, patchFingerprint
   let patchBytes = 0;
   let lastResolution;
   const diff = (from, to, ...args) => git('--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff',
-    '--no-textconv', '--no-renames', from, to, ...args);
+    '--no-textconv', '--no-renames', '--ignore-submodules=none', from, to, ...args);
   const check = async (left, right, head, verifyNet = false) => {
     const { stdout, conflicted } = await mergeTree(left, right);
     const [tree, ...fields] = stdout.split('\0');

@@ -383,17 +383,19 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     .map(({ path, unpinned, conflictRange }) => ({
       path: path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''), unpinned, conflictRange,
     }));
-  const inspected = (target, pinned = false) => entries.has(target) && reads.some(({ path, unpinned }) =>
-    (!pinned || !unpinned) && (path === target
-      || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length)))));
-  const readLines = (target, lines) => entries.has(`${target}:${lines}`) ? [] : reads.flatMap(({ path, unpinned }) => {
-    if (unpinned || !path.startsWith(`${target}:`) || entries.has(path)) return [];
-    // A longer literal name can take precedence over a multi-part selector.
-    for (let colon = path.lastIndexOf(':'); colon > target.length; colon = path.lastIndexOf(':', colon - 1)) {
-      if (entries.has(path.slice(0, colon)) && isReadSelector(path.slice(colon))) return [];
+  const inspected = (target) => entries.has(target) && reads.some(({ path }) => path === target
+    || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
+  const readTarget = (path) => {
+    if (entries.has(path)) return path;
+    // A longer literal name takes precedence over a multi-part selector.
+    for (let colon = path.lastIndexOf(':'); colon > 0; colon = path.lastIndexOf(':', colon - 1)) {
+      const prefix = path.slice(0, colon);
+      if (entries.has(prefix) && isReadSelector(path.slice(colon))) return prefix;
     }
-    return readRanges(path.slice(target.length));
-  });
+    return null;
+  };
+  const readLines = (target, lines) => entries.has(`${target}:${lines}`) ? [] : reads.flatMap(({ path, unpinned }) =>
+    !unpinned && path.startsWith(`${target}:`) && readTarget(path) === target ? readRanges(path.slice(target.length)) : []);
   // Workspaces staged before the scope receipt used patch presence to select it.
   const patch = inspectionPatch ?? (entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch');
   const policyReclassifiedIds = [], baselineIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [];
@@ -407,8 +409,14 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   }
   let sourceInspection;
   if (conflictPatchLines !== undefined) {
-    const ranges = reads.filter(({ path, conflictRange }) => conflictRange && path.startsWith(`${patch}:`) && !entries.has(path))
-      .map(({ conflictRange }) => conflictRange).sort(([a], [b]) => a - b);
+    const ranges = [], pinnedTargets = new Set();
+    for (const { path, unpinned, conflictRange } of reads) {
+      if (unpinned) continue;
+      const target = readTarget(path);
+      if (target === patch && conflictRange) ranges.push(conflictRange);
+      if (target?.startsWith('review/head/')) pinnedTargets.add(target);
+    }
+    ranges.sort(([a], [b]) => a - b);
     let covered = 0;
     for (const [first, last] of ranges) {
       if (first > covered + 1) break;
@@ -416,7 +424,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     }
     const paths = Object.keys(inspectionTargets);
     sourceInspection = entries.has(patch) && conflictPatchLines > 0 && covered >= conflictPatchLines
-      && paths.length > 0 && paths.every((path) => inspected(`review/head/${path}`, true));
+      && paths.length > 0 && paths.every((path) => pinnedTargets.has(`review/head/${path}`));
   } else {
     sourceInspection = inspected(patch) && changedTargets.some((target) => inspected(target));
   }

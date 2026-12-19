@@ -163,7 +163,8 @@ export class Mirror {
     const options = compareNet ? ['--unified=0', '--no-indent-heuristic', '--no-renames'] : [];
     const pathspec = compareNet ? ['--', ...exclude.map((path) => `:(exclude,literal)${path}`)] : [];
     const result = await this.command([`--git-dir=${this.gitDir}`, 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
-      '--full-index', '--binary', ...options, baseSha, headSha, ...pathspec], { encoding: 'buffer', signal });
+      '--full-index', '--binary', '--ignore-submodules=none', ...options, baseSha, headSha, ...pathspec],
+      { encoding: 'buffer', signal });
     return fingerprintDiff(result.stdout, compareNet);
   }
   #matchingPrior(row, previous, pr) {

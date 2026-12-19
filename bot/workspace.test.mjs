@@ -269,6 +269,7 @@ test('delta inspection credits changed source, including deletions absent from b
   await writeFile(join(source, '.omp/unadvised-review.yml'), 'main overlay');
   git('add', '.'); git('commit', '-qm', 'main'); const baseSha = git('rev-parse', 'HEAD');
   await writeFile(join(source, 'unchanged.mjs'), 'export const original = 1;\n');
+  await writeFile(join(source, 'unchanged.mjs:1'), 'export const literal = 2;\n');
   await writeFile(join(source, 'deleted.mjs'), 'export const removed = true;\n');
   git('add', '.'); git('commit', '-qm', 'first review'); const deltaBase = git('rev-parse', 'HEAD');
   git('rm', 'deleted.mjs'); git('commit', '-qm', 'second review'); const headSha = git('rev-parse', 'HEAD');
@@ -291,15 +292,16 @@ test('delta inspection credits changed source, including deletions absent from b
 
   const conflict = await exportWorkspace({ ...options, deltaBase, headSha: deltaBase,
     outDir: join(source, 'inspect-conflict'),
-    conflictDelta: { paths: ['unchanged.mjs', 'deleted.mjs'], patch: 'first hunk\nsecond hunk\n' } });
+    conflictDelta: { paths: ['unchanged.mjs', 'unchanged.mjs:1', 'deleted.mjs'], patch: 'first hunk\nsecond hunk\n' } });
   const conflictInspection = JSON.parse(await readFile(join(conflict.reviewDir, 'inspection.json'), 'utf8'));
   const conflictPatch = await readFile(join(conflict.reviewDir, 'delta.patch'), 'utf8');
   const checkConflict = (...reads) => classifyRun({ session: successfulReview(deltaBase, reads, conflictPatch),
     stdout: '', exitCode: 0, headSha: deltaBase, ...conflictInspection });
   const first = ['review/delta.patch:1:raw', 'first hunk'];
   const second = ['review/delta.patch:raw:2-2', 'second hunk'];
-  const sources = ['review/head/unchanged.mjs', 'review/head/deleted.mjs'];
+  const sources = ['review/head/unchanged.mjs', 'review/head/unchanged.mjs:1:raw', 'review/head/deleted.mjs'];
   assert.equal(checkConflict(first, second, ...sources).pass, true);
+  assert.ok(checkConflict(first, second, ...sources.slice(1)).reasons.includes('no_source_inspection'));
   assert.ok(checkConflict(first, ...sources).reasons.includes('no_source_inspection'));
   assert.ok(checkConflict(first, second, sources[0]).reasons.includes('no_source_inspection'));
   assert.ok(checkConflict(['review/delta.patch:1-2:raw', 'first hunk\n\n[Output truncated]'], ...sources)

@@ -54,7 +54,7 @@ for (const drift of [false, true]) {
     assert.equal(await canCarryForward({ ...f, mainSha, headSha }), !drift);
   });
 }
-for (const shape of ['merge', 'rebase', 'rename']) {
+for (const shape of ['merge', 'rebase', 'rename', 'gitlink']) {
   test(`conflict replay ${shape}: only resolutions that still bind final source use delta review`, async (t) => {
     const notes = `section\nold requirement\n${'unchanged context for rename detection\n'.repeat(8)}footer\n`;
     const f = await repo(t, async (dir) => {
@@ -87,13 +87,20 @@ for (const shape of ['merge', 'rebase', 'rename']) {
     await set('spec.md', notes.replace('old requirement', 'main requirement'));
     await set('second.md', notes.replace('old requirement', 'main requirement'));
     await set('main-only.txt', 'upstream context, not a resolution\n');
-    f.git('add', '.'); f.git('commit', '-m', 'main advances');
+    f.git('add', '.');
+    if (shape === 'gitlink') f.git('update-index', '--add', '--cacheinfo', `160000,${priorBase},dependency`);
+    f.git('commit', '-m', 'main advances');
     const baseSha = f.git('rev-parse', 'HEAD').trim();
     f.git('switch', 'change');
-    assert.throws(() => f.git(shape === 'merge' ? 'merge' : 'rebase', 'main'), { status: 1 });
+    const isMerge = shape === 'merge' || shape === 'gitlink';
+    assert.throws(() => f.git(isMerge ? 'merge' : 'rebase', 'main'), { status: 1 });
     await set('spec.md', notes.replace('old requirement', 'reconciled requirement'));
     f.git('add', 'spec.md');
-    if (shape === 'merge') {
+    if (isMerge) {
+      if (shape === 'gitlink') {
+        f.git('update-index', '--cacheinfo', `160000,${priorHead},dependency`);
+        f.git('config', 'diff.ignoreSubmodules', 'all');
+      }
       f.git('commit', '--no-edit');
     } else if (shape === 'rebase') {
       assert.throws(() => f.git('-c', 'core.editor=true', 'rebase', '--continue'), { status: 1 });
@@ -121,6 +128,11 @@ for (const shape of ['merge', 'rebase', 'rename']) {
       pr, [], previous, null, null, true, false, undefined, [], false, true);
     assert.equal(await mirror.carry(row, previous, pr), null);
     const review = await prepare('conflict');
+    if (shape === 'gitlink') {
+      assert.match(f.git('diff', '--raw', '--ignore-submodules=none', baseSha, head_sha), /:160000 160000 .* M\tdependency/u);
+      assert.equal(review.review_route.scope, 'full');
+      return;
+    }
     if (shape === 'rename') {
       assert.match(await readFile(join(f.dir, 'renamed.md'), 'utf8'), /reconciled requirement/u);
       assert.equal(review.review_route.scope, 'full');
