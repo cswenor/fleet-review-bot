@@ -61,6 +61,12 @@ function sameReviewPolicy(current, previous) {
     .every((key) => current[key] === previous?.[key]);
 }
 
+function fixScoresMatchBase(prior, priorBase, baseSha) {
+  // A verified fix can depend on surviving source outside the normalized PR patch.
+  // The score receipt does not prove that source stayed the same across bases.
+  return !prior.verdict.validatedCodeFixIds?.length || priorBase === baseSha;
+}
+
 export class Mirror {
   constructor({ github, stateRoot = '/state', workRoot = '/work', sessionsRoot = '/sessions', secrets = [],
     reviewModel = 'openai-codex/gpt-6.2-sol', reviewThinking = 'medium',
@@ -226,22 +232,20 @@ export class Mirror {
       await this.fetchHead(row.pr, row.head_sha);
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
       const commands = this.#syncGit();
-      let proven;
       try {
-        proven = await canCarryForward({ ...commands, mainSha, priorHead: previous.head_sha, priorBase: previous.base_sha,
-          headSha: row.head_sha });
-        if (proven && row.head_sha !== previous.head_sha
+        if (!await canCarryForward({ ...commands, mainSha, priorHead: previous.head_sha, priorBase: previous.base_sha,
+          headSha: row.head_sha })) return null;
+        if (row.head_sha !== previous.head_sha
           && !await this.#removedSourcesStayRemoved(prior, row.head_sha, commands.git)) return null;
       } catch (error) {
         // A conflict, missing object or expired proof requires a fresh review.
         if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
         return null;
       }
-      if (!proven) return null;
       const policy = await this.policyReceipt(mainSha);
       if (!sameReviewPolicy(policy, prior.policy)) return null;
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
-      if (settledBaseline && baseSha !== previous.base_sha) return null;
+      if ((settledBaseline && baseSha !== previous.base_sha) || !fixScoresMatchBase(prior, previous.base_sha, baseSha)) return null;
       const commits = (await this.git('log', '--reverse', '--format=%H%x00%s', `${baseSha}..${row.head_sha}`)).trimEnd()
         .split('\n').filter(Boolean).map((line) => { const [sha, subject] = line.split('\0'); return { sha, subject }; });
       const review = { ...prior, head_sha: row.head_sha, base_sha: baseSha, commits, diff: '',
@@ -346,10 +350,11 @@ export class Mirror {
       const baselineReview = (allowDelta || allowConflictDelta) && previous?.status === 'completed'
         && previous.head_sha !== row.head_sha && (!settledBaseline || baseSha === previous.base_sha)
         ? this.#matchingPrior(row, previous, pr) : null;
-      const samePolicy = baselineReview && sameReviewPolicy(policy, baselineReview.policy);
-      const conflictDelta = allowConflictDelta && samePolicy && baseSha !== previous.base_sha
+      const reusableBaseline = baselineReview && sameReviewPolicy(policy, baselineReview.policy)
+        && fixScoresMatchBase(baselineReview, previous.base_sha, baseSha);
+      const conflictDelta = allowConflictDelta && reusableBaseline && baseSha !== previous.base_sha
         ? await this.#conflictDelta(row, previous, baselineReview, mainSha, baseSha) : null;
-      const deltaBase = conflictDelta || (allowDelta && samePolicy && !baselineReview.carried_forward_from)
+      const deltaBase = conflictDelta || (allowDelta && reusableBaseline && !baselineReview.carried_forward_from)
         ? previous.head_sha : undefined;
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
       const prior = { prior_head_sha: previous?.head_sha ?? null, findings, advisories };

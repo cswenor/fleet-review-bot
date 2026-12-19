@@ -54,6 +54,55 @@ for (const drift of [false, true]) {
     assert.equal(await canCarryForward({ ...f, mainSha, headSha }), !drift);
   });
 }
+for (const changed of [true, false]) {
+  test(`fixed-blocker scores need a fresh review after ${changed ? 'a surviving source change' : 'an empty main commit'}`, async (t) => {
+    const f = await repo(t, async (dir) => {
+      await mkdir(join(dir, '.omp'));
+      await writeFile(join(dir, '.omp/config.yml'), 'modelRoles:\n  review: fixture\n');
+      await writeFile(join(dir, '.omp/unadvised-review.yml'), 'fixture overlay\n');
+      await writeFile(join(dir, 'defaults.txt'), 'strict=true\n');
+    });
+    f.git('switch', 'main');
+    if (changed) {
+      await writeFile(join(f.dir, 'defaults.txt'), 'strict=false\n');
+      f.git('add', 'defaults.txt');
+    }
+    f.git('commit', '--allow-empty', '-m', 'Advance main');
+    const mainSha = f.git('rev-parse', 'HEAD').trim();
+    f.git('switch', 'change'); f.git('rebase', 'main');
+    const head_sha = f.git('rev-parse', 'HEAD').trim();
+    assert.equal(await f.patchFingerprint(f.priorBase, f.priorHead), await f.patchFingerprint(mainSha, head_sha));
+
+    const workRoot = join(f.dir, 'reviews');
+    const mirror = new Mirror({ github: { repo: 'fixture/repo' }, stateRoot: f.dir, workRoot });
+    mirror.gitDir = join(f.dir, '.git');
+    mirror.fetchHead = async () => {};
+    mirror.closure = async () => [];
+    const policy = { review_policy_text: 'Fixture review criteria.', review_policy_sha256: 'policy-v1' };
+    mirror.policyReceipt = async () => policy;
+    const pr = { title: 'Review fixture', base: { ref: 'main' } };
+    const previous = { head_sha: f.priorHead, base_sha: f.priorBase, base_ref: 'main', status: 'completed',
+      check_run_id: 7, result_json: JSON.stringify({ policy, publication_state: 'completed',
+        pr_context_sha256: prContextDigest(pr), reportText: 'F1 fixed by the strict default.',
+        verdict: { decision: 'approve', validatedCodeFixIds: ['F1'] },
+        review_route: { model: mirror.reviewModel, thinking: 'high', scope: 'full' },
+        result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'high' } },
+      }) };
+    const row = { pr: 1, base_ref: 'main', head_sha, run_id: 'fresh' };
+    assert.ok(await mirror.carry(row, previous, pr) === null, 'do not reuse the previous score');
+    const fresh = await mirror.prepare(row, pr, [], previous, null, null, true, false, undefined, [], false, true);
+    assert.equal(fresh.review_route.scope, 'full');
+    const checkout = join(workRoot, row.run_id, 'repo');
+    await assert.rejects(readFile(join(checkout, 'review', 'delta.patch')), { code: 'ENOENT' });
+    assert.equal(await readFile(join(checkout, 'defaults.txt'), 'utf8'), `strict=${!changed}\n`);
+
+    // main advanced, but an unchanged review head still compares against its old base.
+    const sameBase = await mirror.carry({ ...row, head_sha: f.priorHead }, previous, pr);
+    assert.equal(sameBase?.base_sha, f.priorBase);
+    assert.deepEqual(sameBase.verdict.validatedCodeFixIds, ['F1']);
+  });
+}
+
 test('preserved merges carry only when every replay is clean and the PR patch is unchanged', async (t) => {
   const f = await repo(t, async (dir) => {
     await mkdir(join(dir, '.omp'));
@@ -233,6 +282,13 @@ for (const shape of ['merge', 'rebase', 'rename', 'gitlink', 'main-taken', 'reta
     assert.equal(review.review_route.thinking, 'medium');
     assert.equal(review.review_route.conflict_replay.prior_head_sha, priorHead);
     assert.equal(review.base_sha, baseSha);
+    if (shape === 'rebase') {
+      const fixed = JSON.parse(previous.result_json);
+      fixed.verdict.validatedCodeFixIds = ['F1'];
+      const full = await mirror.prepare({ ...row, run_id: 'conflict-after-fix' }, pr, [],
+        { ...previous, result_json: JSON.stringify(fixed) }, null, null, true, false, undefined, [], false, true);
+      assert.equal(full.review_route.scope, 'full');
+    }
     const dir = join(f.dir, 'reviews/conflict/repo/review');
     const delta = await readFile(join(dir, 'delta.patch'), 'utf8');
     if (shape === 'retained') {
