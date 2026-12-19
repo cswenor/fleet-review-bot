@@ -1,4 +1,4 @@
-import { validJob } from './runner.mjs';
+import { DEFAULT_REVIEW_MAX_TIME, validJob } from './runner.mjs';
 import { freshDowngradeDirectiveLine, freshDowngradeSeverities } from './review-policy.mjs';
 import { SIMPLICITY_BLOCKING_IMPACTS } from './prompt.mjs';
 
@@ -392,7 +392,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const allowedFallback = (change) => allowModelFallback && reviewModel === PRIMARY_MODEL && authorizedFallback(change);
   const allowedTurn = (turn) => turn.servedModel === reviewModel
     || (allowModelFallback && reviewModel === PRIMARY_MODEL && turn.servedModel === FALLBACK_MODEL && turn.fallbackAuthorized);
-  if (!validJob({ model: reviewModel, thinking: reviewThinking, maxTime: 600 })
+  if (!validJob({ model: reviewModel, thinking: reviewThinking, maxTime: DEFAULT_REVIEW_MAX_TIME })
       || ![PRIMARY_MODEL, FALLBACK_MODEL].includes(session.servedModel)
       || !session.reportReceipt || !(session.reportReceipt.usage?.totalTokens > 0)
       || !allowedTurn(session.reportReceipt)

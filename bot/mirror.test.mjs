@@ -22,6 +22,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
   for (const [kind, expected] of [
     ['advisory', 'success'], ['Evermore refile', 'success'], ['real blocker', 'failure'], ['missing inspection', 'neutral'],
     ['runner failure', 'neutral'], ['provider refusal', 'failure'], ['judge unavailable', 'neutral'],
+    ['large refusal', 'failure'], ['large timeout', 'neutral'], ['large early exit', 'neutral'], ['small timeout', 'neutral'],
     ['legacy full', 'failure'], ['legacy delta', 'failure'], ['capped advisory', 'success'],
     ['capped P0', 'failure'], ['capped prior blocker', 'failure'],
   ]) await t.test(kind, async (t) => {
@@ -46,6 +47,11 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
       title: 'Retry loses saved position', scenario: 'The next attempt skips committed work.',
       confidence: 'medium', counterargument_checked: 'The receipt may already preserve the old position.' };
     const refile = kind === 'Evermore refile';
+    const refused = kind === 'provider refusal' || kind === 'large refusal';
+    const timedOut = kind.endsWith('timeout');
+    const emptySession = timedOut || kind === 'large early exit';
+    const changedLines = kind.startsWith('large') || kind === 'advisory' || kind === 'runner failure' ? 10000
+      : kind === 'small timeout' || kind === 'provider refusal' ? 9999 : undefined;
     const capped = kind.startsWith('capped');
     const priorBlocker = kind === 'capped prior blocker';
     const newP0 = kind === 'capped P0';
@@ -97,7 +103,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
         { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: `${i}`, toolName: 'read', args: { path } } },
         { type: 'message', message: { role: 'toolResult', toolCallId: `${i}`, toolName: 'read', isError: false } },
       ]),
-      ...(kind === 'provider refusal' ? [{ type: 'custom', customType: 'provider_refusal',
+      ...(refused ? [{ type: 'custom', customType: 'provider_refusal',
         data: { provider: 'openai-codex', model: 'gpt-6.2-sol', stopType: 'refusal' } }] : []),
       { type: 'message', message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-6.2-sol', stopReason: 'stop',
         usage: { totalTokens: 10 }, content: [{ type: 'text', text: `\`\`\`json\n${JSON.stringify(report)}\n\`\`\`` }] } },
@@ -109,6 +115,8 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     await Promise.all([
       writeFile(join(work, 'metadata.json'), JSON.stringify({ base_sha: mainSha,
         priorFindingIds: priorFindings.map(({ id }) => id),
+        pr_changed_lines: changedLines,
+        ...(kind !== 'small timeout' && { max_time: 1200 }),
         policy: { revision: mainSha }, review_route: { scope: delta ? 'delta' : 'full', model, thinking: 'medium' },
         ...(capped && { verifyPriorOnly: true }),
         ...(!legacy && { finding_calibration: refile || capped ? 2 : 1 }) })),
@@ -119,9 +127,11 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
       writeFile(join(work, 'repo', 'review', 'prior-findings.json'), JSON.stringify({ findings: priorFindings, replies: [], advisories })),
       writeFile(join(work, 'repo', 'review', 'diff.patch'),
         `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-old\n+new\n`),
-      writeFile(join(sessionDir, 'run.jsonl'), events.map((entry) => JSON.stringify(entry)).join('\n')),
+      ...(emptySession ? [] : [writeFile(join(sessionDir, 'run.jsonl'), events.map((entry) => JSON.stringify(entry)).join('\n'))]),
     ]);
-    const exited = store.executionExited(row, { state: 'exited', exitCode: kind === 'runner failure' ? 1 : 0, durationMs: 1 });
+    const durationMs = kind === 'large timeout' ? 1_200_000 : kind === 'large early exit' ? 1_199_999
+      : kind === 'small timeout' ? 600_000 : 1;
+    const exited = store.executionExited(row, { state: 'exited', exitCode: kind === 'runner failure' ? 1 : 0, durationMs });
     const review = await mirror.result(exited, JSON.parse(exited.execution_exit_json));
     store.publicationIntent(row, review);
     const verdict = new VerdictService({ mirror: { thresholds: async () => thresholds }, judgeToken: 'fixture-token',
@@ -147,6 +157,14 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     await approval.run({ ...store.review(row.id), publication_id: review.publication_id }, review);
     const check = writes.find(({ path }) => path.endsWith('/check-runs/7')).body;
     assert.equal(check.conclusion, expected);
+    assert.equal(review.result.reasons.includes('max_time'), timedOut);
+    assert.match(check.output.summary, kind === 'small timeout' ? /max_time: 600/u : /max_time: 1200/u);
+    const guidance = /^PR too large to review in one pass: split it, or request a Hestia Override\./u;
+    if (kind === 'large refusal' || kind === 'large timeout') {
+      assert.match(check.output.summary, guidance);
+      assert.equal(writes.some(({ body }) => body.event === 'COMMENT'), false);
+    } else assert.doesNotMatch(check.output.summary, guidance);
+    if (kind === 'provider refusal') assert.match(check.output.summary, /^provider refused; no review performed/u);
     assert.deepEqual(writes.filter(({ body }) => body.event === 'APPROVE').map(({ body }) => body.commit_id),
       expected === 'success' ? [headSha] : []);
     assert.deepEqual(store.findings(row.pr, true).map(({ title }) => title),
@@ -323,11 +341,11 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await writeFile(join(source, 'feature.txt'), 'rebased\n');
   const current = commit('Expected PR head');
   const mirror = new Mirror({ github: { repo: 'example-org/example-project', token: async () => 'fixture-token' },
-    stateRoot: root, workRoot: join(root, 'work'), sessionsRoot: join(root, 'sessions') });
+    stateRoot: root, workRoot: join(root, 'work'), sessionsRoot: join(root, 'sessions'), reviewMaxTime: 1800 });
   await mirror.command(['init', '--bare', mirror.gitDir]);
   await mirror.git('remote', 'add', 'origin', `file://${source}`);
 
-  const pr = { base: { ref: 'main' }, title: 'Review fixture', body: 'Original requirement' };
+  const pr = { base: { ref: 'main' }, title: 'Review fixture', body: 'Original requirement', additions: 9999, deletions: 1 };
   const prepare = (head_sha, run_id) => mirror.prepare({ pr: 7, base_ref: 'main', head_sha, run_id },
     pr, [], null, null);
   assert.equal((await prepare(stale, 'matching')).base_sha, base);
@@ -335,6 +353,9 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await mirror.git('update-ref', 'refs/tags/main', base);
   const snapshot = await prepare(current, 'rebased');
   assert.equal(snapshot.base_sha, base);
+  assert.equal(snapshot.pr_changed_lines, 10000);
+  assert.equal(snapshot.max_time, 1800);
+  assert.equal(JSON.parse(await readFile(join(root, 'work', 'rebased', 'job.json'), 'utf8')).maxTime, 1800);
   assert.equal(await readFile(join(root, 'work', 'rebased', 'repo', 'feature.txt'), 'utf8'), 'rebased\n');
   const baseline = { id: 'F1', severity: 'blocking', file: 'baseline.txt', line: 1, status: 'still_open' };
   await mirror.prepare({ pr: 7, base_ref: 'main', head_sha: current, run_id: 'baseline' },

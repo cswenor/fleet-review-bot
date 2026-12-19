@@ -5,10 +5,14 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const RUN_ID = /^[0-9]+-[0-9a-f]{12}-[0-9a-z]{8}$/u;
+export const DEFAULT_REVIEW_MAX_TIME = 600;
+export function validReviewMaxTime(seconds) {
+  return Number.isInteger(seconds) && seconds >= DEFAULT_REVIEW_MAX_TIME && seconds <= 1800;
+}
 export function validJob(job) {
   return job && Object.keys(job).sort().join(',') === 'maxTime,model,thinking'
     && ['openai-codex/gpt-6.2-sol', 'anthropic/claude-opus-5-5'].includes(job.model)
-    && ['low', 'medium', 'high'].includes(job.thinking) && job.maxTime === 600;
+    && ['low', 'medium', 'high'].includes(job.thinking) && validReviewMaxTime(job.maxTime);
 }
 const tail = (old, chunk, limit) => Buffer.concat([old, Buffer.from(chunk)]).subarray(-limit);
 async function cleanRunHomes(homeRoot) {
@@ -20,7 +24,7 @@ async function cleanRunHomes(homeRoot) {
   }
 }
 export function createRunner({ workRoot = '/work', sessionsRoot = '/sessions', homeRoot = '/home/review',
-  configRoot = '/opt/pr-review-bot/config', token, spawnImpl = spawn, wallMs = 660000, killGraceMs = 10000,
+  configRoot = '/opt/pr-review-bot/config', token, spawnImpl = spawn, killGraceMs = 10000,
   now = Date.now } = {}) {
   const runs = new Map();
   const ready = cleanRunHomes(homeRoot);
@@ -76,7 +80,7 @@ export function createRunner({ workRoot = '/work', sessionsRoot = '/sessions', h
       const args = ['--cwd', repo, '--model', job.model, '--thinking', job.thinking,
         '--config', join(repo, '.omp', 'unadvised-review.yml'), '--config', join(configRoot, 'reviewer-overlay.yml'),
         '--session-dir', sessions, '--no-prewalk', '--no-title', '--no-extensions', '--no-skills', '--no-rules', '--no-lsp',
-        '--tools', 'read,grep,glob', '--approval-mode', 'always-ask', '--max-time', '600', '--print', `@${join(repo, 'review', 'prompt.md')}`];
+        '--tools', 'read,grep,glob', '--approval-mode', 'always-ask', '--max-time', String(job.maxTime), '--print', `@${join(repo, 'review', 'prompt.md')}`];
       const child = spawnImpl('omp', args, { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'],
         env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', HOME: home,
           OMP_GATEWAY_TOKEN: token, PI_NATIVES_DIR: '/opt/omp-natives' } });
@@ -104,7 +108,8 @@ export function createRunner({ workRoot = '/work', sessionsRoot = '/sessions', h
       };
       child.once('error', () => finish(1, null));
       child.once('close', (code, signal) => finish(code, signal));
-      run.wallTimer = setTimeout(() => stop(run), wallMs); run.wallTimer.unref();
+      // Give OMP time to exit and flush evidence after its own deadline.
+      run.wallTimer = setTimeout(() => stop(run), (job.maxTime + 60) * 1000); run.wallTimer.unref();
       return send(res, 202, { state: 'running' });
     } catch {
       if (preparedHome) await rm(preparedHome, { recursive: true, force: true });

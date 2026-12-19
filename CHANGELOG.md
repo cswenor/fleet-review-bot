@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.21
+
+- Set a per-instance review deadline with `REVIEW_MAX_TIME_SECONDS` (600–1800 seconds, default 600). If a PR with at least 10,000 changed lines times out or the provider refuses it, the review tells authors to split the PR or request a Hestia Override. Review and approval rules are unchanged (Fleet TASK-604).
+
 ## 0.2.20
 
 - On a clean merge or rebase from `main` with the same normalized PR patch, publish the previous review on the new head without rerunning the reviewer. Previously published waivers and withdrawals carry only while their cited files still match. Conflict resolutions and changed patches take the normal review path (Fleet TASK-579).

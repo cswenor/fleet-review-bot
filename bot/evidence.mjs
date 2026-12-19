@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import { APPROVER_NAMES } from './identity.mjs';
 import { findingsForPublication } from './verdict.mjs';
+import { DEFAULT_REVIEW_MAX_TIME } from './runner.mjs';
+
+const LARGE_PR_CHANGED_LINES = 10_000;
 
 export function prContextDigest(pr) {
   return createHash('sha256').update(JSON.stringify([pr.title, pr.body ?? ''])).digest('hex');
@@ -22,6 +25,10 @@ export function sanitize(text, { secrets = [], limit = 65000, neutralizeMentions
 }
 export function buildCheckOutput(review, { secrets = [], blockerDescription } = {}) {
   const evidence = review.result?.evidence ?? {};
+  const reasons = review.result?.reasons ?? [];
+  const refused = reasons.includes('provider_refused');
+  const largePrNonPass = review.result?.pass === false && review.pr_changed_lines >= LARGE_PR_CHANGED_LINES
+    && (refused || reasons.includes('max_time'));
   const clean = (value) => sanitize(typeof value === 'string' ? value : JSON.stringify(value ?? 'none'), { secrets });
   const policy = review.policy ?? {};
   const findings = findingsForPublication(review);
@@ -39,10 +46,11 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
     ['reviewer.session_id', evidence.id], ['reviewer.fallback', fallback.length ? fallback : 'none'],
     ['reviewer.account_pin', evidence.credentialPin ?? 'gateway-resolved'],
     ['overlay', 'unadvised-review.yml + reviewer-overlay.yml'], ['advisor', 'disabled'], ['tools', 'read,grep,glob'],
-    ['max_time', 600], ['source_inspection', { head_sha: review.source_review_head ?? review.head_sha,
+    ['max_time', review.max_time ?? (review.exit ? DEFAULT_REVIEW_MAX_TIME : 'none')],
+    ['pr_changed_lines', review.pr_changed_lines], ['source_inspection', { head_sha: review.source_review_head ?? review.head_sha,
       count: reads.length, paths: reads.slice(0, 50).map((read) => read.path) }],
     ['transcript_ref', review.transcript ?? 'none'], ['prior_review', review.prior_review ?? 'none'],
-    ['exit_state', review.exit ?? 'none'], ['non-pass reasons', review.result?.reasons ?? []],
+    ['exit_state', review.exit ?? 'none'], ['non-pass reasons', reasons],
     ['verdict.decision', review.verdict?.decision ?? 'none'], ['verdict.reason', review.verdict?.reason ?? 'none'],
     ['verdict.model', review.verdict?.model ?? 'none'], ['verdict.request_ids', review.verdict?.request_ids ?? []],
     ['verdict.probabilities', review.verdict?.answers ?? {}], ['verdict.thresholds', review.verdict?.thresholds ?? 'none'],
@@ -80,7 +88,9 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
   const suffix = `\n${envelope.length <= 64_980 ? envelope : '<!-- dlq-findings unavailable -->'}`;
   return {
     title: sanitize(`codex-review ${review.outcome} · ${(evidence.servedModel ?? 'unavailable').split('/').at(-1)} ${evidence.thinkingLevel ?? 'unknown'} · ${review.head_sha.slice(0, 12)}`, { secrets, limit: 256 }),
-    summary: sanitize((review.result?.reasons?.includes('provider_refused') ? 'provider refused; no review performed\n\n' : '')
+    summary: sanitize((largePrNonPass
+      ? 'PR too large to review in one pass: split it, or request a Hestia Override.\nSize is a heuristic, not a confirmed cause.\n\n'
+      : refused ? 'provider refused; no review performed\n\n' : '')
       + (review.verifyPriorOnly && !review.carried_forward_from
         ? 'Three published review heads reached: new findings below P0 are advisory.\n'
           + (findings.some(({ status, severity }) => status === 'new' && severity === 'blocking')
