@@ -5502,7 +5502,6 @@ for (const [outcome, classification] of [
       const review = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });
       const running = f.store.update(review.id, { status: 'running', started_at: 1000000 });
       const report = { result: classification, findings: [], priorFindingIds: [], diff: '' };
-      if (classification && !classification.pass) f.store.publicationIntent(running, report);
       f.scheduler.publisher.completed = async () => 'failure'; // A non-green check can still carry a substantive review.
       const finish = async () => {
         if (outcome === 'cancelled') await f.scheduler.cancel(1, 'superseded');
@@ -5521,11 +5520,14 @@ for (const [outcome, classification] of [
       assert.equal(f.scheduler.pendingCommentRereview(review), false, 'the pending command must not fence this attempt');
       await f.scheduler.processDelivery('comment-1');
       if (delayed) {
+        assert.deepEqual({ ...delivery() }, { state: 'received', attempts: 0 });
+        assert.equal(f.store.active(1)?.id, review.id);
+        if (classification) f.store.publicationIntent(running, report);
         f.setNow(1060000);
         await f.scheduler.retryReceivedNow();
         assert.deepEqual({ ...delivery() }, { state: 'received', attempts: 0 });
-        assert.equal(f.store.active(1)?.id, review.id);
         await finish();
+        f.setNow(1080000);
         await f.scheduler.retryReceivedNow();
       }
       assert.equal(delivery().state, 'processed');
@@ -5534,6 +5536,21 @@ for (const [outcome, classification] of [
     });
   }
 }
+test('a delayed /rereview does not wait for a review of the old head', async (t) => {
+  const f = await fixture(t), c = commentFixture(f);
+  const old = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' });
+  f.store.update(old.id, { status: 'running', started_at: 1000000 });
+  c.pr.head.sha = sha('e'); // The live PR moved, but its synchronize delivery has not arrived.
+  f.store.receiveDelivery('comment-1', 'issue_comment', minimalPayload({ action: 'created',
+    repository: { full_name: f.github.repo }, issue: { number: 1, pull_request: true },
+    comment: { id: 901, created_at: new Date(900000).toISOString(),
+      body: '/rereview', user: { id: 42, login: 'author', type: 'User' } } }), 1000000);
+  await f.scheduler.processDelivery('comment-1');
+  assert.equal(f.store.review(old.id).status, 'cancelled');
+  assert.equal(f.store.active(1)?.head_sha, sha('e'));
+  assert.equal(f.store.active(1)?.reason, 'comment_rereview');
+  assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='comment-1'").state, 'processed');
+});
 test('a new comment replaces a running review that could not have seen it', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
   const running = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });

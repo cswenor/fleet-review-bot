@@ -334,8 +334,12 @@ export class Scheduler {
         const signed = this.approvalGate?.isSignedRevocation(delivery.event, payload);
         revocation = signed;
         deferred = (signed && replay && this.github.budget?.serverBackoffActive())
-          || this.#waitForSynchronizeTerminal(delivery.event, payload)
-          || this.#waitForCommentReview(delivery.event, payload);
+          || this.#waitForSynchronizeTerminal(delivery.event, payload);
+        if (!deferred && delivery.event === 'issue_comment' && await this.#waitForCommentReview(payload)) {
+          deferred = true;
+          // Reuse delivery replay's backoff without consuming a retry attempt.
+          this.store.run('UPDATE deliveries SET updated_at=? WHERE id=?', this.now(), id);
+        }
       }
     } finally {
       if (!revocation && !deferred) charge();
@@ -357,14 +361,17 @@ export class Scheduler {
       operation.type === 'waiveFinding' ? { ...operation, delivery_id: id } : operation));
     this.store.processedDelivery(id, this.now());
   }
-  #waitForCommentReview(event, payload) {
-    if (this.mode === 'off' || event !== 'issue_comment') return false;
-    const operation = routeEvent(event, payload).find(({ type }) => type === 'commentRereview');
+  async #waitForCommentReview(payload) {
+    if (this.mode === 'off') return false;
+    const operation = routeEvent('issue_comment', payload).find(({ type }) => type === 'commentRereview');
     if (!operation || this.frozenCarrier(operation.pr)) return false;
+    const mayCover = (row) => ['running', 'publishing'].includes(row?.status) && this.#commentMayBeSeen(operation, row);
+    if (!mayCover(this.store.active(operation.pr))) return false;
+    const pr = await this.#readReviewPr(operation.pr);
     const row = this.store.active(operation.pr);
-    // Let a review that may have read the comment finish. Leave the delivery
-    // uncharged and received so the existing replay path can decide coverage.
-    return ['running', 'publishing'].includes(row?.status) && this.#commentMayBeSeen(operation, row);
+    // A delayed command applies to the live head, not an attempt left running on an old head.
+    return pr.state === 'open' && !pr.draft && pr.base?.ref === 'main'
+      && pr.head?.repo?.full_name === this.github.repo && pr.head.sha === row?.head_sha && mayCover(row);
   }
   #waitForSynchronizeTerminal(event, payload) {
     if (this.mode === 'off' || event !== 'pull_request' || payload?.action !== 'synchronize') return false;
