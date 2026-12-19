@@ -711,7 +711,7 @@ for (const sharedHead of [false, true]) {
   });
 }
 
-test('a delayed draft push cannot cancel the ready review, but a live draft push still cancels it', async t => {
+test('a delayed draft push cannot cancel the ready review, but a live draft push still cancels it', { timeout: 5000 }, async t => {
   const f = await fastCiFixture(t, []);
   const [pr] = f.prs;
   const markers = [];
@@ -771,6 +771,37 @@ test('a delayed draft push cannot cancel the ready review, but a live draft push
   assert.equal(f.store.review(review.id).reason, 'draft');
   assert.ok(f.calls.some(([method, path]) => method === 'DELETE' && path.endsWith(`/runs/${review.run_id}`)));
   assert.deepEqual(markers, [pr.head.sha]);
+
+  const rerun = f.store.recordRerequest('draft-check-rerun', pr.head.sha, f.scheduler.now());
+  f.store.bindRerequest(rerun.id, pr.number, { verified: true });
+  const manual = await f.scheduler.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: 'main',
+    due: f.scheduler.now(), reason: 'rerequested', allowDraft: true });
+  await f.scheduler.executionPump();
+  assert.equal(f.store.review(manual.id).status, 'running');
+
+  const readStarted = Promise.withResolvers();
+  const returnSnapshot = Promise.withResolvers();
+  const liveRequest = f.github.request;
+  f.github.request = async (...args) => {
+    if (args[0] !== 'GET' || !args[1].endsWith(`/pulls/${pr.number}`)) return liveRequest(...args);
+    f.github.request = liveRequest;
+    const snapshot = structuredClone(pr);
+    readStarted.resolve();
+    await returnSnapshot.promise;
+    return snapshot;
+  };
+  const checkpoint = f.scheduler.serialize(() => f.scheduler.publicationFence(manual));
+  try {
+    await readStarted.promise;
+    pr.head.sha = sha('f');
+    await send('draft-push-during-checkpoint', 'synchronize', pr);
+  } finally {
+    returnSnapshot.resolve();
+    await f.scheduler.operations;
+  }
+  assert.equal(await checkpoint, false);
+  assert.equal(f.store.review(manual.id).status, 'cancelled');
+  assert.deepEqual(markers, [manual.head_sha, pr.head.sha]);
 });
 
 for (const state of ['ready', 'draft', 'unavailable']) {
@@ -3443,7 +3474,7 @@ for (const scenario of ['human-veto', 'withdrawal', 'armed', 'missing-native-rec
     if (scenario === 'old-head') f.pr.head.sha = sha('b');
     if (scenario === 'cancelled') f.scheduler.pendingCancels.set(f.row.id, 'closed');
     if (scenario === 'new-review') f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'rerequested' }, 2);
-    if (scenario === 'pending-enqueue') f.scheduler.pendingEnqueues.add({ type: 'enqueue', pr: 1, head_sha: sha('c') });
+    if (scenario === 'pending-enqueue') f.scheduler.pendingReviewOperations.add({ type: 'enqueue', pr: 1, head_sha: sha('c') });
     if (scenario === 'mode') f.scheduler.mode = 'advisory';
     assert.notEqual((await f.scheduler.prepareReadiness(f.inspection)).state, 'prepared');
     f.run.conclusion = 'success';
@@ -3583,7 +3614,7 @@ test('unresolved same-head re-request arriving at APPROVE fences the mutation', 
   f.store.receiveDelivery('same-head-rerequest', 'check_run', rerequestPayload(f), 1);
   const delivery = f.scheduler.processDelivery('same-head-rerequest');
   assert.equal(f.store.active(1), undefined, 'PR resolution/dispatch has not happened');
-  assert.equal(f.scheduler.pendingEnqueues.size, 1);
+  assert.equal(f.scheduler.pendingReviewOperations.size, 1);
   assert.throws(() => f.scheduler.approvalCheckpoint(row), /publication_cancelled/u);
   release.resolve(); await Promise.all([publishing, delivery]);
   assert.equal(native.reviews.length, 0);
@@ -3596,7 +3627,7 @@ test('failed and exhausted unresolved same-head re-request remains a fence after
   f.store.receiveDelivery('failed-rerequest', 'check_run', rerequestPayload(f), 1);
   f.github.paginate = async () => { throw new Error('PR lookup failed'); };
   await assert.rejects(f.scheduler.processDelivery('failed-rerequest'), /PR lookup failed/u);
-  assert.equal(f.scheduler.pendingEnqueues.size, 0);
+  assert.equal(f.scheduler.pendingReviewOperations.size, 0);
   f.store.run("UPDATE deliveries SET attempts=3 WHERE id='failed-rerequest'");
   const restarted = new Scheduler({ store: f.store, github: f.github, mode: 'approve', now: f.scheduler.now });
   assert.throws(() => restarted.approvalCheckpoint(row), /publication_cancelled/u);

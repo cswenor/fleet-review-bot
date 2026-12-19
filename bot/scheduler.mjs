@@ -87,7 +87,7 @@ export class Scheduler {
     this.lastTickCompletedAt = this.now();
     this.operations = Promise.resolve();
     this.pendingCancels = new Map();
-    this.pendingEnqueues = new Set();
+    this.pendingReviewOperations = new Set();
     this.starting = new Map();
     this.preparing = new Map();
     this.polling = new Map();
@@ -244,9 +244,11 @@ export class Scheduler {
     this.batchLane?.invalidateCandidates({ pr: operation.pr, headSha: operation.head_sha, all });
     if (all) this.ciDisplay.clear();
     if (operation.head_sha) this.ciDisplay.delete(operation.head_sha);
-    if (['enqueue', 'reuseVerdict', 'commentRereview'].includes(operation.type)) this.pendingEnqueues.add(operation);
-    // A delayed push (including one carrying draft status) must not fence
-    // a review before the serialized handler checks the live PR.
+    if (['enqueue', 'reuseVerdict', 'commentRereview', 'markDraft'].includes(operation.type)) {
+      this.pendingReviewOperations.add(operation);
+    }
+    // A delayed push (including one carrying draft status) must not cancel
+    // a review before the live PR is checked.
     if (operation.pr === undefined || operation.reason === 'synchronize' || operation.type === 'markDraft') return null;
     const row = this.store.active(operation.pr) ?? this.store.latest(operation.pr);
     if (!row || !(operation.type === 'cancel'
@@ -258,7 +260,7 @@ export class Scheduler {
     const cancelled = this.noteCancellation(operation);
     return this.serialize(() => this.apply(operation)).finally(() => {
       if (cancelled !== null) this.pendingCancels.delete(cancelled);
-      this.pendingEnqueues.delete(operation);
+      this.pendingReviewOperations.delete(operation);
     });
   }
   unchangedReviewStatus(event, payload) {
@@ -298,8 +300,8 @@ export class Scheduler {
       })) {
         if (operation.reason === 'rerequested') operation.deliveryId = id;
         if (operation.type === 'fastCiChanged') this.#invalidateFastCi(operation.head_sha);
-        if (['enqueue', 'reuseVerdict', 'commentRereview'].includes(operation.type)) pending.push(operation);
         const cancelled = this.noteCancellation(operation);
+        if (this.pendingReviewOperations.has(operation)) pending.push(operation);
         if (cancelled !== null) marked.push(cancelled);
       }
     }
@@ -310,7 +312,7 @@ export class Scheduler {
       throw error;
     }).finally(() => {
       for (const row of marked) this.pendingCancels.delete(row);
-      for (const operation of pending) this.pendingEnqueues.delete(operation);
+      for (const operation of pending) this.pendingReviewOperations.delete(operation);
     });
   }
   async processDeliveryNow(id, replay = false) {
@@ -1394,14 +1396,14 @@ export class Scheduler {
   }
   #latestPendingPush(number) {
     let push;
-    for (const operation of this.pendingEnqueues) {
-      if (operation.reason === 'synchronize' && operation.pr === number) push = operation;
+    for (const operation of this.pendingReviewOperations) {
+      if (operation.pr === number && (operation.reason === 'synchronize' || operation.type === 'markDraft')) push = operation;
     }
     return push;
   }
   async #readReviewPr(number) {
-    // A push delivered during the GET may be newer than its response. Read
-    // again before using that response, without trusting the delivery's SHA.
+    // A push or draft marker delivered during the GET may be newer than its
+    // response. Read again without trusting the delivery's SHA or draft state.
     const path = `/repos/${this.github.repo}/pulls/${number}`;
     let push, pr;
     do {
@@ -1562,8 +1564,10 @@ export class Scheduler {
     review.ci = await withGitHubPriority(this.reviewGitHubPriority(row), () => this.latestCi(row.head_sha, { display: true }));
   }
   hasPendingEnqueue(row, { discovering = false } = {}) {
-    for (const operation of this.pendingEnqueues) {
-      if (operation.deliveryId) {
+    for (const operation of this.pendingReviewOperations) {
+      if (operation.type === 'markDraft') {
+        if (operation.pr === row.pr) return true;
+      } else if (operation.deliveryId) {
         const target = this.store.get('SELECT pr FROM rerequests WHERE delivery_id=?', operation.deliveryId)?.pr;
         if (operation.head_sha === row.head_sha && (target == null || target === row.pr)) return true;
       } else if (operation.head_sha === row.head_sha || operation.pr === row.pr) return true;

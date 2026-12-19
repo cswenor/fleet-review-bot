@@ -300,7 +300,7 @@ for (const change of ['head', 'rerequest', 'hold']) {
     const f = await fixture(t); const first = await f.add(1, { behind: 0 }); await f.add(2);
     f.beforeMutation = async () => {
       if (change === 'head') first.head.sha = sha(999);
-      if (change === 'rerequest') f.scheduler.pendingEnqueues.add({ pr: 1, head_sha: first.head.sha });
+      if (change === 'rerequest') f.scheduler.pendingReviewOperations.add({ pr: 1, head_sha: first.head.sha });
       if (change === 'hold') first.labels.push({ name: 'hold' });
     };
     await assert.rejects(f.advance());
@@ -363,7 +363,7 @@ for (const change of ['rerequest', 'hold', 'human-veto', 'admission']) {
   test(`late ${change} before update sends no PUT and leaves no uncertain reservation`, async (t) => {
     const f = await fixture(t); const first = await f.add(1); await f.add(2);
     f.beforeUpdate = async () => {
-      if (change === 'rerequest') f.scheduler.pendingEnqueues.add({ pr: 1, head_sha: first.head.sha });
+      if (change === 'rerequest') f.scheduler.pendingReviewOperations.add({ pr: 1, head_sha: first.head.sha });
       if (change === 'hold') first.labels.push({ name: 'hold' });
       if (change === 'human-veto') f.reviews.get(1).push({ id: 101, user: { id: 5, login: 'human', type: 'User' },
         state: 'CHANGES_REQUESTED', submitted_at: new Date().toISOString() });
@@ -374,7 +374,7 @@ for (const change of ['rerequest', 'hold', 'human-veto', 'admission']) {
     assert.equal(f.store.latestMergeBatchForPr(1).mutation, null);
     assert.equal(f.store.updateAttempt(1, first.head.sha, f.main), undefined);
     f.beforeUpdate = null;
-    f.scheduler.pendingEnqueues.clear();
+    f.scheduler.pendingReviewOperations.clear();
     first.labels = first.labels.filter((label) => label.name !== 'hold');
     f.scheduler.approval.admit = async () => true;
     if (change === 'human-veto') f.reviews.get(1).push({ id: 102, user: { id: 5, login: 'human', type: 'User' },
@@ -522,7 +522,7 @@ for (const change of ['rerequest', 'hold', 'human-veto', 'admission']) {
     let inject = true;
     useStockTransport(f, { beforeMerge: async () => {
       if (!inject) return;
-      if (change === 'rerequest') f.scheduler.pendingEnqueues.add({ pr: 1, head_sha: first.head.sha });
+      if (change === 'rerequest') f.scheduler.pendingReviewOperations.add({ pr: 1, head_sha: first.head.sha });
       if (change === 'hold') first.labels.push({ name: 'hold' });
       if (change === 'human-veto') f.reviews.get(1).push({ id: 101, user: { id: 5, login: 'human', type: 'User' },
         state: 'CHANGES_REQUESTED', submitted_at: new Date().toISOString() });
@@ -532,7 +532,7 @@ for (const change of ['rerequest', 'hold', 'human-veto', 'admission']) {
     assert.deepEqual(f.merges, []);
     assert.equal(f.store.latestMergeBatchForPr(1).mutation, null);
     inject = false;
-    f.scheduler.pendingEnqueues.clear();
+    f.scheduler.pendingReviewOperations.clear();
     first.labels = first.labels.filter((label) => label.name !== 'hold');
     f.scheduler.approval.admit = async () => true;
     if (change === 'human-veto') f.reviews.get(1).push({ id: 102, user: { id: 5, login: 'human', type: 'User' },
