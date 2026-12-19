@@ -34,10 +34,17 @@ export function rollbackRemovedPaths(...receipts) {
   return [...paths];
 }
 
-// The stricter, approved comparison retains every diff byte except hunk start offsets.
+// Clean carry retains every diff byte except hunk start offsets.
 // latin1 is a byte-preserving round trip, including non-UTF-8 source contents.
-export function fingerprintDiff(bytes) {
-  const normalized = bytes.toString('latin1').replace(/(^|\n)@@ -\d+(,\d+)? \+\d+(,\d+)? @@/gu,
+export function fingerprintDiff(bytes, compareNet = false) {
+  let patch = bytes.toString('latin1');
+  if (compareNet) {
+    // Zero-context text edits are independent of blob IDs and inferred hunk
+    // headings. Keep modes, paths, exact changed lines and binary identities.
+    patch = patch.replace(/^index [a-f0-9]+\.\.[a-f0-9]+(?: \d+)?\n(?=--- [^\n]+\n\+\+\+ [^\n]+\n@@ )/gmu, '')
+      .replace(/(^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)[^\n]*/gmu, '$1');
+  }
+  const normalized = patch.replace(/(^|\n)@@ -\d+(,\d+)? \+\d+(,\d+)? @@/gu,
     (_, lineStart, oldCount = '', newCount = '') => `${lineStart}@@ -0${oldCount} +0${newCount} @@`);
   return createHash('sha256').update(Buffer.from(normalized, 'latin1')).digest('hex');
 }
@@ -157,45 +164,72 @@ function markerRanges(source, left, right) {
 export async function conflictResolutionDelta({ git, mergeTree, patchFingerprint, mainSha, priorHead, priorBase, newBase, headSha }) {
   if (![mainSha, priorHead, priorBase, newBase, headSha].every(isSha) || headSha === priorHead || priorBase === newBase) return null;
   const patches = [];
-  const paths = new Set();
+  const resolved = new Map();
   let patchBytes = 0;
   let lastResolution;
   const diff = (from, to, ...args) => git('--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff',
     '--no-textconv', '--no-renames', from, to, ...args);
-  const proven = await replaySync({ git, mainSha, priorHead, priorBase, newBase, headSha }, async (left, right, head) => {
-    // A clean later step may rename or replace resolved source. Do not review
-    // the old path as if its final bytes still represented that resolution.
-    if (lastResolution && (await diff(lastResolution, head, '--name-only', '--', ...paths)).length) return false;
+  const check = async (left, right, head, verifyNet = false) => {
     const { stdout, conflicted } = await mergeTree(left, right);
     const [tree, ...fields] = stdout.split('\0');
     if (!isSha(tree)) return false;
-    if (!conflicted) return tree === (await git('rev-parse', `${head}^{tree}`)).trim();
+    if (!conflicted) return !verifyNet && tree === (await git('rev-parse', `${head}^{tree}`)).trim();
     const conflicts = conflictPaths(fields);
-    if (!conflicts) return false;
+    if (!conflicts || (verifyNet && conflicts.size !== resolved.size)) return false;
     const changes = (await diff(tree, head, '--raw', '-z')).split('\0');
     if (changes.length !== conflicts.size * 2 + 1) return false;
     for (let i = 0; i < changes.length - 1; i += 2) {
       const [entry, path] = changes.slice(i, i + 2);
       if (!conflicts.has(path) || !/^:(100644|100755) \1 [a-f0-9]+ [a-f0-9]+ M$/u.test(entry)) return false;
       const before = await git('show', `${tree}:${path}`);
-      const after = await git('show', `${head}:${path}`);
-      if (before.includes('\0') || after.includes('\0') || after.includes(`<<<<<<< ${left}`) || after.includes(`>>>>>>> ${right}`)) return false;
+      if (/[\0\uFFFD]/u.test(before)) return false;
       const ranges = markerRanges(before, left, right);
+      if (!ranges.length) return false;
+      const labels = new RegExp(`^(<<<<<<< ${left}|>>>>>>> ${right})$`, 'gmu');
+      const source = createHash('sha256').update(before.replace(labels, (line) => line.slice(0, 7))).digest('hex');
+      if (verifyNet) {
+        // The entire automatic file, including the marked spans and their
+        // positions, must agree. Per-step proof already bound the final blob.
+        if (resolved.get(path) !== source) return false;
+        continue;
+      }
+      const after = await git('show', `${head}:${path}`);
+      if (/[\0\uFFFD]/u.test(after) || after.includes(`<<<<<<< ${left}`) || after.includes(`>>>>>>> ${right}`)) return false;
       const patch = await diff(tree, head, '--text', '--unified=0', '--no-indent-heuristic', '--', path);
       patchBytes += Buffer.byteLength(patch);
-      if (patchBytes > 1024 * 1024 || patch.includes('\uFFFD')) return false;
+      if (patchBytes > 1024 * 1024) return false;
       const hunks = [...patch.matchAll(/^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/gmu)];
       if (!hunks.length || !hunks.every(([, start, count = '1']) => {
         const first = Number(start);
         const length = Number(count);
         return ranges.some(([lo, hi]) => length ? first >= lo && first + length - 1 <= hi : first >= lo - 1 && first <= hi);
       })) return false;
-      paths.add(path);
+      resolved.set(path, source);
       patches.push(`Conflict resolution in ${head}\n${patch}`);
     }
     lastResolution = head;
     return true;
+  };
+  const proven = await replaySync({ git, mainSha, priorHead, priorBase, newBase, headSha }, async (left, right, head) => {
+    // A later rename or edit must not detach the resolution from final source.
+    if (lastResolution && (await diff(lastResolution, head, '--name-only', '--', ...resolved.keys())).length) return false;
+    return check(left, right, head);
   }, true);
-  if (!proven || !paths.size || await patchFingerprint(priorBase, priorHead) === await patchFingerprint(newBase, headSha)) return null;
-  return { paths: [...paths], patch: patches.join('\n') };
+  if (!proven || !resolved.size || await patchFingerprint(priorBase, priorHead) === await patchFingerprint(newBase, headSha)) return null;
+  const paths = [...resolved.keys()];
+  if (await patchFingerprint(priorBase, priorHead, paths) !== await patchFingerprint(newBase, headSha, paths)) return null;
+
+  // A tree-exact replay can re-expose edits that canceled in the old PR.
+  // Independently apply its net change to the new base and require the same
+  // conflict spans and automatic contents, with no unexplained differences.
+  const isMerge = (await git('merge-base', priorHead, headSha)).trim() === priorHead;
+  if (isMerge) {
+    if ((await git('merge-base', '--all', priorHead, newBase)).trim() !== priorBase
+      || !await check(priorHead, newBase, headSha, true)) return null;
+  } else {
+    const onto = (await git('-c', 'commit.gpgSign=false', 'commit-tree',
+      `${newBase}^{tree}`, '-p', priorBase, '-m', 'Review carry net replay')).trim();
+    if (!await check(onto, priorHead, headSha, true)) return null;
+  }
+  return { paths, patch: patches.join('\n') };
 }

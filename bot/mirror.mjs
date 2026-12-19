@@ -158,10 +158,13 @@ export class Mirror {
       review_policy_source: reviewPolicy.source, review_policy_text: reviewPolicy.text,
       review_config_sha256: configReceipt.sha256, review_overlay_sha256: overlay.sha256 };
   }
-  async patchFingerprint(baseSha, headSha, signal) {
+  async patchFingerprint(baseSha, headSha, signal, exclude = []) {
+    const compareNet = exclude.length !== 0;
+    const options = compareNet ? ['--unified=0', '--no-indent-heuristic', '--no-renames'] : [];
+    const pathspec = compareNet ? ['--', ...exclude.map((path) => `:(exclude,literal)${path}`)] : [];
     const result = await this.command([`--git-dir=${this.gitDir}`, 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
-      '--full-index', '--binary', baseSha, headSha], { encoding: 'buffer', signal });
-    return fingerprintDiff(result.stdout);
+      '--full-index', '--binary', ...options, baseSha, headSha, ...pathspec], { encoding: 'buffer', signal });
+    return fingerprintDiff(result.stdout, compareNet);
   }
   #matchingPrior(row, previous, pr) {
     if (row.base_ref !== 'main' || previous?.base_ref !== 'main' || !previous.result_json
@@ -184,7 +187,7 @@ export class Mirror {
     const command = (args, options) => this.command([`--git-dir=${this.gitDir}`, ...args], { signal, env, ...options });
     return {
       git: async (...args) => (await command(args)).stdout,
-      patchFingerprint: (base, head) => this.patchFingerprint(base, head, signal),
+      patchFingerprint: (base, head, exclude) => this.patchFingerprint(base, head, signal, exclude),
       mergeTree: (left, right) => command(['-c', 'merge.conflictStyle=merge',
         'merge-tree', '--write-tree', '--name-only', '-z', left, right], { allowConflict: true }),
     };
