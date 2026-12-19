@@ -3,6 +3,8 @@ import { REPOSITORY, REPOSITORY_OWNER, REVIEW_APP_ID, SHADOW_REVIEW } from './id
 import { builderUser } from './approval.mjs';
 import { HOLD_LABEL } from './merge-gate.mjs';
 
+const PR_REVIEW_DEBOUNCE_MS = 20_000;
+
 export function isRereviewCommand(body) {
   return typeof body === 'string' && body.split(/\r?\n/u).some((line) => line.trim() === '/rereview');
 }
@@ -76,7 +78,7 @@ export function routeEvent(name, payload, { appId = REVIEW_APP_ID, now = Date.no
     if (!['opened', 'reopened', 'synchronize', 'ready_for_review'].includes(payload.action)) return [];
     if (pr.draft) return [{ type: 'markDraft', ...identity }];
     if (payload.action === 'ready_for_review' && completed) return [{ type: 'reuseVerdict', ...identity }];
-    return [{ type: 'enqueue', ...identity, due: now + 60000, reason: payload.action }];
+    return [{ type: 'enqueue', ...identity, due: now + PR_REVIEW_DEBOUNCE_MS, reason: payload.action }];
   }
   if (name === 'check_run' && payload.action === 'rerequested'
     && payload.check_run?.app?.id === Number(appId) && payload.check_run.name === 'codex-review') {

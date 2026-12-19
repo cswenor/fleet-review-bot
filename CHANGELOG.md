@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.24
+
+- Automatic PR reviews now wait 20 seconds instead of 60 before becoming eligible to start. Rapid pushes within that window still coalesce into one review of the latest head (Fleet TASK-562).
+
 ## 0.2.23
 
 - When checking whether a prior finding is resolved, the judge now considers cited changes to the product guarantee backed by matching code or tests. Reclassifying the same defect does not count as a fix. Approval thresholds are unchanged (Fleet TASK-548).
