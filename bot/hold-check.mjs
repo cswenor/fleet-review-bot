@@ -103,7 +103,8 @@ function snapshot(members) {
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
   signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, settleGroup = (resolve) => resolve(),
-  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure, reviewAllowed = () => true }) {
+  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure, onPullEvaluationFailure,
+  reviewAllowed = () => true }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -133,7 +134,8 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
             context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
           pass = result && pass;
         } catch (error) {
-          core.error(error.message, { number: pr.number, head });
+          if (!onPullEvaluationFailure) throw error;
+          await onPullEvaluationFailure(pr.number, head);
           pass = false;
         }
       }

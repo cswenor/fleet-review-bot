@@ -265,6 +265,40 @@ test('a restored refusal fences shared and group checks until qualifying approva
   assert.equal(result(f, unknown).conclusion, 'failure');
 });
 
+test('an ambiguous PR denial is retried before later PR reads consume its revocation budget', async () => {
+  const unrelated = sha('b');
+  const f = fixture({ pulls: [pr(1), pr(2, unrelated)] });
+  await f.gate.reconcile();
+  assert.equal(result(f).conclusion, 'success');
+  assert.equal(result(f, unrelated).conclusion, 'success');
+  f.reviews.set(1, []);
+  const path = `${root}/check-runs/${result(f).id}`;
+  const { request, paginate } = f.github;
+  let lost = false, remaining = 2;
+  const spendBeforeRevocation = () => {
+    if (lost && result(f).conclusion === 'success' && remaining-- <= 0) {
+      throw new Error('Revocation budget exhausted');
+    }
+  };
+  f.github.request = (...args) => {
+    if (!lost && args[0] === 'PATCH' && args[1] === path) {
+      lost = true;
+      throw new Error('Denial request lost before reaching GitHub');
+    }
+    spendBeforeRevocation();
+    return request(...args);
+  };
+  f.github.paginate = (...args) => {
+    spendBeforeRevocation();
+    return paginate(...args);
+  };
+  f.advance();
+  await assert.rejects(() => f.gate.reconcile());
+  assert.equal(result(f).conclusion, 'failure');
+  assert.equal(result(f, unrelated).conclusion, 'success');
+  assert.equal(f.gate.sweep.failure, 'error');
+});
+
 test('refusal still revokes a known queue check if GitHub rejects the source check write', async () => {
   const source = sha('a'), group = sha('d');
   const queue = [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },

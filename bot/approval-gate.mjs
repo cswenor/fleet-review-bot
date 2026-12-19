@@ -273,9 +273,17 @@ export class ApprovalGate {
   } = {}) {
     let failed = false;
     let groupVerified = false;
+    let pullEvaluationFailed = false;
+    let revocationError;
     const incomplete = [];
     const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
     const pass = await runHoldCheck({ github: this.adapter, onInitialListFailure,
+      onPullEvaluationFailure: async (number, head) => {
+        pullEvaluationFailed = true;
+        // A denial may not have landed. Retry before using budget on later PRs.
+        try { await this.revokeKnown(this.affectedPull(number, head)); }
+        catch (error) { revocationError ??= error; }
+      },
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       reviewAllowed: (pr, sha, id) => !this.store || this.store.nativeApprovalSurvivesRefusal(pr, sha, id),
@@ -325,14 +333,11 @@ export class ApprovalGate {
     if (incomplete.length) {
       const heads = new Set(incomplete.flatMap((pull) => pull
         ? [...this.affectedPull(pull.number, pull.head)] : [...this.checks.keys()]));
-      const error = new Error('Approval-gate membership or revocation incomplete');
+      await this.revokeKnown(heads);
+    }
+    if (incomplete.length || pullEvaluationFailed) {
+      const error = new Error('Approval-gate membership or revocation incomplete', { cause: revocationError });
       error.scopedApproval = incomplete.every(Boolean);
-      try { await this.revokeKnown(heads); }
-      catch (revocationError) {
-        if (!error.scopedApproval) throw revocationError;
-        // A failed retry doesn't broaden a known PR's failure scope.
-        error.cause = revocationError;
-      }
       throw error;
     }
     return pass && !failed;
