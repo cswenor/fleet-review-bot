@@ -201,7 +201,7 @@ test('periodic group evaluation cannot restore authority revoked by an unapprove
   assert.equal(result(f, sha('d')).conclusion, 'success');
 });
 
-test('a restored refusal fences shared and group checks until qualifying approval despite an unknown receipt outage', async (t) => {
+test('a restored refusal fences shared and group checks until qualifying approval despite an ambiguous unrelated denial', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'refusal-gate-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const db = join(directory, 'state.sqlite');
@@ -228,20 +228,20 @@ test('a restored refusal fences shared and group checks until qualifying approva
   t.after(() => store.close());
   const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
   const request = f.github.request;
-  let unknownFailure = false;
-  f.github.request = async (method, path, body) => {
+  f.github.request = async (method, path, body, guard, options) => {
+    const response = await request(method, path, body, guard, options);
     if (method === 'PATCH' && path.endsWith(`/check-runs/${result(f, unknown).id}`)) {
-      unknownFailure = true;
-      throw new Error('Unrelated check unavailable');
+      throw new Error('Unrelated denial accepted but response lost');
     }
-    return request(method, path, body);
+    return response;
   };
   await gate.revokeRefusedHead(source);
-  assert.equal(unknownFailure, true);
   assert.equal(result(f, source).conclusion, 'failure');
   assert.equal(result(f, group).conclusion, 'failure');
-  assert.equal(result(f, unknown).conclusion, 'success');
-  await gate.reconcile();
+  assert.equal(result(f, unknown).conclusion, 'failure');
+  await gate.evaluate('merge_group', { action: 'checks_requested', merge_group: {
+    head_sha: group, base_sha: sha('c'), base_ref: 'refs/heads/main', head_ref: refs[0].ref,
+  } });
   assert.equal(result(f, source).conclusion, 'failure');
   assert.equal(result(f, group).conclusion, 'failure');
   const fresh = store.enqueue({ pr: 2, head_sha: source, base_ref: 'main', due: 0, reason: 'comment_rereview' }, 2);
@@ -251,10 +251,18 @@ test('a restored refusal fences shared and group checks until qualifying approva
   store.reserveApproval(fresh, 'PR_node', 2, 'new-attempt');
   store.updateApproval(fresh.publication_id, { outcome: 'approved', github_review_id: 2 }, 2);
   f.reviews.set(2, [{ ...approved(source)[0], id: 2 }]);
+  pulls[2].labels = [{ name: 'hold' }];
+  const paginate = f.github.paginate;
+  f.github.paginate = async (path) => {
+    if (path.startsWith(`${root}/commits/${unknown}/`)) throw new Error('Unrelated check lookup unavailable');
+    return paginate(path);
+  };
   f.advance();
-  await gate.reconcile();
-  assert.equal(result(f, source).conclusion, 'success');
+  await assert.rejects(() => gate.reconcile());
   assert.equal(result(f, group).conclusion, 'success');
+  assert.equal(result(f, source).conclusion, 'success');
+  assert.equal(gate.sweep.failure, 'error');
+  assert.equal(result(f, unknown).conclusion, 'failure');
 });
 
 test('refusal still revokes a known queue check if GitHub rejects the source check write', async () => {

@@ -325,9 +325,14 @@ export class ApprovalGate {
     if (incomplete.length) {
       const heads = new Set(incomplete.flatMap((pull) => pull
         ? [...this.affectedPull(pull.number, pull.head)] : [...this.checks.keys()]));
-      await this.revokeKnown(heads);
       const error = new Error('Approval-gate membership or revocation incomplete');
       error.scopedApproval = incomplete.every(Boolean);
+      try { await this.revokeKnown(heads); }
+      catch (revocationError) {
+        if (!error.scopedApproval) throw revocationError;
+        // A failed retry doesn't broaden a known PR's failure scope.
+        error.cause = revocationError;
+      }
       throw error;
     }
     return pass && !failed;

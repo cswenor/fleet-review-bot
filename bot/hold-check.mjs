@@ -125,10 +125,17 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       requireData(complete, 'Review-signal PR pagination limit exceeded');
       let pass = true;
       for (const pr of pulls) {
-        const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
-          onLiveReplacement, reviewAllowed,
-          context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
-        pass = result && pass;
+        const head = pr.head?.sha;
+        requireData(SHA.test(head), 'Missing event target SHA');
+        try {
+          const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
+            onLiveReplacement, reviewAllowed,
+            context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
+          pass = result && pass;
+        } catch (error) {
+          core.error(error.message, { number: pr.number, head });
+          pass = false;
+        }
       }
       return pass;
     } catch (error) {
