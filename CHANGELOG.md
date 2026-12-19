@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.29
+
+- Carry the prior review after a clean `git rebase --rebase-merges` onto `main` when the PR patch is unchanged and the preserved two-parent merges replay without manual edits. Octopus merges do not carry (Fleet TASK-609).
+
 ## 0.2.28
 
 - The Fleet divergence advisory counts only completed, published fresh reviews. Cancelled and in-flight attempts do not count, even if they posted a findings comment (Fleet TASK-615).

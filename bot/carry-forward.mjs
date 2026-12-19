@@ -51,26 +51,71 @@ export function fingerprintDiff(bytes, compareNet = false) {
 
 const isSha = (sha) => /^[0-9a-f]{40}$/u.test(sha ?? '');
 
+async function replayPick(git, checkMerge, old, parent, commit) {
+  // Model cherry-pick's explicit base on Git 2.39. No ref or index changes;
+  // the synthetic commit is left to Git GC.
+  const onto = (await git('-c', 'commit.gpgSign=false', 'commit-tree',
+    `${parent}^{tree}`, '-p', `${old}^`, '-m', 'Review carry replay')).trim();
+  return checkMerge(onto, old, commit);
+}
+
+async function replayMergeRebase(git, checkMerge, priorBase, priorHead, newBase, headSha, after) {
+  const parentMap = (lines) => new Map(lines.map((line) => {
+    const [sha, ...parents] = line.split(' ');
+    return [sha, parents];
+  }));
+  const oldGraph = parentMap((await git('rev-list', '--parents', `${priorBase}..${priorHead}`)).trim().split('\n'));
+  const newGraph = parentMap(after);
+  if (oldGraph.size !== newGraph.size) return false;
+
+  // Match ordered parents from the tips so parallel branches need not appear
+  // in the same rev-list order. A shared PR ancestor must stay shared.
+  const matched = new Map();
+  const used = new Set();
+  const pending = [[priorHead, headSha]];
+  while (pending.length) {
+    const [old, commit] = pending.pop();
+    const before = oldGraph.get(old);
+    const parents = newGraph.get(commit);
+    if (!before) {
+      // Upstream edges may stay at their old commit or move onto the new base.
+      if (parents || (commit !== old && commit !== newBase)) return false;
+      continue;
+    }
+    if (matched.has(old)) {
+      if (matched.get(old) !== commit) return false;
+      continue;
+    }
+    if (used.has(commit) || parents?.length !== before.length || !before.length || before.length > 2) return false;
+    matched.set(old, commit);
+    used.add(commit);
+    if (before.length === 2) {
+      // Neither the reviewed merge nor its replay may hide manual edits.
+      if (!await checkMerge(...before, old) || !await checkMerge(...parents, commit)) return false;
+    } else if (!await replayPick(git, checkMerge, old, parents[0], commit)) return false;
+    for (let i = 0; i < parents.length; i++) pending.push([before[i], parents[i]]);
+  }
+  return matched.size === oldGraph.size;
+}
+
 async function replaySync({ git, mainSha, priorHead, priorBase, newBase, headSha }, checkMerge, strict = false) {
   if (newBase === priorBase || (await git('merge-base', priorBase, newBase)).trim() !== priorBase) return false;
   const commonHead = (await git('merge-base', priorHead, headSha)).trim();
   if (commonHead !== priorHead) {
+    const after = (await git('rev-list', '--reverse', '--parents', `${newBase}..${headSha}`)).trim().split('\n');
+    if (!strict && after.some((line) => line.split(' ', 3).length === 3)) {
+      return replayMergeRebase(git, checkMerge, priorBase, priorHead, newBase, headSha, after);
+    }
     const before = strict
       ? await priorLinearPatches(git, priorBase, priorHead)
       : (await git('rev-list', '--reverse', '--no-merges', `${priorBase}..${priorHead}`)).trim().split('\n');
-    const after = (await git('rev-list', '--reverse', '--parents', `${newBase}..${headSha}`)).trim().split('\n');
     if (!before || before.length !== after.length) return false;
     let newParent = newBase;
     for (let i = 0; i < before.length; i++) {
       const old = before[i];
       const [commit, parent, extra] = after[i].split(' ');
       if (!parent || extra || (strict && parent !== newParent)) return false;
-      // Model cherry-pick's explicit base on Git 2.39. The synthetic commit
-      // uses the new parent's tree and the old commit's parent as its parent.
-      // No ref or index is changed; the unreferenced object is left to Git GC.
-      const onto = (await git('-c', 'commit.gpgSign=false', 'commit-tree',
-        `${parent}^{tree}`, '-p', `${old}^`, '-m', 'Review carry replay')).trim();
-      if (!await checkMerge(onto, old, commit)) return false;
+      if (!await replayPick(git, checkMerge, old, parent, commit)) return false;
       newParent = commit;
     }
     return true;
