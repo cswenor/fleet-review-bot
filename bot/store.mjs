@@ -598,7 +598,7 @@ export class Store {
   hasReachedReviewCap(pr) {
     // Replayed attempts and carried or partially published results add no round.
     return Boolean(this.get(`SELECT 1 FROM reviews WHERE pr=? AND ${PUBLISHED_FRESH_REVIEW}
-      GROUP BY head_sha LIMIT 1 OFFSET 2`, pr));
+      GROUP BY head_sha LIMIT 1 OFFSET 1`, pr));
   }
   hasBaselineOriginRejectionAfter(pr, reviewId) {
     return Boolean(this.get(`SELECT 1 FROM reviews WHERE pr=? AND id>?
