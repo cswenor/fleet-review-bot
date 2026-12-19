@@ -10,7 +10,7 @@ import { buildCheckOutput, prContextDigest } from './evidence.mjs';
 import { Store } from './store.mjs';
 import { Publisher } from './publish.mjs';
 import { callJev, findingsForPublication, scoreVerdict } from './verdict.mjs';
-import { classifyRun } from './transcript.mjs';
+import { classifyRun, parseSession } from './transcript.mjs';
 import { VerdictService } from './verdict-service.mjs';
 import { Approval } from './approval.mjs';
 import { REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
@@ -56,6 +56,8 @@ test('fresh fix authority joins intact explanations with exact pinned Git proof'
   await writeFile(join(source, 'binary.txt'), Buffer.from([255, 10]));
   await writeFile(join(source, 'long.txt'), 'x'.repeat(4097));
   await writeFile(join(source, 'wide.txt'), `${'a'.repeat(3900)}\n${'b'.repeat(3900)}\n${'c'.repeat(3900)}\n`);
+  await writeFile(join(source, 'required.env'), '\n');
+  await writeFile(join(source, 'whitespace.env'), ' \t \n');
   const head = commit('reviewed head');
   await writeFile(join(source, 'docs/spec.md'), 'moving branch is not evidence\n');
   await writeFile(join(source, 'removed.yml'), 'restored file\n');
@@ -97,11 +99,17 @@ test('fresh fix authority joins intact explanations with exact pinned Git proof'
     ['worker.mjs', ['worker.mjs:1']], // eligible, but no judge answer
     ['docs/spec.md', ['docs/spec.md:1-17']],
     ['docs/spec.md', ['docs/spec.md:3-2']],
+    ['required.env', ['required.env:1'], 'Removes the unsafe override while keeping the required file.'],
+    ['whitespace.env', ['whitespace.env:1'], 'Removes the unsafe override while keeping the required file.'],
+    ['required.env', ['required.env:2']],
+    ['short-lived.yml', ['review/original/F34.txt:1']], // no original read
+    ['short-lived.yml', ['review/original/F35.txt:1']], // original read fails
+    ['short-lived.yml', ['review/original/F36.txt:1']], // a different original was read
   ];
   const priors = cases.map(([file], index) => {
     const id = `F${index + 1}`;
     return { id, file, line: 1, title: `Fixture ${id}`, scenario: 'Supported path fails', severity: 'blocking',
-      category: 'correctness', ...([6, 7, 8, 20, 21].includes(index + 1)
+      category: 'correctness', ...([6, 7, 8, 20, 21, 34, 35, 36].includes(index + 1)
         && { blocker_origin: { file, sha: origin, base_sha: base } }) };
   });
   const findings = priors.map((prior, index) => {
@@ -110,20 +118,31 @@ test('fresh fix authority joins intact explanations with exact pinned Git proof'
       resolution_reason: reason.length ? reason[0] : 'The artifact now prevents a blind retry.' };
   });
   const paths = ['review/diff.patch', 'review/head/docs/spec.md'];
-  const session = {
-    exitKind: 'normal', stopReason: 'stop', jsonState: 'valid', modelChanges: [], assistantTurns: [],
-    servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium',
-    reportReceipt: { servedModel: 'openai-codex/gpt-6.2-sol', usage: { totalTokens: 10 } },
-    toolReads: paths.map((path) => ({ toolName: 'read', path })),
-    json: JSON.parse(JSON.stringify({ reviewed_sha: head, inputs_sufficient: true, prior_findings_checked: true,
-      suggestions: [], findings })),
-  };
+  const originalArtifactIds = ['F6', 'F7', 'F8', 'F20', 'F21', 'F34', 'F35', 'F36'];
+  const session = parseSession([
+    { type: 'model_change', model: 'openai-codex/gpt-6.2-sol' },
+    { type: 'thinking_level_change', thinkingLevel: 'medium' },
+    ...[...paths, 'review/original/F7.txt:1', 'review/original/F8.txt', 'review/original/F35.txt',
+      'review/original/F37.txt'].flatMap((path, index) => {
+      const toolCallId = `read-${index}`;
+      return [
+        { type: 'custom', customType: 'tool_execution_start', data: { toolCallId, toolName: 'read', args: { path } } },
+        { type: 'message', message: { role: 'toolResult', toolCallId, toolName: 'read', isError: path.endsWith('F35.txt') } },
+      ];
+    }),
+    { type: 'message', message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-6.2-sol', stopReason: 'stop',
+      usage: { totalTokens: 10 }, content: [{ type: 'text', text: '```json\n' + JSON.stringify({
+        reviewed_sha: head, inputs_sufficient: true, prior_findings_checked: true, suggestions: [], findings,
+      }) + '\n```' }] } },
+    { type: 'custom', customType: 'session_exit', data: { kind: 'normal' } },
+  ].map((entry) => JSON.stringify(entry)).join('\n'));
   const { findings: covered, ...result } = classifyRun({ session, exitCode: 0, headSha: head, priorFindings: priors,
-    exportedEntries: paths, inspectionTargets: { 'docs/spec.md': [paths[1]] } });
+    exportedEntries: [...paths, ...[...originalArtifactIds, 'F37'].map((id) => `review/original/${id}.txt`)],
+    inspectionTargets: { 'docs/spec.md': [paths[1]] } });
   assert.equal(result.pass, true, result.reasons.join(', '));
   assert.deepEqual(covered.map(({ id }) => id), priors.map(({ id }) => id));
   const review = { head_sha: head, base_sha: base, result, policy: { revision: base },
-    originalArtifactIds: ['F6', 'F7', 'F8', 'F20', 'F21'], priorFindings: priors, prTitle: 'Repair retries',
+    originalArtifactIds, priorFindings: priors, prTitle: 'Repair retries',
     reportText: JSON.stringify({ findings }), replies: [], findings: covered };
   const service = new VerdictService({ mirror, judgeToken: 'fixture-redact-me', log: () => {} });
   let requests = 0, maxTokenFailure = false, wire;
@@ -138,7 +157,7 @@ test('fresh fix authority joins intact explanations with exact pinned Git proof'
   };
   const verdict = await service.evaluate(review);
   const evidence = wire.state.prior_fix_evidence;
-  const eligible = ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F27', 'F28'];
+  const eligible = ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F27', 'F28', 'F31', 'F32'];
   assert.deepEqual(Object.keys(evidence), eligible);
   assert.deepEqual(Object.keys(wire.questions).slice(2), eligible.map((id) => `prior_resolved_${id}`));
   assert.deepEqual(evidence.F1, { head_sha: head, explanation: 'Persisting the receipt prevents a blind retry.', excerpts: [{
@@ -153,7 +172,8 @@ test('fresh fix authority joins intact explanations with exact pinned Git proof'
     [base, 'directory.yml', 'unsafe default']]);
   assert.doesNotMatch(JSON.stringify(wire),
     /fixture-redact-me|No longer reads|old\/module|leak-locator-sentinel|fixture-key-line|moving branch is not evidence|fixing_citations/u);
-  const settled = eligible.slice(0, 8);
+  assert.deepEqual(['F31', 'F32'].map((id) => evidence[id].excerpts[0].text), ['', ' \t ']);
+  const settled = eligible.filter((id) => !['F27', 'F28'].includes(id));
   assert.deepEqual(verdict.validatedCodeFixIds, settled);
   assert.equal(verdict.decision, 'ambiguous', 'keep ineligible IDs in the final decision despite unsolicited high scores');
   const store = new Store(':memory:');

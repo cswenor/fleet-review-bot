@@ -363,7 +363,8 @@ export class Mirror {
         removed = file;
         if (path === `review/base/${file}` && commitSha(review.base_sha)) {
           revision = review.base_sha;
-        } else if (path === `review/original/${prior.id}.txt` && commitSha(origin.sha)) {
+        } else if (path === `review/original/${prior.id}.txt` && commitSha(origin.sha)
+          && review.result.inspectedOriginalIds?.includes(prior.id)) {
           revision = origin.sha;
           if (origin.base_sha !== revision && commitSha(origin.base_sha)) fallback = origin.base_sha;
         } else return null;
@@ -384,7 +385,7 @@ export class Mirror {
       // A range inside a private-key block must not bypass whole-source redaction.
       if (source.includes('\0') || !intact(source)) return null;
       const text = sourceLines(source, start, end);
-      if (!text?.trim() || Buffer.byteLength(text) > FIX_EXCERPT_LIMIT) return null;
+      if (text === undefined || Buffer.byteLength(text) > FIX_EXCERPT_LIMIT) return null;
       const excerpt = { path, revision, start, end, text, ...(removed && { removed_from_head: removed }) };
       return intact(excerpt) ? excerpt : null;
     } catch (error) {

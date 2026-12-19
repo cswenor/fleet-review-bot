@@ -320,7 +320,11 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     reasons.push('effort_mismatch');
   }
   const pass = reasons.length === 0;
+  const inspectedOriginalIds = pass
+    ? priorFindings.filter(({ id }) => inspected(`review/original/${id}.txt`)).map(({ id }) => id)
+    : [];
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired },
+    ...(inspectedOriginalIds.length > 0 && { inspectedOriginalIds }),
     ...(pass && effectiveReport(session.json, patch === 'review/delta.patch' ? inspectionTargets : null, calibrateNewFindings)),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),

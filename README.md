@@ -243,6 +243,7 @@ explain the fix in `resolution_reason`. Use `review/head/` explicitly for
 tracked paths starting with `review/`. A whole-file deletion can cite pinned
 `review/base/<file>` or the same finding's exported `review/original/<ID>.txt`
 only when the prior file's exact path has no entry on the reviewed head.
+An original-file citation requires a successful read of that exported file.
 The judge gets the verified excerpts and intact explanation for each eligible
 ID. Missing, invalid, or redacted proof keeps that ID open without dropping
 eligible siblings or allowing the review to approve with an unverified fix.

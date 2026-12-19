@@ -100,6 +100,7 @@ Report contract; a report that breaks it cannot pass review:
   lines around the removal. For whole-file deletion, cite the previous file at
   \`review/base/<file>:line\` or the same finding's exported
   \`review/original/<finding-ID>.txt:line\` and explain why deletion fixes the defect.
+  Read that same finding's exported original file before citing it.
   A prose citation or the finding's \`file\` alone does not supply fix evidence.
   For a resolved prior advisory, keep the citation in \`resolution_reason\`.
   Changing whether the same defect counts as blocking is not a fix.
