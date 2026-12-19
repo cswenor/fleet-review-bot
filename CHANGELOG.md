@@ -2,7 +2,7 @@
 
 ## 0.2.34
 
-- `/waive` no longer applies to a finding rewritten by a same-head re-review before that re-review publishes (Fleet TASK-605).
+- `/waive` applies only to the finding as published. A same-head re-review can carry the waiver for an unchanged finding, but not for a rewritten finding (Fleet TASK-605).
 
 ## 0.2.33
 

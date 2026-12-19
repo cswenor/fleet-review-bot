@@ -39,6 +39,11 @@ const SEALED_BATCH_FIELDS = ['base_sha', 'head_sha', 'tree_sha', 'carrier_branch
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 const sha = (value) => value === null || (typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value));
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+// An unchanged open finding can move from `new` to `still_open` or be
+// re-published. Neither changes the defect the approver dispositioned.
+const waiverFingerprint = ({ severity, file, line, title, scenario, category, stock_replacement, introduced_by_pr }) =>
+  JSON.stringify([severity, file, line, title, scenario, category, stock_replacement,
+    introduced_by_pr == null ? null : Boolean(introduced_by_pr)]);
 const verifiesCodeFix = (verdict, id) => {
   if (!verdict || verdict.reason) return false;
   if (verdict.validatedCodeFixIds !== undefined) return verdict.validatedCodeFixIds.includes(id);
@@ -910,16 +915,17 @@ export class Store {
   hasSettledBaseline(pr) {
     return Boolean(this.get('SELECT 1 FROM findings WHERE pr=? AND baseline_settled=1 LIMIT 1', pr));
   }
-  recordFindingClosure(pr, id, receipt, publicationReviewId = null) {
-    // A waiver refers to a completed report. Its revision may predate that
-    // report (e.g. a carry), but must not come from an unpublished rewrite.
-    return this.run(`INSERT INTO finding_closures(source,pr,finding_id,receipt_json)
-      SELECT ?,f.pr,f.finding_id,json_set(?, '$.finding_revision', f.last_review_id)
-      FROM findings f JOIN reviews r ON r.id=f.last_review_id
-      WHERE f.pr=? AND f.finding_id=? AND f.status<>'resolved'
-        AND (? IS NULL OR (f.last_review_id<=? AND r.status='completed'))
-      ON CONFLICT DO NOTHING`, receipt.source, JSON.stringify(receipt), pr, id,
-    publicationReviewId, publicationReviewId).changes === 1;
+  recordFindingClosure(pr, id, receipt) {
+    return this.transaction(() => {
+      const current = this.get('SELECT * FROM findings WHERE pr=? AND finding_id=? AND status<>?', pr, id, 'resolved');
+      if (!current) return false;
+      // Use the finding from the completed report, not the current ledger text.
+      const fingerprint = receipt.kind === 'waived' ? waiverFingerprint(receipt.finding) : undefined;
+      if (fingerprint !== undefined && fingerprint !== waiverFingerprint(current)) return false;
+      return this.run(`INSERT INTO finding_closures(source,pr,finding_id,receipt_json) VALUES(?,?,?,?)
+        ON CONFLICT DO NOTHING`, receipt.source, pr, id, JSON.stringify({ ...receipt,
+        finding_revision: current.last_review_id, finding_fingerprint: fingerprint })).changes === 1;
+    });
   }
   findingClosure(source) {
     const row = this.get('SELECT * FROM finding_closures WHERE source=?', source);
@@ -930,9 +936,15 @@ export class Store {
       .map(({ receipt_json }) => JSON.parse(receipt_json));
   }
   isFindingClosureCurrent(source) {
-    return Boolean(this.get(`SELECT 1 FROM finding_closures c JOIN findings f ON f.pr=c.pr AND f.finding_id=c.finding_id
-      WHERE c.source=? AND c.revocation_head IS NULL AND f.status<>'resolved'
-        AND f.last_review_id=json_extract(c.receipt_json, '$.finding_revision')`, source));
+    const current = this.get(`SELECT f.*,c.receipt_json FROM finding_closures c
+      JOIN findings f ON f.pr=c.pr AND f.finding_id=c.finding_id
+      WHERE c.source=? AND c.revocation_head IS NULL AND f.status<>'resolved'`, source);
+    if (!current) return false;
+    const receipt = JSON.parse(current.receipt_json);
+    // Withdrawals and legacy waivers retain their exact review-ID binding.
+    return receipt.finding_fingerprint === undefined
+      ? current.last_review_id === receipt.finding_revision
+      : waiverFingerprint(current) === receipt.finding_fingerprint;
   }
   findingClosuresCurrent(review) {
     const current = (source) => this.isFindingClosureCurrent(source);

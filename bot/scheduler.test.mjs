@@ -149,21 +149,20 @@ test('signed waivers use the configured human identity and publish a literal dis
   assert.equal(f.store.active(1), undefined);
 });
 
-for (const rewrite of ['before comment', 'during source lookup', 'after comment', 'unchanged']) {
-  test(`same-head waiver with a publishing review: ${rewrite}`, async t => {
+for (const [when, changed] of [['before', true], ['during', true], ['after', true], ['before', false], ['after', false]]) {
+  test(`same-head waiver: ${changed ? 'changed' : 'unchanged'} finding written ${when} the command`, async t => {
     const f = await dispositionFixture(t);
-    const published = f.store.latest(1);
     const superseding = () => {
       const row = f.store.active(1) ?? f.store.enqueue({ pr: 1, head_sha: f.head, base_ref: 'main',
         due: 0, reason: 'rerequested' }, 1000400);
       f.store.update(row.id, { status: 'running', base_sha: f.base });
-      const findings = rewrite === 'unchanged' ? [] : [{
-        ...f.store.findings(1, true)[0], status: 'still_open', scenario: 'Another caller bypasses the guard',
-      }];
-      f.store.publicationIntent(row, { ...verdictReport(f), head_sha: f.head, base_sha: f.base, findings });
+      const [prior] = f.store.findings(1, true);
+      const finding = { ...prior, status: 'still_open',
+        ...(changed && { scenario: 'Another caller bypasses the guard' }) };
+      f.store.publicationIntent(row, { ...verdictReport(f), head_sha: f.head, base_sha: f.base, findings: [finding] });
     };
-    if (rewrite === 'before comment' || rewrite === 'unchanged') superseding();
-    if (rewrite === 'during source lookup') {
+    if (when === 'before') superseding();
+    if (when === 'during') {
       const findingEntries = f.scheduler.mirror.findingEntries;
       f.scheduler.mirror.findingEntries = async (...args) => {
         superseding();
@@ -172,14 +171,13 @@ for (const rewrite of ['before comment', 'during source lookup', 'after comment'
     }
 
     await f.comment(27);
-    const receipt = f.store.findingClosure('comment:27')?.receipt;
-    if (rewrite === 'before comment' || rewrite === 'during source lookup') {
-      assert.equal(receipt, undefined, 'the completed report cannot waive the unpublished revision');
-    } else {
-      assert.equal(receipt?.finding_revision, published.id);
-      if (rewrite === 'after comment') superseding();
-      assert.equal(f.store.isFindingClosureCurrent('comment:27'), rewrite === 'unchanged');
+    if (when === 'after') {
+      assert.equal(f.store.isFindingClosureCurrent('comment:27'), true);
+      superseding();
+    } else if (changed) {
+      assert.equal(f.store.findingClosure('comment:27'), undefined, 'do not record a waiver for the unpublished rewrite');
     }
+    assert.equal(f.store.isFindingClosureCurrent('comment:27'), !changed);
   });
 }
 
