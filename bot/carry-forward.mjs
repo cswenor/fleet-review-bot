@@ -65,14 +65,18 @@ export async function canCarryForward({ git, patchFingerprint, mainSha, priorHea
       === (await git('rev-parse', `${head}^{tree}`)).trim();
   const commonHead = (await git('merge-base', priorHead, headSha)).trim();
   if (commonHead !== priorHead) {
-    if (!await cleanMerge(priorHead, newBase, headSha)) return false;
     const before = (await git('rev-list', '--reverse', '--no-merges', `${priorBase}..${priorHead}`)).trim().split('\n');
     const after = (await git('rev-list', '--reverse', '--parents', `${newBase}..${headSha}`)).trim().split('\n');
     if (before.length !== after.length) return false;
     for (let i = 0; i < before.length; i++) {
       const [commit, parent, extra] = after[i].split(' ');
-      if (!parent || extra
-        || await patchFingerprint(`${before[i]}^`, before[i]) !== await patchFingerprint(parent, commit)) return false;
+      if (!parent || extra) return false;
+      // Model cherry-pick's explicit base on Git 2.39. The synthetic commit
+      // uses the new parent's tree and the old commit's parent as its parent.
+      // No ref or index is changed; the unreferenced object is left to Git GC.
+      const onto = (await git('-c', 'commit.gpgSign=false', 'commit-tree',
+        `${parent}^{tree}`, '-p', `${before[i]}^`, '-m', 'Review carry replay')).trim();
+      if (!await cleanMerge(onto, before[i], commit)) return false;
     }
     return true;
   }

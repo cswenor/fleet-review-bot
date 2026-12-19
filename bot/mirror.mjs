@@ -184,7 +184,11 @@ export class Mirror {
       await this.fetchHead(row.pr, row.head_sha);
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
       const signal = AbortSignal.timeout(this.timeouts.git);
-      const git = async (...args) => (await this.command([`--git-dir=${this.gitDir}`, ...args], { signal })).stdout;
+      const env = {
+        GIT_AUTHOR_NAME: 'Fleet Review Bot', GIT_AUTHOR_EMAIL: 'fleet-review-bot@example.invalid', GIT_AUTHOR_DATE: '@1 +0000',
+        GIT_COMMITTER_NAME: 'Fleet Review Bot', GIT_COMMITTER_EMAIL: 'fleet-review-bot@example.invalid', GIT_COMMITTER_DATE: '@1 +0000',
+      };
+      const git = async (...args) => (await this.command([`--git-dir=${this.gitDir}`, ...args], { signal, env })).stdout;
       let proven;
       try {
         proven = await canCarryForward({ mainSha, priorHead: previous.head_sha, priorBase: previous.base_sha,
