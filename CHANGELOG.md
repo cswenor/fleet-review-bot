@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.33
+
+- A raw read that selects only a real blank line can now support a citation resolving a prior finding (Fleet TASK-631).
+
 ## 0.2.32
 
 - Raw reads with open-ended line ranges no longer let the reviewer resolve a prior finding by citing a nonexistent line after the file's final newline (Fleet TASK-629).

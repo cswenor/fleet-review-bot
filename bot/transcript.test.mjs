@@ -422,7 +422,7 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
   const base = `review/base/${file}`;
   const other = 'review/head/.omp/skills/fleet/references/review-and-publication.md';
   const check = ({ cite = file, lines = '3-6', path = head, rows = [1, 2, 3, 4, 5, 6, 7], raw = false, meta,
-    totalLines = 7, preview, extraEntries = [],
+    totalLines = 7, preview, extraEntries = [], startLine, fileSize, notes,
     text = 'Use the local review guard only after an accepted session.\nCheck CI.\nObtain Main GO.\nDo not use the guard for exempt PRs.',
     ...args } = {}) => {
     const finding = { id: 'F1', severity: 'blocking', category: 'contract', file, line: 3,
@@ -432,7 +432,8 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
     return classify(parseSession(rewriteFixture((entries) => {
       entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args = { path, ...args };
       const { message } = entries.find((entry) => entry.message?.toolCallId === 'read-1');
-      message.details = { displayContent: { text, lineNumbers: rows }, raw, totalLines, meta };
+      message.details = { displayContent: rows && { text, startLine, lineNumbers: rows },
+        raw, totalLines, meta, fileSize, notes };
       if (raw || preview) message.content = [{ type: 'text', text: preview ?? text }];
     }, { result: { ...report, findings: [finding] } })), {
       priorFindings: [{ id: 'F1', severity: 'blocking' }],
@@ -459,6 +460,25 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
     assert.deepEqual(check({ ...read, lines: '3' }).reasons, [], `${suffix}: last real blank line`);
     assert.deepEqual(check({ ...read, lines: '4' }).reasons, ['prior_findings_incomplete'], `${suffix}: past EOF`);
   }
+  // OMP 18.22.2 reports startLine but no display rows for an isolated blank line.
+  const blankRead = { cite: head, raw: true, text: '', rows: [], totalLines: 3, startLine: 3, fileSize: 14 };
+  for (const suffix of [':raw:-1', ':3-3:raw']) {
+    const read = { ...blankRead, path: `${head}${suffix}` };
+    assert.deepEqual(check({ ...read, lines: '3' }).reasons, [], suffix);
+    for (const lines of ['2', '4', '2-3']) {
+      assert.deepEqual(check({ ...read, lines }).reasons, ['prior_findings_incomplete'], `${suffix}: ${lines}`);
+    }
+  }
+  assert.deepEqual(check({ ...blankRead, path: `${head}:2-2:raw`, startLine: 2, totalLines: 4, lines: '2' }).reasons, []);
+  for (const read of [
+    { ...blankRead, path: `${head}:raw:4-4`, rows: null, totalLines: undefined, notes: ['Line 4 is beyond end of file'], lines: '4' },
+    { ...blankRead, path: `${head}:raw:-1`, fileSize: 0, startLine: 1, totalLines: 1, lines: '1' },
+    { ...blankRead, path: `${head}:3-3:raw`, preview: '[Superseded by a newer read of this file]' },
+    { ...blankRead, path: `${head}:3-3:raw`, extraEntries: [`${head}:3-3`] },
+    { ...blankRead, path: `${head}:raw:-1`, extraEntries: [`${head}:raw:-1`] },
+    { ...blankRead, path: `${head}:2-3:raw` },
+    { ...blankRead, path: `${head}:3,3:raw` },
+  ]) assert.ok(check({ lines: '3', ...read }).reasons.includes('prior_findings_incomplete'), JSON.stringify(read));
   const literal = `${head}:2-`;
   const literalRead = { path: `${literal}:raw`, raw: true, text: source, rows: [1, 2, 3, 4],
     totalLines: 3, extraEntries: [literal], lines: '3' };

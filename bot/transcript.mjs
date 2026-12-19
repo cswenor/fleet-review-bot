@@ -60,6 +60,12 @@ function displayedReadRanges(message) {
     // the row map's text without a preview notice appended.
     if (message.content?.length !== 1 || message.content[0].type !== 'text'
       || message.content[0].text !== displayContent.text) return [];
+    // Pinned OMP omits the row map entry for a singleton blank raw result.
+    // Keep its reported start provisional until the literal path is resolved.
+    if (rows.length === 0 && displayContent.text === '' && Number.isSafeInteger(displayContent.startLine)
+      && displayContent.startLine > 0 && message.details.fileSize > 0 && !message.details.notes?.length) {
+      return displayContent.startLine;
+    }
   } else if (rows.length !== totalLines) return [];
   const ranges = [];
   for (const row of rows) {
@@ -107,10 +113,12 @@ export function parseSession(jsonlText, conflictPatch) {
       pendingTools.delete(message.toolCallId);
       if (started && message.toolName === started.toolName && message.isError === false) {
         const range = verifiedConflictRange(started, message.content, patch);
-        const displayed = started.toolName === 'read' && !started.unpinned ? displayedReadRanges(message) : [];
-        const rawSourceLines = displayed.length && message.details.raw ? message.details.totalLines : undefined;
+        const read = started.toolName === 'read' && !started.unpinned;
+        const displayed = read ? displayedReadRanges(message) : [];
+        const rawSourceLines = read && message.details?.raw ? message.details.totalLines : undefined;
         session.toolReads.push({ ...started, toolCallId: message.toolCallId,
           ...(range && { conflictRange: range }), ...(displayed.length > 0 && { displayed }),
+          ...(typeof displayed === 'number' && { blankRawLine: displayed }),
           ...(Number.isSafeInteger(rawSourceLines) && { rawSourceLines }) });
       }
     }
@@ -413,8 +421,9 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const entries = exportedEntries instanceof Set ? exportedEntries : new Set(exportedEntries);
   const changedTargets = Object.values(inspectionTargets).flat().filter((target) => entries.has(target));
   const reads = session.toolReads.filter((read) => read.toolName === 'read' && typeof read.path === 'string')
-    .map(({ path, unpinned, conflictRange, displayed, rawSourceLines }) => ({
-      path: path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''), unpinned, conflictRange, displayed, rawSourceLines,
+    .map(({ path, unpinned, conflictRange, displayed, blankRawLine, rawSourceLines }) => ({
+      path: path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''),
+      unpinned, conflictRange, displayed, blankRawLine, rawSourceLines,
     }));
   const inspected = (target) => entries.has(target) && reads.some(({ path }) => path === target
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
@@ -433,13 +442,23 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     const cited = readRanges(`:${lines}`);
     if (cited.length !== lines.split(',').length) return false;
     const shown = [];
-    for (const { path, displayed, rawSourceLines } of reads) {
-      if (!displayed || readTarget(path) !== target) continue;
+    for (const { path, displayed, blankRawLine, rawSourceLines } of reads) {
+      if ((!displayed && blankRawLine === undefined) || readTarget(path) !== target) continue;
       // Raw reads to EOF can display a sentinel after the final LF.
       const limit = rawSourceLines ?? Infinity;
-      for (const range of displayed) {
-        const [first, last] = range;
-        if (first <= limit) shown.push(last <= limit ? range : [first, limit]);
+      if (displayed) {
+        for (const range of displayed) {
+          const [first, last] = range;
+          if (first <= limit) shown.push(last <= limit ? range : [first, limit]);
+        }
+      } else if (blankRawLine <= limit) {
+        const suffix = path.slice(target.length);
+        const selector = /^:raw:([^:,]+)$|^:([^:,]+):raw$/u.exec(suffix);
+        const part = selector?.[1] ?? selector?.[2];
+        if (!part) continue;
+        const [[first, last] = []] = readRanges(suffix);
+        if ((first === blankRawLine && last === blankRawLine)
+          || (part === '-1' && blankRawLine === rawSourceLines)) shown.push([blankRawLine, blankRawLine]);
       }
     }
     shown.sort(([a], [b]) => a - b);
