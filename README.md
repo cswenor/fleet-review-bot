@@ -285,6 +285,11 @@ the check even if trusted `priorResolvedMin` increases. The carry does not
 settle new downgrades; fresh reviews use the current trusted threshold.
 Other carry and approval requirements still apply.
 
+After `git rebase --rebase-merges` onto `main`, the bot can carry the prior
+review if the PR patch is unchanged and the preserved two-parent merges
+replay cleanly. Octopus merges (more than two parents) go through fresh
+review instead of carry.
+
 An unchanged-baseline claim must also match the original blocker under that
 finding ID: same file, category, title, and scenario. The cited line may move.
 If the origin is missing or does not match, the bot keeps the blocker open and

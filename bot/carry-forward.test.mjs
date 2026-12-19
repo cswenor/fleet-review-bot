@@ -112,6 +112,20 @@ test('preserved merges carry only when every replay is clean and the PR patch is
   const restored = f.git('rev-parse', 'HEAD').trim();
   assert.equal(await f.patchFingerprint(mainSha, restored), await f.patchFingerprint(f.priorBase, priorHead));
   assert.equal(await mirror.carry({ ...row, head_sha: restored }, previous, pr), null);
+
+  f.git('switch', '-c', 'extra-side', f.priorHead);
+  await commit('extra.txt', 'another side branch\n');
+  f.git('switch', '-c', 'octopus', `${priorHead}^^`);
+  f.git('merge', '--no-ff', '--no-edit', 'side', 'extra-side');
+  const octopusPrior = { ...previous, head_sha: f.git('rev-parse', 'HEAD').trim() };
+  f.git('rebase', '--rebase-merges', 'main');
+  const octopus = { ...row, head_sha: f.git('rev-parse', 'HEAD').trim(), run_id: 'octopus' };
+  assert.equal(f.git('rev-list', '--parents', '-1', octopus.head_sha).trim().split(' ').length, 4);
+  assert.equal(await f.patchFingerprint(mainSha, octopus.head_sha),
+    await f.patchFingerprint(f.priorBase, octopusPrior.head_sha));
+  assert.equal(await mirror.carry(octopus, octopusPrior, pr), null);
+  const octopusReview = await mirror.prepare(octopus, pr, [], octopusPrior, null, null, true, false, undefined, [], false, true);
+  assert.equal(octopusReview.review_route.scope, 'full');
 });
 
 for (const shape of ['merge', 'rebase', 'rename', 'gitlink']) {
