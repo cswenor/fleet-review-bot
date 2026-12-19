@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { buildCheckOutput, prContextDigest } from './evidence.mjs';
 import { Store } from './store.mjs';
 import { Publisher } from './publish.mjs';
-import { findingsForPublication, scoreVerdict } from './verdict.mjs';
+import { callJev, findingsForPublication, scoreVerdict } from './verdict.mjs';
 import { VerdictService } from './verdict-service.mjs';
 import { Approval } from './approval.mjs';
 import { REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
@@ -37,19 +37,27 @@ test('judge evaluates only eligible per-ID citations from the pinned Git head an
     'worker.mjs': 'return guarded();',
   };
   await writeFile(join(source, 'removed.yml'), 'unsafe_default: true\n');
+  await writeFile(join(source, 'directory.yml'), 'legacy_mode: true\n');
   for (const file of Object.keys(files)) await writeFile(join(source, file), 'broken\nstale line\nthird stale line\n');
   const base = commit('before fixes');
   await writeFile(join(source, 'short-lived.yml'), 'same unsupported path\n');
-  const origin = commit('introduce short-lived artifact');
+  await rm(join(source, 'directory.yml'));
+  await mkdir(join(source, 'directory.yml'));
+  await writeFile(join(source, 'directory.yml', 'marker'), 'file replaced with directory\n');
+  const origin = commit('introduce short-lived artifact and replace legacy file with directory');
   await rm(join(source, 'removed.yml'));
   await rm(join(source, 'short-lived.yml'));
+  await rm(join(source, 'directory.yml'), { recursive: true });
   for (const [file, text] of Object.entries(files)) await writeFile(join(source, file), text);
   await writeFile(join(source, 'private.txt'), '-----BEGIN PRIVATE KEY-----\nfixture-key-line\n-----END PRIVATE KEY-----\n');
   await writeFile(join(source, 'binary.txt'), Buffer.from([255, 10]));
   await writeFile(join(source, 'long.txt'), 'x'.repeat(4097));
+  await writeFile(join(source, 'wide.txt'), `${'a'.repeat(3900)}\n${'b'.repeat(3900)}\n${'c'.repeat(3900)}\n`);
   const head = commit('pin fixes');
   await writeFile(join(source, 'docs/spec.md'), 'moving branch is not evidence\n');
   await writeFile(join(source, 'removed.yml'), 'restored after review\n');
+  await mkdir(join(source, 'directory.yml'));
+  await writeFile(join(source, 'directory.yml', 'marker'), 'directory restored after review\n');
   const moved = commit('move live main');
   git('clone', '-q', '--bare', source, join(root, 'mirror.git'));
   const mirror = new Mirror({ github: {}, stateRoot: root });
@@ -68,12 +76,13 @@ test('judge evaluates only eligible per-ID citations from the pinned Git head an
     ['docs/spec.md', ['docs/spec.md:1']], // in range but unrelated; judge denies it
     ['worker.mjs', ['worker.mjs:1']], // provider omits this answer
     ['docs/spec.md', ['docs/spec.md:1-17']], ['docs/spec.md', ['docs/spec.md:3-2']],
+    ['directory.yml', ['review/original/F21.txt:1']],
   ];
   const priorFindings = cases.map(([file], index) => ({ id: `F${index + 1}`, file, severity: 'blocking',
     ...(index === 4 && { blocker_origin: { file, sha: base } }),
-    ...(index === 5 && { blocker_origin: { file, sha: origin, base_sha: base } }) }));
+    ...([5, 20].includes(index) && { blocker_origin: { file, sha: origin, base_sha: base } }) }));
   const review = { head_sha: head, base_sha: base, result: { pass: true }, policy: { revision: base },
-    originalArtifactIds: ['F5', 'F6'], priorFindings, prTitle: 'Repair retries', reportText: 'Explained without prose citations.',
+    originalArtifactIds: ['F5', 'F6', 'F21'], priorFindings, prTitle: 'Repair retries', reportText: 'Explained without prose citations.',
     replies: [], findings: priorFindings.map((prior, index) => ({ ...prior, status: 'resolved',
       fixing_citations: cases[index][1], resolution_reason: 'The artifact now prevents a blind retry.' })) };
   let body;
@@ -88,28 +97,57 @@ test('judge evaluates only eligible per-ID citations from the pinned Git head an
     } });
   const verdict = await service.evaluate(review);
   const evidence = body.state.prior_fix_evidence;
-  assert.deepEqual(Object.keys(evidence), ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F17', 'F18']);
+  assert.deepEqual(Object.keys(evidence), ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F17', 'F18', 'F21']);
   assert.deepEqual(evidence.F1, { head_sha: head, excerpts: [{
     path: 'docs/spec.md', revision: head, start: 2, end: 3, text: 'Retry must persist the receipt.\nNo blind resends.',
   }] });
   assert.deepEqual(['F2', 'F3', 'F4'].map((id) => evidence[id].excerpts[0].text),
     ['Confirm before retrying.', 'retries: 0', 'return guarded();']);
-  assert.deepEqual(['F5', 'F6'].map((id) => {
+  assert.deepEqual(['F5', 'F6', 'F21'].map((id) => {
     const { revision, removed_from_head, text } = evidence[id].excerpts[0];
     return [revision, removed_from_head, text];
-  }), [[base, 'removed.yml', 'unsafe_default: true'], [origin, 'short-lived.yml', 'same unsupported path']]);
+  }), [[base, 'removed.yml', 'unsafe_default: true'], [origin, 'short-lived.yml', 'same unsupported path'],
+    [base, 'directory.yml', 'legacy_mode: true']]);
   assert.deepEqual(Object.keys(body.questions).slice(2), Object.keys(evidence).map((id) => `prior_resolved_${id}`));
   assert.doesNotMatch(JSON.stringify(body), /fixture-key-line|moving branch is not evidence/u);
-  assert.deepEqual(verdict.validatedCodeFixIds, ['F1', 'F2', 'F3', 'F4', 'F5', 'F6']);
+  assert.deepEqual(verdict.validatedCodeFixIds, ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F21']);
   assert.equal(verdict.decision, 'ambiguous', 'unsolicited high scores cannot clear evidence-ineligible findings');
-  const present = review.findings.find(({ id }) => id === 'F5');
-  const restored = await service.evaluate({ ...review, head_sha: moved, findings: [present], priorFindings: [priorFindings[4]] });
+  const restoredIds = ['F5', 'F21'];
+  const restored = await service.evaluate({ ...review, head_sha: moved,
+    findings: review.findings.filter(({ id }) => restoredIds.includes(id)),
+    priorFindings: priorFindings.filter(({ id }) => restoredIds.includes(id)) });
   assert.equal(body.questions.prior_resolved_F5, undefined, 'restored file is not a deletion');
+  assert.equal(body.questions.prior_resolved_F21, undefined, 'restored directory is not an absent path');
   assert.deepEqual(restored.validatedCodeFixIds, []);
   assert.equal(restored.decision, 'ambiguous');
-  service.judgeImpl = async () => { throw new Error('test outage'); };
-  assert.deepEqual(await service.evaluate(review),
-    { decision: 'ambiguous', reason: 'verdict_unavailable', request_ids: [] });
+
+  const widePriors = ['F1', 'F2', 'F3'].map((id) => ({ id, file: 'wide.txt', severity: 'blocking' }));
+  const wide = { ...review, priorFindings: widePriors, findings: widePriors.map((prior) => ({
+    ...prior, status: 'resolved', resolution_reason: 'These three lines address the defect.',
+    fixing_citations: ['wide.txt:1', 'wide.txt:2', 'wide.txt:3'],
+  })) };
+  service.judgeImpl = callJev;
+  let requests = 0, reject = false, wire;
+  service.fetchImpl = async (_url, { body }) => {
+    requests++;
+    wire = JSON.parse(body);
+    if (reject) return Response.json({ detail: { error_type: 'max_tokens_exceeded' } }, { status: 400 });
+    const fixes = Object.fromEntries(widePriors.map(({ id }) => [`prior_resolved_${id}`, { noul: 1 }]));
+    return Response.json({ model: thresholds.model, usage: {}, answers: { ...fixes, blocking_defect: { noul: 0 },
+      most_severe: { probabilities: { blocking: 0, non_blocking: 0, none: 1 } } } });
+  };
+  for (const order of [widePriors, widePriors.slice().reverse()]) {
+    const evaluated = await service.evaluate({ ...wide, priorFindings: order });
+    const ids = order.map(({ id }) => id);
+    assert.ok(Buffer.byteLength(JSON.stringify(wire.state.prior_fix_evidence)) > 32 * 1024);
+    assert.deepEqual(Object.keys(wire.questions).slice(2), ids.map((id) => `prior_resolved_${id}`));
+    assert.deepEqual(evaluated.validatedCodeFixIds, ids);
+    assert.equal(evaluated.decision, 'approve');
+  }
+  assert.equal(requests, 2, 'one verdict request per ordering');
+  reject = true;
+  assert.deepEqual(await service.evaluate(wide), { decision: 'ambiguous', reason: 'verdict_unavailable', request_ids: [] });
+  assert.equal(requests, 3, 'provider size rejection is terminal');
 });
 
 test('calibrated runner evidence controls the ledger, check and exact-head approval', async (t) => {

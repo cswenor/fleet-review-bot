@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { canCarryForward, fingerprintDiff, rollbackRemovedPaths } from './carry-forward.mjs';
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { exportWorkspace } from './workspace.mjs';
+import { exportWorkspace, lookupOriginalFile } from './workspace.mjs';
 import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
@@ -53,7 +53,6 @@ const FIX_CITATION_LIMIT = 4;
 const FIX_LINE_LIMIT = 16;
 const FIX_BLOB_LIMIT = 1024 * 1024;
 const FIX_EXCERPT_LIMIT = 4096;
-const FIX_REQUEST_LIMIT = 32 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const commitSha = (sha) => typeof sha === 'string' && /^[a-f0-9]{40}$/u.test(sha);
 const repoPath = (path) => typeof path === 'string' && !/[\u0000-\u001f\u007f]/u.test(path)
@@ -342,7 +341,6 @@ export class Mirror {
     if (!commitSha(review.head_sha)) return evidence;
     const priors = new Map(review.priorFindings.map((prior) => [prior.id, prior]));
     const findings = new Map(review.findings.map((finding) => [finding.id, finding]));
-    let remaining = FIX_REQUEST_LIMIT;
     for (const id of fixIds) {
       const citations = findings.get(id).fixing_citations;
       if (!Array.isArray(citations) || !citations.length || citations.length > FIX_CITATION_LIMIT
@@ -355,46 +353,37 @@ export class Mirror {
         if (!excerpt) break;
         excerpts.push(excerpt);
       }
-      if (excerpts.length !== citations.length) continue;
-      const group = { head_sha: review.head_sha, excerpts };
-      const size = Buffer.byteLength(JSON.stringify(group));
-      if (size > remaining) continue;
-      evidence[id] = group;
-      remaining -= size;
+      if (excerpts.length === citations.length) evidence[id] = { head_sha: review.head_sha, excerpts };
     }
     return evidence;
   }
   async #fixExcerpt(review, prior, { path, start, end }, intact) {
     const { head_sha: head } = review;
-    let revision = head, removed;
-    const entryAt = (sha, file) => this.git('--literal-pathspecs', 'ls-tree', '--full-tree', '-lz', sha, '--', file);
+    let revision = head, fallback, removed;
+    let file = path.replace(/^review\/head\//u, '');
+    const git = (...args) => this.git(...args);
     try {
-      let entry;
       if (path.startsWith('review/base/') || path.startsWith('review/original/')) {
         const origin = prior.blocker_origin;
-        const file = prior.file;
+        file = prior.file;
         if (!repoPath(file) || origin?.file !== file || !review.originalArtifactIds?.includes(prior.id)
-          || await entryAt(head, file) !== '') return null;
+          || await git('--literal-pathspecs', 'ls-tree', '--full-tree', '-z', head, '--', file) !== '') return null;
         removed = file;
         if (path === `review/base/${file}` && commitSha(review.base_sha)) {
           revision = review.base_sha;
-          entry = await entryAt(revision, file);
         } else if (path === `review/original/${prior.id}.txt` && commitSha(origin.sha)) {
           revision = origin.sha;
-          entry = await entryAt(revision, file);
-          if (!entry && origin.base_sha !== revision && commitSha(origin.base_sha)) {
-            revision = origin.base_sha;
-            entry = await entryAt(revision, file);
-          }
+          if (origin.base_sha !== revision && commitSha(origin.base_sha)) fallback = origin.base_sha;
         } else return null;
-      } else {
-        const file = path.replace(/^review\/head\//u, '');
-        if (!repoPath(file) || file.startsWith('review/')) return null;
-        entry = await entryAt(head, file);
+      } else if (!repoPath(file) || file.startsWith('review/')) return null;
+      let entry = await lookupOriginalFile(git, revision, file);
+      if (!entry && fallback) {
+        revision = fallback;
+        entry = await lookupOriginalFile(git, revision, file);
       }
-      const blob = /^100(?:644|755) blob ([a-f0-9]{40}) +([1-9]\d*)\t/u.exec(entry);
-      if (!blob || Number(blob[2]) > FIX_BLOB_LIMIT) return null;
-      const source = decoder.decode(await this.git('show', blob[1]));
+      if (entry?.[1] !== 'blob' || !['100644', '100755'].includes(entry[0])
+        || Number(entry[3]) > FIX_BLOB_LIMIT) return null;
+      const source = decoder.decode(await git('show', entry[2]));
       // Check the whole source before slicing so a range inside a private-key block cannot skip redaction.
       if (source.includes('\0') || !intact(source)) return null;
       const text = sourceLines(source, start, end);
