@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Revoke a failed PR's known approval checks before more queue discovery, and retry refusals after a same-head rereview cancels publication (Fleet TASK-640, TASK-638). Only exact failure updates can use the existing reserve. Missing or uncertain receipts still need ordinary lookup capacity; revocation can remain pending if both pools are exhausted or GitHub blocks requests.
+
 ## 0.2.35
 
 - When both GitHub API budgets block revoking an older approval after a review refusal, the bot keeps the check receipt. An already-authenticated client can retry using recovered reserve without waiting for ordinary API capacity. A cold client still needs ordinary capacity to authenticate (Fleet TASK-635).

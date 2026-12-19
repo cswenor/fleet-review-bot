@@ -8,7 +8,9 @@ export const APPROVAL_GATE = 'app-approval';
 const SHA = /^[0-9a-f]{40}$/u;
 const HEAD_CHANGED = 'PR head changed during evaluation; re-evaluating';
 const QUEUE_REFS = 'refs/heads/gh-readonly-queue/main/';
-const deferredSweep = (error) => ['github_budget_deferred', 'github_rate_limited'].includes(error?.code);
+const deferredSweep = (error) => ['github_budget_deferred', 'github_rate_limited'].includes(error?.code)
+  || (error?.scopedApproval && deferredSweep(error.cause))
+  || (error instanceof AggregateError && error.errors.length > 0 && error.errors.every(deferredSweep));
 const isDismissal = (event, payload) => event === 'pull_request_review' && payload.action === 'dismissed';
 const isHoldAddition = (event, payload) => event === 'pull_request' && payload.action === 'labeled' && payload.holdApplied === true;
 
@@ -114,7 +116,7 @@ export class ApprovalGate {
 
   // The origin records evaluation provenance, not current approval. Ordinary
   // writes and origin-less revocations cannot clear known group context.
-  async publish(sha, state, description, diagnostic, origin = 'ordinary', receiptOnly = false, beforeDispatch) {
+  async publish(sha, state, description, diagnostic, origin = 'ordinary', receiptOnly = false, beforeDispatch, singleAttempt = false) {
     if (diagnostic) {
       const { stage, reason, group_head, member_head } = diagnostic;
       this.log({ event: 'app_approval_group_failed', stage, reason, group_head, ...(member_head ? { member_head } : {}) });
@@ -153,7 +155,7 @@ export class ApprovalGate {
     // head needs an in-progress check; a temporary failure ejects healthy queues.
     if (pending && existing) return;
     this.#stampOrigin(sha, origin);
-    return this.#writeCheck(sha, existing, state, description, receiptOnly, beforeDispatch);
+    return this.#writeCheck(sha, existing, state, description, receiptOnly, beforeDispatch, singleAttempt);
   }
 
   async #findCheck(sha) {
@@ -162,26 +164,32 @@ export class ApprovalGate {
     let latest = null;
     for (const check of checks) {
       if (check.name === APPROVAL_GATE && check.head_sha === sha
-        && check.app?.id === Number(this.github.appId) && Number.isSafeInteger(check.id)
+        && check.app?.id === Number(this.github.appId) && Number.isSafeInteger(check.id) && check.id > 0
         && (!latest || check.id > latest.id)) latest = check;
     }
     return latest;
   }
 
-  async #denyExistingGreen(sha) {
+  async #denySweepReceipt(sha, description, greenOnly = false) {
     let check = this.checks.get(sha);
-    if (check === undefined) check = await this.#findCheck(sha);
-    if (check?.status !== 'completed' || check.conclusion !== 'success') return;
-    // A cold check may belong to a former queue group. Keep a receipt so
-    // restarts remember the check without assigning its origin.
+    const cold = check === undefined;
+    if (cold) check = await this.#findCheck(sha);
+    if (!check || (greenOnly && (check.status !== 'completed' || check.conclusion !== 'success'))) return;
+    // Keep an exact receipt without assigning group or ordinary origin.
     this.store?.run('INSERT OR IGNORE INTO approval_gate_heads(app_id,repo,head_sha) VALUES(?,?,?)',
       this.github.appId, this.github.repo, sha);
-    if (await this.#writeCheck(sha, check, 'failure', 'Live replacement PR head is held') === false) {
-      throw new Error('Replacement hold revocation deferred');
+    this.checks.set(sha, check);
+    if (cold && check.status === 'completed' && check.conclusion === 'failure') {
+      this.store?.run('UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
+        check.id, 'failure', this.github.appId, this.github.repo, sha);
+      return;
+    }
+    if (await this.#writeCheck(sha, check, 'failure', description, true, undefined, true) === false) {
+      throw new Error('Approval-gate receipt revocation deferred');
     }
   }
 
-  async #writeCheck(sha, existing, state, description, receiptOnly = false, beforeDispatch) {
+  async #writeCheck(sha, existing, state, description, receiptOnly = false, beforeDispatch, singleAttempt = false) {
     beforeDispatch?.();
     const pending = state === 'pending';
     const conclusion = state === 'success' ? 'success' : 'failure';
@@ -212,8 +220,8 @@ export class ApprovalGate {
       if (!beforeDispatch) invalidateReceipt();
       const receipt = await this.github.request(method, path, body, undefined,
         beforeDispatch ? { beforeDispatch, onDispatch: invalidateReceipt }
-          : receiptOnly && method === 'PATCH' ? { receiptRevocation: true } : undefined);
-      if (!Number.isSafeInteger(receipt?.id) || receipt.head_sha !== sha
+          : receiptOnly && method === 'PATCH' ? { receiptRevocation: true, retryServerErrors: !singleAttempt } : undefined);
+      if (!Number.isSafeInteger(receipt?.id) || receipt.id < 1 || (existing && receipt.id !== existing.id) || receipt.head_sha !== sha
         || receipt.app?.id !== Number(this.github.appId) || receipt.name !== APPROVAL_GATE
         || receipt.status !== body.status || (!pending && receipt.conclusion !== conclusion)) {
         throw new Error('Approval-gate publication unconfirmed');
@@ -273,13 +281,33 @@ export class ApprovalGate {
   }
 
   async evaluate(eventName, payload, {
-    noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, onHeadVerified, onInitialListFailure,
+    noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onInitialListFailure,
   } = {}) {
     let failed = false;
     let groupVerified = false;
     const incomplete = [];
-    const core = { setFailed: () => { failed = true; }, error: (_message, pull) => { incomplete.push(pull); } };
-    const pass = await runHoldCheck({ github: this.adapter, onInitialListFailure,
+    const core = { setFailed: () => { failed = true; }, error: (_message, pull, cause) => { incomplete.push({ pull, cause }); } };
+    let heldReplacements;
+    let denySweepPull;
+    let onLiveReplacement;
+    if (eventName === 'approval_reconcile') {
+      heldReplacements = new Map();
+      onLiveReplacement = (pull) => {
+        this.#observeReplacement(pull.head.sha);
+        if (pull.state === 'open' && typeof pull.base?.ref === 'string'
+          && !inspectPull(pull, { number: pull.number, base: pull.base.ref }).gate.pass) {
+          const heads = heldReplacements.get(pull.number) ?? new Set();
+          heads.add(pull.head.sha);
+          heldReplacements.set(pull.number, heads);
+        }
+      };
+      denySweepPull = (number, head, deny) => {
+        const replacements = heldReplacements.get(number);
+        heldReplacements.delete(number);
+        return this.#denySweepPull(number, head, deny, replacements);
+      };
+    }
+    const pass = await runHoldCheck({ github: this.adapter, onInitialListFailure, denySweepPull,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
       reviewAllowed: (pr, sha, id) => !this.store || this.store.nativeApprovalSurvivesRefusal(pr, sha, id),
@@ -288,7 +316,7 @@ export class ApprovalGate {
         if (!this.#protectsSyntheticHead(sha)) this.#stampOrigin(sha, 'unverified_synthetic');
       },
       noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement,
-      publishStatus: async (sha, state, description, diagnostic, synthetic, confirmedVeto, beforeDispatch) => {
+      publishStatus: async (sha, state, description, diagnostic, synthetic, confirmedVeto, beforeDispatch, scopedFailure) => {
         if (state === 'pending' || eventName === 'merge_group' || synthetic) this.#observe(sha);
         let origin;
         if (eventName === 'merge_group') {
@@ -297,7 +325,7 @@ export class ApprovalGate {
           // A pending check or earlier failure alone does not classify the SHA.
           const ordinary = this.origins.get(sha) === 'ordinary' && this.dependencies.get(sha)?.length === 0;
           if (synthetic || (confirmedVeto && !ordinary && !this.#protectsSyntheticHead(sha))) {
-            return this.publish(sha, state, description, diagnostic, 'unverified_synthetic');
+            return this.publish(sha, state, description, diagnostic, 'unverified_synthetic', scopedFailure, beforeDispatch, scopedFailure);
           }
           if (state === 'pending' && (this.#awaitsGroupVerification(sha) || this.#protectsSyntheticHead(sha))) return;
           if (state === 'success') {
@@ -309,9 +337,7 @@ export class ApprovalGate {
             this.remember(sha, []);
           }
         }
-        const published = await this.publish(sha, state, description, diagnostic, origin, false, beforeDispatch);
-        if (state === 'success' && published !== false) onHeadVerified?.(sha);
-        return published;
+        return this.publish(sha, state, description, diagnostic, origin, scopedFailure, beforeDispatch, scopedFailure);
       },
       rememberGroup: (sha, members) => {
         this.remember(sha, members.map((member) => ({ number: member.pullRequest.number, head: member.pullRequest.headRefOid })));
@@ -327,14 +353,48 @@ export class ApprovalGate {
         }
       } });
     if (incomplete.length) {
-      const heads = new Set(incomplete.flatMap((pull) => pull
-        ? [...this.affectedPull(pull.number, pull.head)] : [...this.checks.keys()]));
-      await this.revokeKnown(heads);
-      const error = new Error('Approval-gate membership or revocation incomplete');
-      error.scopedApproval = incomplete.every(Boolean);
+      const scoped = incomplete.every(({ pull }) => pull);
+      if (!denySweepPull || !scoped) {
+        const heads = new Set(incomplete.flatMap(({ pull }) => pull
+          ? [...this.affectedPull(pull.number, pull.head)] : [...this.checks.keys()]));
+        await this.revokeKnown(heads);
+      }
+      const error = new Error('Approval-gate membership or revocation incomplete', { cause: incomplete.find(({ cause }) => cause)?.cause });
+      error.scopedApproval = scoped;
       throw error;
     }
     return pass && !failed;
+  }
+
+  async #denySweepPull(number, head, deny, replacements) {
+    let failure;
+    try {
+      if (await deny() === false) throw new Error('Listed PR head revocation deferred');
+    } catch (error) {
+      failure = error;
+      // Re-read ambiguous writes through ordinary admission. A proven-unsent
+      // write already tried both available pools; keep its receipt for later.
+      if (!deferredSweep(error)) {
+        try {
+          await this.#denySweepReceipt(head, 'Listed PR approval authority could not be verified');
+          failure = undefined;
+        } catch { /* Keep the original scoped failure. */ }
+      }
+    }
+    const revoke = async (sha, description, greenOnly) => {
+      try { await this.#denySweepReceipt(sha, description, greenOnly); }
+      catch (error) { failure ??= error; }
+    };
+    for (const sha of replacements ?? []) {
+      await revoke(sha, 'Live replacement PR head is held', true);
+    }
+    for (const [sha, members] of this.dependencies) {
+      if (sha !== head && !replacements?.has(sha)
+        && members?.some((member) => member.number === number || member.head === head || replacements?.has(member.head))) {
+        await revoke(sha, 'Known queue receipt depends on a blocked PR');
+      }
+    }
+    if (failure) throw failure;
   }
 
   #observeReplacement(sha) {
@@ -515,18 +575,24 @@ export class ApprovalGate {
     };
   }
 
-  async revokeRefusedHead(head) {
-    // Persist the source and confirmed dependent denials before spending
-    // requests on unknown receipts. Their next live sweep reevaluates them.
+  async revokeRefusedHead(head, refusal, supplemental = true) {
+    if (refusal && this.store?.refusalSuperseded(refusal.pr, head)) {
+      this.store.settleRefusalRevocation(refusal.id);
+      return;
+    }
+    // Settle the source and confirmed dependent denials before spending
+    // requests on unknown receipts. The live sweep reevaluates those.
     const cached = [], cold = [], unknown = [];
     const noteKnown = (sha) => (this.checks.get(sha) ? cached : cold).push(sha);
-    noteKnown(head);
     for (const sha of this.affectedPull(null, head)) {
       if (sha === head) continue;
-      if (this.dependencies.get(sha) == null) unknown.push(sha);
+      if (this.dependencies.get(sha) == null) {
+        if (supplemental) unknown.push(sha);
+      }
       else noteKnown(sha);
     }
-    await this.#revokeHeads([...cached, ...cold], null, true);
+    await this.#revokeHeads([head, ...cached, ...cold], null, true);
+    if (refusal) this.store?.settleRefusalRevocation(refusal.id);
     try { await this.revokeKnown(unknown); }
     catch { this.log({ event: 'app_approval_refusal_revocation_incomplete', head }); }
   }
@@ -541,7 +607,7 @@ export class ApprovalGate {
       const origin = syntheticOrigin ?? (this.checks.has(sha) || this.origins.has(sha) ? null : 'ordinary');
       try {
         const published = await this.publish(sha, 'failure', 'Live approval membership unavailable; prior authority revoked',
-          undefined, origin, receiptOnly);
+          undefined, origin, receiptOnly, undefined, receiptOnly);
         if (receiptOnly && published === false) failed = true;
       } catch { failed = true; }
     }
@@ -556,29 +622,15 @@ export class ApprovalGate {
     if (this.now() < this.nextAt) return;
     this.nextAt = this.now() + this.intervalMs;
     let until;
-    let failure;
-    const heldReplacements = new Set();
     try {
-      try {
-        await this.#reconcileDue((error) => {
-          if (error.code === 'github_budget_deferred') until = error.serverBackoffUntil;
-        }, (pull) => {
-          this.#observeReplacement(pull.head.sha);
-          if (pull.state === 'open' && typeof pull.base?.ref === 'string'
-            && !inspectPull(pull, { number: pull.number, base: pull.base.ref }).gate.pass) {
-            heldReplacements.add(pull.head.sha);
-          }
-        }, (sha) => heldReplacements.delete(sha));
-      } catch (error) {
-        failure = error;
+      const refusalFailures = [];
+      for (const refusal of this.store?.pendingRefusalRevocations() ?? []) {
+        try { await this.revokeRefusedHead(refusal.head_sha, refusal, false); }
+        catch (error) { refusalFailures.push(error); }
       }
-      // Spend the sweep's budget on existing denials first. A failed
-      // listed-head write must not discard a hold already confirmed on its replacement.
-      for (const sha of heldReplacements) {
-        try { await this.#denyExistingGreen(sha); }
-        catch (error) { failure ??= error; }
-      }
-      if (failure) throw failure;
+      await this.#reconcileDue((error) => {
+        if (error.code === 'github_budget_deferred') until = error.serverBackoffUntil;
+      }, refusalFailures);
     } catch (error) {
       this.sweep = { lastReturnedAt: this.sweep.lastReturnedAt,
         failure: until || deferredSweep(error) || this.now() < this.github.retryAt ? 'deferred' : 'error',
@@ -588,18 +640,15 @@ export class ApprovalGate {
     this.sweep = { lastReturnedAt: this.now(), failure: null };
   }
 
-  async #reconcileDue(onInitialListFailure, onLiveReplacement, onHeadVerified) {
+  async #reconcileDue(onInitialListFailure, failures) {
     this.observed = new Set();
     let complete = false;
     let entries;
-    const failures = [];
     try {
       let refs = [];
       try {
         try {
-          await this.evaluate('approval_reconcile', { action: 'reconcile' }, {
-            onInitialListFailure, onLiveReplacement, onHeadVerified,
-          });
+          await this.evaluate('approval_reconcile', { action: 'reconcile' }, { onInitialListFailure });
         } catch (error) {
           if (!error.scopedApproval) throw error;
           failures.push(error);
@@ -631,7 +680,7 @@ export class ApprovalGate {
           }
           await this.evaluate('merge_group', { action: 'checks_requested', merge_group: {
             head_sha: sha, base_sha: entry?.baseCommit?.oid, base_ref: 'refs/heads/main', head_ref: matches[0].ref,
-          } }, { onHeadVerified });
+          } });
         } catch (error) {
           try { await this.revokeKnown([sha], 'unverified_synthetic'); }
           catch (revocationError) { failures.push(revocationError); }

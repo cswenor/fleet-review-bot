@@ -99,6 +99,15 @@ revocation if the required reads or authentication cannot run, or if the
 configured reserve is spent. Set it to `0` to disable the reservation. `/health` reports
 the configured limit and attempts spent from the reserve.
 
+During reconciliation, a failed PR's listed check gets the first denial
+attempt, followed by its confirmed held replacement and known dependent
+checks, before more queue discovery. An unfinished denial stays scoped to
+that evaluation. A provider refusal is retried by the next due sweep even
+if a same-head rereview cancelled its publication. The retry stops if a
+later qualifying full review already approved that PR and commit. If a
+receipt is missing or the earlier write's outcome is unknown, the bot needs
+ordinary capacity to look up the check. Neither pool overrides GitHub backoff.
+
 When a prior blocker stays open or is reported fixed, the check and review
 comment describe the original blocker. If that description is unavailable,
 they identify the blocker by a neutral label such as `finding F1`.

@@ -10,6 +10,7 @@ import { Publisher } from './publish.mjs';
 import { Mirror } from './mirror.mjs';
 import { prContextDigest } from './evidence.mjs';
 import { Approval } from './approval.mjs';
+import { ApprovalGate } from './approval-gate.mjs';
 import { Shepherd } from './shepherd.mjs';
 import { minimalPayload } from './webhook.mjs';
 import { readSelectionDrainRequest } from './merge-drain.mjs';
@@ -1853,7 +1854,8 @@ for (const refused of [true, false]) {
     assert.equal(check.output.summary.startsWith('provider refused; no review performed'), refused);
   });
 }
-test('provider refusal survives a queued same-head rereview that cancels publication', async (t) => {
+for (const freshApproval of [false, true]) test(
+  `provider refusal survives a queued same-head rereview and retries after reserve recovery (fresh approval: ${freshApproval})`, async (t) => {
   const f = await fixture(t);
   const old = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
   const running = f.store.update(old.id, { status: 'running', run_id: `${old.id}-cccccccccccc-12345678` });
@@ -1868,16 +1870,63 @@ test('provider refusal survives a queued same-head rereview that cancels publica
     await f.scheduler.cancel(old.pr, 'rerequested');
     return f.store.enqueue({ pr: old.pr, head_sha: old.head_sha, base_ref: 'main', due: 0, reason: 'rerequested' }, 2);
   });
-  const revoked = [];
-  f.scheduler.approvalGate = { revokeRefusedHead: async (head) => revoked.push(head) };
+  const { github, store, scheduler } = f;
+  const sourceCheck = { id: 44, head_sha: old.head_sha, name: 'app-approval', app: { id: github.appId },
+    status: 'completed', conclusion: 'success' };
+  const path = `/repos/${github.repo}/check-runs/${sourceCheck.id}`;
+  store.run(`INSERT INTO approval_gate_heads(app_id,repo,head_sha,check_run_id,conclusion,origin,dependencies_json)
+    VALUES(?,?,?,?,?,'ordinary','[]')`, github.appId, github.repo, old.head_sha, sourceCheck.id, sourceCheck.conclusion);
+  const scope = 'cancelled-refusal';
+  const limits = { presentation: { charge: 1 }, review: { charge: 1 }, merge: { charge: 3 } };
+  const budgetFor = (db) => new GitHubBudget({ store: db, scope, limits, now: scheduler.now, revocationReserve: 1 });
+  const budget = budgetFor(store);
+  budget.settle(budget.reserve('review'), { status: 200 });
+  budget.settle(budget.reserve('review', true), { status: 200 });
+  f.setNow(scheduler.now() + 60_000);
+  budget.settle(budget.reserve('merge'), { status: 200 }); // Keeps ordinary capacity exhausted one minute longer.
+  const wire = [];
+  const gateFor = (db, ledger) => {
+    const app = new GitHubApp({ appId: github.appId, repo: github.repo, budget: ledger, now: scheduler.now,
+      privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      fetchImpl: async (url, { method, body }) => {
+        wire.push([method, new URL(url).pathname]);
+        assert.equal(method, 'PATCH');
+        assert.equal(new URL(url).pathname, path);
+        Object.assign(sourceCheck, JSON.parse(body));
+        return Response.json(sourceCheck);
+      } });
+    app.cachedToken = { token: 'fixture-token', expiresAt: scheduler.now() + 1_000_000 };
+    return new ApprovalGate({ github: app, store: db, now: scheduler.now });
+  };
+  scheduler.approvalGate = gateFor(store, budget);
   mirrorResult.resolve({ result: { pass: false, reasons: ['provider_refused'] }, findings: [] });
   rereview.resolve();
   const fresh = await replacement;
-  await polled;
-  assert.equal(f.store.review(old.id).status, 'cancelled');
-  assert.equal(f.store.active(old.pr).id, fresh.id);
-  assert.equal(f.store.nativeApprovalSurvivesRefusal(old.pr, old.head_sha, 12), false);
-  assert.deepEqual(revoked, [old.head_sha]);
+  await assert.rejects(polled, /could not be fully revoked/u);
+  assert.equal(store.review(old.id).status, 'cancelled');
+  assert.equal(store.active(old.pr).id, fresh.id);
+  assert.equal(store.nativeApprovalSurvivesRefusal(old.pr, old.head_sha, 12), false);
+  assert.deepEqual(wire, []);
+  assert.equal(sourceCheck.conclusion, 'success');
+
+  if (freshApproval) {
+    store.update(fresh.id, { status: 'completed', result_json: JSON.stringify({
+      result: { pass: true }, verdict: { decision: 'approve' }, review_route: { scope: 'full' },
+    }) });
+    store.reserveApproval(fresh, 'PR_node', scheduler.now(), 'fresh-review');
+    store.updateApproval(fresh.publication_id, { outcome: 'approved', github_review_id: 13 }, scheduler.now());
+  }
+  f.setNow(scheduler.now() + 60 * 60_000);
+  assert.throws(() => budget.reserve('review'), { code: 'github_budget_deferred' });
+  const reopened = new Store(join(f.root, 'state.sqlite'));
+  t.after(() => reopened.close());
+  const recoveredBudget = budgetFor(reopened);
+  scheduler.approvalGate = gateFor(reopened, recoveredBudget);
+  await assert.rejects(scheduler.tickNow(), /revocation incomplete|could not be fully revoked/u);
+  assert.deepEqual(wire, freshApproval ? [] : [['PATCH', path]]);
+  assert.equal(sourceCheck.conclusion, freshApproval ? 'success' : 'failure');
+  assert.equal(recoveredBudget.snapshot().revocationReserve.used, Number(!freshApproval));
+  assert.deepEqual(reopened.pendingRefusalRevocations(), []);
 });
 
 test('newer head cancels running reviewer and its check', async (t) => {

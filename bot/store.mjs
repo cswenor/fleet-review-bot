@@ -253,6 +253,11 @@ export class Store {
       }
       this.db.exec(`CREATE INDEX IF NOT EXISTS reviews_provider_refused ON reviews(pr,head_sha,id)
         WHERE base_ref='main' AND provider_refused=1`);
+      if (!reviewColumns.has('refusal_revocation_pending')) {
+        this.db.exec('ALTER TABLE reviews ADD COLUMN refusal_revocation_pending INTEGER NOT NULL DEFAULT 0');
+      }
+      this.db.exec(`CREATE INDEX IF NOT EXISTS reviews_refusal_revocation_pending ON reviews(id)
+        WHERE refusal_revocation_pending=1`);
     });
     this.db.exec('CREATE INDEX IF NOT EXISTS review_check_cleanup_due ON reviews(check_cleanup_at) WHERE check_cleanup_at IS NOT NULL');
     this.run('UPDATE reviews SET publication_id=id WHERE publication_id IS NULL');
@@ -369,7 +374,9 @@ export class Store {
       if (current?.base_ref !== 'main' || current.run_id !== row.run_id
         || current.pr !== row.pr || current.head_sha !== row.head_sha) return false;
       // Supersession owns check output, not whether this attempt observed a refusal.
-      this.run('UPDATE reviews SET provider_refused=1 WHERE id=?', current.id);
+      if (!current.provider_refused) {
+        this.run('UPDATE reviews SET provider_refused=1,refusal_revocation_pending=1 WHERE id=?', current.id);
+      }
       if (current.status === 'publishing') this.publicationIntent(current, review);
       return true;
     });
@@ -567,17 +574,30 @@ export class Store {
     return this.get(`SELECT id FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
       AND provider_refused=1 ORDER BY id DESC LIMIT 1`, pr, head)?.id ?? 0;
   }
+  pendingRefusalRevocations() {
+    return this.all('SELECT id,pr,head_sha FROM reviews WHERE refusal_revocation_pending=1 ORDER BY id');
+  }
+  settleRefusalRevocation(id) {
+    this.run('UPDATE reviews SET refusal_revocation_pending=0 WHERE id=? AND refusal_revocation_pending=1', id);
+  }
+  refusalSuperseded(pr, head) {
+    return this.#qualifyingRefusalApproval(pr, head, this.latestRefusal(pr, head), null, true);
+  }
   nativeApprovalSurvivesRefusal(pr, head, nativeReviewId) {
     const refusal = this.latestRefusal(pr, head);
-    return !refusal || Boolean(this.get(`SELECT 1 FROM approvals a JOIN reviews r ON r.id=a.review_id
-      WHERE a.pr=? AND a.head_sha=? AND a.github_review_id=? AND a.publication_nonce IS NOT NULL
+    return !refusal || this.#qualifyingRefusalApproval(pr, head, refusal, nativeReviewId, false);
+  }
+  #qualifyingRefusalApproval(pr, head, refusal, nativeReviewId, anyNativeId) {
+    return Boolean(this.get(`SELECT 1 FROM approvals a JOIN reviews r ON r.id=a.review_id
+      WHERE a.pr=? AND a.head_sha=? AND a.github_review_id IS NOT NULL
+      AND (? OR a.github_review_id=?) AND a.publication_nonce IS NOT NULL
       AND a.outcome IN ('approved','merged_direct') AND r.id>? AND r.status='completed' AND r.base_ref='main'
       AND r.pr=a.pr AND r.head_sha=a.head_sha AND r.publication_id=a.publication_id
       AND json_extract(r.result_json,'$.review_route.scope')='full'
       AND json_extract(r.result_json,'$.carried_forward_from') IS NULL
       AND json_extract(r.result_json,'$.verifyPriorOnly') IS NOT 1
       AND json_extract(r.result_json,'$.result.pass') IS 1 AND json_extract(r.result_json,'$.verdict.decision')='approve'`,
-    pr, head, nativeReviewId, refusal));
+    pr, head, Number(anyNativeId), nativeReviewId, refusal));
   }
   hasPublishedCommentCoverage(pr, head, startedAfter) {
     return Boolean(this.get(`SELECT 1 FROM reviews

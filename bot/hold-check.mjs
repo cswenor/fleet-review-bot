@@ -103,7 +103,8 @@ function snapshot(members) {
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
   signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, settleGroup = (resolve) => resolve(),
-  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure, reviewAllowed = () => true }) {
+  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure, reviewAllowed = () => true,
+  denySweepPull }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -126,7 +127,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       let pass = true;
       for (const pr of pulls) {
         const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
-          onLiveReplacement, reviewAllowed,
+          onLiveReplacement, reviewAllowed, denySweepPull,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -148,10 +149,10 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       requireData(reviewAllowed(...proof), 'Exact-head App approval no longer authorizes publication');
     }
   });
-  const status = async (sha, state, description, diagnostic, synthetic = false, confirmedVeto = false) => {
+  const status = async (sha, state, description, diagnostic, synthetic = false, confirmedVeto = false, scopedFailure = false) => {
     requireData(SHA.test(sha), 'Invalid status SHA');
     if (publishStatus) return publishStatus(sha, state, description, diagnostic, synthetic, confirmedVeto,
-      state === 'success' ? requireCurrentApprovals : undefined);
+      state === 'success' ? requireCurrentApprovals : undefined, scopedFailure);
     await github.rest.repos.createCommitStatus({ ...repo, sha, state, context: 'merge-gate', description,
       target_url: `${context.serverUrl ?? 'https://github.com'}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}` });
   };
@@ -410,8 +411,17 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       stage, reason, group_head: target,
       ...(typeof memberHead === 'string' && SHA.test(memberHead) ? { member_head: memberHead } : {}),
     } : undefined;
-    await status(target, 'failure', 'Hold gate blocked or live membership could not be verified',
-      diagnostic, syntheticAlias, confirmedVeto);
+    const deny = () => status(target, 'failure', 'Hold gate blocked or live membership could not be verified',
+      diagnostic, syntheticAlias, confirmedVeto, Boolean(denySweepPull));
+    if (denySweepPull) {
+      // The sweep still revokes live queue prefixes below, but known receipts
+      // must not wait for that read or for the next listed PR.
+      try { await denySweepPull(pull.number, target, deny); }
+      catch (revocationError) {
+        core.error('Known approval-gate authority could not be fully revoked',
+          { number: pull.number, head: target }, revocationError);
+      }
+    } else await deny();
     if (!group && (base || reviewApp)) {
       // Hold-only callers retain conservative base-wide revocation. When App
       // approvals are required, ordinary unapproved PRs are expected: revoke

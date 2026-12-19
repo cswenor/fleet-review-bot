@@ -1499,7 +1499,7 @@ export class Scheduler {
       this.batchLane?.invalidateCandidates({ pr: row.pr, headSha: row.head_sha });
       return this.serialize(() => {
         const current = this.store.review(row.id);
-        if (current.status !== 'publishing') return this.approvalGate?.revokeRefusedHead(row.head_sha);
+        if (current.status !== 'publishing') return this.approvalGate?.revokeRefusedHead(row.head_sha, row);
         return this.publishNow(current, review);
       });
     }
@@ -1784,7 +1784,7 @@ export class Scheduler {
   }
   async #publishNow(row, review) {
     if (row.provider_refused) {
-      await this.approvalGate?.revokeRefusedHead(row.head_sha);
+      await this.approvalGate?.revokeRefusedHead(row.head_sha, row);
       await this.releaseRun(row);
     }
     const guard = () => this.checkpoint(row, review);

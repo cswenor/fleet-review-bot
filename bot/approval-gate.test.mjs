@@ -74,6 +74,128 @@ function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository } =
 
 const result = (f, head = sha('a')) => f.checks.filter((check) => check.head_sha === head && check.name === APPROVAL_GATE).at(-1);
 
+function meterSweep(t, f, respond, { charge = 80, reserve = 0 } = {}) {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const budget = new GitHubBudget({ store, scope: 'sweep-order', now: f.gate.now,
+    limits: { presentation: { charge }, review: { charge }, merge: { charge: charge + reserve } },
+    revocationReserve: reserve });
+  const { request, paginate, graphql } = f.github;
+  const wire = [];
+  const app = new GitHubApp({ appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+    sleep: async () => {},
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      const { pathname, search } = new URL(url);
+      const data = body === undefined ? undefined : JSON.parse(body);
+      wire.push([method, pathname]);
+      const fallback = async () => Response.json(pathname === '/graphql' ? { data: await graphql(data.query, data.variables) }
+        : pathname.includes('/commits/') ? { check_runs: await paginate(pathname + search) }
+          : await request(method, pathname + search, data));
+      return respond(method, pathname, data, fallback);
+    } });
+  app.cachedToken = { token: 'fixture-token', expiresAt: f.gate.now() + 1_000_000 };
+  f.github.request = app.request.bind(app);
+  f.github.graphql = app.graphql.bind(app);
+  f.github.paginate = app.paginate.bind(app);
+  return { budget, wire, leaveOrdinary(count) {
+    const { total: { primaryCharges }, revocationReserve: { used } } = budget.snapshot();
+    for (let remaining = charge - primaryCharges + used; remaining > count; remaining--) {
+      budget.settle(budget.reserve('review'), { status: 200 });
+    }
+  } };
+}
+
+for (const earlierHold of [false, true]) {
+  test(`a nonlanding listed-head denial gets the next two ordinary requests (earlier hold: ${earlierHold})`, async (t) => {
+    const head = sha('b'), later = sha('c'), replacement = sha('d');
+    const f = fixture({ pulls: [pr(1, replacement), pr(2, head), pr(3, later)] });
+    await f.gate.reconcile();
+    const listedCheck = `${root}/check-runs/${result(f, head).id}`;
+    const earlierCheck = `${root}/check-runs/${result(f, replacement).id}`;
+    if (earlierHold) f.pulls[0] = pr(1);
+    f.pulls[1].labels = [{ name: 'hold' }];
+    f.advance();
+    let failedAt;
+    const { wire, leaveOrdinary } = meterSweep(t, f, (method, path, body, fallback) => {
+      if (earlierHold && method === 'GET' && path === `${root}/pulls/1`) {
+        return Response.json({ ...pr(1, replacement), labels: [{ name: 'hold' }] });
+      }
+      if (method === 'PATCH' && path === listedCheck && failedAt === undefined) {
+        failedAt = wire.length - 1;
+        leaveOrdinary(2);
+        // Dispatch occurred, but the service never applied the denial.
+        throw new Error('lost listed denial response');
+      }
+      return fallback();
+    });
+    await assert.rejects(f.gate.reconcile());
+    assert.deepEqual(wire.slice(failedAt, failedAt + 3), [
+      ['PATCH', listedCheck], ['GET', `${root}/commits/${head}/check-runs`], ['PATCH', listedCheck],
+    ]);
+    assert.equal(result(f, head).conclusion, 'failure');
+    if (earlierHold) {
+      const earlier = wire.findIndex(([method, path]) => method === 'PATCH' && path === earlierCheck);
+      assert.ok(earlier >= 0 && earlier < failedAt);
+      assert.equal(result(f, replacement).conclusion, 'failure');
+    }
+  });
+}
+
+test('a confirmed held replacement uses reserve before queue discovery after a lost listed denial', async (t) => {
+  const listed = sha('a'), replacement = sha('b');
+  const f = fixture({ pulls: [pr(1), pr(2, replacement)] });
+  await f.gate.reconcile();
+  const listedCheck = `${root}/check-runs/${result(f, listed).id}`;
+  const replacementCheck = `${root}/check-runs/${result(f, replacement).id}`;
+  f.pulls.pop();
+  f.advance();
+  let failedAt;
+  const { wire, budget, leaveOrdinary } = meterSweep(t, f, (method, path, body, fallback) => {
+    if (method === 'GET' && path === `${root}/pulls/1`) {
+      return Response.json({ ...pr(1, replacement), labels: [{ name: 'hold' }] });
+    }
+    if (method === 'PATCH' && path === listedCheck) {
+      failedAt = wire.length - 1;
+      leaveOrdinary(1);
+      // The write landed; the last ordinary read confirms it.
+      return fallback().then(() => { throw new Error('lost listed denial response'); });
+    }
+    return fallback();
+  }, { reserve: 1 });
+  await assert.rejects(f.gate.reconcile());
+  assert.deepEqual(wire.slice(failedAt), [
+    ['PATCH', listedCheck], ['GET', `${root}/commits/${listed}/check-runs`], ['PATCH', replacementCheck],
+  ]);
+  assert.equal(result(f, replacement).conclusion, 'failure');
+  assert.equal(budget.snapshot().revocationReserve.used, 1);
+});
+
+test('an unrelated ambiguous denial and unreadable receipt do not prevent visible queue recovery', async (t) => {
+  const head = sha('a'), unrelated = sha('b'), group = sha('d');
+  const queue = [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
+    pullRequest: { number: 1, headRefOid: head } }];
+  const refs = [{ ref: 'refs/heads/gh-readonly-queue/main/pr-1-fixture', object: { sha: group } }];
+  const f = fixture({ pulls: [pr(1), pr(2, unrelated)], queue, refs });
+  f.reviews.set(1, []);
+  await f.gate.reconcile();
+  assert.equal(result(f, group).conclusion, 'failure');
+  f.reviews.set(1, approved());
+  f.pulls[1].labels = [{ name: 'hold' }];
+  f.advance();
+  const unrelatedCheck = `${root}/check-runs/${result(f, unrelated).id}`;
+  const { wire } = meterSweep(t, f, (method, path, body, fallback) => {
+    if ((method === 'PATCH' && path === unrelatedCheck) || path === `${root}/commits/${unrelated}/check-runs`) {
+      throw new Error('unrelated check is temporarily unavailable');
+    }
+    return fallback();
+  });
+  await assert.rejects(f.gate.reconcile(), /reconciliation incomplete/u);
+  assert.ok(wire.some(([method, path]) => method === 'GET' && path === `${root}/commits/${unrelated}/check-runs`));
+  assert.equal(result(f, group).conclusion, 'success');
+  assert.equal(result(f, head).conclusion, 'success');
+});
+
 test('App-owned exact-head authority revokes a dismissed approval independently of PR workflows', async () => {
   const f = fixture();
   await f.delivery('pull_request_review', 'submitted');
@@ -2266,7 +2388,8 @@ test('an unsent cold replacement denial is still found by the next sweep fallbac
     if (method === 'PATCH' && path === checkPath) return app.request(method, path, body);
     return request(method, path, body);
   };
-  await assert.rejects(gate.reconcile(), { code: 'github_budget_deferred' });
+  await assert.rejects(gate.reconcile(), /reconciliation incomplete/u);
+  assert.equal(gate.sweep.failure, 'deferred');
   assert.equal(result(f, replacement).conclusion, 'success');
 
   f.advance();
@@ -2326,7 +2449,7 @@ test('periodic sweep denies a held replacement when the listed-head write fails'
   assert.equal(result(f, replacement).conclusion, 'failure');
 });
 
-test('periodic sweep preserves the last denial write for a newly held queue member', async () => {
+test('periodic sweep still denies a newly held queue member after the listed and replacement denials', async () => {
   const listed = sha('a');
   const replacement = sha('b');
   const group = sha('d');
@@ -2342,7 +2465,7 @@ test('periodic sweep preserves the last denial write for a newly held queue memb
   f.pulls[0] = pr(1, listed);
   const request = f.github.request;
   let memberReads = 0;
-  let budget = 2;
+  let budget = 3;
   f.github.request = (method, endpoint, body) => {
     if (method === 'GET' && endpoint === `${root}/pulls/1`) {
       return { ...pr(1, replacement), labels: [{ name: 'hold' }] };
@@ -2356,8 +2479,9 @@ test('periodic sweep preserves the last denial write for a newly held queue memb
     return request(method, endpoint, body);
   };
 
-  await assert.rejects(f.gate.reconcile());
+  await f.gate.reconcile();
   assert.equal(result(f, listed).conclusion, 'failure');
+  assert.equal(result(f, replacement).conclusion, 'failure');
   assert.equal(result(f, group).conclusion, 'failure');
 });
 
