@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.32
+
+- Raw reads with open-ended line ranges no longer let the reviewer resolve a prior finding by citing a nonexistent line after the file's final newline (Fleet TASK-629).
+
 ## 0.2.31
 
 - A whole-file raw read no longer lets the reviewer resolve a prior finding by citing a nonexistent line after the file's final newline (Fleet TASK-626).
