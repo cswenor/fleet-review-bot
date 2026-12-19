@@ -2,7 +2,7 @@
 
 ## 0.2.37
 
-- After a review accepts deletion of a file where a blocker was last reported, restoring that file requires a fresh review even when the remaining PR diff is unchanged (Fleet TASK-588).
+- When a blocker is resolved by a deletion supported by a verified citation to the pinned base, restoring the deleted file requires a fresh review even if the remaining PR diff is unchanged. Existing rules for resolving blockers are unchanged (Fleet TASK-588).
 
 ## 0.2.36
 
