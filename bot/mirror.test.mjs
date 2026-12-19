@@ -304,7 +304,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   assert.equal((await job('rebased')).thinking, 'high');
   const original = {
     status: 'completed', bot_revision: null, base_ref: 'main', head_sha: current, base_sha: base, result_json: JSON.stringify({
-      policy: snapshot.policy, review_route: snapshot.review_route,
+      head_sha: current, base_sha: base, policy: snapshot.policy, review_route: snapshot.review_route,
       pr_context_sha256: snapshot.pr_context_sha256,
       result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'high' } },
       verdict: { decision: 'block' }, reportText: 'Minor finding.',
@@ -377,7 +377,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     assert.equal(ledger.hasSettledBaseline(7), false);
   });
   const deltaPrior = { ...original, head_sha: followup, result_json: JSON.stringify({
-    ...JSON.parse(original.result_json), ...delta,
+    ...JSON.parse(original.result_json), ...delta, head_sha: followup,
     result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: 'medium' } },
   }) };
   mirror.reviewRound1Thinking = 'low';
@@ -457,6 +457,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   function completeReview(report, reason) {
     const row = store.enqueue({ ...rollbackHead, due: 0, reason }, 0);
     const running = store.update(row.id, { status: 'running', base_sha: base });
+    Object.assign(report, { head_sha: rollbackHead.head_sha, base_sha: base });
     store.publicationIntent(running, report);
     store.completePublication(running, report, 'success', 3);
     return store.latest(rollbackHead.pr);
@@ -487,8 +488,8 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await writeFile(join(source, 'feature.txt'), 'second review\n');
   const restoredHead = commit('Rebase the unchanged PR patch over the restored file');
   const restored = { ...sameHead, head_sha: restoredHead };
-  assert.equal((await mirror.carry(restored, deltaPrior, pr)).base_sha, restoredBase,
-    'the normalized patch alone still permits carry');
+  assert.equal(await mirror.carry(restored, deltaPrior, pr), 'full',
+    'an unchanged patch does not prove unchanged source');
   assert.equal(await mirror.carry(restored, rollbackPrior, pr), null);
   const carriedRollback = { ...rollbackPrior, head_sha: mergedHead, base_sha: equivalentBase,
     result_json: JSON.stringify(stillAbsent) };
@@ -510,6 +511,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     const publish = (head_sha, report, conclusion = 'success', base_sha = base) => {
       const queued = ledger.enqueue({ ...sameHead, head_sha, due: 0, reason: 'synchronize' }, 0);
       const running = ledger.update(queued.id, { status: 'running', base_sha });
+      Object.assign(report, { head_sha, base_sha });
       ledger.publicationIntent(running, report);
       ledger.recordVerdict(running, report);
       if (conclusion === 'cancelled') ledger.update(running.id, { status: 'cancelled' });
@@ -547,7 +549,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await t.test('rejected original citation and accepted ordinary fix do not seed rollback history', async (t) => {
     const reason = `Removed the original entry point at ${originPath}:1; see feature.txt:1.`;
     const rejected = await checkStructuredSettlement(t, { reason, accepted: false });
-    assert.equal((await mirror.carry(restored, rejected.clean(), pr)).base_sha, restoredBase);
+    assert.deepEqual(JSON.parse(rejected.clean().result_json).rollback_removed_paths, []);
     const ordinary = await checkStructuredSettlement(t, { metadata: ordinaryMetadata, head: stale, reason: 'Fixed in feature.txt:1.' });
     assert.deepEqual(JSON.parse(ordinary.settlement.result_json).rollback_removed_paths, []);
   });
@@ -564,7 +566,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     await writeFile(join(source, 'feature.txt'), 'second review\n');
     const head = commit('Rebase the unchanged PR patch over the directory');
     const directory = { ...sameHead, head_sha: head };
-    assert.equal((await mirror.carry(directory, deltaPrior, pr))?.base_sha, directoryBase);
+    assert.equal(await mirror.carry(directory, deltaPrior, pr), 'full');
     assert.equal(await mirror.carry(directory, rollbackPrior, pr), null,
       'a directory can bring back the entry point even when the file is absent');
     const nestedRollback = { ...deltaPrior, result_json: JSON.stringify({
@@ -587,9 +589,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
 
       const rejected = await checkStructuredSettlement(t, { metadata, head, originHead, originBase: restoredBase,
         reason: `Fix proposed at ${originPath}:1.`, accepted: false });
-      const clean = rejected.clean();
-      assert.deepEqual(JSON.parse(clean.result_json).rollback_removed_paths, []);
-      assert.equal((await mirror.carry(directory, clean, pr))?.base_sha, directoryBase);
+      assert.deepEqual(JSON.parse(rejected.clean().result_json).rollback_removed_paths, []);
     }
 
     const metadata = await prepareSettlement(directory, 'directory-rollback');
@@ -602,8 +602,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     git('update-ref', 'refs/heads/main', restoredAfterDirectoryBase);
     await writeFile(join(source, 'feature.txt'), 'second review\n');
     const successor = { ...sameHead, head_sha: commit('Rebase the unchanged PR patch over the restoration') };
-    assert.equal((await mirror.carry(successor, deltaPrior, pr))?.base_sha, restoredAfterDirectoryBase,
-      'the normalized patch permits reuse absent a recorded dependency');
+    assert.equal(await mirror.carry(successor, deltaPrior, pr), 'full');
     assert.equal(await mirror.carry(successor, settlement, pr), null);
     git('update-ref', 'refs/heads/main', equivalentBase);
   });
@@ -646,8 +645,8 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   await writeFile(join(source, 'feature.txt'), 'second review\n');
   const auxiliaryHead = commit('Rebase the unchanged PR patch over the auxiliary file');
   const auxiliary = { ...sameHead, head_sha: auxiliaryHead };
-  assert.equal((await mirror.carry(auxiliary, rollbackPrior, pr)).base_sha, auxiliaryBase,
-    'the original citation does not name the restored auxiliary file');
+  assert.equal(await mirror.carry(auxiliary, rollbackPrior, pr), 'full',
+    'a source change need not be named in the original citation to require fresh review');
   assert.equal(await mirror.carry(auxiliary, nextClean, pr), null, 'restoring only a saved path requires a fresh review');
   git('update-ref', 'refs/heads/main', restoredBase);
 
@@ -1028,8 +1027,8 @@ test('carry requires reviewer evidence matching the current instance model and e
   }
 });
 
-test('real clean rebase carry binds the trusted policy, reviewer route, revision and PR context', async (t) => {
-  for (const change of ['unrelated', 'policy', 'config', 'overlay', 'missing-overlay']) {
+test('real rebase carry requires unchanged source and trusted review inputs', async (t) => {
+  for (const change of ['none', 'unrelated', 'substitution', 'policy', 'config', 'overlay', 'missing-overlay']) {
     const root = await mkdtemp(join(tmpdir(), 'carry-policy-'));
     t.after(() => rm(root, { recursive: true, force: true }));
     const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8',
@@ -1040,6 +1039,10 @@ test('real clean rebase carry binds the trusted policy, reviewer route, revision
     await writeFile(join(root, '.github/review-policy.md'), 'Review criteria\n');
     await writeFile(join(root, '.omp/config.yml'), 'modelRoles:\n  review: openai-codex/gpt-6.2-sol:medium\n');
     await writeFile(join(root, '.omp/unadvised-review.yml'), 'modelFallback: false\n');
+    if (change === 'substitution') {
+      await writeFile(join(root, '.gitattributes'), 'version.txt export-subst\n');
+      await writeFile(join(root, 'version.txt'), '$Format:%H$\n');
+    }
     git('add', '.'); git('commit', '-qm', 'Initial policy');
     const priorBase = git('rev-parse', 'HEAD');
     const mirror = new Mirror({ github: {}, stateRoot: root });
@@ -1054,21 +1057,38 @@ test('real clean rebase carry binds the trusted policy, reviewer route, revision
     else if (change === 'overlay') await writeFile(join(root, '.omp/unadvised-review.yml'), 'modelFallback: false\ninstructions: Stricter\n');
     else if (change === 'missing-overlay') await rm(join(root, '.omp/unadvised-review.yml'));
     else if (change === 'policy') await writeFile(join(root, '.github/review-policy.md'), 'Updated main review criteria\n');
-    else await writeFile(join(root, 'README.md'), 'Unrelated main change\n');
-    git('add', '-A'); git('commit', '-qm', 'Update trusted main');
+    else if (change === 'unrelated') await writeFile(join(root, 'README.md'), 'Unrelated main change\n');
+    git('add', '-A'); git('commit', '--allow-empty', '-qm', 'Update trusted main');
     git('switch', '-q', 'feature'); git('rebase', 'main');
     const current = git('rev-parse', 'HEAD'); git('update-ref', 'refs/pull/1/head', current);
     const pr = { title: 'Feature', body: 'Contract' };
     const prior = { base_ref: 'main', head_sha: priorHead, base_sha: priorBase, bot_revision: 'revision', result_json: JSON.stringify({
-      policy, pr_context_sha256: prContextDigest(pr),
+      head_sha: priorHead, base_sha: priorBase, policy, pr_context_sha256: prContextDigest(pr),
       review_route: { model: mirror.reviewModel, thinking: mirror.reviewRound1Thinking, scope: 'full' },
       result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: mirror.reviewRound1Thinking } },
       verdict: { decision: 'approve' }, reportText: 'No findings.' }) };
     const row = { pr: 1, head_sha: current, base_ref: 'main', bot_revision: prior.bot_revision };
     const carried = mirror.carry(row, prior, pr);
     if (change === 'missing-overlay') await assert.rejects(carried, /policy_unavailable/u);
-    else if (change === 'unrelated') {
-      assert.equal((await carried)?.carried_forward_from, priorHead);
+    else if (change === 'unrelated' || change === 'substitution') {
+      const currentBase = git('merge-base', 'main', current);
+      assert.equal(await mirror.patchFingerprint(priorBase, priorHead), await mirror.patchFingerprint(currentBase, current));
+      assert.equal(await carried, 'full', change);
+    } else if (change === 'none') {
+      const firstCarry = await carried;
+      assert.equal(firstCarry?.carried_forward_from, priorHead);
+      const withPriorMain = (revision) => ({ ...prior, result_json: JSON.stringify({
+        ...JSON.parse(prior.result_json), policy: { ...policy, revision },
+      }) });
+      assert.equal(await mirror.carry(row, withPriorMain('f'.repeat(40)), pr), 'full', 'missing comparison object');
+      assert.equal(await mirror.carry(row, withPriorMain(priorHead), pr), 'full', 'stored base is not the actual comparison base');
+      const execute = mirror.execute;
+      mirror.execute = async (command, args, options) => {
+        if (args.includes('grep')) throw Object.assign(new Error('Git read failed'), { exitCode: 1, stderr: 'not a clean miss' });
+        return execute(command, args, options);
+      };
+      assert.equal(await mirror.carry(row, prior, pr), 'full', 'failed source probe');
+      mirror.execute = execute;
       const priorReview = JSON.parse(prior.result_json);
       priorReview.result.policyReclassifiedIds = ['F1', 'F2'];
       priorReview.verdict.validatedPolicyReclassifiedIds = ['F1', 'F3'];
@@ -1079,6 +1099,16 @@ test('real clean rebase carry binds the trusted policy, reviewer route, revision
       assert.equal(await mirror.carry(row, prior, { ...pr, body: 'Changed contract' }), null);
       assert.equal(await mirror.carry(row, prior, { ...pr, title: 'Changed title' }), null);
       assert.equal(await mirror.carry({ ...row, bot_revision: 'other-revision' }, prior, pr), null);
+
+      git('switch', '-q', 'main');
+      git('commit', '--allow-empty', '-qm', 'Advance main again without changing its tree');
+      git('switch', '-q', 'feature'); git('rebase', 'main');
+      const next = { ...row, head_sha: git('rev-parse', 'HEAD') };
+      const previousCarry = (revision) => ({ ...prior, head_sha: current, base_sha: firstCarry.base_sha,
+        result_json: JSON.stringify({ ...firstCarry, policy: { ...policy, revision } }) });
+      assert.equal((await mirror.carry(next, previousCarry(priorBase), pr))?.source_review_head, priorHead);
+      assert.equal(await mirror.carry(next, previousCarry(priorHead), pr), 'full',
+        'unchanged reviewed heads do not waive a different original comparison tree');
       mirror.reviewRound1Thinking = 'low';
       assert.equal(await mirror.carry(row, prior, pr), null);
     }

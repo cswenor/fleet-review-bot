@@ -1111,7 +1111,7 @@ export class Scheduler {
       const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince,
         sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
-        reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
+        proof !== 'full' && reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
           && ledgerMatches(previousReport), settledBaseline);
       workspacePrepared = true;
       if (!currentPreparation()) return;

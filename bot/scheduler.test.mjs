@@ -2326,6 +2326,22 @@ test('proven main-merge carry publishes a new identity without runner or judge c
   assert.equal(f.calls.filter(([method]) => method === 'POST').length, 0);
 });
 
+test('source-continuity refusal dispatches full review without a reuse intent', async (t) => {
+  const f = await fixture(t);
+  const prior = f.store.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'opened' }, 1);
+  f.store.update(prior.id, { status: 'completed', result_json: JSON.stringify(verdictReport(f)) });
+  f.scheduler.mirror.carry = async () => 'full';
+  f.scheduler.mirror.prepare = async (_row, _pr, _findings, _previous, _since, _proof, allowDelta) => {
+    assert.equal(allowDelta, false);
+    return { base_sha: sha('d'), review_route: { scope: 'full' } };
+  };
+  const row = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'synchronize' });
+  await f.scheduler.start(row);
+  assert.equal(f.store.review(row.id).status, 'running');
+  assert.equal(f.store.review(row.id).result_json, null);
+  assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
+});
+
 for (const scenario of ['normal', 'explicit', 'pending', 'arrives-during-export']) {
   test(`scheduler dispatches delta only with no check-run rerequest: ${scenario}`, async (t) => {
     const f = await fixture(t);

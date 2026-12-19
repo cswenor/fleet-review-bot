@@ -67,7 +67,8 @@ export class Mirror {
     this.gitDir = join(stateRoot, 'mirror.git');
     this.chain = Promise.resolve();
   }
-  async command(args, { fetch = false, env = {}, signal: parentSignal, encoding = 'utf8', maxBuffer = 16 * 1024 * 1024 } = {}) {
+  async command(args, { fetch = false, env = {}, signal: parentSignal, encoding = 'utf8',
+    maxBuffer = 16 * 1024 * 1024, allowNoMatch = false } = {}) {
     const timeout = fetch ? this.timeouts.fetch : this.timeouts.git;
     const signal = parentSignal ? AbortSignal.any([AbortSignal.timeout(timeout), parentSignal]) : AbortSignal.timeout(timeout);
     const offset = Number(env.GIT_CONFIG_COUNT ?? 0);
@@ -78,6 +79,7 @@ export class Mirror {
           [`GIT_CONFIG_KEY_${offset}`]: 'http.lowSpeedLimit', [`GIT_CONFIG_VALUE_${offset}`]: '1000',
           [`GIT_CONFIG_KEY_${offset + 1}`]: 'http.lowSpeedTime', [`GIT_CONFIG_VALUE_${offset + 1}`]: '30' } });
     } catch (error) {
+      if (allowNoMatch && !signal.aborted && error.exitCode === 1 && error.stderr === '') return null;
       throw new Error(signal.aborted || error.killed ? 'mirror_timeout' : 'Mirror git command failed');
     }
   }
@@ -165,6 +167,40 @@ export class Mirror {
     return prior;
   }
 
+  async #sameCarrySource(git, headSha, previous, prior, mainSha, baseSha, signal) {
+    const { head_sha: priorHead, base_sha: priorBase } = previous;
+    const sourceHead = prior.carried_forward_from ? prior.source_review_head : priorHead;
+    const sourceMain = prior.policy?.revision;
+    const priorMain = prior.carried_forward_from ? prior.carry?.main_sha : sourceMain;
+    if (prior.head_sha !== priorHead || prior.base_sha !== priorBase
+      || ![sourceHead, sourceMain, priorMain, baseSha].every((sha) => /^[0-9a-f]{40}$/u.test(sha ?? ''))) return false;
+    try {
+      if ((await git('merge-base', priorMain, priorHead)).trim() !== priorBase
+        || (await git('merge-base', mainSha, headSha)).trim() !== baseSha) return false;
+      const sourceBase = sourceHead === priorHead && sourceMain === priorMain ? priorBase
+        : (await git('merge-base', sourceMain, sourceHead)).trim();
+      if (!/^[0-9a-f]{40}$/u.test(sourceBase)) return false;
+      const sameTrees = async (commits) => {
+        if (commits.every((sha) => sha === commits[0])) return true;
+        const trees = (await git('rev-parse', ...commits.map((sha) => `${sha}^{tree}`))).trim().split('\n');
+        return trees.length === commits.length && /^[0-9a-f]{40}$/u.test(trees[0]) && trees.every((tree) => tree === trees[0]);
+      };
+      if (!await sameTrees([priorBase, sourceBase, baseSha]) || !await sameTrees([priorHead, sourceHead, headSha])) return false;
+
+      // git archive can substitute commit data in a tracked file even when
+      // its blob is unchanged. No format marker means no substitution,
+      // independent of which attributes selected the file.
+      return await this.command([`--git-dir=${this.gitDir}`, '--no-replace-objects', 'grep', '--quiet', '--text',
+        '--fixed-strings', '--no-textconv', '--no-recurse-submodules', '-e', '$Format:', headSha, '--'],
+      { signal, allowNoMatch: true }) === null;
+    } catch (error) {
+      if (!['Mirror git command failed', 'mirror_timeout'].includes(error.message)) throw error;
+      return false;
+    }
+  }
+
+  // A source-continuity refusal also bars using that receipt to narrow a
+  // fallback review. Other misses retain their existing delta eligibility.
   carry(row, previous, pr, settledBaseline = false) {
     const work = this.chain.then(async () => {
       const prior = this.#matchingPrior(row, previous, pr);
@@ -206,6 +242,11 @@ export class Mirror {
       if (!sameReviewPolicy(policy, prior.policy)) return null;
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       if (settledBaseline && baseSha !== previous.base_sha) return null;
+      if (row.head_sha !== previous.head_sha
+        && !await this.#sameCarrySource((...args) => git('--no-replace-objects', ...args),
+          row.head_sha, previous, prior, mainSha, baseSha, signal)) {
+        return 'full';
+      }
       const commits = (await this.git('log', '--reverse', '--format=%H%x00%s', `${baseSha}..${row.head_sha}`)).trimEnd()
         .split('\n').filter(Boolean).map((line) => { const [sha, subject] = line.split('\0'); return { sha, subject }; });
       const review = { ...prior, head_sha: row.head_sha, base_sha: baseSha, commits, diff: '',
