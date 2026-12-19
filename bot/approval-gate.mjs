@@ -580,18 +580,23 @@ export class ApprovalGate {
       this.store.settleRefusalRevocation(refusal.id);
       return;
     }
-    // Settle the source and confirmed dependent denials before spending
-    // requests on unknown receipts. The live sweep reevaluates those.
+    // Deny exact receipts before lookup can consume the last ordinary slot.
+    // The source is first within its tier; unknown membership is supplemental.
     const cached = [], cold = [], unknown = [];
     const noteKnown = (sha) => (this.checks.get(sha) ? cached : cold).push(sha);
+    noteKnown(head);
     for (const sha of this.affectedPull(null, head)) {
       if (sha === head) continue;
       if (this.dependencies.get(sha) == null) {
         if (supplemental) unknown.push(sha);
-      }
-      else noteKnown(sha);
+      } else noteKnown(sha);
     }
-    await this.#revokeHeads([head, ...cached, ...cold], null, true);
+    let failure;
+    for (const tier of [cached, cold]) {
+      try { await this.#revokeHeads(tier, null, true); }
+      catch (error) { failure ??= error; }
+    }
+    if (failure) throw failure;
     if (refusal) this.store?.settleRefusalRevocation(refusal.id);
     try { await this.revokeKnown(unknown); }
     catch { this.log({ event: 'app_approval_refusal_revocation_incomplete', head }); }
@@ -603,13 +608,23 @@ export class ApprovalGate {
 
   async #revokeHeads(heads, syntheticOrigin, receiptOnly = false) {
     let failed = false;
+    const uncertain = receiptOnly ? [] : null;
     for (const sha of heads) {
       const origin = syntheticOrigin ?? (this.checks.has(sha) || this.origins.has(sha) ? null : 'ordinary');
       try {
         const published = await this.publish(sha, 'failure', 'Live approval membership unavailable; prior authority revoked',
           undefined, origin, receiptOnly, undefined, receiptOnly);
         if (receiptOnly && published === false) failed = true;
-      } catch { failed = true; }
+      } catch (error) {
+        if (uncertain && !deferredSweep(error) && this.checks.get(sha) === undefined) uncertain.push(sha);
+        else failed = true;
+      }
+    }
+    // A nonlanding write should not wait for the next sweep when capacity
+    // remains. Try other exact IDs first, then confirm the uncertain IDs.
+    for (const sha of uncertain ?? []) {
+      try { await this.#denySweepReceipt(sha, 'Live approval membership unavailable; prior authority revoked'); }
+      catch { failed = true; }
     }
     if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
   }

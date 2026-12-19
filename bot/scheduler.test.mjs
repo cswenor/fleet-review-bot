@@ -1854,8 +1854,8 @@ for (const refused of [true, false]) {
     assert.equal(check.output.summary.startsWith('provider refused; no review performed'), refused);
   });
 }
-for (const freshApproval of [false, true]) test(
-  `provider refusal survives a queued same-head rereview and retries after reserve recovery (fresh approval: ${freshApproval})`, async (t) => {
+for (const scenario of ['retry', 'fresh approval', 'upgrade']) test(
+  `provider refusal survives a queued same-head rereview and reserve recovery (${scenario})`, async (t) => {
   const f = await fixture(t);
   const old = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
   const running = f.store.update(old.id, { status: 'running', run_id: `${old.id}-cccccccccccc-12345678` });
@@ -1909,6 +1909,7 @@ for (const freshApproval of [false, true]) test(
   assert.deepEqual(wire, []);
   assert.equal(sourceCheck.conclusion, 'success');
 
+  const freshApproval = scenario === 'fresh approval';
   if (freshApproval) {
     store.update(fresh.id, { status: 'completed', result_json: JSON.stringify({
       result: { pass: true }, verdict: { decision: 'approve' }, review_route: { scope: 'full' },
@@ -1918,6 +1919,10 @@ for (const freshApproval of [false, true]) test(
   }
   f.setNow(scheduler.now() + 60 * 60_000);
   assert.throws(() => budget.reserve('review'), { code: 'github_budget_deferred' });
+  if (scenario === 'upgrade') {
+    // The previous schema had the durable fence but not its pending marker.
+    store.db.exec('DROP INDEX reviews_refusal_revocation_pending; ALTER TABLE reviews DROP COLUMN refusal_revocation_pending');
+  }
   const reopened = new Store(join(f.root, 'state.sqlite'));
   t.after(() => reopened.close());
   const recoveredBudget = budgetFor(reopened);

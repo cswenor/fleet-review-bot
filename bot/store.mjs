@@ -254,7 +254,9 @@ export class Store {
       this.db.exec(`CREATE INDEX IF NOT EXISTS reviews_provider_refused ON reviews(pr,head_sha,id)
         WHERE base_ref='main' AND provider_refused=1`);
       if (!reviewColumns.has('refusal_revocation_pending')) {
-        this.db.exec('ALTER TABLE reviews ADD COLUMN refusal_revocation_pending INTEGER NOT NULL DEFAULT 0');
+        this.db.exec(`ALTER TABLE reviews ADD COLUMN refusal_revocation_pending INTEGER NOT NULL DEFAULT 0;
+          UPDATE reviews SET refusal_revocation_pending=1
+          WHERE provider_refused=1 AND base_ref='main' AND status='cancelled'`);
       }
       this.db.exec(`CREATE INDEX IF NOT EXISTS reviews_refusal_revocation_pending ON reviews(id)
         WHERE refusal_revocation_pending=1`);

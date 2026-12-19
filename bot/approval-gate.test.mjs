@@ -379,6 +379,47 @@ test('a restored refusal fences shared and group checks until qualifying approva
   assert.equal(result(f, group).conclusion, 'success');
 });
 
+test('a cold refusal source cannot spend the last request ahead of a known dependent check', async (t) => {
+  const source = sha('a'), group = sha('d');
+  const queue = [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
+    pullRequest: { number: 1, headRefOid: source } }];
+  const refs = [{ ref: 'refs/heads/gh-readonly-queue/main/pr-1-fixture', object: { sha: group } }];
+  const f = fixture({ queue, refs });
+  await f.gate.reconcile();
+  const groupCheck = `${root}/check-runs/${result(f, group).id}`;
+  // After a lost response the source is already denied remotely, but cold locally.
+  result(f, source).conclusion = 'failure';
+  f.gate.checks.set(source, undefined);
+  const { wire, leaveOrdinary } = meterSweep(t, f, (_method, _path, _body, fallback) => fallback());
+  leaveOrdinary(1);
+  await assert.rejects(f.gate.revokeRefusedHead(source), /could not be fully revoked/u);
+  assert.deepEqual(wire, [['PATCH', groupCheck]]);
+  assert.equal(result(f, group).conclusion, 'failure');
+});
+
+test('a cancelled refusal reconciles a nonlanding server rejection before returning', async (t) => {
+  const f = fixture();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ store, github: f.github, now: f.gate.now });
+  await gate.reconcile();
+  const source = sha('a');
+  const row = store.enqueue({ pr: 1, head_sha: source, base_ref: 'main', due: 0, reason: 'opened' }, 1);
+  const cancelled = store.update(row.id, { status: 'cancelled' });
+  assert.equal(store.recordProviderRefusal(cancelled, { result: { pass: false, reasons: ['provider_refused'] } }), true);
+  const checkPath = `${root}/check-runs/${result(f, source).id}`;
+  const { wire } = meterSweep(t, f, (_method, path, _body, fallback) => {
+    if (path === checkPath && wire.length === 1) return new Response('temporarily unavailable', { status: 503 });
+    return fallback();
+  });
+  await gate.revokeRefusedHead(source, cancelled);
+  assert.deepEqual(wire, [
+    ['PATCH', checkPath], ['GET', `${root}/commits/${source}/check-runs`], ['PATCH', checkPath],
+  ]);
+  assert.equal(result(f, source).conclusion, 'failure');
+  assert.deepEqual(store.pendingRefusalRevocations(), []);
+});
+
 test('refusal still revokes a known queue check if GitHub rejects the source check write', async () => {
   const source = sha('a'), group = sha('d');
   const queue = [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
