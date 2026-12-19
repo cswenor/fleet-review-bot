@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.25
+
+- A delayed `/rereview` stays pending while a review that may have read it is in progress. Failed, refused, timed-out, and cancelled attempts do not satisfy the command or count toward the three-head review cap (Fleet TASK-571).
+
 ## 0.2.24
 
 - Automatic PR reviews now wait 20 seconds instead of 60 before becoming eligible to start. Rapid pushes within that window still coalesce into one review of the latest head (Fleet TASK-562).

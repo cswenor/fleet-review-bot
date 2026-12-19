@@ -33,9 +33,17 @@ test('review cap counts distinct durable, scored fresh heads in the source PR se
     publish(pr, heads[0]);
     publish(pr, heads[0]); // same-head retry/redelivery
     publish(pr, heads[1]);
-    publish(pr, heads[2], { ...receipt, publication_state: 'review_posted', postedReviewId: 7 }, 'cancelled');
+    for (const [status, report] of [
+      ['failed', receipt],
+      ['cancelled', receipt],
+      ['completed', { ...receipt, result: { pass: false, reasons: ['no_source_inspection'] } }],
+      ['completed', { ...receipt, result: { pass: false, reasons: ['provider_refused'] } }],
+      ['completed', { ...receipt, result: { pass: false, reasons: ['max_time'] } }],
+    ]) {
+      publish(pr, heads[2], report, status);
+      assert.equal(store.hasReachedReviewCap(pr), false, `${status}: ${report.result.reasons ?? 'no terminal publication'}`);
+    }
     publish(pr, heads[2], { ...receipt, publication_state: 'pending' });
-    publish(pr, heads[2], { ...receipt, result: { pass: false } });
     publish(pr, heads[2], { ...receipt, verdict: { decision: 'ambiguous', reason: 'verdict_unavailable' } });
     publish(pr, heads[2], { ...receipt, verdict: { decision: 'ambiguous' } });
     publish(pr, heads[2], { ...receipt, carried_forward_from: heads[1] });

@@ -5488,13 +5488,66 @@ test('explicit commands are not capped on the same head after attempts fail', as
   }
   assert.deepEqual(c.outcomes, Array(5).fill('queued'));
 });
-test('a running review that already saw the comment covers it; a later comment replaces it', async (t) => {
+for (const [outcome, classification] of [
+  ['published', { pass: true }],
+  ['failed to run', null],
+  ['failed evidence', { pass: false, reasons: ['no_source_inspection'] }],
+  ['provider refusal', { pass: false, reasons: ['provider_refused'] }],
+  ['timeout', { pass: false, reasons: ['max_time'] }],
+  ['cancelled', null],
+]) {
+  for (const delayed of [false, true]) {
+    test(`/rereview after ${outcome} ${delayed ? '(delivery arrived during the review)' : ''}`, async (t) => {
+      const f = await fixture(t), c = commentFixture(f);
+      const review = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });
+      const running = f.store.update(review.id, { status: 'running', started_at: 1000000 });
+      const report = { result: classification, findings: [], priorFindingIds: [], diff: '' };
+      f.scheduler.publisher.completed = async () => 'failure'; // A non-green check can still carry a substantive review.
+      const finish = async () => {
+        if (outcome === 'cancelled') await f.scheduler.cancel(1, 'superseded');
+        else if (!classification) await f.scheduler.fail(running, 'workspace_export_failed');
+        else {
+          f.store.publicationIntent(running, report);
+          await f.scheduler.publishNow(f.store.review(review.id), report);
+        }
+      };
+      if (!delayed) await finish();
+      const delivery = () => f.store.get("SELECT state, attempts FROM deliveries WHERE id='comment-1'");
+      f.store.receiveDelivery('comment-1', 'issue_comment', minimalPayload({ action: 'created',
+        repository: { full_name: f.github.repo }, issue: { number: 1, pull_request: true },
+        comment: { id: 901, created_at: new Date(900000).toISOString(),
+          body: '/rereview', user: { id: 42, login: 'author', type: 'User' } } }), 1000000);
+      assert.equal(f.scheduler.pendingCommentRereview(review), false, 'the pending command must not fence this attempt');
+      if (delayed) {
+        await finish();
+        f.setNow(1020000);
+        await f.scheduler.retryReceivedNow();
+      } else await f.scheduler.processDelivery('comment-1');
+      assert.equal(delivery().state, 'processed');
+      assert.deepEqual(c.outcomes, [outcome === 'published' ? 'covered' : 'queued']);
+      assert.equal(f.store.active(1)?.reason, outcome === 'published' ? undefined : 'comment_rereview');
+    });
+  }
+}
+test('a delayed /rereview does not wait for a review of the old head', async (t) => {
+  const f = await fixture(t), c = commentFixture(f);
+  const old = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' });
+  f.store.update(old.id, { status: 'running', started_at: 1000000 });
+  c.pr.head.sha = sha('e'); // The live PR moved, but its synchronize delivery has not arrived.
+  f.store.receiveDelivery('comment-1', 'issue_comment', minimalPayload({ action: 'created',
+    repository: { full_name: f.github.repo }, issue: { number: 1, pull_request: true },
+    comment: { id: 901, created_at: new Date(900000).toISOString(),
+      body: '/rereview', user: { id: 42, login: 'author', type: 'User' } } }), 1000000);
+  await f.scheduler.processDelivery('comment-1');
+  assert.equal(f.store.review(old.id).status, 'cancelled');
+  assert.equal(f.store.active(1)?.head_sha, sha('e'));
+  assert.equal(f.store.active(1)?.reason, 'comment_rereview');
+  assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='comment-1'").state, 'processed');
+});
+test('a new comment replaces a running review that could not have seen it', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
   const running = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });
   f.store.update(running.id, { status: 'running', run_id: `${running.id}-cccccccccccc-12345678`, started_at: 1000000 });
-  await c.command({ created_at: 900000 });
-  assert.equal(f.store.review(running.id).status, 'running');
-  assert.equal(c.outcomes.at(-1), 'covered');
   await c.command({ created_at: 1000000 });
   assert.equal(f.store.review(running.id).status, 'cancelled');
   assert.equal(f.store.review(running.id).reason, 'superseded');
@@ -7035,12 +7088,12 @@ test('a received command fences queued execution across restart before delivery 
   assert.equal(reopened.review(f.queued.id).due_at, 1000000);
 });
 
-for (const control of ['unrelated', 'covered', 'runner_post']) {
+for (const control of ['unrelated', 'older_comment', 'runner_post']) {
   test(`pending command cannot roll back ${control} execution`, async t => {
     const f = await pendingCommandFixture(t);
     const entered = Promise.withResolvers(), release = Promise.withResolvers();
     t.after(() => release.resolve());
-    if (control === 'covered') f.store.update(f.queued.id, { reason: 'opened' });
+    if (control === 'older_comment') f.store.update(f.queued.id, { reason: 'opened' });
     if (control !== 'runner_post') {
       const prepare = f.scheduler.mirror.prepare;
       f.scheduler.mirror.prepare = async (...args) => { entered.resolve(); await release.promise; return prepare(...args); };
@@ -7057,7 +7110,7 @@ for (const control of ['unrelated', 'covered', 'runner_post']) {
     await entered.promise;
     const delivery = f.scheduler.processDelivery(f.receive({
       pr: control === 'unrelated' ? 3 : 2,
-      createdAt: control === 'covered' ? 900000 : f.scheduler.now(),
+      createdAt: control === 'older_comment' ? 900000 : f.scheduler.now(),
     }));
     release.resolve();
     await starting;
@@ -7068,13 +7121,15 @@ for (const control of ['unrelated', 'covered', 'runner_post']) {
     assert.equal(running.started_at, 1000000);
     f.releasePublication();
     await Promise.all([f.publication, delivery]);
-    if (control === 'runner_post') {
-      assert.equal(f.store.review(f.queued.id).status, 'cancelled', 'a genuinely launched review uses normal cancellation, never provisional rollback');
-      assert.notEqual(f.store.active(2).id, f.queued.id);
-    } else {
+    if (control === 'unrelated') {
       assert.equal(f.store.active(2).id, f.queued.id);
       assert.equal(f.store.active(2).status, 'running');
-      assert.deepEqual(f.outcomes, [control === 'covered' ? 'covered' : 'unauthorized']);
+      assert.deepEqual(f.outcomes, ['unauthorized']);
+    } else {
+      assert.equal(f.store.review(f.queued.id).status, 'cancelled', 'a genuinely launched review uses normal cancellation, never provisional rollback');
+      assert.notEqual(f.store.active(2).id, f.queued.id);
+      assert.deepEqual(f.outcomes, ['queued']);
+      assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='pending-command'").state, 'processed');
     }
   });
 }

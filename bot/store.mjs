@@ -5,6 +5,17 @@ import { rollbackRemovedPaths } from './carry-forward.mjs';
 
 const MAX_LEGACY_ROLLBACK_RECEIPTS = 100;
 
+const PUBLISHED_FRESH_REVIEW = `base_ref='main' AND status='completed' AND check_run_id IS NOT NULL
+  AND CASE WHEN json_valid(result_json) THEN
+    json_extract(result_json, '$.publication_state')='completed'
+    AND json_extract(result_json, '$.result.pass')=1
+    AND json_extract(result_json, '$.carried_forward_from') IS NULL
+    AND json_extract(result_json, '$.verdict.reason') IS NULL
+    AND (json_extract(result_json, '$.verdict.decision') IN ('approve','block')
+      OR (json_extract(result_json, '$.verdict.decision')='ambiguous'
+        AND json_type(result_json, '$.verdict.validatedCodeFixIds')='array'))
+  ELSE 0 END`;
+
 const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals(publication_id INTEGER PRIMARY KEY,
   pr INTEGER NOT NULL,head_sha TEXT NOT NULL,review_id INTEGER NOT NULL,pull_request_id TEXT NOT NULL,
   armed INTEGER NOT NULL DEFAULT 0,github_review_id INTEGER,outcome TEXT NOT NULL,auto_merge_owner TEXT,arm_error TEXT,updated_at INTEGER NOT NULL);`;
@@ -529,20 +540,14 @@ export class Store {
     return head ? this.get("SELECT * FROM reviews WHERE pr=? AND head_sha=? AND status='completed' ORDER BY id DESC LIMIT 1", pr, head)
       : this.get("SELECT * FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
   }
-  hasReachedReviewCap(pr) {
-    // Count exact heads with a final published check and a fresh, scored review.
-    // Replayed attempts and carried or partially published results add no round.
+  hasPublishedCommentCoverage(pr, head, startedAfter) {
     return Boolean(this.get(`SELECT 1 FROM reviews
-      WHERE pr=? AND base_ref='main' AND status='completed' AND check_run_id IS NOT NULL
-      AND CASE WHEN json_valid(result_json) THEN
-        json_extract(result_json, '$.publication_state')='completed'
-        AND json_extract(result_json, '$.result.pass')=1
-        AND json_extract(result_json, '$.carried_forward_from') IS NULL
-        AND json_extract(result_json, '$.verdict.reason') IS NULL
-        AND (json_extract(result_json, '$.verdict.decision') IN ('approve','block')
-          OR (json_extract(result_json, '$.verdict.decision')='ambiguous'
-            AND json_type(result_json, '$.verdict.validatedCodeFixIds')='array'))
-      ELSE 0 END
+      WHERE pr=? AND head_sha=? AND started_at>? AND ${PUBLISHED_FRESH_REVIEW} LIMIT 1`,
+    pr, head, startedAfter));
+  }
+  hasReachedReviewCap(pr) {
+    // Replayed attempts and carried or partially published results add no round.
+    return Boolean(this.get(`SELECT 1 FROM reviews WHERE pr=? AND ${PUBLISHED_FRESH_REVIEW}
       GROUP BY head_sha LIMIT 1 OFFSET 2`, pr));
   }
   hasBaselineOriginRejectionAfter(pr, reviewId) {
