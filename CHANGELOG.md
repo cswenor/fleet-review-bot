@@ -2,7 +2,7 @@
 
 ## 0.2.29
 
-- Carry the prior review after a clean `git rebase --rebase-merges` onto `main` when the PR patch is unchanged and the preserved two-parent merges replay without manual edits. Octopus merges do not carry (Fleet TASK-609).
+- Carry the prior review after a clean `git rebase --rebase-merges` onto `main` when the PR patch is unchanged and the preserved two-parent merges replay without manual edits. An octopus merge recreated by the rebase prevents carry; an unchanged octopus merge in already-reviewed history does not by itself block carry after a later clean two-parent merge from `main` (Fleet TASK-609).
 
 ## 0.2.28
 
