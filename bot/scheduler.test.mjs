@@ -5536,6 +5536,37 @@ for (const [outcome, classification] of [
     });
   }
 }
+test('budget-deferred /rereview replay does not strand a PR', async (t) => {
+  const f = await fixture(t);
+  commentFixture(f);
+  const old = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' });
+  f.store.update(old.id, { status: 'running', started_at: 1000000 });
+  f.store.receiveDelivery('comment-1', 'issue_comment', minimalPayload({ action: 'created',
+    repository: { full_name: f.github.repo }, issue: { number: 1, pull_request: true },
+    comment: { id: 901, created_at: new Date(900000).toISOString(),
+      body: '/rereview', user: { id: 42, login: 'author', type: 'User' } } }), 1000000);
+  await f.scheduler.processDelivery('comment-1');
+  const request = f.github.request;
+  let deferrals = 0;
+  f.github.request = async () => {
+    deferrals++;
+    throw new GitHubBudgetDeferred('review', 1070000, 'fixture');
+  };
+  for (const now of [1020000, 1040000, 1060000]) {
+    f.setNow(now);
+    await f.scheduler.retryReceivedNow();
+  }
+  assert.equal(deferrals, 3);
+  f.github.request = request;
+  f.setNow(1080000);
+  await f.scheduler.fail(old, 'workspace_export_failed');
+  await f.scheduler.retryReceivedNow();
+  assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='comment-1'").state, 'processed');
+  const replacement = f.store.active(1);
+  assert.equal(replacement?.reason, 'comment_rereview');
+  await f.scheduler.start(replacement);
+  assert.equal(f.store.active(1)?.status, 'running');
+});
 test('a delayed /rereview does not wait for a review of the old head', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
   const old = await f.scheduler.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' });

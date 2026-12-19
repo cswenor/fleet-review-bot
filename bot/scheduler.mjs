@@ -27,6 +27,7 @@ const RUNNER_LOSS_REPLAY_INTERVAL_MS = 5000;
 const RUNNER_LOSS_REPEAT_BACKOFF_MS = 300000;
 // A comment this long before a review started was visible when the review read the PR (clock-skew margin).
 const COMMENT_COVERAGE_MARGIN_MS = 30000;
+const COMMENT_REVIEW_DEFERRED = Symbol('comment_review_deferred');
 // Reasons eligible for branch-update carry, which does not read comments.
 const CARRY_REASONS = ['synchronize', 'reconcile'];
 const minorFinding = (finding) => ['P2', 'P3'].includes(finding.severity);
@@ -319,6 +320,8 @@ export class Scheduler {
     const rerequest = this.store.get('SELECT * FROM rerequests WHERE delivery_id=?', id);
     if (delivery.attempts >= 3 && !rerequest) throw new Error('Delivery retries exhausted');
     let payload;
+    let operations;
+    let commentCommand = false;
     let revocation = false;
     let deferred = false;
     let charged = false;
@@ -335,14 +338,13 @@ export class Scheduler {
         revocation = signed;
         deferred = (signed && replay && this.github.budget?.serverBackoffActive())
           || this.#waitForSynchronizeTerminal(delivery.event, payload);
-        if (!deferred && delivery.event === 'issue_comment' && await this.#waitForCommentReview(payload)) {
-          deferred = true;
-          // Reuse delivery replay's backoff without consuming a retry attempt.
-          this.store.run('UPDATE deliveries SET updated_at=? WHERE id=?', this.now(), id);
+        if (delivery.event === 'issue_comment') {
+          operations = this.deliveryOperations(delivery.event, payload, { now: this.now() });
+          commentCommand = operations.some(({ type }) => type === 'commentRereview');
         }
       }
     } finally {
-      if (!revocation && !deferred) charge();
+      if (!revocation && !deferred && !commentCommand) charge();
     }
     if (deferred) return;
     if (rerequest) {
@@ -351,27 +353,29 @@ export class Scheduler {
       return;
     }
     if (!payload || typeof payload !== 'object') throw new Error('Delivery payload unavailable');
-    this.dirtyDelivery(delivery.event, payload);
-    if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined) === false) return;
-    const pr = payload.pull_request;
-    const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
-    if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
-      appId: this.github.appId, now: this.now(), completed,
-    })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(
-      operation.type === 'waiveFinding' ? { ...operation, delivery_id: id } : operation));
-    this.store.processedDelivery(id, this.now());
-  }
-  async #waitForCommentReview(payload) {
-    if (this.mode === 'off') return false;
-    const operation = routeEvent('issue_comment', payload).find(({ type }) => type === 'commentRereview');
-    if (!operation || this.frozenCarrier(operation.pr)) return false;
-    const mayCover = (row) => ['running', 'publishing'].includes(row?.status) && this.#commentMayBeSeen(operation, row);
-    if (!mayCover(this.store.active(operation.pr))) return false;
-    const pr = await this.#readReviewPr(operation.pr);
-    const row = this.store.active(operation.pr);
-    // A delayed command applies to the live head, not an attempt left running on an old head.
-    return pr.state === 'open' && !pr.draft && pr.base?.ref === 'main'
-      && pr.head?.repo?.full_name === this.github.repo && pr.head.sha === row?.head_sha && mayCover(row);
+    try {
+      this.dirtyDelivery(delivery.event, payload);
+      if (await this.approvalGate?.delivery(delivery.event, payload, revocation ? charge : undefined) === false) return;
+      const pr = payload.pull_request;
+      const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
+      if (this.mode !== 'off') for (const operation of operations ?? this.deliveryOperations(delivery.event, payload, {
+        appId: this.github.appId, now: this.now(), completed,
+      })) {
+        const outcome = await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(
+          operation.type === 'waiveFinding' ? { ...operation, delivery_id: id } : operation,
+          commentCommand ? charge : undefined));
+        if (outcome === COMMENT_REVIEW_DEFERRED) {
+          deferred = true;
+          // Reuse delivery replay's backoff without consuming a retry attempt.
+          this.store.run('UPDATE deliveries SET updated_at=? WHERE id=?', this.now(), id);
+          return;
+        }
+      }
+      if (commentCommand) charge();
+      this.store.processedDelivery(id, this.now());
+    } finally {
+      if (commentCommand && !deferred) charge();
+    }
   }
   #waitForSynchronizeTerminal(event, payload) {
     if (this.mode === 'off' || event !== 'pull_request' || payload?.action !== 'synchronize') return false;
@@ -406,7 +410,7 @@ export class Scheduler {
     }
   }
 
-  async apply(operation) {
+  async apply(operation, chargeComment) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
     if (operation.type === 'fastCiChanged') {
       this.#invalidateFastCi(operation.head_sha);
@@ -428,7 +432,7 @@ export class Scheduler {
     }
     if (operation.type === 'ignore') { this.log({ event: operation.reason }); return; }
     if (!this.mergeLaneEnabled && operation.type === 'ciCompleted') return;
-    if (operation.type === 'commentRereview') return this.commentRereview(operation);
+    if (operation.type === 'commentRereview') return this.commentRereview(operation, undefined, chargeComment);
     if (operation.type === 'waiveFinding') return this.#waiveFinding(operation);
     if (operation.pr === undefined && ['enqueue', 'ciCompleted'].includes(operation.type)) {
       for (const pr of await resolvePullRequests(this.github, operation)) {
@@ -641,11 +645,16 @@ export class Scheduler {
     await this.commentRereview({ ...operation, due: this.now(), trigger: 'waiver' }, pr);
     return done('recorded');
   }
-  async commentRereview(operation, livePr) {
+  async commentRereview(operation, livePr, chargeDelivery) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
     const done = (outcome) => { this.log({ event: 'comment_rereview', pr: operation.pr, trigger: operation.trigger, outcome }); };
     const waiver = operation.trigger === 'waiver';
-    const pr = livePr ?? await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
+    let pr;
+    try { pr = livePr ?? await this.#readReviewPr(operation.pr); }
+    catch (error) {
+      if (chargeDelivery && error.code === 'github_budget_deferred') return COMMENT_REVIEW_DEFERRED;
+      throw error;
+    }
     if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main' || pr.head?.repo?.full_name !== this.github.repo) {
       return done('ineligible');
     }
@@ -654,9 +663,13 @@ export class Scheduler {
       || HUMAN_APPROVERS.some((user) => user.id === commenter.id && user.login === commenter.login)
       || builderUser(commenter);
     if (!authorized) return done('unauthorized');
-    this.fastCiRetry.delete(pr.head.sha);
     const head = pr.head.sha;
     let active = this.store.active(pr.number);
+    if (chargeDelivery && active?.head_sha === head && ['running', 'publishing'].includes(active.status)
+      && this.#commentMayBeSeen(operation, active)) return COMMENT_REVIEW_DEFERRED;
+    // Charge before scheduling or cancelling, not while waiting for evidence.
+    chargeDelivery?.();
+    this.fastCiRetry.delete(head);
     if (active?.head_sha === head && (waiver || !this.#commentMayBeSeen(operation, active))) active = this.#requeuePreparation(active);
     if (active?.head_sha === head && active.status === 'queued' && this.store.get(`SELECT id FROM rerequests
       WHERE head_sha=? AND (pr IS NULL OR pr=?) AND id>? AND parked=1
