@@ -139,7 +139,8 @@ Report contract; a report that breaks it cannot pass review:
   \`path:start-end\`, or \`path:line,line\`. Name an exported file (a
   \`review/head/\` prefix is allowed). If a file is only available under
   \`review/head/\` (such as stripped agent instructions), read that copy with
-  numbered output covering the cited lines before citing it.
+  numbered output covering the cited lines. If the read is truncated, reread
+  the cited lines in a smaller range before citing it.
   For a deletion within a surviving file,
   cite the surrounding lines at the removal site on the pinned head. For a
   whole-file deletion, read and cite \`review/base/<file>:line\` or the exported

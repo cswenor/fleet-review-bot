@@ -50,11 +50,11 @@ function verifiedConflictRange(started, content, patch) {
   return content[0].text === patch.slice(first - 1, last).join('\n') ? [first, last] : null;
 }
 
-// OMP reports the source row numbers it displayed, including null for elisions.
-// Use those rather than treating a bare path or requested range as coverage.
+// OMP retains the original row map when it spills output and delivers only a
+// preview. Require an untruncated result before using the displayed row map.
 function displayedReadRanges(message) {
-  const { displayContent, summary, artifact } = message.details ?? {};
-  if (summary || artifact || !Array.isArray(displayContent?.lineNumbers)) return [];
+  const { displayContent, summary, meta } = message.details ?? {};
+  if (summary || meta?.truncation || !Array.isArray(displayContent?.lineNumbers)) return [];
   const ranges = [];
   for (const row of displayContent.lineNumbers) {
     if (!Number.isSafeInteger(row) || row < 1) continue;

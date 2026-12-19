@@ -421,16 +421,16 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
   const head = `review/head/${file}`;
   const base = `review/base/${file}`;
   const other = 'review/head/.omp/skills/fleet/references/review-and-publication.md';
-  const check = ({ cite = file, path = head, rows = [1, 2, 3, 4, 5, 6, 7], ...args } = {}) => {
+  const check = ({ cite = file, path = head, rows = [1, 2, 3, 4, 5, 6, 7], truncation, ...args } = {}) => {
     const finding = { id: 'F1', severity: 'blocking', category: 'contract', file, line: 3,
       title: 'Manual publication rejects policy-approved PRs without a local review session',
       scenario: 'Publication routes without a local reviewer still invoke the guard.',
       status: 'resolved', resolution_reason: `The guard is now limited to local sessions at \`${cite}:3-6\`.` };
     return classify(parseSession(rewriteFixture((entries) => {
       entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args = { path, ...args };
-      entries.find((entry) => entry.message?.toolCallId === 'read-1').message.details = {
-        displayContent: { lineNumbers: rows },
-      };
+      const { message } = entries.find((entry) => entry.message?.toolCallId === 'read-1');
+      message.details = { displayContent: { lineNumbers: rows }, ...(truncation && { meta: { truncation } }) };
+      if (truncation) message.content = [{ type: 'text', text: '1:Title\n2:\n…\n7:Next section' }];
     }, { result: { ...report, findings: [finding] } })), {
       priorFindings: [{ id: 'F1', severity: 'blocking' }],
       inspectionTargets: { [file]: [head], other: [other] },
@@ -440,7 +440,8 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
   assert.deepEqual(check().reasons, []);
   assert.deepEqual(check({ cite: head, path: `${head}:2-7` }).reasons, []);
   for (const input of [{ rows: [] }, { rows: [1, 2, 3, null, 6, 7] }, { rows: [1, 2, 3, 4, 5] },
-    { path: other }, { path: base }, { rev: 'HEAD' }, { cite: head, path: other }]) {
+    { path: other }, { path: base }, { rev: 'HEAD' }, { cite: head, path: other },
+    { truncation: { direction: 'middle', truncatedBy: 'middle', artifactId: 'fixture-spill' } }]) {
     assert.ok(check(input).reasons.includes('prior_findings_incomplete'), JSON.stringify(input));
   }
 });
