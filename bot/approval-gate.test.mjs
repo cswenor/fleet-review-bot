@@ -199,6 +199,62 @@ test('periodic group evaluation cannot restore authority revoked by an unapprove
   assert.equal(result(f, sha('d')).conclusion, 'success');
 });
 
+test('a restored refusal fences shared and group checks until qualifying approval despite an unknown receipt outage', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'refusal-gate-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const db = join(directory, 'state.sqlite');
+  const source = sha('a'), group = sha('d'), unknown = sha('f');
+  const pulls = [pr(1), pr(2), pr(3, unknown)];
+  const queue = [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
+    pullRequest: { number: 1, headRefOid: source } }];
+  const refs = [{ ref: 'refs/heads/gh-readonly-queue/main/pr-1-fixture', object: { sha: group } }];
+  const f = fixture({ pulls, queue, refs });
+  {
+    const store = new Store(db);
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    await gate.reconcile();
+    assert.equal(result(f, source).conclusion, 'success');
+    assert.equal(result(f, group).conclusion, 'success');
+    store.run('UPDATE approval_gate_heads SET dependencies_json=NULL WHERE head_sha=?', unknown);
+    const refusal = store.enqueue({ pr: 2, head_sha: source, base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    store.publicationIntent(store.update(refusal.id, { status: 'publishing' }),
+      { result: { pass: false, reasons: ['provider_refused'] } });
+    store.update(refusal.id, { status: 'completed' });
+    store.close();
+  }
+  const store = new Store(db);
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const request = f.github.request;
+  let unknownFailure = false;
+  f.github.request = async (method, path, body) => {
+    if (method === 'PATCH' && path.endsWith(`/check-runs/${result(f, unknown).id}`)) {
+      unknownFailure = true;
+      throw new Error('Unrelated check unavailable');
+    }
+    return request(method, path, body);
+  };
+  await gate.revokeRefusedHead(source);
+  assert.equal(unknownFailure, true);
+  assert.equal(result(f, source).conclusion, 'failure');
+  assert.equal(result(f, group).conclusion, 'failure');
+  assert.equal(result(f, unknown).conclusion, 'success');
+  await gate.reconcile();
+  assert.equal(result(f, source).conclusion, 'failure');
+  assert.equal(result(f, group).conclusion, 'failure');
+  const fresh = store.enqueue({ pr: 2, head_sha: source, base_ref: 'main', due: 0, reason: 'comment_rereview' }, 2);
+  store.update(fresh.id, { status: 'completed', result_json: JSON.stringify({
+    result: { pass: true }, verdict: { decision: 'approve' }, review_route: { scope: 'full' },
+  }) });
+  store.reserveApproval(fresh, 'PR_node', 2, 'new-attempt');
+  store.updateApproval(fresh.publication_id, { outcome: 'approved', github_review_id: 2 }, 2);
+  f.reviews.set(2, [{ ...approved(source)[0], id: 2 }]);
+  f.advance();
+  await gate.reconcile();
+  assert.equal(result(f, source).conclusion, 'success');
+  assert.equal(result(f, group).conclusion, 'success');
+});
+
 test('App approval cannot authorize unsupported base branches or their synthetic heads', async () => {
   const member = pr(1);
   member.base.ref = 'release';

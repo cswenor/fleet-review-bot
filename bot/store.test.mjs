@@ -529,7 +529,9 @@ test('review target migration leaves old receipts unbound and only main can enqu
   let store = new Store(path);
   t.after(async () => { store.close(); await rm(root, { recursive: true }); });
   const old = store.enqueue({ pr: 1, head_sha: 'a'.repeat(40), base_ref: 'main', due: 0, reason: 'opened' }, 1);
-  store.db.exec('ALTER TABLE reviews DROP COLUMN base_ref');
+  store.db.exec(`DROP INDEX reviews_provider_refused;
+    ALTER TABLE reviews DROP COLUMN provider_refused;
+    ALTER TABLE reviews DROP COLUMN base_ref`);
   store.close(); store = new Store(path);
   assert.equal(store.review(old.id).base_ref, null);
   for (const base_ref of ['release', null, undefined]) {
@@ -537,6 +539,24 @@ test('review target migration leaves old receipts unbound and only main can enqu
   }
   const fresh = store.enqueue({ pr: 2, head_sha: 'b'.repeat(40), base_ref: 'main', due: 0, reason: 'opened' }, 1);
   assert.equal(fresh.base_ref, 'main');
+});
+
+test('upgrade fences already-persisted main provider refusals but not other failed reviews', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'provider-refusal-migration-'));
+  const path = join(root, 'state.sqlite'), head = 'a'.repeat(40);
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  const result = (pr, reason) => {
+    const row = store.enqueue({ pr, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    return store.update(row.id, { status: 'completed', result_json: JSON.stringify({ result: { pass: false, reasons: [reason] } }) });
+  };
+  result(1, 'provider_refused');
+  result(2, 'empty_report');
+  store.db.exec('DROP INDEX reviews_provider_refused; ALTER TABLE reviews DROP COLUMN provider_refused');
+  store.close();
+  store = new Store(path);
+  assert.equal(store.nativeApprovalSurvivesRefusal(1, head, 12), false);
+  assert.equal(store.nativeApprovalSurvivesRefusal(2, head, 12), true);
 });
 
 test('blocker policy history survives older downgrades and settles only judge-validated changes across restart', async (t) => {

@@ -270,6 +270,7 @@ export class ApprovalGate {
     const pass = await runHoldCheck({ github: this.adapter, onInitialListFailure,
       context: { repo: this.repo, eventName, payload }, core,
       reviewApp: this.reviewer.login.slice(0, -'[bot]'.length),
+      reviewAllowed: (pr, sha, id) => !this.store || this.store.nativeApprovalSurvivesRefusal(pr, sha, id),
       isKnownSyntheticHead: (sha) => this.#protectsSyntheticHead(sha),
       noteBuiltDenial: (sha) => {
         if (!this.#protectsSyntheticHead(sha)) this.#stampOrigin(sha, 'unverified_synthetic');
@@ -500,6 +501,19 @@ export class ApprovalGate {
       deferred,
       error: failed ? new Error('Known approval-gate authority could not be fully revoked') : undefined,
     };
+  }
+
+  async revokeRefusedHead(head) {
+    // Persist the source and confirmed dependent denials before spending
+    // requests on unknown receipts. Their next live sweep reevaluates them.
+    await this.revokeKnown([head]);
+    const known = [], unknown = [];
+    for (const sha of this.affectedPull(null, head)) {
+      if (sha !== head) (this.dependencies.get(sha) == null ? unknown : known).push(sha);
+    }
+    await this.revokeKnown(known);
+    try { await this.revokeKnown(unknown); }
+    catch { this.log({ event: 'app_approval_refusal_revocation_incomplete', head }); }
   }
 
   async revokeKnown(heads = this.checks.keys(), syntheticOrigin = null) {

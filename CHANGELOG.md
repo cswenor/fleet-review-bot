@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- When the review provider refuses a review, older approvals for that PR and commit no longer satisfy the bot's merge gates. A fresh full review and a new App approval are required (Fleet TASK-566).
+
 ## 0.2.33
 
 - A raw read that selects only a real blank line can now support a citation resolving a prior finding (Fleet TASK-631).

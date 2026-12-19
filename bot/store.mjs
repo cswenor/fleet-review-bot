@@ -191,6 +191,9 @@ export class Store {
     if (!this.all('PRAGMA table_info(approvals)').some((column) => column.name === 'arm_error')) {
       this.db.exec('ALTER TABLE approvals ADD COLUMN arm_error TEXT');
     }
+    if (!this.all('PRAGMA table_info(approvals)').some((column) => column.name === 'publication_nonce')) {
+      this.db.exec('ALTER TABLE approvals ADD COLUMN publication_nonce TEXT');
+    }
     if (this.all('PRAGMA table_info(approvals)').some((column) => column.name === 'disarm_reason')) {
       // Old admission-degraded receipts keep their armed state, without restoration authority.
       this.db.exec('ALTER TABLE approvals DROP COLUMN disarm_reason');
@@ -242,6 +245,15 @@ export class Store {
     if (!reviewColumns.has('check_cleanup_scans')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_cleanup_scans INTEGER');
     if (!reviewColumns.has('check_cleanup_at')) this.db.exec('ALTER TABLE reviews ADD COLUMN check_cleanup_at INTEGER');
     if (!reviewColumns.has('queued_check_reconcile_until')) this.db.exec('ALTER TABLE reviews ADD COLUMN queued_check_reconcile_until INTEGER');
+    this.transaction(() => {
+      if (!reviewColumns.has('provider_refused')) {
+        this.db.exec(`ALTER TABLE reviews ADD COLUMN provider_refused INTEGER NOT NULL DEFAULT 0;
+          UPDATE reviews SET provider_refused=1 WHERE base_ref='main' AND CASE WHEN json_valid(result_json)
+            THEN json_extract(result_json,'$.result.reasons[0]')='provider_refused' END`);
+      }
+      this.db.exec(`CREATE INDEX IF NOT EXISTS reviews_provider_refused ON reviews(pr,head_sha,id)
+        WHERE base_ref='main' AND provider_refused=1`);
+    });
     this.db.exec('CREATE INDEX IF NOT EXISTS review_check_cleanup_due ON reviews(check_cleanup_at) WHERE check_cleanup_at IS NOT NULL');
     this.run('UPDATE reviews SET publication_id=id WHERE publication_id IS NULL');
     if (!this.all('PRAGMA table_info(reviews)').some((column) => column.name === 'ambiguous_rereviews')) {
@@ -393,6 +405,9 @@ export class Store {
       intent.publication_id = current.publication_id ?? current.id;
       intent.publication_state ??= 'pending';
       this.update(current.id, { status: 'publishing', result_json: JSON.stringify(intent) });
+      if (current.base_ref === 'main' && intent.result.reasons?.includes('provider_refused')) {
+        this.run('UPDATE reviews SET provider_refused=1 WHERE id=?', current.id);
+      }
       Object.assign(review, intent);
     });
   }
@@ -539,6 +554,22 @@ export class Store {
   latest(pr, head = null) {
     return head ? this.get("SELECT * FROM reviews WHERE pr=? AND head_sha=? AND status='completed' ORDER BY id DESC LIMIT 1", pr, head)
       : this.get("SELECT * FROM reviews WHERE pr=? AND status='completed' ORDER BY id DESC LIMIT 1", pr);
+  }
+  latestRefusal(pr, head) {
+    return this.get(`SELECT id FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
+      AND provider_refused=1 ORDER BY id DESC LIMIT 1`, pr, head)?.id ?? 0;
+  }
+  nativeApprovalSurvivesRefusal(pr, head, nativeReviewId) {
+    const refusal = this.latestRefusal(pr, head);
+    return !refusal || Boolean(this.get(`SELECT 1 FROM approvals a JOIN reviews r ON r.id=a.review_id
+      WHERE a.pr=? AND a.head_sha=? AND a.github_review_id=? AND a.publication_nonce IS NOT NULL
+      AND a.outcome IN ('approved','merged_direct') AND r.id>? AND r.status='completed' AND r.base_ref='main'
+      AND r.pr=a.pr AND r.head_sha=a.head_sha AND r.publication_id=a.publication_id
+      AND json_extract(r.result_json,'$.review_route.scope')='full'
+      AND json_extract(r.result_json,'$.carried_forward_from') IS NULL
+      AND json_extract(r.result_json,'$.verifyPriorOnly') IS NOT 1
+      AND json_extract(r.result_json,'$.result.pass') IS 1 AND json_extract(r.result_json,'$.verdict.decision')='approve'`,
+    pr, head, nativeReviewId, refusal));
   }
   hasPublishedCommentCoverage(pr, head, startedAfter) {
     return Boolean(this.get(`SELECT 1 FROM reviews
@@ -834,9 +865,9 @@ export class Store {
   clearArmed(pr, now) {
     this.run('UPDATE approvals SET armed=0,updated_at=? WHERE pr=? AND armed=1', now, pr);
   }
-  reserveApproval(row, pullRequestId, now) {
-    this.run(`INSERT OR IGNORE INTO approvals(publication_id,pr,head_sha,review_id,pull_request_id,outcome,updated_at)
-      VALUES(?,?,?,?,?,'reserved',?)`, row.publication_id, row.pr, row.head_sha, row.id, pullRequestId, now);
+  reserveApproval(row, pullRequestId, now, nonce = null) {
+    this.run(`INSERT OR IGNORE INTO approvals(publication_id,pr,head_sha,review_id,pull_request_id,outcome,updated_at,publication_nonce)
+      VALUES(?,?,?,?,?,'reserved',?,?)`, row.publication_id, row.pr, row.head_sha, row.id, pullRequestId, now, nonce);
     return this.approval(row.publication_id);
   }
   updateApproval(publicationId, values, now) {

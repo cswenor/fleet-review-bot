@@ -1827,7 +1827,21 @@ for (const refused of [true, false]) {
     };
     f.scheduler.verdict.evaluate = async () => assert.fail('failed source cannot reach the judge');
     f.scheduler.approval = { run: async () => assert.fail('failed source cannot approve') };
-    await f.scheduler.pollNow(publishing);
+    if (refused) {
+      f.scheduler.approvalGate = { revokeRefusedHead: async (head) => {
+        assert.equal(head, row.head_sha);
+        assert.equal(f.store.nativeApprovalSurvivesRefusal(row.pr, head, 12), false);
+        assert.equal(writes.length, 0, 'exact denial precedes completed check output');
+        throw new Error('Exact check temporarily unavailable');
+      } };
+      await assert.rejects(f.scheduler.pollNow(publishing), /Exact check temporarily unavailable/u);
+      const pending = f.store.review(row.id);
+      assert.equal(pending.status, 'publishing');
+      f.scheduler.approvalGate.revokeRefusedHead = async (head) => {
+        assert.equal(f.store.nativeApprovalSurvivesRefusal(row.pr, head, 12), false);
+      };
+      await f.scheduler.pollNow(pending);
+    } else await f.scheduler.pollNow(publishing);
     const completed = f.store.review(row.id);
     assert.equal(completed.status, 'completed');
     assert.equal(JSON.parse(completed.verdict_json), null);
