@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.35
+
+- When both GitHub API budgets block revoking an older approval after a review refusal, the bot keeps the check receipt. An already-authenticated client can retry using recovered reserve without waiting for ordinary API capacity. A cold client still needs ordinary capacity to authenticate (Fleet TASK-635).
+
 ## 0.2.34
 
 - When the review provider refuses a review, older approvals for that PR and commit no longer satisfy the bot's merge gates. A fresh full review and a new App approval are required (Fleet TASK-566).

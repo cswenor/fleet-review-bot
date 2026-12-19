@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from './store.mjs';
-import { GitHubBudget, githubPriority } from './github-budget.mjs';
+import { GitHubBudget, githubPriority, withGitHubPriority } from './github-budget.mjs';
 import { GitHubApp } from './github-app.mjs';
 import { Publisher } from './publish.mjs';
 import { Scheduler } from './scheduler.mjs';
@@ -346,6 +346,67 @@ test('refusal uses the receipt reserve for known source and queue checks before 
   assert.equal(result(f, group).conclusion, 'failure');
   assert.equal(budget.snapshot().revocationReserve.used, 2);
 });
+
+for (const restart of [false, true]) {
+  test(`refusal reuses a proven-unsent denial receipt${restart ? ' after a deferred sweep and cold auth deferral' : ''}`, async (t) => {
+    const f = fixture();
+    const source = sha('a');
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    let gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    await gate.reconcile();
+    const { id } = result(f, source);
+    assert.equal(result(f, source).conclusion, 'success');
+
+    const budget = new GitHubBudget({ store, scope: 'refusal-retry', now: f.gate.now,
+      limits: { presentation: { charge: 1 }, review: { charge: 1 }, merge: { charge: 3 } }, revocationReserve: 1 });
+    budget.settle(budget.reserve('review'), { status: 200 });
+    budget.settle(budget.reserve('review', true), { status: 200 });
+    f.advance(60_000);
+    // Keep an ordinary charge in a later bucket so only the reserve frees up.
+    budget.settle(budget.reserve('merge'), { status: 200 });
+
+    const operations = [];
+    const request = f.github.request;
+    const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+    const makeClient = () => new GitHubApp({ appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+      privateKey, fetchImpl: async (url, { method, body }) => {
+        const path = new URL(url).pathname;
+        operations.push([method, path]);
+        return Response.json(await request(method, path, JSON.parse(body)));
+      } });
+    const useClient = (app) => {
+      f.github.request = app.request.bind(app);
+      f.github.paginate = app.paginate.bind(app);
+    };
+    const authenticated = makeClient();
+    authenticated.cachedToken = { token: 'fixture-token', expiresAt: f.gate.now() + 4_000_000 };
+    useClient(authenticated);
+
+    const revoke = () => withGitHubPriority('review', () => gate.revokeRefusedHead(source));
+    await assert.rejects(revoke(), /could not be fully revoked/u);
+    assert.deepEqual(operations, [], 'neither pool admitted the denial');
+    assert.equal(result(f, source).conclusion, 'success');
+    f.advance(60 * 60_000);
+    assert.throws(() => budget.reserve('review'), { code: 'github_budget_deferred' });
+    if (restart) {
+      // The sweep cannot read the PR list or spend reserve on its fallback denial.
+      await assert.rejects(withGitHubPriority('review', () => gate.reconcile()), /could not be fully revoked/u);
+      assert.deepEqual(operations, [], 'the sweep does not spend the recovered reserve');
+      useClient(makeClient());
+      gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+      await assert.rejects(revoke(), /could not be fully revoked/u);
+      assert.deepEqual(operations, [], 'a cold client cannot spend reserve on authentication');
+      assert.equal(result(f, source).conclusion, 'success');
+      useClient(authenticated);
+      gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    }
+    await revoke();
+    assert.deepEqual(operations, [['PATCH', `${root}/check-runs/${id}`]]);
+    assert.equal(result(f, source).conclusion, 'failure');
+    assert.equal(budget.snapshot().revocationReserve.used, 1);
+  });
+}
 
 test('App approval cannot authorize unsupported base branches or their synthetic heads', async () => {
   const member = pr(1);
@@ -2182,6 +2243,39 @@ test('revoking a cold replacement does not authorize later PR-only success', asy
   const restarted = new ApprovalGate({ github: f.github, store, now: f.gate.now });
   await restarted.reconcile();
   assert.equal(result(f, replacement).conclusion, 'failure', 'unknown group provenance still fences PR success');
+});
+
+test('an unsent cold replacement denial is still found by the next sweep fallback', async (t) => {
+  const replacement = sha('b');
+  const f = fixture({ pulls: [pr(1, replacement)] });
+  await f.gate.reconcile();
+  const checkPath = `${root}/check-runs/${result(f, replacement).id}`;
+  f.pulls[0] = pr(1);
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const budget = new GitHubBudget({ store, scope: 'cold-replacement', now: f.gate.now,
+    limits: { presentation: { charge: 0 }, review: { charge: 0 } } });
+  const app = new GitHubApp({ appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async () => assert.fail('denial must not dispatch') });
+  app.cachedToken = { token: 'fixture-token', expiresAt: f.gate.now() + 1_000_000 };
+  const request = f.github.request;
+  f.github.request = (method, path, body) => {
+    if (method === 'GET' && path === `${root}/pulls/1`) return { ...pr(1, replacement), labels: [{ name: 'hold' }] };
+    if (method === 'PATCH' && path === checkPath) return app.request(method, path, body);
+    return request(method, path, body);
+  };
+  await assert.rejects(gate.reconcile(), { code: 'github_budget_deferred' });
+  assert.equal(result(f, replacement).conclusion, 'success');
+
+  f.advance();
+  f.github.request = (method, path, body) => {
+    if (method === 'GET' && path.startsWith(`${root}/pulls?`)) throw new Error('PR listing unavailable');
+    return request(method, path, body);
+  };
+  await assert.rejects(gate.reconcile());
+  assert.equal(result(f, replacement).conclusion, 'failure');
 });
 
 test('a later exact-head verification supersedes an earlier replacement hold', async () => {
