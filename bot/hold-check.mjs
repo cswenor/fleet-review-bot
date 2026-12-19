@@ -103,7 +103,7 @@ function snapshot(members) {
 
 export async function runHoldCheck({ github, context, core, reviewApp = '', publishStatus, noteBlockedPullHead,
   signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement, noteBuiltDenial, settleGroup = (resolve) => resolve(),
-  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure }) {
+  rememberGroup = () => {}, isKnownSyntheticHead = () => false, onInitialListFailure, reviewAllowed = () => true }) {
   if (context.eventName === 'approval_reconcile') {
     // Only the independently deployed App invokes this sweep, never a
     // PR-controlled workflow. All authority comes from fresh live API reads.
@@ -126,7 +126,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       let pass = true;
       for (const pr of pulls) {
         const result = await runHoldCheck({ github, core, reviewApp, publishStatus, isKnownSyntheticHead, noteBuiltDenial,
-          onLiveReplacement,
+          onLiveReplacement, reviewAllowed,
           context: { ...context, eventName: 'pull_request_target', payload: { action: 'edited', pull_request: pr } } });
         pass = result && pass;
       }
@@ -142,9 +142,16 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const pull = event.pull_request;
   const target = group?.head_sha ?? pull?.head?.sha;
   requireData(SHA.test(target), 'Missing event target SHA');
+  const approvals = publishStatus && reviewApp ? new Map() : null;
+  const requireCurrentApprovals = approvals && (() => {
+    for (const proof of approvals.values()) {
+      requireData(reviewAllowed(...proof), 'Exact-head App approval no longer authorizes publication');
+    }
+  });
   const status = async (sha, state, description, diagnostic, synthetic = false, confirmedVeto = false) => {
     requireData(SHA.test(sha), 'Invalid status SHA');
-    if (publishStatus) return publishStatus(sha, state, description, diagnostic, synthetic, confirmedVeto);
+    if (publishStatus) return publishStatus(sha, state, description, diagnostic, synthetic, confirmedVeto,
+      state === 'success' ? requireCurrentApprovals : undefined);
     await github.rest.repos.createCommitStatus({ ...repo, sha, state, context: 'merge-gate', description,
       target_url: `${context.serverUrl ?? 'https://github.com'}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}` });
   };
@@ -224,13 +231,15 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
       if (data.length < 100) { complete = true; break; }
     }
     requireData(complete, 'Review pagination limit exceeded');
-    const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha;
+    const approved = latest?.review.state === 'APPROVED' && latest.review.commit_id === sha
+      && reviewAllowed(number, sha, latest.review.id);
     if (!approved && sha === target) {
       unapprovedPull = number;
       if (signedVeto && number === pull.number
         && latest?.review.state === 'DISMISSED' && latest.review.commit_id === sha) confirmedVeto = true;
     }
     requireData(approved, 'Missing configured Review App exact-head approval');
+    approvals?.set(`${number}:${sha}:${latest.review.id}`, [number, sha, latest.review.id]);
   };
   let stage = 'setup';
   let reason = 'evaluation_failed';

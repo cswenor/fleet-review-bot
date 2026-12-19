@@ -99,7 +99,10 @@ export class BatchLane {
       || !same(current.members, batch.members))) throw new Error('merge_batch_changed');
     if (authorize) for (const member of batch.members) {
       const row = this.store.review(member.review_id);
-      if (!row || row.pr !== member.pr || row.head_sha !== member.head_sha) throw new Error('batch_member_review_changed');
+      if (!row || row.pr !== member.pr || row.head_sha !== member.head_sha
+        || !this.store.nativeApprovalSurvivesRefusal(member.pr, member.head_sha, member.github_review_id)) {
+        throw new Error('batch_member_review_changed');
+      }
       this.host.approvalCheckpoint(row);
     }
   }

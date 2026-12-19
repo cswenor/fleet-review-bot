@@ -1132,7 +1132,10 @@ export class Scheduler {
       const previousReport = !explicitCheckRerequest && previous?.result_json ? JSON.parse(previous.result_json) : null;
       // Supersession can cancel publication after the origin check. Do not
       // bypass that rejection by reusing the older completed review.
-      const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
+      const refusal = this.store.latestRefusal(row.pr, row.head_sha);
+      const recoveryReview = refusal && !this.store.nativeApprovalSurvivesRefusal(row.pr, row.head_sha,
+        previous?.head_sha === row.head_sha ? this.store.approvalForReview(previous.id)?.github_review_id ?? null : null);
+      const reusable = !recoveryReview && previous && previousReport?.carry?.kind !== 'deferral_settlement'
         && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
       const proof = previous && reusable && ((sameHead && !closures.length) || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
@@ -1186,7 +1189,7 @@ export class Scheduler {
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
         !closures.length && deltaEligible && ledgerMatches(previousReport), settledBaseline,
         closures.length ? (baseSha) => this.#checkFindingClosures(row, baseSha, closures) : undefined, advisories,
-        !SHADOW_REVIEW && this.store.hasReachedReviewCap(row.pr), allowConflictDelta);
+        !recoveryReview && !SHADOW_REVIEW && this.store.hasReachedReviewCap(row.pr), allowConflictDelta);
       workspacePrepared = true;
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
@@ -1466,7 +1469,7 @@ export class Scheduler {
       if (review.result && Array.isArray(review.findings)) {
         if (SHADOW_REVIEW && review.publication_failure?.cause?.code === 'queued_check_reconciliation_pending'
           && this.now() < review.publication_failure.cause.retryAt) return;
-        if (!await this.executionFence(row)) return;
+        if (!row.provider_refused && !await this.executionFence(row)) return;
         this.store.publicationIntent(row, review);
         this.refill().catch((error) => this.recordPollFailure(row, error, 'review_refill_failed'));
         await this.releaseRun(row);
@@ -1492,8 +1495,15 @@ export class Scheduler {
       if (['github_timeout', 'mirror_timeout'].includes(error.message) || error.retryAt) throw error;
       return this.serialize(() => this.fail(row, 'review_evidence_failed'));
     }
-    // Read-only fences during evidence preparation; all authority mutations below
-    // remain on the publication/maintenance queue.
+    if (review.result.reasons?.includes('provider_refused') && this.store.recordProviderRefusal(row, review)) {
+      this.batchLane?.invalidateCandidates({ pr: row.pr, headSha: row.head_sha });
+      return this.serialize(() => {
+        const current = this.store.review(row.id);
+        if (current.status !== 'publishing') return this.approvalGate?.revokeRefusedHead(row.head_sha);
+        return this.publishNow(current, review);
+      });
+    }
+    // Read-only fences during evidence preparation; publication waits for the queue.
     if (this.store.review(row.id)?.status !== 'publishing' || this.pendingCancels.has(row.id) || this.mode === 'off') return;
     await this.attachCi(row, review);
     if (!await this.executionFence(row)) return;
@@ -1685,7 +1695,8 @@ export class Scheduler {
     if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
       || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(persisted)
       || persisted.status !== 'completed' || this.store.active(row.pr)
-      || this.store.latest(row.pr)?.id !== row.id) throw new Error('publication_cancelled');
+      || this.store.latest(row.pr)?.id !== row.id
+      || row.id <= this.store.latestRefusal(row.pr, row.head_sha)) throw new Error('publication_cancelled');
   }
   async approveCompleted(row, review) {
     if (this.mode !== 'approve' || review.verdict?.decision !== 'approve') return;
@@ -1772,6 +1783,10 @@ export class Scheduler {
     });
   }
   async #publishNow(row, review) {
+    if (row.provider_refused) {
+      await this.approvalGate?.revokeRefusedHead(row.head_sha);
+      await this.releaseRun(row);
+    }
     const guard = () => this.checkpoint(row, review);
     await guard();
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
@@ -2165,7 +2180,10 @@ export class Scheduler {
     const humans = [...effectiveHumanReviews(await this.github.paginate(`/repos/${this.github.repo}/pulls/${pr.number}/reviews`, undefined, undefined, options)).values()];
     if (humans.some((human) => human.state === 'CHANGES_REQUESTED')) return { state: 'blocked' };
     const receipt = this.store.approvalForReview(row.id);
-    if (!receipt?.github_review_id || receipt.outcome !== 'approved' || receipt.armed) return { state: 'wait', reason: 'approval_receipt_pending' };
+    if (!receipt?.github_review_id || receipt.outcome !== 'approved' || receipt.armed
+      || !this.store.nativeApprovalSurvivesRefusal(row.pr, row.head_sha, receipt.github_review_id)) {
+      return { state: 'wait', reason: 'approval_receipt_pending' };
+    }
     return { state: 'authorized', row, review, carrierOnly: behindBy > 0 && !botMayUpdateBranch(pr) };
   }
   async readinessCi(inspection, options = {}) {

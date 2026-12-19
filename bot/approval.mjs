@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { BUILDER_BOT, REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
 import { githubRequestNotDispatched } from './github-app.mjs';
 import { prContextDigest, requiresCurrentPrContext } from './evidence.mjs';
@@ -97,13 +98,20 @@ export class Approval {
   async run(row, review, guard = async () => {}) {
     if (!this.mergeLaneEnabled && this.store.sealedCarrier(row.pr)) return null;
     if (row.base_ref !== 'main' || this.mode !== 'approve' || !review.result.pass || review.verdict?.decision !== 'approve' || !await this.admit()) return null;
-    const mutationGuard = async () => {
+    const refusal = this.store.latestRefusal(row.pr, row.head_sha);
+    if (refusal && (row.id <= refusal || review.review_route?.scope !== 'full'
+      || review.carried_forward_from || review.verifyPriorOnly)) return null;
+    const refusalGuard = async () => {
       await guard();
-      if (this.mode !== 'approve' || !await this.admit()) throw new Error('approval_admission_failed');
-      await guard();
-      await this.live(row, guard, review);
+      if (this.store.latestRefusal(row.pr, row.head_sha) !== refusal) throw new Error('publication_cancelled');
     };
-    const marker = `<!-- codex-review approval ${row.publication_id} -->`;
+    const mutationGuard = async () => {
+      await refusalGuard();
+      if (this.mode !== 'approve' || !await this.admit()) throw new Error('approval_admission_failed');
+      await this.live(row, refusalGuard, review);
+    };
+    const markerFor = (receipt) => `<!-- codex-review approval ${row.publication_id}${receipt.publication_nonce
+      ? `:${receipt.publication_nonce}` : ''} -->`;
     let existing = this.store.approval(row.publication_id);
     // Disabling the lane freezes legacy merge authority, including uncertain
     // armed intents. Only the enabled lane/operator may reconcile those rows.
@@ -118,7 +126,10 @@ export class Approval {
       existing = this.store.approval(row.publication_id);
     }
     if (existing) {
-      if (['approved', 'merged_direct'].includes(existing.outcome)) return existing;
+      if (refusal && !existing.publication_nonce) return null;
+      if (['approved', 'merged_direct'].includes(existing.outcome)) {
+        return this.store.nativeApprovalSurvivesRefusal(row.pr, row.head_sha, existing.github_review_id) ? existing : null;
+      }
       if (existing.outcome.startsWith('failed:')) {
         await this.disable(row.pr);
         return this.store.approval(row.publication_id);
@@ -128,7 +139,8 @@ export class Approval {
         return this.store.approval(row.publication_id);
       }
       // A durable intent is never a licence to repeat APPROVE after a crash.
-      const adopted = await this.find(row, marker);
+      const adopted = await this.find(row, markerFor(existing));
+      await refusalGuard();
       if (adopted) return this.store.updateApproval(row.publication_id,
         { github_review_id: adopted.id, outcome: 'approved' }, this.now());
       await this.disable(row.pr);
@@ -151,7 +163,7 @@ export class Approval {
         approvalBlocked = 'human_reviews_unavailable';
       }
       if (!approvalBlocked) {
-        await this.live(row, guard, review);
+        await this.live(row, refusalGuard, review);
         sendAuthorized = true;
         return;
       }
@@ -177,12 +189,15 @@ export class Approval {
         this.log({ event: 'approval_skipped', pr: row.pr, skipped: 'human_changes_requested' });
         return null;
       }
-      this.store.reserveApproval(row, pr.node_id, this.now());
+      await refusalGuard();
+      const intent = this.store.reserveApproval(row, pr.node_id, this.now(), refusal ? randomUUID() : null);
       reserved = true;
+      if (refusal && !intent.publication_nonce) throw new Error('approval_receipt_invalid');
+      const marker = markerFor(intent);
       // Approval owns no merge request. Legacy owned requests are disarmed by disable().
-      await this.live(row, guard, review);
+      await this.live(row, refusalGuard, review);
       stage = 'approval_unconfirmed';
-      let approved = await this.find(row, null, guard);
+      let approved = await this.find(row, refusal ? marker : null, refusalGuard);
       if (!approved) {
         await this.live(row, guard, review);
         try {
@@ -203,7 +218,8 @@ export class Approval {
           if (!approved) throw error;
         }
       }
-      if (!ownUser(approved.user) || approved.commit_id !== row.head_sha || approved.state !== 'APPROVED') {
+      if (!ownUser(approved.user) || approved.commit_id !== row.head_sha || approved.state !== 'APPROVED'
+        || (refusal && (!Number.isSafeInteger(approved.id) || approved.body?.split('\n', 1)[0] !== marker))) {
         throw new Error('approval_receipt_invalid');
       }
       this.store.updateApproval(row.publication_id, { github_review_id: approved.id, outcome: 'approved' }, this.now());
@@ -262,8 +278,14 @@ export class Approval {
       && pr.base?.repo?.full_name === this.github.repo && ownUser(pr.merged_by);
     const record = () => this.store.updateApproval(row.publication_id,
       { outcome: 'merged_direct', armed: 0 }, this.now());
+    const mergeAuthority = () => {
+      if (!this.store.nativeApprovalSurvivesRefusal(row.pr, row.head_sha, receipt.github_review_id)) {
+        throw new Error('approval_receipt_missing');
+      }
+    };
     const mergeGuard = async (phase) => {
       await guard();
+      mergeAuthority();
       if (this.mode !== 'approve') throw new Error('approval_admission_failed');
       // Transport token/response checkpoints need local cancellation fences, not
       // another remote authorization chain. Keep live preflight and send checks.
@@ -284,6 +306,7 @@ export class Approval {
       if (current.node_id !== receipt.pull_request_id) throw new Error('approval_identity_missing');
       await guard(phase === 'before_send' ? phase : undefined);
       if (phase === 'before_send') await beforeSend();
+      mergeAuthority();
     };
     // A previous process may have merged successfully before recording the outcome.
     const observed = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${row.pr}`, undefined, readGuard);

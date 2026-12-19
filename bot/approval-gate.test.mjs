@@ -41,7 +41,9 @@ function fixture({ pulls = [pr(1)], queue = [], refs = [], repo = repository } =
       assert.ok(target);
       return checks.filter((check) => check.head_sha === target);
     },
-    request: async (method, path, body) => {
+    request: async (method, path, body, _guard, options) => {
+      options?.beforeDispatch?.();
+      options?.onDispatch?.();
       const url = new URL(path, 'https://api.github.com');
       if (method !== 'GET') {
         assert.ok(path.startsWith(`${root}/check-runs`), 'no statuses, workflow dispatch or repository writes');
@@ -197,6 +199,152 @@ test('periodic group evaluation cannot restore authority revoked by an unapprove
   f.advance();
   await f.gate.reconcile();
   assert.equal(result(f, sha('d')).conclusion, 'success');
+});
+
+test('a restored refusal fences shared and group checks until qualifying approval despite an unknown receipt outage', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'refusal-gate-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const db = join(directory, 'state.sqlite');
+  const source = sha('a'), group = sha('d'), unknown = sha('f');
+  const pulls = [pr(1), pr(2), pr(3, unknown)];
+  const queue = [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
+    pullRequest: { number: 1, headRefOid: source } }];
+  const refs = [{ ref: 'refs/heads/gh-readonly-queue/main/pr-1-fixture', object: { sha: group } }];
+  const f = fixture({ pulls, queue, refs });
+  {
+    const store = new Store(db);
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    await gate.reconcile();
+    assert.equal(result(f, source).conclusion, 'success');
+    assert.equal(result(f, group).conclusion, 'success');
+    store.run('UPDATE approval_gate_heads SET dependencies_json=NULL WHERE head_sha=?', unknown);
+    const refusal = store.enqueue({ pr: 2, head_sha: source, base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    store.recordProviderRefusal(store.update(refusal.id, { status: 'publishing' }),
+      { result: { pass: false, reasons: ['provider_refused'] } });
+    store.update(refusal.id, { status: 'completed' });
+    store.close();
+  }
+  const store = new Store(db);
+  t.after(() => store.close());
+  const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+  const request = f.github.request;
+  let unknownFailure = false;
+  f.github.request = async (method, path, body) => {
+    if (method === 'PATCH' && path.endsWith(`/check-runs/${result(f, unknown).id}`)) {
+      unknownFailure = true;
+      throw new Error('Unrelated check unavailable');
+    }
+    return request(method, path, body);
+  };
+  await gate.revokeRefusedHead(source);
+  assert.equal(unknownFailure, true);
+  assert.equal(result(f, source).conclusion, 'failure');
+  assert.equal(result(f, group).conclusion, 'failure');
+  assert.equal(result(f, unknown).conclusion, 'success');
+  await gate.reconcile();
+  assert.equal(result(f, source).conclusion, 'failure');
+  assert.equal(result(f, group).conclusion, 'failure');
+  const fresh = store.enqueue({ pr: 2, head_sha: source, base_ref: 'main', due: 0, reason: 'comment_rereview' }, 2);
+  store.update(fresh.id, { status: 'completed', result_json: JSON.stringify({
+    result: { pass: true }, verdict: { decision: 'approve' }, review_route: { scope: 'full' },
+  }) });
+  store.reserveApproval(fresh, 'PR_node', 2, 'new-attempt');
+  store.updateApproval(fresh.publication_id, { outcome: 'approved', github_review_id: 2 }, 2);
+  f.reviews.set(2, [{ ...approved(source)[0], id: 2 }]);
+  f.advance();
+  await gate.reconcile();
+  assert.equal(result(f, source).conclusion, 'success');
+  assert.equal(result(f, group).conclusion, 'success');
+});
+
+test('refusal still revokes a known queue check if GitHub rejects the source check write', async () => {
+  const source = sha('a'), group = sha('d');
+  const queue = [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
+    pullRequest: { number: 1, headRefOid: source } }];
+  const refs = [{ ref: 'refs/heads/gh-readonly-queue/main/pr-1-fixture', object: { sha: group } }];
+  const f = fixture({ queue, refs });
+  await f.gate.reconcile();
+  const request = f.github.request;
+  f.github.request = (method, path, body) => {
+    if (method === 'PATCH' && path.endsWith(`/check-runs/${result(f, source).id}`)) throw new Error('Exact source write refused');
+    return request(method, path, body);
+  };
+  await assert.rejects(f.gate.revokeRefusedHead(source), /could not be fully revoked/u);
+  assert.equal(result(f, group).conclusion, 'failure');
+});
+
+for (const queued of [false, true]) {
+  test(`refusal during authentication prevents dispatch of ${queued ? 'queue' : 'shared'} success`, async (t) => {
+    const privateKey = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+    const source = sha('a'), group = sha('d'), base = sha('c');
+    const target = queued ? group : source;
+    const headRef = 'refs/heads/gh-readonly-queue/main/pr-1-fixture';
+    const f = fixture({ pulls: [pr(1), pr(2)],
+      queue: queued ? [{ position: 1, baseCommit: { oid: base }, headCommit: { oid: group },
+        pullRequest: { number: 1, headRefOid: source } }] : [],
+      refs: queued ? [{ ref: headRef, object: { sha: group } }] : [] });
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const gate = new ApprovalGate({ github: f.github, store, now: f.gate.now });
+    await gate.publish(target, 'failure', 'Waiting for initial authority', undefined, queued ? 'unverified_synthetic' : 'ordinary');
+    const row = store.enqueue({ pr: 2, head_sha: source, base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    const refusal = store.update(row.id, { status: 'publishing' });
+    const request = f.github.request;
+    const app = new GitHubApp({ appId: f.github.appId, privateKey, repo: repository, now: f.gate.now,
+      fetchImpl: async (url, { method, body }) => Response.json(await request(method, new URL(url).pathname, JSON.parse(body))) });
+    const authenticating = Promise.withResolvers(), resume = Promise.withResolvers();
+    app.token = async () => {
+      authenticating.resolve();
+      await resume.promise;
+      return 'fixture-token';
+    };
+    f.github.request = (method, path, body, guard, options) => method === 'PATCH' && body.conclusion === 'success'
+      ? app.request(method, path, body, guard, options) : request(method, path, body, guard, options);
+    const evaluation = queued ? gate.evaluate('merge_group', { action: 'checks_requested', merge_group: {
+      head_sha: group, base_sha: base, base_ref: 'refs/heads/main', head_ref: headRef,
+    } }) : gate.evaluate('pull_request_target', { pull_request: f.pulls[0] });
+    await Promise.race([authenticating.promise, evaluation.then(() => assert.fail('success must reach authentication'))]);
+    store.recordProviderRefusal(refusal, { result: { pass: false, reasons: ['provider_refused'] } });
+    resume.resolve();
+    assert.equal(await evaluation, false);
+    assert.equal(result(f, target).conclusion, 'failure');
+    assert.equal(f.writes.some((check) => check.head_sha === target && check.conclusion === 'success'), false);
+  });
+}
+
+test('refusal uses the receipt reserve for known source and queue checks before an unrelated lookup', async (t) => {
+  const source = sha('a'), group = sha('d'), unknown = sha('f');
+  const f = fixture({
+    queue: [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
+      pullRequest: { number: 1, headRefOid: source } }],
+    refs: [{ ref: 'refs/heads/gh-readonly-queue/main/pr-1-fixture', object: { sha: group } }],
+  });
+  await f.gate.reconcile();
+  f.gate.checks.set(unknown, undefined);
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const budget = new GitHubBudget({ store, scope: 'refusal-reserve', now: f.gate.now,
+    limits: { presentation: { charge: 1 }, review: { charge: 1 }, merge: { charge: 3 } }, revocationReserve: 2 });
+  budget.settle(budget.reserve('review'), { status: 200 });
+  const operations = [];
+  const request = f.github.request;
+  const app = new GitHubApp({ appId: f.github.appId, repo: repository, budget, now: f.gate.now,
+    privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl: async (url, { method, body }) => {
+      const path = new URL(url).pathname;
+      operations.push(path);
+      return Response.json(await request(method, path, JSON.parse(body)));
+    } });
+  app.cachedToken = { token: 'fixture-token', expiresAt: f.gate.now() + 1_000_000 };
+  f.github.request = (...args) => app.request(...args);
+  f.github.paginate = async () => { operations.push('ordinary lookup'); throw new Error('ordinary capacity exhausted'); };
+  await f.gate.revokeRefusedHead(source);
+  assert.deepEqual(operations, [
+    `${root}/check-runs/${result(f, source).id}`, `${root}/check-runs/${result(f, group).id}`, 'ordinary lookup',
+  ]);
+  assert.equal(result(f, source).conclusion, 'failure');
+  assert.equal(result(f, group).conclusion, 'failure');
+  assert.equal(budget.snapshot().revocationReserve.used, 2);
 });
 
 test('App approval cannot authorize unsupported base branches or their synthetic heads', async () => {
@@ -2601,8 +2749,8 @@ test('periodic group publication failure does not revoke other PR or synthetic h
   await f.gate.reconcile();
   f.gate.checks.set(sha('e'), { ...result(f, sha('e')), conclusion: 'failure' });
   const request = f.github.request;
-  f.github.request = async (method, path, body) => {
-    const response = await request(method, path, body);
+  f.github.request = async (method, path, ...args) => {
+    const response = await request(method, path, ...args);
     if (method === 'PATCH' && response.head_sha === sha('e')) throw new Error('Response lost');
     return response;
   };
@@ -2671,8 +2819,8 @@ test('an early group publication error cannot skip later stale-group validation'
   f.pulls[1].head.sha = sha('8');
   f.reviews.set(2, approved(sha('8')));
   const request = f.github.request;
-  f.github.request = async (method, path, body) => {
-    const response = await request(method, path, body);
+  f.github.request = async (method, path, ...args) => {
+    const response = await request(method, path, ...args);
     if (method === 'PATCH' && response.head_sha === sha('d')) throw new Error('Response lost');
     return response;
   };

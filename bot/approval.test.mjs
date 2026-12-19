@@ -60,6 +60,50 @@ const merges = (f) => f.calls.filter((call) => call.method === 'PUT');
 const disables = (f) => f.calls.filter((call) => call.method === 'GRAPHQL');
 const approve = (f) => f.approval.run(f.row, f.report);
 const merge = (f, fence = guard) => f.approval.merge(f.row, fence);
+
+test('a provider refusal requires a new full-review APPROVE and allows exact-marker recovery', async (t) => {
+  const f = await fixture(t, { uncertainPost: true });
+  const add = () => f.store.enqueue({ pr: f.row.pr, head_sha: HEAD, base_ref: 'main', due: 0, reason: 'opened' }, 1);
+  const completed = (report) => f.store.update(add().id, { status: 'completed', result_json: JSON.stringify(report) });
+  const refusal = (base = 'main') => {
+    const queued = add();
+    if (base !== 'main') f.store.run('UPDATE reviews SET base_ref=? WHERE id=?', base, queued.id);
+    const row = f.store.update(queued.id, { status: 'publishing' });
+    f.store.recordProviderRefusal(row, { result: { pass: false, reasons: ['provider_refused'] } });
+    f.store.update(row.id, { status: 'cancelled' });
+  };
+  const full = { ...f.report, review_route: { scope: 'full' } };
+  const old = completed(full);
+  const oldReceipt = await f.approval.run(old, full);
+  refusal('release');
+  assert.equal((await f.approval.run(old, full)).github_review_id, oldReceipt.github_review_id);
+  refusal();
+  assert.equal(await f.approval.run(old, full), null);
+  await assert.rejects(f.approval.merge(old, guard), /approval_receipt_missing/u);
+  assert.equal(merges(f).length, 0);
+  assert.equal(f.store.nativeApprovalSurvivesRefusal(f.row.pr + 1, HEAD, oldReceipt.github_review_id), true);
+  assert.equal(f.store.nativeApprovalSurvivesRefusal(f.row.pr, 'b'.repeat(40), oldReceipt.github_review_id), true);
+  for (const derived of [{ ...full, review_route: { scope: 'delta' } }, { ...full, carried_forward_from: old.id },
+    { ...full, verifyPriorOnly: true }]) {
+    assert.equal(await f.approval.run(completed(derived), derived), null);
+  }
+  assert.equal(posts(f).length, 1);
+  const fresh = completed(full);
+  // A stale native receipt can outlive a restored DB, even with this row's ID.
+  f.reviews.push({ ...f.reviews[0], id: 2, body: `<!-- codex-review approval ${fresh.publication_id} -->` });
+  const receipt = await f.approval.run(fresh, full);
+  assert.equal(receipt.github_review_id, 3);
+  assert.equal(posts(f).length, 2);
+  assert.equal(f.store.nativeApprovalSurvivesRefusal(f.row.pr, HEAD, 2), false);
+  assert.equal(f.store.nativeApprovalSurvivesRefusal(f.row.pr, HEAD, receipt.github_review_id), true);
+  // Simulate process loss before the confirmed GitHub response was journaled.
+  f.store.updateApproval(fresh.publication_id, { outcome: 'reserved', github_review_id: null }, 124);
+  assert.equal((await f.approval.run(fresh, full)).github_review_id, receipt.github_review_id);
+  assert.equal(posts(f).length, 2);
+  refusal();
+  assert.equal(f.store.nativeApprovalSurvivesRefusal(f.row.pr, HEAD, receipt.github_review_id), false);
+  assert.equal(await f.approval.run(fresh, full), null);
+});
 const budgetRefusal = () => Object.assign(new Error('fixture budget exhausted'), {
   code: 'github_budget_deferred', retryAt: 4000000,
 });
