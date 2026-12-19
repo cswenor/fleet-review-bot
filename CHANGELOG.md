@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.38
+
+- After a rebase onto a different comparison base, the bot runs a full review instead of reusing verified blocker-fix scores. This applies even when the PR diff is unchanged, since a fix can depend on source outside that diff (Fleet TASK-587).
+
 ## 0.2.37
 
 - When a blocker is resolved by a deletion supported by a verified citation to the pinned base, restoring the deleted file requires a fresh review even if the remaining PR diff is unchanged. Existing rules for resolving blockers are unchanged (Fleet TASK-588).

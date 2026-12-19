@@ -35,7 +35,8 @@ async function fixture(t, options = {}) {
     prepare: async () => ({ base_sha: sha('d') }), carry: async () => null };
   const verdict = { evaluate: async (review) => ({
     decision: review.findings?.some((finding) => finding.status !== 'resolved') ? 'block' : 'approve',
-    validatedCodeFixIds: review.findings?.filter(({ id, status }) => id && status === 'resolved').map(({ id }) => id) ?? [],
+    validatedCodeFixIds: review.findings?.filter(({ id, status, closure }) => id && status === 'resolved' && !closure)
+      .map(({ id }) => id) ?? [],
     model: 'jev-1.13.0', request_ids: ['fixture-verdict'],
   }) };
   const fetchImpl = async (url, options) => { calls.push([options.method, url]); return { status: 202, ok: true }; };

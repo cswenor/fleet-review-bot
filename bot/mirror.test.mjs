@@ -530,7 +530,11 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     verdict: { decision: 'approve', validatedCodeFixIds: [deletionPriors[0].id] },
   }) };
   assert.equal((await mirror.carry({ ...sameHead, head_sha: followup }, rollbackPrior, pr)).carried_forward_from, followup);
-  const stillAbsent = await mirror.carry(afterClean, rollbackPrior, pr);
+  // Isolate legacy deletion evidence from the separate verified-score base guard.
+  const legacyDeletion = JSON.parse(rollbackPrior.result_json);
+  delete legacyDeletion.verdict.validatedCodeFixIds;
+  const legacyDeletionPrior = { ...rollbackPrior, result_json: JSON.stringify(legacyDeletion) };
+  const stillAbsent = await mirror.carry(afterClean, legacyDeletionPrior, pr);
   assert.equal(stillAbsent.carried_forward_from, followup);
 
   const rollbackHead = { ...sameHead, head_sha: followup };
@@ -572,8 +576,8 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   const restored = { ...sameHead, head_sha: restoredHead };
   assert.equal((await mirror.carry(restored, deltaPrior, pr)).base_sha, restoredBase,
     'the normalized patch alone still permits carry');
-  assert.equal(await mirror.carry(restored, rollbackPrior, pr), null);
-  const carriedRollback = { ...rollbackPrior, head_sha: mergedHead, base_sha: equivalentBase,
+  assert.equal(await mirror.carry(restored, legacyDeletionPrior, pr), null);
+  const carriedRollback = { ...legacyDeletionPrior, head_sha: mergedHead, base_sha: equivalentBase,
     result_json: JSON.stringify(stillAbsent) };
   assert.equal(await mirror.carry(restored, carriedRollback, pr), null, 'carrying once does not discard the deletion dependency');
   assert.equal(await mirror.carry(restored, freshPrior, pr), null, 'a clean legacy receipt cannot hide an older rollback');
@@ -622,9 +626,10 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   for (const mention of ['`review/original/F1.txt`', '[original file](<review/original/F1.txt>)']) {
     await t.test(`accepted ${mention} blocks carry only after restoration`, async (t) => {
       const { settlement, clean } = await checkStructuredSettlement(t, { reason: `Removed ${mention}; see feature.txt:1.` });
-      assert.equal((await mirror.carry(afterClean, settlement, pr)).carried_forward_from, followup);
-      assert.equal(await mirror.carry(restored, settlement, pr), null);
-      assert.equal(await mirror.carry(restored, clean(), pr), null);
+      assert.equal((await mirror.carry(rollbackHead, settlement, pr))?.base_sha, base);
+      const refreshed = clean();
+      assert.equal((await mirror.carry(afterClean, refreshed, pr))?.carried_forward_from, followup);
+      assert.equal(await mirror.carry(restored, refreshed, pr), null);
     });
   }
   await t.test('rejected original citation and accepted ordinary fix do not seed rollback history', async (t) => {
@@ -647,7 +652,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     const head = rebaseFollowup('directory-pr-rebase', directoryBase);
     const directory = { ...sameHead, head_sha: head };
     assert.equal((await mirror.carry(directory, deltaPrior, pr))?.base_sha, directoryBase);
-    assert.equal(await mirror.carry(directory, rollbackPrior, pr), null,
+    assert.equal(await mirror.carry(directory, legacyDeletionPrior, pr), null,
       'a directory can bring back the entry point even when the file is absent');
     const nestedRollback = { ...deltaPrior, result_json: JSON.stringify({
       ...JSON.parse(deltaPrior.result_json), rollback_removed_paths: ['entry.js', 'entry.js/old.js'],
@@ -675,7 +680,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     }
 
     const metadata = await prepareSettlement(directory, 'directory-rollback');
-    const { settlement } = await checkStructuredSettlement(t, { metadata, head,
+    const { clean } = await checkStructuredSettlement(t, { metadata, head,
       reason: `Removed the original entry point at ${originPath}:1.` });
     git('switch', '-qc', 'restore-after-directory', directoryBase);
     await rm(join(source, 'pr-only.txt'), { recursive: true });
@@ -685,7 +690,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
     const successor = { ...sameHead, head_sha: rebaseFollowup('restore-pr-rebase', restoredAfterDirectoryBase) };
     assert.equal((await mirror.carry(successor, deltaPrior, pr))?.base_sha, restoredAfterDirectoryBase,
       'the normalized patch permits reuse absent a recorded dependency');
-    assert.equal(await mirror.carry(successor, settlement, pr), null);
+    assert.equal(await mirror.carry(successor, clean(), pr), null);
     git('update-ref', 'refs/heads/main', equivalentBase);
   });
   await t.test('unknown original evidence cannot close a blocker, unlike proven absence', async (t) => {
@@ -711,9 +716,9 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
       assert.deepEqual(receipt.rollback_removed_paths, [], run_id);
       if (unknown) {
         assert.match(finding.resolution_reason, /original source could not be verified/u, run_id);
-        assert.equal(await mirror.carry(afterClean, settlement, pr), null, run_id);
+        assert.equal(await mirror.carry(rollbackHead, settlement, pr), null, run_id);
       } else {
-        assert.equal((await mirror.carry(afterClean, settlement, pr))?.base_sha, equivalentBase, run_id);
+        assert.equal((await mirror.carry(rollbackHead, settlement, pr))?.base_sha, base, run_id);
       }
     }
   });
@@ -824,7 +829,7 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
   git('update-ref', 'refs/heads/main', auxiliaryBase);
   const auxiliaryHead = rebaseFollowup('auxiliary-pr-rebase', auxiliaryBase);
   const auxiliary = { ...sameHead, head_sha: auxiliaryHead };
-  assert.equal((await mirror.carry(auxiliary, rollbackPrior, pr)).base_sha, auxiliaryBase,
+  assert.equal((await mirror.carry(auxiliary, legacyDeletionPrior, pr)).base_sha, auxiliaryBase,
     'the original citation does not name the restored auxiliary file');
   assert.equal(await mirror.carry(auxiliary, nextClean, pr), null, 'restoring only a saved path requires a fresh review');
   git('update-ref', 'refs/heads/main', restoredBase);
