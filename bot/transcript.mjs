@@ -435,8 +435,8 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     const shown = [];
     for (const { path, displayed, rawSourceLines } of reads) {
       if (!displayed || readTarget(path) !== target) continue;
-      // A whole-file raw row map can include a sentinel after the final LF.
-      const limit = path === `${target}:raw` ? rawSourceLines ?? Infinity : Infinity;
+      // Raw reads to EOF can display a sentinel after the final LF.
+      const limit = rawSourceLines ?? Infinity;
       for (const range of displayed) {
         const [first, last] = range;
         if (first <= limit) shown.push(last <= limit ? range : [first, limit]);

@@ -422,7 +422,7 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
   const base = `review/base/${file}`;
   const other = 'review/head/.omp/skills/fleet/references/review-and-publication.md';
   const check = ({ cite = file, lines = '3-6', path = head, rows = [1, 2, 3, 4, 5, 6, 7], raw = false, meta,
-    totalLines = 7, preview,
+    totalLines = 7, preview, extraEntries = [],
     text = 'Use the local review guard only after an accepted session.\nCheck CI.\nObtain Main GO.\nDo not use the guard for exempt PRs.',
     ...args } = {}) => {
     const finding = { id: 'F1', severity: 'blocking', category: 'contract', file, line: 3,
@@ -437,17 +437,33 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
     }, { result: { ...report, findings: [finding] } })), {
       priorFindings: [{ id: 'F1', severity: 'blocking' }],
       inspectionTargets: { [file]: [head], other: [other] },
-      exportedEntries: ['review/diff.patch', head, base, other],
+      exportedEntries: ['review/diff.patch', head, base, other, ...extraEntries],
     });
   };
   assert.deepEqual(check().reasons, []);
   const rawRead = { cite: head, path: `${head}:3-6:raw`, rows: [3, 4, 5, 6], raw: true };
   assert.deepEqual(check(rawRead).reasons, []);
   assert.deepEqual(check({ ...rawRead, text: 'Check CI.\nObtain Main GO.\nUse the guard here.\n' }).reasons, []);
-  const wholeRawRead = { cite: head, path: `${head}:raw`, raw: true, rows: [1, 2, 3], totalLines: 2,
-    text: 'Use the local review guard only after an accepted session.\n\n' };
-  assert.deepEqual(check({ ...wholeRawRead, lines: '2' }).reasons, [], 'last source line is blank but real');
-  assert.deepEqual(check({ ...wholeRawRead, lines: '3' }).reasons, ['prior_findings_incomplete'], 'past EOF');
+  // Pinned OMP reads the same LF-terminated file with and without a display-only EOF row.
+  const source = 'first\nsecond\n\n';
+  for (const [suffix, text, rows] of [
+    [':raw', source, [1, 2, 3, 4]],
+    [':1-:raw', source, [1, 2, 3, 4]],
+    [':raw:2-', 'second\n\n', [2, 3, 4]],
+    [':2..:raw', 'second\n\n', [2, 3, 4]],
+    [':-2:raw', 'second\n', [2, 3]],
+    [':raw:-2', 'second\n', [2, 3]],
+    [':2-3:raw', 'second\n', [2, 3]],
+  ]) {
+    const read = { cite: head, path: `${head}${suffix}`, raw: true, text, rows, totalLines: 3 };
+    assert.deepEqual(check({ ...read, lines: '3' }).reasons, [], `${suffix}: last real blank line`);
+    assert.deepEqual(check({ ...read, lines: '4' }).reasons, ['prior_findings_incomplete'], `${suffix}: past EOF`);
+  }
+  const literal = `${head}:2-`;
+  const literalRead = { path: `${literal}:raw`, raw: true, text: source, rows: [1, 2, 3, 4],
+    totalLines: 3, extraEntries: [literal], lines: '3' };
+  assert.deepEqual(check({ ...literalRead, cite: literal }).reasons, []);
+  assert.ok(check({ ...literalRead, cite: head }).reasons.includes('prior_findings_incomplete'));
   for (const input of [{ rows: [] }, { rows: [1, 2, 3, null, null, 6, 7] }, { rows: [1, 2, 3, 4, 5] },
     { path: other }, { path: base }, { rev: 'HEAD' }, { cite: head, path: other },
     { ...rawRead, preview: 'A preview of the source.\n\n[File not scanned to EOF]' },
