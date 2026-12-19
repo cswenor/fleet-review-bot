@@ -545,6 +545,10 @@ export class Store {
       WHERE pr=? AND head_sha=? AND started_at>? AND ${PUBLISHED_FRESH_REVIEW} LIMIT 1`,
     pr, head, startedAfter));
   }
+  countPublishedReviewHeads(pr) {
+    return this.get(`SELECT COUNT(DISTINCT head_sha) AS rounds FROM reviews
+      WHERE pr=? AND ${PUBLISHED_FRESH_REVIEW}`, pr).rounds;
+  }
   hasReachedReviewCap(pr) {
     // Replayed attempts and carried or partially published results add no round.
     return Boolean(this.get(`SELECT 1 FROM reviews WHERE pr=? AND ${PUBLISHED_FRESH_REVIEW}

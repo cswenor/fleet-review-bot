@@ -16,7 +16,7 @@ function fixture() {
     paginate: async () => [{ id: 30, body: '<!-- codex-review finding F1 -->' }] };
   const updates = [];
   const store = { update: (id, values) => ({ id, ...values }), run: (...args) => updates.push(args),
-    get: () => ({ previous: 0 }), findings: () => [], blockerDescription: () => undefined };
+    countPublishedReviewHeads: () => 0, findings: () => [], blockerDescription: () => undefined };
   const publisher = new Publisher({ github, store, secrets: ['fixture-gateway-token'], now: () => 0 });
   const review = { repo: github.repo, pr: 1, head_sha: head, base_sha: 'b'.repeat(40), policy: { source: 'main@' + head },
     priorFindingIds: [], findings: [finding], suggestions: [], result: { pass: true, reasons: [], evidence: { servedModel: 'openai-codex/gpt-6.2-sol', thinkingLevel: 'medium' } } };
@@ -52,9 +52,10 @@ function churnFixture(t) {
   const paginate = f.publisher.github.paginate;
   f.publisher.github.paginate = (path) => { f.reads.push(path); return paginate(path); };
   f.save = (sha, { pr = 1, pass = true, carried = false,
-    status = 'completed', postedReviewId } = {}) => {
-    store.run('INSERT INTO reviews (pr,head_sha,status,result_json) VALUES (?,?,?,?)',
-      pr, sha, status, JSON.stringify({ result: { pass }, postedReviewId,
+    status = 'completed', publication_state = 'completed', postedReviewId } = {}) => {
+    store.run(`INSERT INTO reviews (pr,head_sha,status,base_ref,check_run_id,result_json)
+      VALUES (?,?,?,'main',10,?)`,
+      pr, sha, status, JSON.stringify({ result: { pass }, publication_state, postedReviewId, verdict: { decision: 'approve' },
         ...(carried && { carried_forward_from: head }) }));
   };
   f.publish = async () => {
@@ -75,10 +76,11 @@ test('only four distinct source-reviewed PR heads trigger the round advisory', a
   f.save('first');
   f.save('second');
   f.save('second');
+  f.save('third');
   f.save('different-pr', { pr: 2 });
   f.save('failed', { pass: false });
   f.save('carried', { carried: true });
-  f.save(head);
+  f.save(head, { status: 'publishing', publication_state: 'review_posted', postedReviewId: 20 });
   const quiet = await f.publish();
   assert.equal(quiet.marker, null);
   assert.equal(quiet.conclusion, 'success');
@@ -86,7 +88,7 @@ test('only four distinct source-reviewed PR heads trigger the round advisory', a
 
   f.bodies.length = 0;
   delete f.review.postedReviewId;
-  f.save('third');
+  f.save(head);
   const divergent = await f.publish();
   assert.deepEqual(divergent.marker, { rounds: 4, signals: ['rounds'] });
   assert.equal(divergent.post.body.body.slice(0, divergent.post.body.body.lastIndexOf('\n')), quiet.post.body.body);
@@ -99,16 +101,13 @@ test('only four distinct source-reviewed PR heads trigger the round advisory', a
   assert.deepEqual(f.reads, quietReads, 'markers must not add GitHub reads or writes');
 });
 
-test('a cancelled review with a durable COMMENT receipt still counts as a reviewed head', async (t) => {
+test('a cancelled review with a durable COMMENT receipt does not count as a reviewed head', async (t) => {
   const f = churnFixture(t);
   f.review.findings = [finding];
-  f.save('unpublished', { status: 'cancelled' });
-  f.save('first', { status: 'cancelled', postedReviewId: 20 });
-  f.save('second');
-  f.save('third');
+  for (const sha of ['first', 'second', 'third']) f.save(sha);
+  f.save('cancelled', { status: 'cancelled', publication_state: 'review_posted', postedReviewId: 20 });
   const { marker } = await f.publish();
-  assert.equal(marker.rounds, 4);
-  assert.deepEqual(marker.signals, ['rounds']);
+  assert.equal(marker, null);
 });
 
 test('a qualifying marker is omitted rather than truncating findings', async (t) => {
@@ -117,7 +116,7 @@ test('a qualifying marker is omitted rather than truncating findings', async (t)
   const quiet = await f.publish();
   f.bodies.length = 0;
   delete f.review.postedReviewId;
-  for (const sha of ['first', 'second', 'third']) f.save(sha);
+  for (const sha of ['first', 'second', 'third', 'fourth']) f.save(sha);
   const divergent = await f.publish();
   assert.equal(divergent.marker, null);
   assert.equal(divergent.post.body.body, quiet.post.body.body);
@@ -140,7 +139,7 @@ test('neutralizing quoted marker syntax preserves the existing findings body bud
 
 test('a clean divergent review adds no PR comment, receipt lookup or check output', async (t) => {
   const f = churnFixture(t);
-  for (const sha of ['first', 'second', 'third']) f.save(sha);
+  for (const sha of ['first', 'second', 'third', 'fourth']) f.save(sha);
   const { conclusion, post } = await f.publish();
   assert.equal(conclusion, 'success');
   assert.equal(post, undefined);
