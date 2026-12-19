@@ -529,7 +529,7 @@ export class Store {
       const { accepted, blockers } = this.#priorSettlements(review, row.pr);
       // Publication can still be superseded after the verdict checkpoint.
       // Settle blockers only with the finally guarded completion.
-      const removed = [];
+      const removed = new Set();
       if (accepted.length) {
         this.saveFindings(current, accepted.filter(({ disposition }) => disposition !== 'withdrawn'));
         const baselines = new Set(review.result.baselineIds);
@@ -545,18 +545,18 @@ export class Store {
             this.run('UPDATE findings SET baseline_settled=1 WHERE pr=? AND finding_id=?', row.pr, id);
           } else if (status === 'resolved') {
             if (review.originalArtifactIds?.includes(id)) {
-              removed.push(review.priorFindings?.find((prior) => prior.id === id)?.blocker_origin?.file);
+              removed.add(review.priorFindings?.find((prior) => prior.id === id)?.blocker_origin?.file);
             }
             const basePath = review.baseDeletionPaths?.[id];
             if (basePath && basePath === blockers.get(id)?.file && review.verdict?.validatedCodeFixIds?.includes(id)) {
-              removed.push(basePath);
+              removed.add(basePath);
             }
           }
         }
       }
       // Commit the backfill with completion so failed attempts cannot mark a PR as seeded.
-      review.rollback_removed_paths = removed.length
-        ? this.#rollbackHistory(row.pr, review, { rollback_removed_paths: removed })
+      review.rollback_removed_paths = removed.size
+        ? this.#rollbackHistory(row.pr, review, { rollback_removed_paths: [...removed] })
         : this.#rollbackHistory(row.pr, review);
       review.rollback_history_seeded = true;
       delete review.withdrawalEvidence;
