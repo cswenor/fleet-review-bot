@@ -711,6 +711,68 @@ for (const sharedHead of [false, true]) {
   });
 }
 
+test('a delayed draft push cannot cancel the ready review, but a live draft push still cancels it', async t => {
+  const f = await fastCiFixture(t, []);
+  const [pr] = f.prs;
+  const markers = [];
+  const request = f.github.request;
+  f.github.request = async (method, path, body) => {
+    if (method === 'POST' && path.endsWith('/check-runs')) {
+      markers.push(body.head_sha);
+      return { id: 700 };
+    }
+    return request(method, path);
+  };
+  const paginate = f.github.paginate;
+  f.github.paginate = async (path, ...args) =>
+    path.includes('/check-runs?check_name=codex-review&app_id=') ? [] : paginate(path, ...args);
+  const publisher = new Publisher({ github: f.github, store: f.store });
+  f.scheduler.publisher.draft = publisher.draft.bind(publisher);
+  const secret = 'fixture-draft-push-secret';
+  const server = createWebhookServer({ store: f.store, scheduler: f.scheduler, secret, now: f.scheduler.now });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const send = async (id, action, pull) => {
+    const body = JSON.stringify({ action, repository: { full_name: f.github.repo }, pull_request: pull });
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+      headers: { 'x-github-event': 'pull_request', 'x-github-delivery': id,
+        'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
+    assert.equal(response.status, 202);
+  };
+
+  const stale = { ...pr, draft: true, head: { ...pr.head, sha: sha('a') } };
+  await send('ready', 'ready_for_review', pr);
+  await f.scheduler.operations;
+  f.setNow(f.scheduler.now() + 20000);
+  await f.scheduler.executionPump();
+  const review = f.store.active(pr.number);
+  assert.equal(review.status, 'running');
+
+  const release = Promise.withResolvers();
+  f.scheduler.serialize(() => release.promise);
+  try {
+    await send('stale-draft-push', 'synchronize', stale);
+    assert.equal(await f.scheduler.publicationFence(review), true);
+  } finally {
+    release.resolve();
+    await f.scheduler.operations;
+  }
+  assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='stale-draft-push'").state, 'processed');
+  assert.equal(f.store.review(review.id).status, 'running');
+  assert.deepEqual(markers, []);
+  assert.equal(f.calls.some(([method]) => method === 'DELETE'), false);
+
+  pr.draft = true;
+  pr.head.sha = sha('e');
+  await send('live-draft-push', 'synchronize', pr);
+  await f.scheduler.operations;
+  assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='live-draft-push'").state, 'processed');
+  assert.equal(f.store.review(review.id).status, 'cancelled');
+  assert.equal(f.store.review(review.id).reason, 'draft');
+  assert.ok(f.calls.some(([method, path]) => method === 'DELETE' && path.endsWith(`/runs/${review.run_id}`)));
+  assert.deepEqual(markers, [pr.head.sha]);
+});
+
 for (const state of ['ready', 'draft', 'unavailable']) {
   test(`draft conversion keeps the scheduled review only when GitHub confirms ready (${state})`, async t => {
     const f = await fastCiFixture(t);

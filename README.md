@@ -458,11 +458,6 @@ wait for a passing result before merging. If the stale approval must no longer
 count in the meantime, have a maintainer with review dismissal permission
 dismiss it on GitHub.
 
-**Known limitation (TASK-293):** A delayed `synchronize` webhook from when a PR
-was a draft can interrupt runner preparation or cancel an accepted rereview
-even after the PR is ready. If that happens, comment `/rereview` again once
-the PR is ready and wait for the new result.
-
 **Known limitation (TASK-294):** A pending draft conversion can cancel a
 review at a publication checkpoint before the bot reads the PR's current
 state, even if the PR is already ready. Comment `/rereview` again once the PR

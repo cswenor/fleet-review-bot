@@ -245,13 +245,13 @@ export class Scheduler {
     if (all) this.ciDisplay.clear();
     if (operation.head_sha) this.ciDisplay.delete(operation.head_sha);
     if (['enqueue', 'reuseVerdict', 'commentRereview'].includes(operation.type)) this.pendingEnqueues.add(operation);
-    // Synchronize may arrive out of order. It can replace a different
-    // review only after the serialized handler confirms its live head.
-    if (operation.pr === undefined || operation.reason === 'synchronize') return null;
+    // A delayed push (including one carrying draft status) must not fence
+    // a review before the serialized handler checks the live PR.
+    if (operation.pr === undefined || operation.reason === 'synchronize' || operation.type === 'markDraft') return null;
     const row = this.store.active(operation.pr) ?? this.store.latest(operation.pr);
-    if (!row || !(operation.type === 'cancel' || operation.type === 'markDraft'
+    if (!row || !(operation.type === 'cancel'
       || (operation.type === 'enqueue' && (operation.head_sha !== row.head_sha || operation.reason === 'rerequested')))) return null;
-    this.pendingCancels.set(row.id, operation.type === 'enqueue' ? 'superseded' : operation.type === 'markDraft' ? 'draft' : operation.reason);
+    this.pendingCancels.set(row.id, operation.type === 'enqueue' ? 'superseded' : operation.reason);
     return row.id;
   }
   handle(operation) {
@@ -440,11 +440,16 @@ export class Scheduler {
       return this.cancel(operation.pr, operation.reason);
     }
     if (operation.type === 'markDraft') {
+      const isCurrentDraft = async () => {
+        const pr = await this.#readReviewPr(operation.pr);
+        return pr.state === 'open' && pr.base?.ref === 'main'
+          && pr.draft === true && pr.head?.sha === operation.head_sha;
+      };
+      if (!await isCurrentDraft()) return;
       await this.cancel(operation.pr, 'draft');
       try {
         return await this.publisher.draft(operation.pr, operation.head_sha, async () => {
-          const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
-          if (pr.base?.ref !== 'main' || pr.state !== 'open' || !pr.draft || pr.head.sha !== operation.head_sha) throw new Error('publication_cancelled');
+          if (!await isCurrentDraft()) throw new Error('publication_cancelled');
         });
       } catch (error) { if (error.message !== 'publication_cancelled') throw error; }
     }

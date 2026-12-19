@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.31
+
+- A delayed draft push no longer cancels a review after the PR is ready. The bot checks the live PR head and draft state before cancelling (Fleet TASK-553).
+
 ## 0.2.30
 
 - A prior finding can be resolved by citing lines the reviewer read in a head-only export, such as a vendored `.omp` runbook absent from the review checkout (Fleet TASK-623).
