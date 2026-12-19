@@ -1324,19 +1324,33 @@ test('a failed drain read revokes an old ACK without granting new selection or e
   assert.equal(f.scheduler.mergeDrain.acknowledged, false);
   assert.equal(f.scheduler.mergeDrain.error, 'unavailable');
 });
-test('three synchronize events collapse into newest debounced head', async (t) => {
+test('three synchronize webhooks start only the newest head, 20 seconds after the last push', async (t) => {
   const f = await fixture(t);
-  const pr = await f.github.request();
+  const pr = { ...await f.github.request(), number: 1 };
   f.github.request = async () => pr;
-  for (const [index, letter] of ['a', 'b', 'c'].entries()) {
+  const secret = 'fixture-burst-secret';
+  const server = createWebhookServer({ store: f.store, scheduler: f.scheduler, secret, now: f.scheduler.now });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  for (const [offset, letter] of [[0, 'a'], [10_000, 'b'], [19_000, 'c']]) {
+    f.setNow(1_000_000 + offset);
     pr.head.sha = sha(letter);
-    await f.scheduler.handle({ type: 'enqueue', pr: 1, head_sha: pr.head.sha,
-      due: 1060000 + index * 1000, reason: 'synchronize' });
+    const body = JSON.stringify({ action: 'synchronize', repository: { full_name: f.github.repo }, pull_request: pr });
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+      headers: { 'x-github-event': 'pull_request', 'x-github-delivery': `burst-${letter}`,
+        'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
+    assert.equal(response.status, 202);
+    await f.scheduler.operations;
   }
+
   assert.equal(f.store.counts().queued, 1);
+  f.setNow(1_038_999);
+  await f.scheduler.executionPump();
+  assert.equal(f.calls.filter(([method]) => method === 'POST').length, 0);
+  f.setNow(1_039_000);
+  await f.scheduler.executionPump();
   assert.equal(f.store.active(1).head_sha, sha('c'));
-  assert.equal(f.store.active(1).due_at, 1062000);
-  f.setNow(1062000); await f.scheduler.tick();
   assert.equal(f.store.counts().running, 1);
   assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
 });

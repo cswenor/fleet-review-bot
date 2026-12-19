@@ -14,7 +14,7 @@ test('HMAC accepts exact bytes and rejects missing, malformed and mismatched sig
 });
 test('PR actions debounce, skip drafts, cancel and reuse exact-head completion', () => {
   for (const action of ['opened', 'reopened', 'synchronize', 'ready_for_review']) {
-    assert.deepEqual(routeEvent('pull_request', payload(action), { now: 10 }), [{ type: 'enqueue', pr: 7, head_sha: sha, base_ref: 'main', due: 60010, reason: action }]);
+    assert.deepEqual(routeEvent('pull_request', payload(action), { now: 10 }), [{ type: 'enqueue', pr: 7, head_sha: sha, base_ref: 'main', due: 20010, reason: action }]);
     assert.equal(routeEvent('pull_request', payload(action, true))[0].type, 'markDraft');
   }
   assert.equal(routeEvent('pull_request', payload('ready_for_review'), { completed: true })[0].type, 'reuseVerdict');
