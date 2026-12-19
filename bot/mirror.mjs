@@ -194,6 +194,12 @@ export class Mirror {
     };
   }
 
+  async #cappedSeverityStillCurrent(prior, mainSha) {
+    if (!prior.verdict.cappedSeverityAdjudicated) return true;
+    const thresholds = await this.thresholds(mainSha);
+    return thresholds.block === prior.verdict.thresholds.block && thresholds.calibratedModel === prior.verdict.model;
+  }
+
   async #removedSourcesStayRemoved(prior, headSha, git) {
     const removed = rollbackRemovedPaths(prior);
     return removed !== null && (!removed.length
@@ -239,7 +245,7 @@ export class Mirror {
       }
       if (!proven) return null;
       const policy = await this.policyReceipt(mainSha);
-      if (!sameReviewPolicy(policy, prior.policy)) return null;
+      if (!sameReviewPolicy(policy, prior.policy) || !await this.#cappedSeverityStillCurrent(prior, mainSha)) return null;
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
       if (settledBaseline && baseSha !== previous.base_sha) return null;
       const commits = (await this.git('log', '--reverse', '--format=%H%x00%s', `${baseSha}..${row.head_sha}`)).trimEnd()
@@ -346,7 +352,8 @@ export class Mirror {
       const baselineReview = (allowDelta || allowConflictDelta) && previous?.status === 'completed'
         && previous.head_sha !== row.head_sha && (!settledBaseline || baseSha === previous.base_sha)
         ? this.#matchingPrior(row, previous, pr) : null;
-      const samePolicy = baselineReview && sameReviewPolicy(policy, baselineReview.policy);
+      const samePolicy = baselineReview && sameReviewPolicy(policy, baselineReview.policy)
+        && await this.#cappedSeverityStillCurrent(baselineReview, mainSha);
       const conflictDelta = allowConflictDelta && samePolicy && baseSha !== previous.base_sha
         ? await this.#conflictDelta(row, previous, baselineReview, mainSha, baseSha) : null;
       const deltaBase = conflictDelta || (allowDelta && samePolicy && !baselineReview.carried_forward_from)

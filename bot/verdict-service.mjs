@@ -103,21 +103,24 @@ export class VerdictService {
       // OMP 18.8.7 rejects pinned judge IDs. Use hosted TypeSafe without an alias
       // fallback; its credential remains in this trusted web process only.
       const response = await this.judgeImpl({ gatewayUrl: 'https://api.typesafe.ai', token: this.judgeToken, body, fetchImpl: this.fetchImpl });
+      let incompleteCappedSeverity = false;
       if (cappedP1s.length) {
-        const criticality = (index) => response.answers?.[criticalQuestion(index)]?.noul;
-        if (cappedP1s.some((index) => {
-          const value = criticality(index);
-          return !Number.isFinite(value) || value < 0 || value > 1;
-        })) {
-          throw new Error('Invalid verdict for capped findings');
-        }
-        settleCappedP1s(review, (index) => response.model === thresholds.calibratedModel && criticality(index) >= thresholds.block);
+        settleCappedP1s(review, (index) => {
+          const value = response.answers?.[criticalQuestion(index)]?.noul;
+          if (!Number.isFinite(value) || value < 0 || value > 1) {
+            incompleteCappedSeverity = true;
+            return false;
+          }
+          return response.model === thresholds.calibratedModel && value >= thresholds.block;
+        });
       }
-      return { ...response, request_ids: [response.requestId], thresholds,
-        ...score(review, response, thresholds, inputs, {
-          eligibleFixIds, policy: Object.keys(evidence.policyChanges),
-          baselines: evidence.trustedPolicy ? baselineIds : [],
-        }) };
+      const verdict = score(review, response, thresholds, inputs, {
+        eligibleFixIds, policy: Object.keys(evidence.policyChanges),
+        baselines: evidence.trustedPolicy ? baselineIds : [],
+      });
+      return { ...response, request_ids: [response.requestId], thresholds, ...verdict,
+        ...(cappedP1s.length && { cappedSeverityAdjudicated: true }),
+        ...(incompleteCappedSeverity && { decision: verdict.decision === 'block' ? 'block' : 'ambiguous', reason: 'verdict_unavailable' }) };
     } catch (error) {
       // Provider/configuration errors are evidence of no verdict, not permission to approve.
       if (cappedP1s.length) settleCappedP1s(review);

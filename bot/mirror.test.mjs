@@ -26,6 +26,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     ['legacy full', 'failure'], ['legacy delta', 'failure'], ['capped advisory', 'success'],
     ['capped P0', 'failure'], ['capped prior blocker', 'failure'],
     ['capped judge-confirmed P0', 'failure'], ['capped missing severity answer', 'neutral'],
+    ['capped partial severity response', 'failure'],
   ]) await t.test(kind, async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'calibration-'));
     const store = new Store(':memory:');
@@ -56,7 +57,8 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     const capped = kind.startsWith('capped');
     const priorBlocker = kind === 'capped prior blocker';
     const newP0 = kind === 'capped P0';
-    const confirmedP0 = kind === 'capped judge-confirmed P0';
+    const partial = kind === 'capped partial severity response';
+    const confirmedP0 = kind === 'capped judge-confirmed P0' || partial;
     const cappedClaim = { ...finding, confidence: 'high', category: 'data_integrity', priority: 'P1',
       title: 'Retry deletes accepted records', scenario: 'Retry deletes committed records that were acknowledged to the client.',
       counterargument_checked: 'The transaction commits the deletes before replay can reconstruct those records.' };
@@ -155,7 +157,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
           assert.equal(body.state.trusted_policy, policy);
           assert.deepEqual(Object.keys(body.questions).filter((key) => key.startsWith('capped_p0_')),
             confirmedP0 ? ['capped_p0_0', 'capped_p0_2'] : ['capped_p0_0']);
-          if (kind !== 'capped missing severity answer') answers.capped_p0_0 = { noul: thresholds.block - 0.01 };
+          if (!partial && kind !== 'capped missing severity answer') answers.capped_p0_0 = { noul: thresholds.block - 0.01 };
           if (confirmedP0) answers.capped_p0_2 = { noul: thresholds.block };
         }
         const blocking = expected === 'failure' ? 0 : 1;
@@ -164,7 +166,11 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
             most_severe: { probabilities: { blocking, non_blocking: 1 - blocking, none: 0 } } } };
       } });
     review.verdict = await verdict.evaluate(review);
-    if (kind === 'real blocker' || legacy) assert.equal(review.verdict.decision, 'block');
+    if (kind === 'real blocker' || legacy || confirmedP0) assert.equal(review.verdict.decision, 'block');
+    if (partial || kind === 'capped missing severity answer') {
+      assert.equal(review.verdict.reason, 'verdict_unavailable');
+      assert.deepEqual(review.verdict.request_ids, ['fixture']);
+    }
     store.recordVerdict(row, review);
     const publisher = new Publisher({ github, store });
     const conclusion = await publisher.completed(row, review, review.diff);
@@ -1126,7 +1132,7 @@ test('carry requires reviewer evidence matching the current instance model and e
 });
 
 test('real clean rebase carry binds the trusted policy, reviewer route, revision and PR context', async (t) => {
-  for (const change of ['unrelated', 'policy', 'config', 'overlay', 'missing-overlay']) {
+  for (const change of ['unrelated', 'policy', 'config', 'overlay', 'missing-overlay', 'capped-threshold']) {
     const root = await mkdtemp(join(tmpdir(), 'carry-policy-'));
     t.after(() => rm(root, { recursive: true, force: true }));
     const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8',
@@ -1137,6 +1143,9 @@ test('real clean rebase carry binds the trusted policy, reviewer route, revision
     await writeFile(join(root, '.github/review-policy.md'), 'Review criteria\n');
     await writeFile(join(root, '.omp/config.yml'), 'modelRoles:\n  review: openai-codex/gpt-6.2-sol:medium\n');
     await writeFile(join(root, '.omp/unadvised-review.yml'), 'modelFallback: false\n');
+    await mkdir(join(root, 'bot'));
+    const thresholdsPath = join(root, 'bot/verdict-thresholds.json');
+    await writeFile(thresholdsPath, JSON.stringify(thresholds));
     git('add', '.'); git('commit', '-qm', 'Initial policy');
     const priorBase = git('rev-parse', 'HEAD');
     const mirror = new Mirror({ github: {}, stateRoot: root });
@@ -1151,16 +1160,18 @@ test('real clean rebase carry binds the trusted policy, reviewer route, revision
     else if (change === 'overlay') await writeFile(join(root, '.omp/unadvised-review.yml'), 'modelFallback: false\ninstructions: Stricter\n');
     else if (change === 'missing-overlay') await rm(join(root, '.omp/unadvised-review.yml'));
     else if (change === 'policy') await writeFile(join(root, '.github/review-policy.md'), 'Updated main review criteria\n');
+    else if (change === 'capped-threshold') await writeFile(thresholdsPath, JSON.stringify({ ...thresholds, block: 0.45 }));
     else await writeFile(join(root, 'README.md'), 'Unrelated main change\n');
     git('add', '-A'); git('commit', '-qm', 'Update trusted main');
     git('switch', '-q', 'feature'); git('rebase', 'main');
     const current = git('rev-parse', 'HEAD'); git('update-ref', 'refs/pull/1/head', current);
-    const pr = { title: 'Feature', body: 'Contract' };
-    const prior = { base_ref: 'main', head_sha: priorHead, base_sha: priorBase, bot_revision: 'revision', result_json: JSON.stringify({
+    const pr = { title: 'Feature', body: 'Contract', base: { ref: 'main' } };
+    const prior = { status: 'completed', base_ref: 'main', head_sha: priorHead, base_sha: priorBase, bot_revision: 'revision', result_json: JSON.stringify({
       policy, pr_context_sha256: prContextDigest(pr),
       review_route: { model: mirror.reviewModel, thinking: mirror.reviewRound1Thinking, scope: 'full' },
       result: { pass: true, evidence: { servedModel: mirror.reviewModel, thinkingLevel: mirror.reviewRound1Thinking } },
-      verdict: { decision: 'approve' }, reportText: 'No findings.' }) };
+      verdict: { decision: 'approve', model: thresholds.model, thresholds, cappedSeverityAdjudicated: true },
+      reportText: 'No blockers.' }) };
     const row = { pr: 1, head_sha: current, base_ref: 'main', bot_revision: prior.bot_revision };
     const carried = mirror.carry(row, prior, pr);
     if (change === 'missing-overlay') await assert.rejects(carried, /policy_unavailable/u);
@@ -1180,5 +1191,11 @@ test('real clean rebase carry binds the trusted policy, reviewer route, revision
       assert.equal(await mirror.carry(row, prior, pr), null);
     }
     else assert.equal(await carried, null, change);
+    if (change === 'capped-threshold') {
+      mirror.workRoot = join(root, 'work');
+      mirror.closure = async () => [];
+      const prepared = await mirror.prepare({ ...row, run_id: 'changed-cap-threshold' }, pr, [], prior, null, null, true);
+      assert.equal(prepared.review_route.scope, 'full');
+    }
   }
 });
