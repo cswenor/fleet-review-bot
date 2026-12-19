@@ -5488,13 +5488,56 @@ test('explicit commands are not capped on the same head after attempts fail', as
   }
   assert.deepEqual(c.outcomes, Array(5).fill('queued'));
 });
-test('a running review that already saw the comment covers it; a later comment replaces it', async (t) => {
+for (const [outcome, classification] of [
+  ['published', { pass: true }],
+  ['failed to run', null],
+  ['failed evidence', { pass: false, reasons: ['no_source_inspection'] }],
+  ['provider refusal', { pass: false, reasons: ['provider_refused'] }],
+  ['timeout', { pass: false, reasons: ['max_time'] }],
+  ['cancelled', null],
+]) {
+  for (const delayed of [false, true]) {
+    test(`/rereview after ${outcome} ${delayed ? '(delivery arrived during the review)' : ''}`, async (t) => {
+      const f = await fixture(t), c = commentFixture(f);
+      const review = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });
+      const running = f.store.update(review.id, { status: 'running', started_at: 1000000 });
+      const report = { result: classification, findings: [], priorFindingIds: [], diff: '' };
+      if (classification && !classification.pass) f.store.publicationIntent(running, report);
+      f.scheduler.publisher.completed = async () => 'failure'; // A non-green check can still carry a substantive review.
+      const finish = async () => {
+        if (outcome === 'cancelled') await f.scheduler.cancel(1, 'superseded');
+        else if (!classification) await f.scheduler.fail(running, 'workspace_export_failed');
+        else {
+          f.store.publicationIntent(running, report);
+          await f.scheduler.publishNow(f.store.review(review.id), report);
+        }
+      };
+      if (!delayed) await finish();
+      const delivery = () => f.store.get("SELECT state, attempts FROM deliveries WHERE id='comment-1'");
+      f.store.receiveDelivery('comment-1', 'issue_comment', minimalPayload({ action: 'created',
+        repository: { full_name: f.github.repo }, issue: { number: 1, pull_request: true },
+        comment: { id: 901, created_at: new Date(900000).toISOString(),
+          body: '/rereview', user: { id: 42, login: 'author', type: 'User' } } }), 1000000);
+      assert.equal(f.scheduler.pendingCommentRereview(review), false, 'the pending command must not fence this attempt');
+      await f.scheduler.processDelivery('comment-1');
+      if (delayed) {
+        f.setNow(1060000);
+        await f.scheduler.retryReceivedNow();
+        assert.deepEqual({ ...delivery() }, { state: 'received', attempts: 0 });
+        assert.equal(f.store.active(1)?.id, review.id);
+        await finish();
+        await f.scheduler.retryReceivedNow();
+      }
+      assert.equal(delivery().state, 'processed');
+      assert.deepEqual(c.outcomes, [outcome === 'published' ? 'covered' : 'queued']);
+      assert.equal(f.store.active(1)?.reason, outcome === 'published' ? undefined : 'comment_rereview');
+    });
+  }
+}
+test('a new comment replaces a running review that could not have seen it', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
   const running = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('c'), due: 0, reason: 'opened' });
   f.store.update(running.id, { status: 'running', run_id: `${running.id}-cccccccccccc-12345678`, started_at: 1000000 });
-  await c.command({ created_at: 900000 });
-  assert.equal(f.store.review(running.id).status, 'running');
-  assert.equal(c.outcomes.at(-1), 'covered');
   await c.command({ created_at: 1000000 });
   assert.equal(f.store.review(running.id).status, 'cancelled');
   assert.equal(f.store.review(running.id).reason, 'superseded');
@@ -7074,7 +7117,10 @@ for (const control of ['unrelated', 'covered', 'runner_post']) {
     } else {
       assert.equal(f.store.active(2).id, f.queued.id);
       assert.equal(f.store.active(2).status, 'running');
-      assert.deepEqual(f.outcomes, [control === 'covered' ? 'covered' : 'unauthorized']);
+      if (control === 'covered') {
+        assert.deepEqual(f.outcomes, []);
+        assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='pending-command'").state, 'received');
+      } else assert.deepEqual(f.outcomes, ['unauthorized']);
     }
   });
 }

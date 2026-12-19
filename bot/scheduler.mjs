@@ -334,7 +334,8 @@ export class Scheduler {
         const signed = this.approvalGate?.isSignedRevocation(delivery.event, payload);
         revocation = signed;
         deferred = (signed && replay && this.github.budget?.serverBackoffActive())
-          || this.#waitForSynchronizeTerminal(delivery.event, payload);
+          || this.#waitForSynchronizeTerminal(delivery.event, payload)
+          || this.#waitForCommentReview(delivery.event, payload);
       }
     } finally {
       if (!revocation && !deferred) charge();
@@ -355,6 +356,15 @@ export class Scheduler {
     })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(
       operation.type === 'waiveFinding' ? { ...operation, delivery_id: id } : operation));
     this.store.processedDelivery(id, this.now());
+  }
+  #waitForCommentReview(event, payload) {
+    if (this.mode === 'off' || event !== 'issue_comment') return false;
+    const operation = routeEvent(event, payload).find(({ type }) => type === 'commentRereview');
+    if (!operation || this.frozenCarrier(operation.pr)) return false;
+    const row = this.store.active(operation.pr);
+    // Let a review that may have read the comment finish. Leave the delivery
+    // uncharged and received so the existing replay path can decide coverage.
+    return ['running', 'publishing'].includes(row?.status) && this.#commentMayBeSeen(operation, row);
   }
   #waitForSynchronizeTerminal(event, payload) {
     if (this.mode === 'off' || event !== 'pull_request' || payload?.action !== 'synchronize') return false;
@@ -640,7 +650,7 @@ export class Scheduler {
     this.fastCiRetry.delete(pr.head.sha);
     const head = pr.head.sha;
     let active = this.store.active(pr.number);
-    if (active?.head_sha === head && (waiver || !this.commentSeen(operation, active))) active = this.#requeuePreparation(active);
+    if (active?.head_sha === head && (waiver || !this.#commentMayBeSeen(operation, active))) active = this.#requeuePreparation(active);
     if (active?.head_sha === head && active.status === 'queued' && this.store.get(`SELECT id FROM rerequests
       WHERE head_sha=? AND (pr IS NULL OR pr=?) AND id>? AND parked=1
         AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, head, pr.number, active.rerequest_watermark)) {
@@ -656,14 +666,16 @@ export class Scheduler {
       if (this.shepherd) this.statusDue.add(pr.number);
       return done('absorbed');
     }
-    if (!waiver && active?.head_sha === head && ['running', 'publishing'].includes(active.status) && this.commentSeen(operation, active)) return done('covered');
-    if (!waiver && !active && this.commentSeen(operation, this.store.latest(pr.number, head))) return done('covered');
+    if (!waiver && !active && Number.isFinite(operation.created_at)
+      && this.store.hasPublishedCommentCoverage(pr.number, head, operation.created_at + COMMENT_COVERAGE_MARGIN_MS)) {
+      return done('covered');
+    }
     await this.enqueue({ pr: pr.number, head_sha: head, base_ref: 'main', due: operation.due, reason: 'comment_rereview' });
     if (this.shepherd) this.statusDue.add(pr.number);
     return done('queued');
   }
-  // Merge-main carry does not read comments.
-  commentSeen(operation, row) {
+  // Timing can let an attempt proceed, but only a substantive publication covers the command.
+  #commentMayBeSeen(operation, row) {
     if (!Number.isFinite(operation.created_at) || row?.started_at == null
       || operation.created_at >= row.started_at - COMMENT_COVERAGE_MARGIN_MS) return false;
     if (row.result_json) {
@@ -680,7 +692,7 @@ export class Scheduler {
       AND event='issue_comment' AND payload_json IS NOT NULL`)
       .some((delivery) => routeEvent(delivery.event, JSON.parse(delivery.payload_json))
         .some((operation) => operation.type === 'commentRereview' && operation.pr === row.pr
-          && !this.commentSeen(operation, review)));
+          && !this.#commentMayBeSeen(operation, review)));
   }
   async cancel(pr, reason) {
     if (this.frozenCarrier(pr)) return;
