@@ -7,6 +7,13 @@ export function isRereviewCommand(body) {
   return typeof body === 'string' && body.split(/\r?\n/u).some((line) => line.trim() === '/rereview');
 }
 
+function waiver(body) {
+  if (typeof body !== 'string') return null;
+  const match = /^\/waive (F[1-9]\d*) ([^\p{Cc}\p{Zl}\p{Zp}]{1,200})$/u.exec(body.trimEnd());
+  const reason = match?.[2].trim();
+  return reason ? { finding_id: match[1], reason } : null;
+}
+
 export function minimalPayload(payload) {
   const result = { action: payload.action, number: payload.number,
     repository: { full_name: payload.repository?.full_name } };
@@ -33,10 +40,12 @@ export function minimalPayload(payload) {
   if (payload.workflow_run) result.workflow_run = Object.fromEntries(
     ['name', 'head_sha', 'head_branch', 'conclusion', 'id', 'html_url'].map((key) => [key, payload.workflow_run[key]]));
   // Persist only explicit PR commands, never discussion text or finding replies.
-  if (payload.issue && isRereviewCommand(payload.comment?.body)) result.comment = { id: payload.comment.id,
+  const body = payload.comment?.body;
+  const waive = payload.action === 'created' && waiver(body);
+  if (payload.issue && (waive || isRereviewCommand(body))) result.comment = { id: payload.comment.id,
     created_at: payload.comment.created_at,
     user: { id: payload.comment.user?.id, login: payload.comment.user?.login, type: payload.comment.user?.type },
-    body: '/rereview' };
+    body: waive ? body.trimEnd() : '/rereview' };
   if (payload.issue) result.issue = { number: payload.issue.number, pull_request: Boolean(payload.issue.pull_request) };
   return result;
 }
@@ -86,8 +95,14 @@ export function routeEvent(name, payload, { appId = REVIEW_APP_ID, now = Date.no
   }
   if (name === 'issue_comment' && payload.action === 'created') {
     const comment = payload.comment;
-    if (!payload.issue?.pull_request || !isRereviewCommand(comment?.body)
-      || (comment.user?.type === 'Bot' && !builderUser(comment.user))) return [];
+    if (!payload.issue?.pull_request) return [];
+    const disposition = waiver(comment?.body);
+    if (disposition) {
+      if (comment.user?.type !== 'User' || !Number.isSafeInteger(comment.id) || comment.id <= 0) return [];
+      return [{ type: 'waiveFinding', pr: payload.issue.number, comment_id: comment.id, ...disposition,
+        created_at: Date.parse(comment.created_at), commenter: { id: comment.user.id, login: comment.user.login } }];
+    }
+    if (!isRereviewCommand(comment?.body) || (comment.user?.type === 'Bot' && !builderUser(comment.user))) return [];
     return [{ type: 'commentRereview', pr: payload.issue.number, comment_id: comment.id, trigger: 'command', due: now,
       created_at: Date.parse(comment.created_at), commenter: { id: comment.user?.id, login: comment.user?.login } }];
   }

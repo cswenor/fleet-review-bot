@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.18
+
+- New simplicity findings block only when they demonstrate P0/P1 harm. P2 findings appear in the summary, not as inline comments, and the bot checks prior rounds for repeats (Fleet TASK-561).
+
+- Configured review approvers can post `/waive F<n> <reason>` as a standalone PR comment after the review completes. A reviewer can withdraw a prior blocker with judge-validated counter-evidence. Both dispositions appear in review output and reopen when the cited files change (Fleet TASK-556).
 
 - New simplicity findings block only when they demonstrate P0/P1 harm. P2 findings appear in the summary, not as inline comments, and the bot checks prior rounds for repeats (Fleet TASK-561).
 

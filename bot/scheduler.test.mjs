@@ -14,6 +14,7 @@ import { Shepherd } from './shepherd.mjs';
 import { minimalPayload } from './webhook.mjs';
 import { readSelectionDrainRequest } from './merge-drain.mjs';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { GitHubApp } from './github-app.mjs';
 import { createWebhookServer } from './server.mjs';
 import { createRunner } from './runner.mjs';
@@ -41,6 +42,244 @@ async function fixture(t, options = {}) {
     workRoot: join(root, 'work'), sessionsRoot: join(root, 'sessions'), ...options });
   return { root, store, scheduler, calls, github, setNow: (value) => { now = value; } };
 }
+
+async function dispositionFixture(t, severity = 'blocking') {
+  const f = await fixture(t);
+  const git = (...args) => execFileSync('git', ['-C', f.root, '-c', 'user.name=Fixture',
+    '-c', 'user.email=fixture@example.invalid', ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  const commit = async (path, text) => {
+    await writeFile(join(f.root, path), text);
+    git('add', '--', path);
+    git('commit', '-qm', path);
+    return git('rev-parse', 'HEAD');
+  };
+  await commit('guard.mjs', 'export const guard = false;\n');
+  const base = await commit('caller.mjs', 'export const callsGuard = true;\n');
+  git('checkout', '-qb', 'feature');
+  const head = await commit('feature.mjs', 'export const feature = true;\n');
+  const gitMirror = new Mirror({ github: f.github, stateRoot: f.root, workRoot: join(f.root, 'work') });
+  gitMirror.gitDir = join(f.root, '.git');
+  f.scheduler.mirror.findingEntries = gitMirror.findingEntries.bind(gitMirror);
+  const pr = { number: 1, title: 'Change', state: 'open', draft: false,
+    head: { sha: head, repo: { full_name: f.github.repo } }, base: { ref: 'main' } };
+  const checks = [];
+  f.github.request = async (method, path, body) => {
+    if (method === 'GET' && path.endsWith('/pulls/1')) return pr;
+    if (method === 'POST' && path.endsWith('/pulls/1/reviews')) return { id: 901 };
+    if ((method === 'PATCH' || method === 'POST') && path.includes('/check-runs')) {
+      checks.push(body);
+      return { id: 902 };
+    }
+    assert.fail(`${method} ${path}`);
+  };
+  const publisher = new Publisher({ github: f.github, store: f.store });
+  f.scheduler.publisher.completed = publisher.completed.bind(publisher);
+  f.scheduler.publisher.draft = publisher.draft.bind(publisher);
+  const row = f.store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 1000000);
+  f.store.update(row.id, { status: 'running', base_sha: base, check_run_id: 900 });
+  const first = { ...verdictReport(f), head_sha: head, base_sha: base,
+    verdict: { decision: severity === 'blocking' ? 'block' : 'approve' },
+    findings: [{ severity, status: 'new', file: 'guard.mjs', line: 1,
+      title: 'Guard disabled', scenario: 'Caller continues without guard', category: 'correctness' }] };
+  f.store.publicationIntent(row, first);
+  f.store.completePublication(row, first, severity === 'blocking' ? 'failure' : 'success', 1000200);
+  f.setNow(1005000);
+  const secret = 'fixture-waiver-webhook';
+  const server = createWebhookServer({ store: f.store, scheduler: f.scheduler, secret });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const owner = { type: 'User', login: 'example-owner', id: 1004 };
+  let delivery = 0;
+  const comment = async (id, { user = owner, action = 'created', content = '/waive F1 Known *tradeoff*',
+    created = 1001000, issue = { number: 1, pull_request: {} } } = {}) => {
+    const body = JSON.stringify({ action, repository: { full_name: f.github.repo }, issue,
+      comment: { id, user, created_at: new Date(created).toISOString(), body: content } });
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/github`, { method: 'POST', body,
+      headers: { 'x-github-event': 'issue_comment', 'x-github-delivery': `waiver-${++delivery}`,
+        'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') } });
+    assert.equal(response.status, 202);
+    await f.scheduler.operations;
+  };
+  return { ...f, git, commit, base, head, pr, comment, checks, owner, gitMirror };
+}
+
+test('signed waivers use the configured human identity and publish a literal disposition only after a fresh review', async t => {
+  const f = await dispositionFixture(t);
+  await f.comment(11, { user: { type: 'User', login: 'author', id: 33 } });
+  await f.comment(12, { user: { ...f.owner, id: 33 } });
+  await f.comment(13, { user: { ...f.owner, type: 'Bot' } });
+  await f.comment(14, { action: 'edited' });
+  await f.comment(15, { content: '/waive F1 tradeoff\nextra prose' });
+  await f.comment(16, { content: '/waive F9 reason' });
+  await f.comment(17, { created: 1000000 });
+  await f.comment(19, { user: { ...f.owner, login: 'author' } });
+  await f.comment(20, { content: '    /waive F1 code sample' });
+  assert.equal(f.store.active(1), undefined);
+  assert.deepEqual(f.store.activeFindingClosures(1), []);
+  await f.comment(18);
+  const queued = f.store.active(1);
+  assert.equal(queued.status, 'queued');
+  await f.comment(18);
+  assert.equal(f.store.active(1).id, queued.id);
+  const reopen = new Store(join(f.root, 'state.sqlite'));
+  try {
+    assert.equal(reopen.findingClosure('comment:18').receipt.reason, 'Known *tradeoff*');
+  } finally { reopen.close(); }
+
+  let sources;
+  f.scheduler.mirror.prepare = async (_row, _pr, _prior, _previous, _since, _same, _delta, _baseline, resolveClosures) => {
+    sources = await resolveClosures(f.base);
+    return { base_sha: f.base };
+  };
+  f.scheduler.mirror.result = async () => ({ ...verdictReport(f), head_sha: f.head, base_sha: f.base,
+    findingClosures: sources, priorFindingIds: ['F1'], priorFindings: f.store.findings(1, true),
+    findings: [{ ...f.store.findings(1, true)[0], status: 'disposition_unchanged' }] });
+  await f.scheduler.start(queued);
+  const running = f.store.review(queued.id);
+  f.store.executionExited(running, { state: 'exited', durationMs: 1 });
+  await f.scheduler.poll(f.store.review(queued.id));
+  const result = f.checks.find(({ status }) => status === 'completed');
+  assert.equal(result.conclusion, 'success');
+  assert.match(result.output.text, /F1 blocking waived/u);
+  assert.match(result.output.text, /Known &#42;tradeoff&#42;/u);
+  assert.equal(f.store.findings(1, true)[0].id, 'F1', 'failure and draft paths retain the raw blocker');
+  await f.comment(18);
+  assert.equal(f.store.active(1), undefined);
+});
+
+test('a fresh blocker from changed wiring survives an unchanged waiver and revokes it on cited Git proof', async t => {
+  const f = await dispositionFixture(t);
+  await f.comment(24);
+  const old = f.store.active(1);
+  const changed = await f.commit('caller.mjs', 'export const callsGuard = false;\n');
+  f.pr.head.sha = changed;
+  const queued = await f.scheduler.enqueue({ pr: 1, head_sha: changed, base_ref: 'main', due: 0, reason: 'synchronize' });
+  assert.notEqual(queued.id, old.id);
+  let sources;
+  f.scheduler.mirror.prepare = async (_row, _pr, _prior, _previous, _since, _same, _delta, _baseline, resolveClosures) => {
+    sources = await resolveClosures(f.base);
+    assert.deepEqual(sources.map(({ source }) => source), ['comment:24']);
+    return { base_sha: f.base };
+  };
+  const citations = { F1: [{ path: 'caller.mjs', lines: '1' }] };
+  f.scheduler.mirror.result = async () => ({ ...verdictReport(f), head_sha: changed, base_sha: f.base,
+    findingClosures: sources, priorFindingIds: ['F1'], priorFindings: f.store.findings(1, true),
+    reopenedClosures: await f.gitMirror.reopenedFindingClosures(changed, f.base, sources, citations),
+    findings: [{ ...f.store.findings(1, true)[0], status: 'still_open',
+      resolution_reason: 'Changed wiring in caller.mjs:1 now bypasses the guard' }] });
+  f.scheduler.verdict.evaluate = async ({ findings }) => ({ decision: findings.some(({ status }) => status !== 'resolved') ? 'block' : 'approve' });
+  await f.scheduler.start(queued);
+  f.store.executionExited(f.store.review(queued.id), { state: 'exited', durationMs: 1 });
+  await f.scheduler.poll(f.store.review(queued.id));
+  assert.equal(f.store.review(queued.id).conclusion, 'failure');
+  assert.equal(f.store.findingClosure('comment:24').revocation_head, changed);
+  assert.match(f.checks.at(-1).output.text, /F1 blocking still_open/u);
+});
+
+test('a waived advisory retains its ID both in the waiver review and after a cited change', async t => {
+  const f = await dispositionFixture(t, 'P2');
+  await f.comment(25);
+  let sources, priors;
+  f.scheduler.mirror.prepare = async (_row, _pr, prior, _previous, _since, _same, _delta, _baseline, resolveClosures) => {
+    sources = await resolveClosures(f.base);
+    priors = prior;
+    return { base_sha: f.base };
+  };
+  f.scheduler.mirror.result = async (row) => ({ ...verdictReport(f), head_sha: row.head_sha, base_sha: f.base,
+    findingClosures: sources, priorFindingIds: priors.map(({ id }) => id), priorFindings: priors,
+    findings: priors.map((prior) => ({ ...prior, status: sources.length ? 'disposition_unchanged' : 'still_open' })) });
+  const finish = async (row) => {
+    await f.scheduler.start(row);
+    f.store.executionExited(f.store.review(row.id), { state: 'exited', durationMs: 1 });
+    await f.scheduler.poll(f.store.review(row.id));
+    return JSON.parse(f.store.review(row.id).result_json).findings.map(({ id, severity, status, disposition }) =>
+      [id, severity, status, disposition]);
+  };
+  assert.deepEqual(await finish(f.store.active(1)), [['F1', 'P2', 'resolved', 'waived']]);
+  const changed = await f.commit('guard.mjs', 'export const guard = undefined;\n');
+  f.pr.head.sha = changed;
+  const queued = await f.scheduler.enqueue({ pr: 1, head_sha: changed, base_ref: 'main', due: 0, reason: 'synchronize' });
+  assert.deepEqual(await finish(queued), [['F1', 'P2', 'still_open', undefined]]);
+  assert.equal(f.store.findingClosure('comment:25').revocation_head, changed);
+});
+
+test('Git-proven cited file changes revoke a waiver before export; restoration and failed fresh runs cannot pass', async t => {
+  const f = await dispositionFixture(t);
+  await f.comment(21);
+  const sameFiles = await f.commit('unrelated.mjs', 'export const unrelated = true;\n');
+  const entries = f.store.findingClosure('comment:21').receipt.entries;
+  assert.deepEqual(await f.gitMirror.findingEntries(sameFiles, f.base, ['guard.mjs']), entries);
+  f.git('commit', '--amend', '-q', '--allow-empty', '-m', 'identical tree with a different commit');
+  const rebased = f.git('rev-parse', 'HEAD');
+  assert.notEqual(rebased, sameFiles);
+  assert.deepEqual(await f.gitMirror.findingEntries(rebased, f.base, ['guard.mjs']), entries);
+
+  // With the only blocker waived, an invalid fresh runner report still fails.
+  let closures;
+  f.scheduler.mirror.prepare = async (_row, _pr, _prior, _previous, _since, _same, _delta, _baseline, resolveClosures) => {
+    closures = await resolveClosures(f.base);
+    return { base_sha: f.base };
+  };
+  f.scheduler.mirror.result = async () => ({ ...verdictReport(f), head_sha: f.head,
+    findingClosures: closures, result: { pass: false, reasons: ['json_invalid'] } });
+  const first = f.store.active(1);
+  await f.scheduler.start(first);
+  f.store.executionExited(f.store.review(first.id), { state: 'exited', durationMs: 1 });
+  await f.scheduler.poll(f.store.review(first.id));
+  assert.equal(f.store.review(first.id).conclusion, 'failure');
+
+  f.pr.draft = true;
+  await f.scheduler.handle({ type: 'markDraft', pr: 1, head_sha: f.head, base_ref: 'main' });
+  assert.equal(f.checks.at(-1).conclusion, 'failure');
+  f.pr.draft = false;
+
+  const changed = await f.commit('guard.mjs', 'export const guard = true;\n');
+  f.pr.head.sha = changed;
+  f.gitMirror.fetchHead = async () => {};
+  f.gitMirror.policyReceipt = async () => ({});
+  f.gitMirror.closure = async () => { throw new Error('injected discussion failure after Git proof'); };
+  f.scheduler.mirror.prepare = f.gitMirror.prepare.bind(f.gitMirror);
+  const second = await f.scheduler.enqueue({ pr: 1, head_sha: changed, base_ref: 'main', due: 0, reason: 'synchronize' });
+  await f.scheduler.start(second);
+  assert.equal(f.store.review(second.id).conclusion, 'failure');
+  assert.equal(f.store.findingClosure('comment:21').revocation_head, changed);
+
+  const restored = await f.commit('guard.mjs', 'export const guard = false;\n');
+  f.pr.head.sha = restored;
+  f.scheduler.mirror.prepare = async (_row, _pr, priors, _previous, _since, _same, _delta, _baseline, resolveClosures) => {
+    assert.equal(resolveClosures, undefined);
+    assert.deepEqual(priors.map(({ id }) => id), ['F1']);
+    return { base_sha: f.base };
+  };
+  const third = await f.scheduler.enqueue({ pr: 1, head_sha: restored, base_ref: 'main', due: 0, reason: 'synchronize' });
+  await f.scheduler.start(third);
+  assert.equal(f.store.review(third.id).status, 'running');
+  await f.comment(21);
+  assert.deepEqual(f.store.activeFindingClosures(1), []);
+});
+
+for (const validated of [true, false]) test(`withdrawal ${validated ? 'settles only at completion' : 'retains the original blocker'}`, async t => {
+  const f = await dispositionFixture(t);
+  const row = f.store.enqueue({ pr: 1, head_sha: f.head, base_ref: 'main', due: 0, reason: 'opened' }, 1007000);
+  f.store.update(row.id, { status: 'running', base_sha: f.base, check_run_id: 905 });
+  const [original] = f.store.findings(1, true);
+  const finding = { ...original, status: 'resolved', disposition: 'withdrawn',
+    resolution_reason: 'Counter-evidence at caller.mjs:1', withdrawal_citations: [{ path: 'caller.mjs', lines: '1' }] };
+  const withdrawalEvidence = await f.gitMirror.withdrawalEvidence(row, f.base, [finding], [original]);
+  assert.equal(withdrawalEvidence.F1.excerpts[0].text, 'export const callsGuard = true;');
+  const laterFix = await f.commit('caller.mjs', 'export const callsGuard = false;\n');
+  assert.deepEqual(await f.gitMirror.withdrawalEvidence({ ...row, head_sha: laterFix }, f.base, [finding], [original]), {});
+  const review = { ...verdictReport(f), head_sha: f.head, base_sha: f.base, priorFindingIds: ['F1'], priorFindings: [original],
+    findings: [finding], withdrawalEvidence };
+  f.store.publicationIntent(row, review);
+  f.scheduler.verdict.evaluate = async () => ({ decision: validated ? 'approve' : 'ambiguous', validatedCodeFixIds: validated ? ['F1'] : [] });
+  assert.deepEqual(f.store.activeFindingClosures(1), []);
+  await f.scheduler.publishNow(f.store.review(row.id), review);
+  assert.equal(f.store.review(row.id).conclusion, validated ? 'success' : 'failure');
+  assert.equal(f.store.activeFindingClosures(1).length, Number(validated));
+  assert.equal(f.store.findings(1, true)[0].id, 'F1');
+});
 
 const fastRun = (id, name, conclusion = 'success', head_sha = sha('c'), status = 'completed') =>
   ({ id, name, status, conclusion, head_sha });

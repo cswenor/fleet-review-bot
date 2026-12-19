@@ -58,15 +58,16 @@ ${reviewPolicy}
 
 End with exactly one fenced json block, using this schema:
 \`\`\`json
-{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","confidence":"high|medium","counterargument_checked":"","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved","resolution_reason":"","stock_replacement":"required for simplicity","blocking_impact":"required for new blocking simplicity claims; otherwise omit","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
+{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","confidence":"high|medium","counterargument_checked":"","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved|withdrawn|disposition_unchanged","resolution_reason":"","stock_replacement":"required for simplicity","blocking_impact":"required for new blocking simplicity claims; otherwise omit","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
 \`\`\`
 Report contract; a report that breaks it cannot pass review:
 - For a new blocking claim, record \`confidence\` in the evidence (not the impact) and
   name the counterargument and what the pinned evidence showed in \`counterargument_checked\`.
   Only \`high\` with a nonblank counterargument retains blocking severity; otherwise
   the bot records P2. This does not close or re-rate an existing blocker.
-- Report each supplied prior blocker exactly once under its prior ID, with status
-  \`still_open\` or \`resolved\`. Use \`id: null\` for new findings. Do not relabel an unresolved
+- Report each supplied prior finding exactly once under its prior ID, with status
+  \`still_open\`, \`resolved\`, \`withdrawn\`, or \`disposition_unchanged\` as specified
+  below. Use \`id: null\` for new findings. Do not relabel an unresolved
   blocker to avoid fixing it. If the trusted policy changed the applicable criterion,
   report the reclassified advisory as \`still_open\` and explain the change in
   \`resolution_reason\`, citing the substantive criterion at \`.github/review-policy.md:line\`
@@ -79,6 +80,27 @@ Report contract; a report that breaks it cannot pass review:
   the line if it moved. Do not report the defect as fixed. This opt-in does not
   require a citation.` : ''}
   Set \`prior_findings_checked\` to true only after checking every supplied prior.
+  A prior marked \`disposition: "waived"\` or \`"withdrawn"\` already has a
+  recorded disposition for the cited files. If independent inspection finds no
+  new evidence that changes its applicability, copy its exact ID, severity, file,
+  category, title and scenario, and use \`status: "disposition_unchanged"\`. If
+  fresh evidence shows changed code makes the scenario newly reachable, use
+  \`still_open\` on the same ID and explain the regression with source citations.
+  Report distinct new findings normally. Do not copy the disposition field.
+- Propose \`status: "withdrawn"\` only when pinned source disproves the original blocker
+  rather than showing a code fix, an unchanged baseline defect, or a policy change.
+  Keep severity \`blocking\` and repeat the original ID, file, category, title and
+  scenario exactly from the prior JSON, preserving escapes such as \`\\u0040\`.
+  Propose this only when \`blocker_origin.matches_current\` is true. In
+  \`resolution_reason\`, explain why the original scenario was wrong and cite every
+  supporting location as \`review/head/<file>:lines\`, \`review/base/<file>:lines\`,
+  or checkout-relative \`<file>:lines\` (for example an unchanged caller).
+  Use plain digits and ASCII hyphens, totaling no more than 40 cited lines.
+  Read the cited pinned lines explicitly (e.g. \`src/routes.mjs:4-7:raw\`).
+  The bot verifies that the cited source and original finding file match the
+  original pinned review on the corresponding sides. The judge uses those
+  exact excerpts and the original finding. If they do not
+  disprove the claim, leave it \`still_open\`. Do not supply \`baseline_base_line\`.
 - If a prior blocker is confirmed unchanged baseline and the trusted policy says it does
   not block this PR, repeat the prior's exact ID, file, category, title and scenario.
   Preserve JSON escapes such as \`\\u0040\` for a literal at sign.

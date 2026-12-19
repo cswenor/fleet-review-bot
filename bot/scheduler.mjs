@@ -352,7 +352,8 @@ export class Scheduler {
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
       appId: this.github.appId, now: this.now(), completed,
-    })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(operation));
+    })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(
+      operation.type === 'waiveFinding' ? { ...operation, delivery_id: id } : operation));
     this.store.processedDelivery(id, this.now());
   }
   #waitForSynchronizeTerminal(event, payload) {
@@ -411,6 +412,7 @@ export class Scheduler {
     if (operation.type === 'ignore') { this.log({ event: operation.reason }); return; }
     if (!this.mergeLaneEnabled && operation.type === 'ciCompleted') return;
     if (operation.type === 'commentRereview') return this.commentRereview(operation);
+    if (operation.type === 'waiveFinding') return this.#waiveFinding(operation);
     if (operation.pr === undefined && ['enqueue', 'ciCompleted'].includes(operation.type)) {
       for (const pr of await resolvePullRequests(this.github, operation)) {
         if (pr.head.repo?.full_name !== this.github.repo) continue;
@@ -559,10 +561,65 @@ export class Scheduler {
       return this.store.review(row.id);
     }
   }
-  async commentRereview(operation) {
+  async #waiveFinding(operation) {
+    const { pr: number, finding_id, comment_id, created_at, commenter } = operation;
+    const done = (outcome) => this.log({ event: 'finding_waiver', pr: number, finding_id, comment_id, outcome });
+    if (!HUMAN_APPROVERS.some(({ id, login }) => id === commenter.id && login === commenter.login)) return done('unauthorized');
+    const source = `comment:${comment_id}`;
+    const saved = this.store.findingClosure(source);
+    if (saved && (saved.revocation_head || saved.receipt.delivery_id !== operation.delivery_id
+      || saved.pr !== number || saved.finding_id !== finding_id)) return done('already_processed');
+    const live = (pr, head) => pr.number === number && pr.state === 'open' && !pr.draft
+      && pr.base?.ref === 'main' && pr.head?.repo?.full_name === this.github.repo && pr.head.sha === head;
+    if (saved) {
+      const pr = await this.#readReviewPr(number);
+      if (live(pr, saved.receipt.head_sha)) await this.commentRereview({ ...operation,
+        created_at: saved.receipt.recorded_at, due: this.now(), trigger: 'waiver_retry' }, pr);
+      return done('already_recorded');
+    }
+    const row = this.store.latest(number);
+    if (!row?.result_json || !['success', 'failure'].includes(row.conclusion) || row.base_ref !== 'main'
+      || !Number.isFinite(created_at) || !Number.isFinite(row.finished_at)
+      || Math.floor(created_at / 1000) <= Math.floor(row.finished_at / 1000)) return done('no_current_publication');
+    let pr = await this.#readReviewPr(number);
+    if (!live(pr, row.head_sha)) return done('head_changed');
+    const review = JSON.parse(row.result_json);
+    const finding = review.result?.pass && findingsForPublication(review).find(({ id, status }) => id === finding_id && status !== 'resolved');
+    if (!finding || !this.store.findings(number).some(({ id, status }) => id === finding_id && status !== 'resolved')) {
+      return done('finding_not_open');
+    }
+    const origin = finding.severity === 'blocking' && this.store.blockerDescription(number, finding_id);
+    const paths = [...new Set([finding.file, ...(origin ? [origin.file] : [])])];
+    const entries = await this.mirror.findingEntries(row.head_sha, row.base_sha, paths).catch(() => null);
+    if (!entries) return done('source_unavailable');
+    const regular = (entry) => /^(?:100644|100755) blob /u.test(entry ?? '');
+    if (!entries.every(({ head, base }) => regular(head) || regular(base))) return done('source_unavailable');
+    pr = await this.#readReviewPr(number);
+    // Signed lifecycle deliveries can arrive while either GitHub read is in flight.
+    // Reject instead of attributing the comment to an old publication.
+    const transition = this.store.all(`SELECT payload_json FROM deliveries WHERE state='received' AND event='pull_request'`)
+      .some(({ payload_json }) => {
+        const payload = JSON.parse(payload_json);
+        return (payload.pull_request?.number ?? payload.number) === number
+          && (['synchronize', 'reopened', 'closed', 'converted_to_draft', 'ready_for_review'].includes(payload.action)
+            || (payload.action === 'edited' && payload.changes?.base));
+      });
+    if (transition || !live(pr, row.head_sha) || this.store.latest(number)?.id !== row.id
+      || this.store.get('SELECT 1 FROM reviews WHERE pr=? AND id>? AND (head_sha<>? OR base_ref<>?) LIMIT 1',
+        number, row.id, row.head_sha, row.base_ref)) return done('head_changed');
+    const reason = sanitize(operation.reason, { secrets: this.publisher?.secrets, neutralizeMentions: false });
+    if (!this.store.recordFindingClosure(number, finding_id, { source, kind: 'waived', actor: commenter.login,
+      reason, head_sha: row.head_sha, base_sha: row.base_sha, finding, entries, delivery_id: operation.delivery_id, recorded_at: this.now() })) {
+      return done('already_closed');
+    }
+    await this.commentRereview({ ...operation, due: this.now(), trigger: 'waiver' }, pr);
+    return done('recorded');
+  }
+  async commentRereview(operation, livePr) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
     const done = (outcome) => { this.log({ event: 'comment_rereview', pr: operation.pr, trigger: operation.trigger, outcome }); };
-    const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
+    const waiver = operation.trigger === 'waiver';
+    const pr = livePr ?? await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
     if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main' || pr.head?.repo?.full_name !== this.github.repo) {
       return done('ineligible');
     }
@@ -574,7 +631,7 @@ export class Scheduler {
     this.fastCiRetry.delete(pr.head.sha);
     const head = pr.head.sha;
     let active = this.store.active(pr.number);
-    if (active?.head_sha === head && !this.commentSeen(operation, active)) active = this.#requeuePreparation(active);
+    if (active?.head_sha === head && (waiver || !this.commentSeen(operation, active))) active = this.#requeuePreparation(active);
     if (active?.head_sha === head && active.status === 'queued' && this.store.get(`SELECT id FROM rerequests
       WHERE head_sha=? AND (pr IS NULL OR pr=?) AND id>? AND parked=1
         AND satisfied_by_review_id IS NULL AND moot_at IS NULL`, head, pr.number, active.rerequest_watermark)) {
@@ -590,8 +647,8 @@ export class Scheduler {
       if (this.shepherd) this.statusDue.add(pr.number);
       return done('absorbed');
     }
-    if (active?.head_sha === head && ['running', 'publishing'].includes(active.status) && this.commentSeen(operation, active)) return done('covered');
-    if (!active && this.commentSeen(operation, this.store.latest(pr.number, head))) return done('covered');
+    if (!waiver && active?.head_sha === head && ['running', 'publishing'].includes(active.status) && this.commentSeen(operation, active)) return done('covered');
+    if (!waiver && !active && this.commentSeen(operation, this.store.latest(pr.number, head))) return done('covered');
     await this.enqueue({ pr: pr.number, head_sha: head, base_ref: 'main', due: operation.due, reason: 'comment_rereview' });
     if (this.shepherd) this.statusDue.add(pr.number);
     return done('queued');
@@ -1055,6 +1112,7 @@ export class Scheduler {
       if (!needsFastCi && !row.allow_draft) await markStarted();
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const previous = this.store.latest(row.pr);
+      const closures = SHADOW_REVIEW ? [] : this.store.activeFindingClosures(row.pr);
       const settledBaseline = this.store.hasSettledBaseline(row.pr);
       const needsRerequestReview = () => this.#unsatisfiedRerequest(row, previous?.rerequest_watermark);
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
@@ -1065,11 +1123,11 @@ export class Scheduler {
       // bypass that rejection by reusing the older completed review.
       const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
         && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
-      const proof = previous && reusable && (sameHead || branchUpdate)
+      const proof = !closures.length && previous && reusable && (sameHead || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
         && !explicitCheckRerequest && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr, settledBaseline) : null;
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
-      const findings = this.store.findings(row.pr, true);
+      const findings = this.store.findings(row.pr, true, true);
       // Show every comment since the review that last judged the open findings started.
       const judged = findings.map((finding) => this.store.review(finding.last_review_id)?.started_at).filter(Number.isFinite);
       const commentsSince = judged.length ? Math.min(...judged) : previous?.finished_at ?? null;
@@ -1108,11 +1166,14 @@ export class Scheduler {
           && !this.pendingCancels.has(row.id) && !this.pendingCommentRereview(row);
       };
       if (!currentPreparation()) return;
+      const priorIds = new Set(findings.map(({ id }) => id));
+      const advisories = this.store.priorAdvisories(row.pr).filter(({ id }) => !priorIds.has(id));
       const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince,
         sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
-        reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
-          && ledgerMatches(previousReport), settledBaseline, this.store.priorAdvisories(row.pr));
+        !closures.length && reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
+          && ledgerMatches(previousReport), settledBaseline,
+        closures.length ? (baseSha) => this.#checkFindingClosures(row, baseSha, closures) : undefined, advisories);
       workspacePrepared = true;
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
@@ -1164,6 +1225,34 @@ export class Scheduler {
       if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
       if (workspacePrepared && !runnerRequested) await this.#discardUnstartedWorkspace(row);
     }
+  }
+  async #checkFindingClosures(row, baseSha, closures) {
+    const paths = [...new Set(closures.flatMap(({ entries }) => entries.map(({ path }) => path)))];
+    const current = new Map((await this.mirror.findingEntries(row.head_sha, baseSha, paths)).map((entry) => [entry.path, entry]));
+    // Revoke on the first Git proof, before discussion, export or dispatch can fail.
+    return this.store.transaction(() => closures.filter(({ source, entries }) => {
+      const unchanged = entries.every(({ path, head, base }) => current.get(path).head === head && current.get(path).base === base);
+      if (!unchanged) this.store.revokeFindingClosure(source, row.head_sha);
+      return unchanged && !this.store.findingClosure(source).revocation_head;
+    }));
+  }
+  #applyFindingClosures(review) {
+    const scoped = review.findingClosures;
+    delete review.findingClosures;
+    if (!review.result.pass || !review.findings.some(({ status }) => status === 'disposition_unchanged')) return;
+    const byId = new Map((scoped ?? []).map((receipt) => [receipt.finding.id, receipt]));
+    review.findings = review.findings.map((fresh) => {
+      if (fresh.status !== 'disposition_unchanged') return fresh;
+      const receipt = byId.get(fresh.id);
+      if (!receipt || this.store.findingClosure(receipt.source)?.revocation_head !== null) {
+        return { ...fresh, status: 'still_open' };
+      }
+      const { finding, source, kind, reason, actor } = receipt;
+      return { ...finding, status: 'resolved', disposition: kind, resolution_reason: reason,
+        closure: { source, ...(actor && { actor }) } };
+    });
+    // The judge receives effective findings, not the pre-overlay report.
+    review.reportText = JSON.stringify({ findings: review.findings, suggestions: review.suggestions });
   }
   deferStart(row, error, retryAt = error.retryAt) {
     if (this.frozenCarrier(row.pr)) return;
@@ -1382,6 +1471,7 @@ export class Scheduler {
         return false;
       });
     }
+    this.#applyFindingClosures(review);
     this.store.publicationIntent(row, review);
     // Full intent is durable independently of the serialized publisher backlog.
     await this.releaseRun(row);
@@ -1543,7 +1633,10 @@ export class Scheduler {
   approvalCheckpoint(row) {
     if (this.frozenCarrier(row.pr)) throw new Error('publication_cancelled');
     const persisted = this.store.review(row.id);
-    if (!persisted?.result_json || !this.reviewRouteMatches(JSON.parse(persisted.result_json))) throw new Error('publication_cancelled');
+    const review = persisted?.result_json && JSON.parse(persisted.result_json);
+    if (!review || !this.reviewRouteMatches(review) || !this.store.findingClosuresCurrent(review)) {
+      throw new Error('publication_cancelled');
+    }
     if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
       || this.mode !== 'approve' || this.pendingCancels.has(row.id) || this.hasPendingEnqueue(persisted)
       || persisted.status !== 'completed' || this.store.active(row.pr)
@@ -1960,7 +2053,7 @@ export class Scheduler {
       const stored = this.store.get(`SELECT * FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
         AND (status='completed' OR (status='failed' AND attempt>=2)) ORDER BY id DESC LIMIT 1`, pr.number, pr.head.sha);
       const review = stored?.status === 'completed' && stored.result_json ? JSON.parse(stored.result_json) : null;
-      if (!stored) {
+      if (!stored || (review && !this.store.findingClosuresCurrent(review))) {
         step = 'enqueue';
         await this.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: pr.base.ref, due: this.now(), reason: 'reconcile' });
       } else if (review) {
