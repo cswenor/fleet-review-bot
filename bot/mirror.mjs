@@ -342,7 +342,8 @@ export class Mirror {
     const priors = new Map(review.priorFindings.map((prior) => [prior.id, prior]));
     const findings = new Map(review.findings.map((finding) => [finding.id, finding]));
     for (const id of fixIds) {
-      const citations = findings.get(id).fixing_citations;
+      const { fixing_citations: citations, resolution_reason: reason } = findings.get(id);
+      if (typeof reason !== 'string' || !reason.trim()) continue;
       if (!Array.isArray(citations) || !citations.length || citations.length > FIX_CITATION_LIMIT
         || review.unknownOriginalSourceIds?.includes(id)) continue;
       const excerpts = [];
@@ -359,8 +360,7 @@ export class Mirror {
   }
   async #fixExcerpt(review, prior, { path, start, end }, intact) {
     const { head_sha: head } = review;
-    let revision = head, fallback, removed;
-    let file = path.replace(/^review\/head\//u, '');
+    let revision = head, fallback, removed, file;
     const git = (...args) => this.git(...args);
     try {
       if (path.startsWith('review/base/') || path.startsWith('review/original/')) {
@@ -375,7 +375,12 @@ export class Mirror {
           revision = origin.sha;
           if (origin.base_sha !== revision && commitSha(origin.base_sha)) fallback = origin.base_sha;
         } else return null;
-      } else if (!repoPath(file) || file.startsWith('review/')) return null;
+      } else {
+        const prefix = 'review/head/';
+        if (path.startsWith(prefix)) file = path.slice(prefix.length);
+        else if (!path.startsWith('review/')) file = path;
+        if (!repoPath(file)) return null;
+      }
       let entry = await lookupOriginalFile(git, revision, file);
       if (!entry && fallback) {
         revision = fallback;

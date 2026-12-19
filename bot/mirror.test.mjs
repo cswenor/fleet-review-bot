@@ -53,6 +53,8 @@ test('judge evaluates only eligible per-ID citations from the pinned Git head an
   await writeFile(join(source, 'binary.txt'), Buffer.from([255, 10]));
   await writeFile(join(source, 'long.txt'), 'x'.repeat(4097));
   await writeFile(join(source, 'wide.txt'), `${'a'.repeat(3900)}\n${'b'.repeat(3900)}\n${'c'.repeat(3900)}\n`);
+  await mkdir(join(source, 'review'));
+  await writeFile(join(source, 'review', 'checklist.md'), 'Require a persisted receipt before retry.\n');
   const head = commit('pin fixes');
   await writeFile(join(source, 'docs/spec.md'), 'moving branch is not evidence\n');
   await writeFile(join(source, 'removed.yml'), 'restored after review\n');
@@ -77,6 +79,10 @@ test('judge evaluates only eligible per-ID citations from the pinned Git head an
     ['worker.mjs', ['worker.mjs:1']], // provider omits this answer
     ['docs/spec.md', ['docs/spec.md:1-17']], ['docs/spec.md', ['docs/spec.md:3-2']],
     ['directory.yml', ['review/original/F21.txt:1']],
+    ['review/checklist.md', ['review/head/review/checklist.md:1']],
+    ['review/checklist.md', ['review/checklist.md:1']],
+    ['config.yml', ['config.yml:1'], ''],
+    ['worker.mjs', ['worker.mjs:1'], ' \t\n'],
   ];
   const priorFindings = cases.map(([file], index) => ({ id: `F${index + 1}`, file, severity: 'blocking',
     ...(index === 4 && { blocker_origin: { file, sha: base } }),
@@ -84,7 +90,7 @@ test('judge evaluates only eligible per-ID citations from the pinned Git head an
   const review = { head_sha: head, base_sha: base, result: { pass: true }, policy: { revision: base },
     originalArtifactIds: ['F5', 'F6', 'F21'], priorFindings, prTitle: 'Repair retries', reportText: 'Explained without prose citations.',
     replies: [], findings: priorFindings.map((prior, index) => ({ ...prior, status: 'resolved',
-      fixing_citations: cases[index][1], resolution_reason: 'The artifact now prevents a blind retry.' })) };
+      fixing_citations: cases[index][1], resolution_reason: cases[index][2] ?? 'The artifact now prevents a blind retry.' })) };
   let body;
   const service = new VerdictService({ mirror, judgeToken: 'fixture-token', log: () => {},
     judgeImpl: async (request) => {
@@ -97,7 +103,9 @@ test('judge evaluates only eligible per-ID citations from the pinned Git head an
     } });
   const verdict = await service.evaluate(review);
   const evidence = body.state.prior_fix_evidence;
-  assert.deepEqual(Object.keys(evidence), ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F17', 'F18', 'F21']);
+  assert.deepEqual(Object.keys(evidence), ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F17', 'F18', 'F21', 'F22']);
+  assert.deepEqual(evidence.F22.excerpts[0], { path: 'review/head/review/checklist.md', revision: head,
+    start: 1, end: 1, text: 'Require a persisted receipt before retry.' });
   assert.deepEqual(evidence.F1, { head_sha: head, excerpts: [{
     path: 'docs/spec.md', revision: head, start: 2, end: 3, text: 'Retry must persist the receipt.\nNo blind resends.',
   }] });
@@ -110,8 +118,15 @@ test('judge evaluates only eligible per-ID citations from the pinned Git head an
     [base, 'directory.yml', 'legacy_mode: true']]);
   assert.deepEqual(Object.keys(body.questions).slice(2), Object.keys(evidence).map((id) => `prior_resolved_${id}`));
   assert.doesNotMatch(JSON.stringify(body), /fixture-key-line|moving branch is not evidence/u);
-  assert.deepEqual(verdict.validatedCodeFixIds, ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F21']);
+  assert.deepEqual(verdict.validatedCodeFixIds, ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F21', 'F22']);
   assert.equal(verdict.decision, 'ambiguous', 'unsolicited high scores cannot clear evidence-ineligible findings');
+  const explanationIds = ['F22', 'F24', 'F25'];
+  const unexplained = await service.evaluate({ ...review,
+    findings: review.findings.filter(({ id }) => explanationIds.includes(id)),
+    priorFindings: priorFindings.filter(({ id }) => explanationIds.includes(id)) });
+  assert.deepEqual(unexplained.validatedCodeFixIds, ['F22']);
+  assert.deepEqual(Object.keys(body.questions).slice(2), ['prior_resolved_F22']);
+  assert.equal(unexplained.decision, 'ambiguous', 'a blank explanation stays in the final gate');
   const restoredIds = ['F5', 'F21'];
   const restored = await service.evaluate({ ...review, head_sha: moved,
     findings: review.findings.filter(({ id }) => restoredIds.includes(id)),
