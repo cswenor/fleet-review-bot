@@ -322,7 +322,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
   reviewCriteriaHash, trustedFullReviewPolicy, policyDirectiveLine = freshDowngradeDirectiveLine(trustedFullReviewPolicy), priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true, calibrateNewFindings = false,
-  calibrateSimplicity = false, priorAdvisories = [], verifyPriorOnly = false }) {
+  calibrateSimplicity = false, priorAdvisories = [], verifyPriorOnly = false, conflictPatchLines }) {
   if (session.providerRefused) return { pass: false, reasons: ['provider_refused'] };
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
@@ -367,8 +367,9 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const changedTargets = Object.values(inspectionTargets).flat().filter((target) => entries.has(target));
   const reads = session.toolReads.filter((read) => read.toolName === 'read' && typeof read.path === 'string')
     .map(({ path, unpinned }) => ({ path: path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''), unpinned }));
-  const inspected = (target) => entries.has(target) && reads.some(({ path }) => path === target
-    || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
+  const inspected = (target, pinned = false) => entries.has(target) && reads.some(({ path, unpinned }) =>
+    (!pinned || !unpinned) && (path === target
+      || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length)))));
   const readLines = (target, lines) => entries.has(`${target}:${lines}`) ? [] : reads.flatMap(({ path, unpinned }) => {
     if (unpinned || !path.startsWith(`${target}:`) || entries.has(path)) return [];
     // A longer literal name can take precedence over a multi-part selector.
@@ -388,7 +389,21 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
         freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawals, reopens)))) {
     reasons.push('prior_findings_incomplete');
   }
-  if (!inspected(patch) || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
+  let sourceInspection;
+  if (conflictPatchLines !== undefined) {
+    const ranges = readLines(patch, 'raw').sort(([a], [b]) => a - b);
+    let covered = 0;
+    for (const [first, last] of ranges) {
+      if (first > covered + 1) break;
+      covered = Math.max(covered, last);
+    }
+    const paths = Object.keys(inspectionTargets);
+    sourceInspection = entries.has(patch) && conflictPatchLines > 0 && covered >= conflictPatchLines
+      && paths.length > 0 && paths.every((path) => inspected(`review/head/${path}`, true));
+  } else {
+    sourceInspection = inspected(patch) && changedTargets.some((target) => inspected(target));
+  }
+  if (!sourceInspection) reasons.push('no_source_inspection');
   const allowedFallback = (change) => allowModelFallback && reviewModel === PRIMARY_MODEL && authorizedFallback(change);
   const allowedTurn = (turn) => turn.servedModel === reviewModel
     || (allowModelFallback && reviewModel === PRIMARY_MODEL && turn.servedModel === FALLBACK_MODEL && turn.fallbackAuthorized);

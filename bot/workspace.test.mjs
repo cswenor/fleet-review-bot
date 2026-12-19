@@ -280,6 +280,24 @@ test('delta inspection credits changed source, including deletions absent from b
   assert.equal(classify('review/delta.patch', 'review/prior/deleted.mjs').pass, true);
   assert.ok(classify('review/diff.patch', 'review/prior/deleted.mjs').reasons.includes('no_source_inspection'));
   assert.ok(classify('review/delta.patch', 'review/head/unchanged.mjs').reasons.includes('no_source_inspection'));
+  const resolution = await exportWorkspace({ ...options, deltaBase, outDir: join(source, 'conflict'),
+    conflictDelta: { paths: ['unchanged.mjs', 'main.mjs'], patch: 'first hunk\nsecond hunk\n' } });
+  // Missing final source cannot support a scoped review even with an otherwise valid proof.
+  assert.equal(resolution.delta, false);
+  await assert.rejects(readFile(join(resolution.reviewDir, 'delta.patch')), { code: 'ENOENT' });
+
+  const conflict = await exportWorkspace({ ...options, deltaBase, headSha: deltaBase,
+    outDir: join(source, 'inspect-conflict'),
+    conflictDelta: { paths: ['unchanged.mjs', 'deleted.mjs'], patch: 'first hunk\nsecond hunk\n' } });
+  const conflictInspection = JSON.parse(await readFile(join(conflict.reviewDir, 'inspection.json'), 'utf8'));
+  const checkConflict = (...reads) => classifyRun({ session: successfulReview(deltaBase, reads),
+    stdout: '', exitCode: 0, headSha: deltaBase, ...conflictInspection });
+  assert.equal(checkConflict('review/delta.patch:1:raw', 'review/delta.patch:2:raw',
+    'review/head/unchanged.mjs', 'review/head/deleted.mjs').pass, true);
+  assert.ok(checkConflict('review/delta.patch:1:raw', 'review/head/unchanged.mjs',
+    'review/head/deleted.mjs').reasons.includes('no_source_inspection'));
+  assert.ok(checkConflict('review/delta.patch:1-2:raw', 'review/head/unchanged.mjs').reasons.includes('no_source_inspection'));
+
   const fallback = await exportWorkspace({ ...options, deltaBase: 'f'.repeat(40), outDir: join(source, 'fallback') });
   assert.match(await readFile(join(fallback.reviewDir, 'prompt.md'), 'utf8'), /Read review\/diff\.patch first/u);
   await assert.rejects(readFile(join(fallback.reviewDir, 'delta.patch')), { code: 'ENOENT' });

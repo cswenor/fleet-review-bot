@@ -42,41 +42,30 @@ export function fingerprintDiff(bytes) {
   return createHash('sha256').update(Buffer.from(normalized, 'latin1')).digest('hex');
 }
 
-// --verbatim implies --stable but preserves whitespace, including indentation:
-// https://git-scm.com/docs/git-patch-id#Documentation/git-patch-id.txt---verbatim
-export async function canCarryForward({ git, patchFingerprint, mainSha, priorHead, priorBase, headSha }) {
-  if (![mainSha, priorHead, priorBase, headSha].every((sha) => /^[0-9a-f]{40}$/u.test(sha ?? ''))) return false;
-  const version = /^git version (\d+)\.(\d+)/u.exec(await git('--version'));
-  if (!version || Number(version[1]) < 2 || (Number(version[1]) === 2 && Number(version[2]) < 39)) return false;
-  try { await git('patch-id', '--verbatim'); } catch { return false; }
-  if (headSha === priorHead) {
-    const newBase = (await git('merge-base', mainSha, headSha)).trim();
-    return newBase === priorBase
-      || await patchFingerprint(priorBase, priorHead) === await patchFingerprint(newBase, headSha);
-  }
-  const newBase = (await git('merge-base', mainSha, headSha)).trim();
-  if (newBase === priorBase || (await git('merge-base', priorBase, newBase)).trim() !== priorBase) return false;
-  if (await patchFingerprint(priorBase, priorHead) !== await patchFingerprint(newBase, headSha)) return false;
+const isSha = (sha) => /^[0-9a-f]{40}$/u.test(sha ?? '');
 
-  // A matching final diff alone can hide a manually resolved merge or edits
-  // in intermediate commits. Only accept clean Git merges and linear replays.
-  const cleanMerge = async (left, right, head) =>
-    (await git('merge-tree', '--write-tree', '--no-messages', left, right)).trim()
-      === (await git('rev-parse', `${head}^{tree}`)).trim();
+async function replaySync({ git, mainSha, priorHead, priorBase, newBase, headSha }, checkMerge, strict = false) {
+  if (newBase === priorBase || (await git('merge-base', priorBase, newBase)).trim() !== priorBase) return false;
   const commonHead = (await git('merge-base', priorHead, headSha)).trim();
   if (commonHead !== priorHead) {
-    const before = (await git('rev-list', '--reverse', '--no-merges', `${priorBase}..${priorHead}`)).trim().split('\n');
+    const before = (await git('rev-list', '--reverse', ...(strict ? ['--parents'] : ['--no-merges']),
+      `${priorBase}..${priorHead}`)).trim().split('\n');
     const after = (await git('rev-list', '--reverse', '--parents', `${newBase}..${headSha}`)).trim().split('\n');
     if (before.length !== after.length) return false;
+    let oldParent = priorBase;
+    let newParent = newBase;
     for (let i = 0; i < before.length; i++) {
+      const [old, parentBefore, extraBefore] = before[i].split(' ');
       const [commit, parent, extra] = after[i].split(' ');
-      if (!parent || extra) return false;
+      if (!parent || extra || (strict && (parentBefore !== oldParent || extraBefore || parent !== newParent))) return false;
       // Model cherry-pick's explicit base on Git 2.39. The synthetic commit
       // uses the new parent's tree and the old commit's parent as its parent.
       // No ref or index is changed; the unreferenced object is left to Git GC.
       const onto = (await git('-c', 'commit.gpgSign=false', 'commit-tree',
-        `${parent}^{tree}`, '-p', `${before[i]}^`, '-m', 'Review carry replay')).trim();
-      if (!await cleanMerge(onto, before[i], commit)) return false;
+        `${parent}^{tree}`, '-p', `${old}^`, '-m', 'Review carry replay')).trim();
+      if (!await checkMerge(onto, old, commit)) return false;
+      oldParent = old;
+      newParent = commit;
     }
     return true;
   }
@@ -86,8 +75,104 @@ export async function canCarryForward({ git, patchFingerprint, mainSha, priorHea
     const [commit, parent, incoming, extra] = line.split(' ');
     if (parent !== expectedParent || !incoming || extra
       || (await git('merge-base', incoming, mainSha)).trim() !== incoming
-      || !await cleanMerge(parent, incoming, commit)) return false;
+      || !await checkMerge(parent, incoming, commit)) return false;
     expectedParent = commit;
   }
   return expectedParent === headSha;
+}
+
+// --verbatim implies --stable but preserves whitespace, including indentation.
+// A matching final diff alone can hide edits in intermediate commits.
+export async function canCarryForward({ git, patchFingerprint, mainSha, priorHead, priorBase, headSha }) {
+  if (![mainSha, priorHead, priorBase, headSha].every(isSha)) return false;
+  const version = /^git version (\d+)\.(\d+)/u.exec(await git('--version'));
+  if (!version || Number(version[1]) < 2 || (Number(version[1]) === 2 && Number(version[2]) < 39)) return false;
+  try { await git('patch-id', '--verbatim'); } catch { return false; }
+  const newBase = (await git('merge-base', mainSha, headSha)).trim();
+  if (headSha === priorHead && newBase === priorBase) return true;
+  if (await patchFingerprint(priorBase, priorHead) !== await patchFingerprint(newBase, headSha)) return false;
+  if (headSha === priorHead) return true;
+  return replaySync({ git, mainSha, priorHead, priorBase, newBase, headSha }, async (left, right, head) =>
+    (await git('merge-tree', '--write-tree', '--no-messages', left, right)).trim()
+      === (await git('rev-parse', `${head}^{tree}`)).trim());
+}
+
+function conflictPaths(fields) {
+  const end = fields.indexOf('');
+  if (end < 1) return null;
+  const paths = new Set(fields.slice(0, end));
+  const content = new Set();
+  for (let i = end + 1; i < fields.length - 1;) {
+    const [count, path, type] = fields.slice(i, i + 3);
+    if (count !== '1') return null;
+    if (type === 'CONFLICT (contents)' && paths.has(path)) content.add(path);
+    else if (type !== 'Auto-merging') return null;
+    i += 4; // count, path, stable message type, human message
+  }
+  return content.size === paths.size ? paths : null;
+}
+
+function markerRanges(source, left, right) {
+  const ranges = [];
+  let start;
+  let divider = false;
+  let lineNo = 0;
+  for (const line of source.split('\n')) {
+    lineNo++;
+    if (line === `<<<<<<< ${left}` && !start) {
+      start = lineNo;
+    } else if (line === '=======' && start && !divider) {
+      divider = true;
+    } else if (line === `>>>>>>> ${right}` && start && divider) {
+      ranges.push([start, lineNo]);
+      start = undefined;
+      divider = false;
+    } else if (/^(?:<<<<<<< |=======$|>>>>>>> )/u.test(line)) {
+      return [];
+    }
+  }
+  return start ? [] : ranges;
+}
+
+// Compare each actual replay tree to Git's automatic tree. Only ordinary text
+// conflicts qualify, and even in those files only Git's marked spans may differ.
+export async function conflictResolutionDelta({ git, mergeTree, patchFingerprint, mainSha, priorHead, priorBase, newBase, headSha }) {
+  if (![mainSha, priorHead, priorBase, newBase, headSha].every(isSha) || headSha === priorHead || priorBase === newBase) return null;
+  const patches = [];
+  const paths = new Set();
+  let patchBytes = 0;
+  const diff = (from, to, ...args) => git('--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff',
+    '--no-textconv', '--no-renames', from, to, ...args);
+  const proven = await replaySync({ git, mainSha, priorHead, priorBase, newBase, headSha }, async (left, right, head) => {
+    const { stdout, conflicted } = await mergeTree(left, right);
+    const [tree, ...fields] = stdout.split('\0');
+    if (!isSha(tree)) return false;
+    if (!conflicted) return tree === (await git('rev-parse', `${head}^{tree}`)).trim();
+    const conflicts = conflictPaths(fields);
+    if (!conflicts) return false;
+    const changes = (await diff(tree, head, '--raw', '-z')).split('\0');
+    if (changes.length !== conflicts.size * 2 + 1) return false;
+    for (let i = 0; i < changes.length - 1; i += 2) {
+      const [entry, path] = changes.slice(i, i + 2);
+      if (!conflicts.has(path) || !/^:(100644|100755) \1 [a-f0-9]+ [a-f0-9]+ M$/u.test(entry)) return false;
+      const before = await git('show', `${tree}:${path}`);
+      const after = await git('show', `${head}:${path}`);
+      if (before.includes('\0') || after.includes('\0') || after.includes(`<<<<<<< ${left}`) || after.includes(`>>>>>>> ${right}`)) return false;
+      const ranges = markerRanges(before, left, right);
+      const patch = await diff(tree, head, '--text', '--unified=0', '--no-indent-heuristic', '--', path);
+      patchBytes += Buffer.byteLength(patch);
+      if (patchBytes > 1024 * 1024) return false;
+      const hunks = [...patch.matchAll(/^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/gmu)];
+      if (!hunks.length || !hunks.every(([, start, count = '1']) => {
+        const first = Number(start);
+        const length = Number(count);
+        return ranges.some(([lo, hi]) => length ? first >= lo && first + length - 1 <= hi : first >= lo - 1 && first <= hi);
+      })) return false;
+      paths.add(path);
+      patches.push(`Conflict resolution in ${head}\n${patch}`);
+    }
+    return true;
+  }, true);
+  if (!proven || !paths.size || await patchFingerprint(priorBase, priorHead) === await patchFingerprint(newBase, headSha)) return null;
+  return { paths: [...paths], patch: patches.join('\n') };
 }

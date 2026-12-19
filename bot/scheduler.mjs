@@ -1176,13 +1176,15 @@ export class Scheduler {
       if (!currentPreparation()) return;
       const priorIds = new Set(findings.map(({ id }) => id));
       const advisories = this.store.priorAdvisories(row.pr).filter(({ id }) => !priorIds.has(id));
+      const deltaEligible = reusable && previous.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview();
+      const allowConflictDelta = deltaEligible && branchUpdate
+        && this.#matchingDispositionLedger(previousReport, closures, findings);
       const metadata = await this.mirror.prepare(row, pr, findings, previous, commentsSince,
         sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
-        !closures.length && reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
-          && ledgerMatches(previousReport), settledBaseline,
+        !closures.length && deltaEligible && ledgerMatches(previousReport), settledBaseline,
         closures.length ? (baseSha) => this.#checkFindingClosures(row, baseSha, closures) : undefined, advisories,
-        !SHADOW_REVIEW && this.store.hasReachedReviewCap(row.pr));
+        !SHADOW_REVIEW && this.store.hasReachedReviewCap(row.pr), allowConflictDelta);
       workspacePrepared = true;
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
@@ -1235,15 +1237,20 @@ export class Scheduler {
       if (workspacePrepared && !runnerRequested) await this.#discardUnstartedWorkspace(row);
     }
   }
-  async #carryWithFindingClosures(row, proof, closures, findings) {
-    const sources = new Set(proof.withdrawalClosures);
-    for (const { closure } of proof.findings) if (closure) sources.add(closure.source);
-    // Do not skip the first review of a new waiver, or carry a stale disposition.
-    if (sources.size !== closures.length || closures.some(({ source }) => !sources.has(source))) return null;
+  #matchingDispositionLedger(report, closures, findings) {
+    if (!Array.isArray(report?.findings)) return false;
+    const sources = new Set(report.withdrawalClosures);
+    for (const { closure } of report.findings) if (closure) sources.add(closure.source);
+    // Use only dispositions backed by the published review and live ledger.
+    if (sources.size !== closures.length || closures.some(({ source }) => !sources.has(source))) return false;
     const closedIds = new Set(closures.map(({ finding }) => finding.id));
     const blockers = findings.filter(({ id, severity }) => severity === 'blocking' && !closedIds.has(id));
     // A legacy advisory-only change request needs a fresh verdict.
-    if (!this.#matchingFindingLedger(proof, blockers) || (proof.verdict?.decision === 'block' && !blockers.length)) return null;
+    return this.#matchingFindingLedger(report, blockers) && (report.verdict?.decision !== 'block' || blockers.length > 0);
+  }
+
+  async #carryWithFindingClosures(row, proof, closures, findings) {
+    if (!this.#matchingDispositionLedger(proof, closures, findings)) return null;
     if (closures.length && (await this.#checkFindingClosures(row, proof.base_sha, closures)).length !== closures.length) return null;
     return proof;
   }
