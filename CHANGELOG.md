@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.36
+
+- A conflict-only review falls back to full review when main absorbs a previously reviewed edit outside the conflict. It also requires the reviewer to read every final resolution line, even when the patch only removes markers (Fleet TASK-612).
+
 ## 0.2.35
 
 - When both GitHub API budgets block revoking an older approval after a review refusal, the bot keeps the check receipt. An already-authenticated client can retry using recovered reserve without waiting for ordinary API capacity. A cold client still needs ordinary capacity to authenticate (Fleet TASK-635).

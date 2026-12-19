@@ -128,7 +128,7 @@ test('preserved merges carry only when every replay is clean and the PR patch is
   assert.equal(octopusReview.review_route.scope, 'full');
 });
 
-for (const shape of ['merge', 'rebase', 'rename', 'gitlink']) {
+for (const shape of ['merge', 'rebase', 'rename', 'gitlink', 'main-taken', 'retained']) {
   test(`conflict replay ${shape}: only resolutions that still bind final source use delta review`, async (t) => {
     const notes = `section\nold requirement\n${'unchanged context for rename detection\n'.repeat(8)}footer\n`;
     const f = await repo(t, async (dir) => {
@@ -136,9 +136,12 @@ for (const shape of ['merge', 'rebase', 'rename', 'gitlink']) {
       await writeFile(join(dir, '.omp/config.yml'), 'modelRoles:\n  review: fixture\n');
       await writeFile(join(dir, '.omp/unadvised-review.yml'), 'fixture overlay\n');
       await writeFile(join(dir, 'spec.md'), notes);
+      if (shape === 'rebase') await writeFile(join(dir, 'second.md'), notes);
     });
     const set = (path, text) => writeFile(join(f.dir, path), text);
-    await set('spec.md', notes.replace('old requirement', 'PR requirement'));
+    const setting = shape === 'main-taken' ? 'shared setting' : shape === 'merge' ? 'retained PR setting' : 'footer';
+    const prNotes = notes.replace('old requirement', 'PR requirement').replace('footer', setting);
+    await set('spec.md', prNotes);
     await set('already-reviewed.txt', 'carry this unchanged PR logic\n');
     f.git('add', '.'); f.git('commit', '-m', 'edit the specification');
     if (shape === 'rebase') {
@@ -158,7 +161,14 @@ for (const shape of ['merge', 'rebase', 'rename', 'gitlink']) {
     const priorHead = f.git('rev-parse', 'HEAD').trim();
     const priorBase = f.git('merge-base', 'main', priorHead).trim();
     f.git('switch', 'main');
-    await set('spec.md', notes.replace('old requirement', 'main requirement'));
+    let mainNotes = notes.replace('old requirement', 'main requirement')
+      .replace('footer', shape === 'main-taken' ? setting : 'footer');
+    if (shape === 'merge') {
+      const lines = mainNotes.split('\n');
+      lines.splice(6, 0, 'distant main context');
+      mainNotes = lines.join('\n');
+    }
+    await set('spec.md', mainNotes);
     await set('second.md', notes.replace('old requirement', 'main requirement'));
     await set('main-only.txt', 'upstream context, not a resolution\n');
     f.git('add', '.');
@@ -166,9 +176,10 @@ for (const shape of ['merge', 'rebase', 'rename', 'gitlink']) {
     f.git('commit', '-m', 'main advances');
     const baseSha = f.git('rev-parse', 'HEAD').trim();
     f.git('switch', 'change');
-    const isMerge = shape === 'merge' || shape === 'gitlink';
+    const isMerge = ['merge', 'gitlink', 'main-taken', 'retained'].includes(shape);
     assert.throws(() => f.git(isMerge ? 'merge' : 'rebase', 'main'), { status: 1 });
-    await set('spec.md', notes.replace('old requirement', 'reconciled requirement'));
+    await set('spec.md', mainNotes.replace('main requirement',
+      shape === 'retained' ? 'PR requirement\nmain requirement' : 'reconciled requirement').replace('footer', setting));
     f.git('add', 'spec.md');
     if (isMerge) {
       if (shape === 'gitlink') {
@@ -212,12 +223,25 @@ for (const shape of ['merge', 'rebase', 'rename', 'gitlink']) {
       assert.equal(review.review_route.scope, 'full');
       return;
     }
+    if (shape === 'main-taken') {
+      assert.match(f.git('diff', priorBase, priorHead, '--', 'spec.md'), /^\+shared setting$/mu);
+      assert.doesNotMatch(f.git('diff', baseSha, head_sha, '--', 'spec.md'), /^[+-]shared setting$/mu);
+      assert.equal(review.review_route.scope, 'full');
+      return;
+    }
     assert.equal(review.review_route.scope, 'delta');
     assert.equal(review.review_route.thinking, 'medium');
     assert.equal(review.review_route.conflict_replay.prior_head_sha, priorHead);
     assert.equal(review.base_sha, baseSha);
     const dir = join(f.dir, 'reviews/conflict/repo/review');
     const delta = await readFile(join(dir, 'delta.patch'), 'utf8');
+    if (shape === 'retained') {
+      assert.doesNotMatch(delta, /^\+(?!\+\+)/mu);
+      assert.match(delta, /^-=======$/mu);
+      const inspection = JSON.parse(await readFile(join(dir, 'inspection.json'), 'utf8'));
+      assert.deepEqual(inspection.conflictSourceRanges, { 'spec.md': ['2-3'] });
+      return;
+    }
     assert.match(delta, /^\+reconciled requirement$/mu);
     if (shape === 'rebase') assert.match(delta, /^\+second reconciled requirement$/mu);
     assert.doesNotMatch(delta, /already-reviewed|main-only/u);

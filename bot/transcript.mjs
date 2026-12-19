@@ -377,7 +377,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
   reviewCriteriaHash, trustedFullReviewPolicy, policyDirectiveLine = freshDowngradeDirectiveLine(trustedFullReviewPolicy), priorPolicies = {},
   reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true, calibrateNewFindings = false,
-  calibrateSimplicity = false, priorAdvisories = [], verifyPriorOnly = false, conflictPatchLines }) {
+  calibrateSimplicity = false, priorAdvisories = [], verifyPriorOnly = false, conflictPatchLines, conflictSourceRanges }) {
   if (session.providerRefused) return { pass: false, reasons: ['provider_refused'] };
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
@@ -499,7 +499,11 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     }
     const paths = Object.keys(inspectionTargets);
     sourceInspection = entries.has(patch) && conflictPatchLines > 0 && covered >= conflictPatchLines
-      && paths.length > 0 && paths.every((path) => pinnedTargets.has(`review/head/${path}`));
+      && paths.length > 0 && paths.every((path) => {
+        const target = `review/head/${path}`;
+        return pinnedTargets.has(target) && Object.hasOwn(conflictSourceRanges ?? {}, path)
+          && conflictSourceRanges[path].every((span) => displayedLines(target, span));
+      });
   } else {
     sourceInspection = inspected(patch) && changedTargets.some((target) => inspected(target));
   }
