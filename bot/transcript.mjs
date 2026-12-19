@@ -243,7 +243,8 @@ function effectiveReport(report, deltaPaths, calibrateNewFindings) {
 export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = false, exitCode, signal,
   headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
   reviewCriteriaHash, trustedFullReviewPolicy, policyDirectiveLine = freshDowngradeDirectiveLine(trustedFullReviewPolicy), priorPolicies = {},
-  reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true, calibrateNewFindings = false }) {
+  reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true, calibrateNewFindings = false,
+  verifyPriorOnly = false }) {
   if (session.providerRefused) return { pass: false, reasons: ['provider_refused'] };
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
@@ -312,9 +313,20 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     && session.assistantTurns.some((turn) => turn.stopReason !== 'error' && turn.thinking !== reviewThinking))) {
     reasons.push('effort_mismatch');
   }
+  // A trusted candidate is a stop signal, not proof of an issue or its identity.
+  const possibleNewP0 = verifyPriorOnly && reasons.every((reason) =>
+    ['inputs_insufficient', 'prior_findings_incomplete', 'no_source_inspection'].includes(reason))
+    && (session.json.possible_new_p0 === true || session.json.findings.some(({ status, severity, p0_scope_exception }) =>
+      status === 'new' && (severity === 'blocking' || ['security', 'data-loss', 'outage'].includes(p0_scope_exception))));
+  if (verifyPriorOnly && !possibleNewP0 && typeof session.json?.possible_new_p0 !== 'boolean') {
+    reasons.push('round_cap_triage_missing');
+  }
   const pass = reasons.length === 0;
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired },
-    ...(pass && effectiveReport(session.json, patch === 'review/delta.patch' ? inspectionTargets : null, calibrateNewFindings)),
+    ...(possibleNewP0 && { possibleNewP0 }),
+    ...(pass && (verifyPriorOnly
+      ? { findings: session.json.findings.filter(({ status }) => status !== 'new'), suggestions: [] }
+      : effectiveReport(session.json, patch === 'review/delta.patch' ? inspectionTargets : null, calibrateNewFindings))),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),
     ...(pass && freshPolicyFallbackIds.length > 0 && { freshPolicyFallbackIds }),

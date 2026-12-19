@@ -38,6 +38,38 @@ const inspectionFixture = (paths) => {
 };
 const classify = (session, extra = {}) => classifyRun({ session, stdout: '', exitCode: 0,
   signal: null, headSha: sha, calibrateNewFindings: true, ...inspectionFixture(['src/example.mjs']), ...extra });
+test('capped review retains prior IDs without admitting a new finding or trusting candidate citations', () => {
+  const prior = { id: 'F1', status: 'still_open', severity: 'blocking', category: 'security',
+    file: 'old.mjs', line: 4, title: 'Old path', scenario: 'Records can be read.' };
+  const moved = { ...prior, file: 'src/example.mjs', line: 7 };
+  const fixed = { ...prior, id: 'F2', status: 'resolved', resolution_reason: 'src/example.mjs:4 closes the old route.' };
+  const candidate = { ...moved, id: null, status: 'new', file: 'unread.mjs', line: 90, title: 'Paraphrase' };
+  const evaluate = (payload, rewrite = () => {}) => classify(parseSession(rewriteFixture(rewrite, { result: {
+    ...report, ...payload,
+  } })), { verifyPriorOnly: true, priorFindings: [prior, { ...fixed, status: 'still_open' }] });
+  for (const alleged of [candidate, { ...candidate, severity: 'P2', p0_scope_exception: 'security' }]) {
+    const result = evaluate({ possible_new_p0: false, findings: [moved, fixed, alleged] });
+    assert.equal(result.pass, true);
+    assert.equal(result.possibleNewP0, true);
+    assert.deepEqual(result.findings.map(({ id, line }) => [id, line]), [['F1', 7], ['F2', 4]]);
+  }
+  const clean = evaluate({ possible_new_p0: false, findings: [moved, fixed, { ...candidate, severity: 'P2' }],
+    suggestions: [{ file: candidate.file, line: candidate.line, text: 'Not for publication' }] });
+  assert.equal(clean.possibleNewP0, undefined);
+  assert.deepEqual(clean.suggestions, []);
+  assert.ok(evaluate({ findings: [moved, fixed] }).reasons.includes('round_cap_triage_missing'));
+  assert.ok(evaluate({ possible_new_p0: true, findings: [moved] }).reasons.includes('prior_findings_incomplete'));
+  const partial = evaluate({ possible_new_p0: true, findings: [moved, fixed] }, (events) => {
+    events.find((event) => event.data?.toolCallId === 'read-0').data.args.path = 'review/diff.patch:1';
+    events.find((event) => event.data?.toolCallId === 'read-1').data.args.path = 'review/prior/src/example.mjs:1-4';
+  });
+  assert.equal(partial.pass, false);
+  assert.equal(partial.possibleNewP0, true);
+  assert.equal(partial.findings, undefined);
+  assert.ok(partial.reasons.includes('no_source_inspection'));
+  assert.equal(evaluate({ possible_new_p0: true, reviewed_sha: 'f'.repeat(40), findings: [moved, fixed] }).possibleNewP0, undefined);
+});
+
 const nativeCodexPayload = (part) => ({ type: 'openaiResponsesHistory', provider: 'openai-codex', dt: true,
   items: [{ type: 'message', role: 'assistant', status: 'completed', content: [part] }] });
 test('normal and fallback receipts derive served model from successful assistant usage', () => {

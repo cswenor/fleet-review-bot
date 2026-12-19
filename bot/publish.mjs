@@ -3,7 +3,7 @@ import { sanitize, buildCheckOutput } from './evidence.mjs';
 import { REVIEW_APP_ID, REVIEW_CHECK_NAME, SHADOW_REVIEW } from './identity.mjs';
 import { ownUser } from './approval.mjs';
 import { githubRequestRetryable, githubRequestNotDispatched, githubRequestRejected } from './github-app.mjs';
-import { divergenceMarker } from './divergence.mjs';
+import { divergenceMarker, needsManualTriage, ROUND_CAP, ROUND_CAP_NOTICE, ROUND_CAP_TRIAGE, substantiveRounds } from './divergence.mjs';
 import { findingsForPublication } from './verdict.mjs';
 
 const CHECK_RECONCILE_INTERVAL_MS = 60000;
@@ -343,7 +343,8 @@ export class Publisher {
     const decision = review.result.pass ? review.verdict?.decision : undefined;
     // The check is a merge signal, not the verdict used for re-review retries.
     const findings = findingsForPublication(review);
-    const blocked = decision === 'block' || review.result.reasons?.includes('provider_refused')
+    const blocked = decision === 'block' || (!SHADOW_REVIEW && review.result.possibleNewP0)
+      || review.result.reasons?.includes('provider_refused')
       || findings.some(({ severity, status }) => severity === 'blocking' && status !== 'resolved')
       // A discarded or incomplete snapshot cannot clear an open PR blocker.
       // Keep explicit dispositions (including verified fixes and policy re-ratings).
@@ -382,8 +383,9 @@ export class Publisher {
       });
       return conclusion;
     }
-    const output = this.#checkOutput(review);
-    await this.guarded(guard, () => this.postReview(review, diff, row, guard, output));
+    const reviewOutput = this.#checkOutput(review);
+    await this.guarded(guard, () => this.postReview(review, diff, row, guard, reviewOutput));
+    const output = row.allow_draft ? reviewOutput : this.#roundCapOutput(row, reviewOutput, review);
     this.#forgetOutput(row);
     await this.guarded(guard, () => this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, {
       status: 'completed', conclusion, completed_at: new Date(this.now()).toISOString(), output }, guard));
@@ -394,7 +396,7 @@ export class Publisher {
   }
   #outputReceipt(row, review, output) {
     return [Number(this.github.appId ?? REVIEW_APP_ID), this.github.repo, row.check_run_id,
-      String(row.publication_id ?? row.id), row.head_sha ?? review.head_sha,
+      String(row.publication_id ?? row.id), row.head_sha ?? review?.head_sha,
       createHash('sha256').update(JSON.stringify(output)).digest('hex')];
   }
   #recordOutput(receipt) {
@@ -406,9 +408,43 @@ export class Publisher {
     this.store.run('DELETE FROM check_output_receipts WHERE app_id=? AND repo=? AND check_run_id=?',
       Number(this.github.appId ?? REVIEW_APP_ID), this.github.repo, row.check_run_id);
   }
+  #roundCapOutput(row, output, review) {
+    if (SHADOW_REVIEW) return output;
+    const pr = row.pr ?? review?.pr;
+    if (pr === undefined) return output;
+    let capped = substantiveRounds(this.store, pr) >= ROUND_CAP;
+    if (!capped && review?.result.pass && !review.carried_forward_from && !review.result.possibleNewP0
+      && (['approve', 'block'].includes(review.verdict?.decision)
+        || (review.verdict?.decision === 'ambiguous' && Array.isArray(review.verdict.validatedCodeFixIds)))
+      && !review.verdict.reason) {
+      capped = substantiveRounds(this.store, pr, row.head_sha ?? review.head_sha) >= ROUND_CAP - 1;
+    }
+    if (!capped) return output;
+    let summary = output.summary;
+    if (summary.startsWith(`${ROUND_CAP_NOTICE}\n\n`)) summary = summary.slice(ROUND_CAP_NOTICE.length + 2);
+    if (summary.startsWith(`${ROUND_CAP_TRIAGE}\n\n`)) summary = summary.slice(ROUND_CAP_TRIAGE.length + 2);
+    const triage = needsManualTriage(this.store, { pr, head_sha: row.head_sha ?? review.head_sha }) ? `${ROUND_CAP_TRIAGE}\n\n` : '';
+    return { ...output, summary: sanitize(`${ROUND_CAP_NOTICE}\n\n${triage}${summary}`, { secrets: this.secrets }) };
+  }
+  async refreshRoundCap(row, guard) {
+    if (SHADOW_REVIEW || !row.check_external_id) return;
+    const path = `/repos/${this.github.repo}/check-runs/${row.check_run_id}`;
+    const check = await this.guarded(guard, () => this.github.request('GET', path, undefined, guard));
+    if (check.id !== row.check_run_id || check.app?.id !== Number(this.github.appId ?? REVIEW_APP_ID)
+      || check.name !== REVIEW_CHECK_NAME || check.head_sha !== row.head_sha || check.external_id !== row.check_external_id
+      || check.status !== 'completed' || check.conclusion !== row.conclusion
+      || typeof check.output?.title !== 'string' || typeof check.output?.summary !== 'string') return;
+    const { title, summary, text } = check.output;
+    const output = this.#roundCapOutput(row, { title, summary, ...(typeof text === 'string' && { text }) });
+    if (output.summary === summary) return;
+    await this.#updateOutput(row, output, guard);
+  }
   async updateEvidence(row, review) {
     review.outcome = row.conclusion;
     const output = this.#checkOutput(review);
+    await this.#updateOutput(row, row.allow_draft ? output : this.#roundCapOutput(row, output, review), undefined, review);
+  }
+  async #updateOutput(row, output, guard, review) {
     const receipt = this.#outputReceipt(row, review, output);
     // Scheduler serializes publication. This is only an accepted display-output
     // receipt, never review/approval/admission authority or a completion shortcut.
@@ -417,7 +453,7 @@ export class Publisher {
     // A failed response may still mean GitHub accepted the idempotent PATCH.
     // Invalidate the old receipt before sending, not just after a known success.
     this.#forgetOutput(row);
-    await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, { output });
+    await this.github.request('PATCH', `/repos/${this.github.repo}/check-runs/${row.check_run_id}`, { output }, guard);
     this.#recordOutput(receipt);
   }
 }

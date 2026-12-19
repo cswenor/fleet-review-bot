@@ -65,6 +65,28 @@ test('closing a PR during shadow check lookup cancels without stalling serialize
   assert.deepEqual(f.writes, []);
 });
 
+test('past shadow measurements do not arm the cap or change normal shadow output', async t => {
+  const f = schedulerFixture(t);
+  for (const suffix of ['a', 'b', 'c']) {
+    f.store.run(`INSERT INTO reviews (pr,head_sha,base_ref,status,result_json) VALUES (1,?,'main','completed',?)`,
+      suffix.repeat(40), JSON.stringify({ result: { pass: true }, verdict: { decision: 'block' } }));
+  }
+  f.github.request = async (method, path, body, guard, options) => {
+    if (method === 'GET') return f.pr;
+    assert.equal(method, 'POST');
+    assert.match(path, /\/check-runs$/u);
+    await guard();
+    options.onDispatch();
+    f.writes.push(body);
+    return { id: 21, ...body, app: { id: REVIEW_APP_ID } };
+  };
+  await f.scheduler.publishNow(f.store.review(f.row.id), f.review);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0].conclusion, 'neutral');
+  assert.match(f.writes[0].output.summary, /Advisory measurement only/u);
+  assert.doesNotMatch(f.writes[0].output.summary, /Review round limit reached|requires independent review/u);
+});
+
 test('shadow close/reopen writes only neutral measurements with distinct attempt identities', async t => {
   const f = schedulerFixture(t);
   const publish = () => f.scheduler.publishNow(f.store.review(f.row.id), f.review);

@@ -1,12 +1,21 @@
 import { freshDowngradeSeverities } from './review-policy.mjs';
 
 export function buildPrompt({ repo, pr, baseSha, headSha, commits, priorFindings, replies, mainSha,
-  reviewPolicy, delta = false, deltaContext = false }) {
+  reviewPolicy, delta = false, deltaContext = false, verifyPriorOnly = false }) {
   if (typeof reviewPolicy !== 'string' || !reviewPolicy.trim()) throw new Error('policy_unavailable');
   const freshDowngrades = delta ? [] : freshDowngradeSeverities(reviewPolicy);
   const untrusted = JSON.stringify({ repo, pr, commits, priorFindings, replies }, null, 2)
     .replace(/@/gu, '\\u0040');
-  const scope = delta ? `Read review/delta.patch first. Verify prior P0/P1 findings and inspect new regressions
+  const scope = verifyPriorOnly ? `Read ${delta ? 'review/delta.patch' : 'review/diff.patch'} first and inspect the pinned source.
+Verify the supplied prior IDs only; do not start a fresh audit. Keep a moved or renamed
+defect on its existing ID. Do not output new findings, ratings, or suggestions.
+If while verifying you encounter a possible new P0 (security, data loss, or outage),
+set possible_new_p0 to true for independent triage, even if its evidence or identity
+is uncertain. If true, leave a brief triage note before the JSON with the suspected impact,
+relevant pinned path/lines when available, and what remains uncertain. Otherwise set it to
+false. This flag is not a finding or an approval.
+Prior-finding, source inspection and evidence requirements still apply.`
+    : delta ? `Read review/delta.patch first. Verify prior P0/P1 findings and inspect new regressions
 introduced by this delta. Code untouched by the delta is closed to new findings unless
 you discover an unambiguous P0 security, data-loss, or outage defect. Use review/diff.patch,
 review/head/, review/base/ and the checkout only as needed for context. For a delta-only
@@ -54,7 +63,7 @@ ${reviewPolicy}
 
 End with exactly one fenced json block, using this schema:
 \`\`\`json
-{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","confidence":"high|medium","counterargument_checked":"","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved","resolution_reason":"","stock_replacement":"required for simplicity","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
+{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","confidence":"high|medium","counterargument_checked":"","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved","resolution_reason":"","stock_replacement":"required for simplicity","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true${verifyPriorOnly ? ',"possible_new_p0":false' : ''}}
 \`\`\`
 Report contract; a report that breaks it cannot pass review:
 - For a new blocking claim, record \`confidence\` in the evidence (not the impact) and

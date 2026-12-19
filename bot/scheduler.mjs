@@ -19,6 +19,7 @@ import { githubRequestRejected } from './github-app.mjs';
 import { matchesReviewRoute } from './transcript.mjs';
 import { findingsForPublication } from './verdict.mjs';
 import { SHADOW_REVIEW } from './identity.mjs';
+import { needsManualTriage, ROUND_CAP, substantiveRounds } from './divergence.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
 const FAST_CI_RECHECK_MS = 60000;
@@ -1055,6 +1056,7 @@ export class Scheduler {
       if (!needsFastCi && !row.allow_draft) await markStarted();
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
       const previous = this.store.latest(row.pr);
+      const verifyPriorOnly = this.#roundCapped(row.pr);
       const settledBaseline = this.store.hasSettledBaseline(row.pr);
       const needsRerequestReview = () => this.#unsatisfiedRerequest(row, previous?.rerequest_watermark);
       const sameHead = row.reason === 'comment_rereview' && previous?.head_sha === row.head_sha;
@@ -1065,7 +1067,7 @@ export class Scheduler {
       // bypass that rejection by reusing the older completed review.
       const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
         && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
-      const proof = previous && reusable && (sameHead || branchUpdate)
+      const proof = previous && reusable && (sameHead || (!verifyPriorOnly && branchUpdate))
         && (this.revision === null || previous.bot_revision === this.revision)
         && !explicitCheckRerequest && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr, settledBaseline) : null;
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
@@ -1075,7 +1077,7 @@ export class Scheduler {
       const commentsSince = judged.length ? Math.min(...judged) : previous?.finished_at ?? null;
       const ledgerMatches = (report) => this.#matchingFindingLedger(report, findings);
       const sameHeadProof = sameHead && ledgerMatches(proof) ? proof : null;
-      const carried = branchUpdate && ledgerMatches(proof)
+      const carried = !verifyPriorOnly && branchUpdate && ledgerMatches(proof)
         // A legacy advisory-only change request needs a fresh verdict.
         && (proof.verdict?.decision !== 'block' || findings.length > 0) ? proof : null;
       if (carried) {
@@ -1112,7 +1114,7 @@ export class Scheduler {
         sameHeadProof && !needsRerequestReview()
           && prContextDigest(pr) === sameHeadProof.pr_context_sha256 ? sameHeadProof : null,
         reusable && previous?.head_sha !== row.head_sha && !explicitCheckRerequest && !needsRerequestReview()
-          && ledgerMatches(previousReport), settledBaseline);
+          && ledgerMatches(previousReport), settledBaseline, verifyPriorOnly);
       workspacePrepared = true;
       if (!currentPreparation()) return;
       this.store.update(row.id, { base_sha: metadata.base_sha });
@@ -1373,6 +1375,9 @@ export class Scheduler {
       await this.releaseRun(row);
       return this.serialize(() => this.fail(row, 'pr_context_changed', true));
     }
+    if (review.result.pass && !review.verifyPriorOnly && this.#roundCapped(row.pr)) {
+      return this.serialize(() => this.fail(row, 'review_policy_changed', true));
+    }
     if (review.result.pass && row.reason === 'comment_rereview' && review.sameHeadRereview
       && !this.#unsatisfiedRerequest(row, this.store.latest(row.pr)?.rerequest_watermark)) {
       review.findings = review.findings.filter((finding) => {
@@ -1540,8 +1545,13 @@ export class Scheduler {
   reviewRouteMatches(review) {
     return matchesReviewRoute(review, this.mirror?.reviewModel, this.mirror?.reviewThinking, this.mirror?.reviewRound1Thinking);
   }
+  #roundCapped(pr) {
+    return !SHADOW_REVIEW && substantiveRounds(this.store, pr) >= ROUND_CAP;
+  }
   approvalCheckpoint(row) {
-    if (this.frozenCarrier(row.pr)) throw new Error('publication_cancelled');
+    if (this.frozenCarrier(row.pr) || (!SHADOW_REVIEW && needsManualTriage(this.store, row))) {
+      throw new Error('publication_cancelled');
+    }
     const persisted = this.store.review(row.id);
     if (!persisted?.result_json || !this.reviewRouteMatches(JSON.parse(persisted.result_json))) throw new Error('publication_cancelled');
     if (row.base_ref !== 'main' || persisted.base_ref !== 'main'
@@ -1550,7 +1560,8 @@ export class Scheduler {
       || this.store.latest(row.pr)?.id !== row.id) throw new Error('publication_cancelled');
   }
   async approveCompleted(row, review) {
-    if (this.mode !== 'approve' || review.verdict?.decision !== 'approve') return;
+    if (this.mode !== 'approve' || review.verdict?.decision !== 'approve'
+      || (!SHADOW_REVIEW && needsManualTriage(this.store, row))) return;
     if (this.frozenCarrier(row.pr)) return;
     // Older evidence could claim approval while silently downgrading an open
     // blocker. Don't create fresh approval authority from it during migration.
@@ -1626,7 +1637,8 @@ export class Scheduler {
         if (error.message !== 'publication_cancelled') this.recordPollFailure(completed, error, 'approval_reconcile_pending');
       }
       this.reconcileSoon(0);
-      if (review.verdict?.decision === 'ambiguous' && !review.verdict.reason && row.ambiguous_rereviews < 1) {
+      if (review.verdict?.decision === 'ambiguous' && !review.verdict.reason && !review.result.possibleNewP0
+        && row.ambiguous_rereviews < 1) {
         await this.enqueue({ pr: row.pr, head_sha: row.head_sha, due: this.now(), reason: 'ambiguous_rereview',
           attempt: 1, ambiguousRereviews: row.ambiguous_rereviews + 1, allowDraft: Boolean(row.allow_draft) });
       }
@@ -1639,6 +1651,10 @@ export class Scheduler {
     if (!row.check_run_id) row = await this.publisher.queued(row, guard);
     await guard();
     if (review.carry?.kind === 'deferral_settlement') return this.fail(row, 'review_policy_changed', true);
+    if (review.result.pass && !review.verifyPriorOnly && this.#roundCapped(row.pr)) {
+      return this.fail(row, 'review_policy_changed', true);
+    }
+    const manualTriage = !SHADOW_REVIEW && needsManualTriage(this.store, row);
     if (review.result.pass && this.revision !== null && row.bot_revision !== this.revision) {
       // Old pending results may omit or relabel restored blockers without a policy proposal.
       const priorBlockers = new Set((review.priorFindings ?? [])
@@ -1658,6 +1674,12 @@ export class Scheduler {
       if (review.verdict?.reason === 'verdict_unavailable') review.result.reasons = ['verdict_unavailable'];
     }
     await guard();
+    if (manualTriage) {
+      review.result.possibleNewP0 = true;
+      // Preserve the actual judge-backed prior settlements without granting
+      // an approval or triggering the automatic ambiguous rereview.
+      if (review.verdict && !review.verdict.reason) review.verdict.decision = 'block';
+    }
     this.store.recordVerdict(row, review);
     const conclusion = await this.publisher.completed(row, review, review.diff, guard);
     await guard();
@@ -1960,6 +1982,19 @@ export class Scheduler {
       const stored = this.store.get(`SELECT * FROM reviews WHERE pr=? AND head_sha=? AND base_ref='main'
         AND (status='completed' OR (status='failed' AND attempt>=2)) ORDER BY id DESC LIMIT 1`, pr.number, pr.head.sha);
       const review = stored?.status === 'completed' && stored.result_json ? JSON.parse(stored.result_json) : null;
+      if (stored?.check_run_id && this.#roundCapped(pr.number)) {
+        try {
+          await this.publisher.refreshRoundCap(stored, this.presentationGuard(pr));
+        } catch (error) {
+          if (!this.deferBudget(error, pr.number, 'round_cap_output')) {
+            if (error.message === 'publication_cancelled') this.reconcileCounts.skipped++;
+            else {
+              this.reconcileCounts.failed++;
+              this.log({ event: 'reconcile_pr_failed', pr: pr.number, step: 'round_cap_output' });
+            }
+          }
+        }
+      }
       if (!stored) {
         step = 'enqueue';
         await this.enqueue({ pr: pr.number, head_sha: pr.head.sha, base_ref: pr.base.ref, due: this.now(), reason: 'reconcile' });

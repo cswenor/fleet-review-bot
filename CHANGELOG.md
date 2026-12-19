@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- After three distinct published review rounds, the bot verifies existing findings and directs possible new P0s to independent triage in `codex-review` Details (Fleet TASK-559).
+
 ## 0.2.17
 
 - New P0/P1 findings block only with high confidence and a checked counterargument. Other blocking claims become advisory P2 findings; new P3 observations appear in the summary only (Fleet TASK-557).

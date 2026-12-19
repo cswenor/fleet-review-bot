@@ -42,6 +42,131 @@ async function fixture(t, options = {}) {
   return { root, store, scheduler, calls, github, setNow: (value) => { now = value; } };
 }
 
+function seedSubstantive(store, number, heads) {
+  for (const head_sha of heads) {
+    store.run(`INSERT INTO reviews (pr,head_sha,base_ref,status,conclusion,result_json)
+      VALUES (?,?,'main','completed','failure',?)`, number, head_sha,
+    JSON.stringify({ result: { pass: true }, verdict: { decision: 'block' } }));
+  }
+}
+
+test('round cap scopes later fresh jobs on duplicate heads and after a rebase', async (t) => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const pr = { number: 1, state: 'open', draft: false,
+    head: { sha: sha('c'), ref: 'feature', repo: { full_name: f.github.repo } }, base: { ref: 'main', sha: sha('a') } };
+  f.github.request = async () => pr;
+  const scopes = [];
+  f.scheduler.mirror.prepare = async (row, live, _findings, _previous, _since, _same, _delta, _baseline, capped) => {
+    scopes.push([row.head_sha, live.base.sha, capped]);
+    return { base_sha: live.base.sha };
+  };
+  const run = async reason => {
+    const row = f.store.enqueue({ pr: 1, head_sha: pr.head.sha, base_ref: 'main', due: 0, reason }, 0);
+    await f.scheduler.executionPump();
+    assert.equal(f.store.review(row.id).status, 'running');
+    f.store.update(row.id, { status: 'failed' });
+  };
+  seedSubstantive(f.store, 1, [sha('a'), sha('b'), sha('b')]);
+  for (const [head, extra] of [[sha('d'), { carried_forward_from: sha('a') }],
+    [sha('e'), { verdict: { decision: 'ambiguous', reason: 'verdict_unavailable' } }]]) {
+    f.store.run(`INSERT INTO reviews (pr,head_sha,base_ref,status,result_json) VALUES (1,?,'main','completed',?)`,
+      head, JSON.stringify({ result: { pass: true }, verdict: { decision: 'block' }, ...extra }));
+  }
+  await run('synchronize');
+  seedSubstantive(f.store, 1, [sha('c')]);
+  await run('rerequested');
+  pr.head.sha = sha('d');
+  pr.base.sha = sha('f');
+  await run('synchronize');
+  assert.deepEqual(scopes, [[sha('c'), sha('a'), false], [sha('c'), sha('a'), true], [sha('d'), sha('f'), true]]);
+});
+
+test('same-head reruns cannot clear capped triage after SQLite restart; a changed head is scored normally', async (t) => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const pr = { number: 1, state: 'open', draft: false,
+    head: { sha: sha('c'), repo: { full_name: f.github.repo } }, base: { ref: 'main', sha: sha('a') } };
+  const writes = [];
+  f.github.request = async (method, path, body) => {
+    if (method === 'GET') return pr;
+    if (method === 'POST' && path.endsWith('/reviews')) {
+      assert.equal(body.event, 'COMMENT');
+      return { id: 21 };
+    }
+    assert.equal(method, 'PATCH');
+    writes.push(body);
+    return {};
+  };
+  seedSubstantive(f.store, 1, ['a', 'b', 'c'].map(sha));
+  const rerun = async (store, scheduler, possibleNewP0) => {
+    const row = store.enqueue({ pr: 1, head_sha: pr.head.sha, base_ref: 'main', due: 0, reason: 'rerequested' }, 1);
+    const running = store.update(row.id, { status: 'running', check_run_id: row.id + 10, run_id: `attempt-${row.id}` });
+    const review = { repo: f.github.repo, pr: 1, head_sha: pr.head.sha, base_sha: pr.base.sha,
+      verifyPriorOnly: true, priorFindingIds: possibleNewP0 ? [existing.id] : [],
+      findings: possibleNewP0 ? [{ ...existing, status: 'resolved', resolution_reason: 'Current route redacts the record.' }] : [],
+      suggestions: [], diff: '',
+      result: { pass: true, reasons: [], ...(possibleNewP0 && { possibleNewP0 }) } };
+    store.publicationIntent(running, review);
+    await scheduler.publishNow(store.review(row.id), review);
+    return store.review(row.id);
+  };
+  const prior = { severity: 'blocking', category: 'security', file: 'old.mjs', line: 7,
+    title: 'Unredacted record', scenario: 'Original route publishes the record.' };
+  const existing = f.store.saveFindings(f.store.latest(1), [{ ...prior, status: 'new' }])[0];
+  const judge = f.scheduler.verdict.evaluate;
+  f.scheduler.verdict.evaluate = async (review) => {
+    const scored = await judge(review);
+    return { ...scored, validatedCodeFixIds: review.findings.filter(({ status }) => status === 'resolved').map(({ id }) => id) };
+  };
+  const init = store => new Scheduler({ store, github: f.github, publisher: new Publisher({ github: f.github, store }),
+    mirror: f.scheduler.mirror, verdict: f.scheduler.verdict, mergeLaneEnabled: false });
+  const first = await rerun(f.store, init(f.store), true);
+  assert.equal(first.conclusion, 'failure');
+  const reopened = new Store(join(f.root, 'state.sqlite'));
+  t.after(() => reopened.close());
+  const recovered = init(reopened);
+  const retry = await rerun(reopened, recovered, false);
+  assert.equal(retry.conclusion, 'failure');
+  assert.equal(JSON.parse(retry.result_json).verdict.decision, 'block');
+  assert.match(writes.at(-1).output.summary, /possible new P0 requires independent review/u);
+  assert.deepEqual(reopened.findings(1).map(({ id, status }) => [id, status]), [[existing.id, 'resolved']]);
+  pr.head.sha = sha('e');
+  assert.equal((await rerun(reopened, recovered, false)).conclusion, 'success');
+  assert.doesNotMatch(writes.at(-1).output.summary, /possible new P0/u);
+});
+
+test('ready reconciliation refreshes an existing capped check without a new head or verdict', async (t) => {
+  const f = await fixture(t, { mergeLaneEnabled: false });
+  const pr = { number: 1, state: 'open', draft: true,
+    head: { sha: sha('c'), repo: { full_name: f.github.repo } }, base: { ref: 'main', sha: sha('a') } };
+  seedSubstantive(f.store, 1, ['a', 'b', 'c'].map(sha));
+  const external_id = 'review:1:latest';
+  f.store.update(f.store.latest(1).id, { check_external_id: external_id, check_run_id: 10 });
+  const check = { id: 10, name: 'codex-review', status: 'completed', conclusion: 'failure', head_sha: pr.head.sha,
+    app: { id: f.github.appId }, external_id, output: { title: 'Old failure', summary: 'Old evidence' } };
+  const writes = [];
+  f.github.paginate = async path => path.endsWith('/pulls?state=open') ? [pr] : [];
+  f.github.request = async (method, path, body, guard) => {
+    if (path.endsWith('/pulls/1')) return pr;
+    assert.match(path, /\/check-runs\/10$/u);
+    await guard('before_send');
+    if (method === 'GET') return check;
+    assert.equal(method, 'PATCH');
+    assert.deepEqual(Object.keys(body), ['output']);
+    writes.push(body);
+    check.output = body.output;
+    return check;
+  };
+  f.scheduler.publisher = new Publisher({ github: f.github, store: f.store });
+  await f.scheduler.reconcile();
+  assert.equal(writes.length, 0);
+  pr.draft = false;
+  await f.scheduler.reconcile();
+  assert.equal(writes.length, 1);
+  assert.match(check.output.summary, /^Review round limit reached\./u);
+  assert.equal(check.conclusion, 'failure');
+  assert.equal(f.store.active(1), undefined);
+});
+
 const fastRun = (id, name, conclusion = 'success', head_sha = sha('c'), status = 'completed') =>
   ({ id, name, status, conclusion, head_sha });
 

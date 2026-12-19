@@ -51,10 +51,10 @@ function churnFixture(t) {
   f.reads = [];
   const paginate = f.publisher.github.paginate;
   f.publisher.github.paginate = (path) => { f.reads.push(path); return paginate(path); };
-  f.save = (sha, { pr = 1, pass = true, carried = false,
+  f.save = (sha, { pr = 1, pass = true, carried = false, verdict = { decision: 'block' },
     status = 'completed', postedReviewId } = {}) => {
-    store.run('INSERT INTO reviews (pr,head_sha,status,result_json) VALUES (?,?,?,?)',
-      pr, sha, status, JSON.stringify({ result: { pass }, postedReviewId,
+    store.run("INSERT INTO reviews (pr,head_sha,base_ref,status,result_json) VALUES (?,?,'main',?,?)",
+      pr, sha, status, JSON.stringify({ result: { pass }, postedReviewId, verdict,
         ...(carried && { carried_forward_from: head }) }));
   };
   f.publish = async () => {
@@ -121,7 +121,9 @@ test('a qualifying marker is omitted rather than truncating findings', async (t)
   const divergent = await f.publish();
   assert.equal(divergent.marker, null);
   assert.equal(divergent.post.body.body, quiet.post.body.body);
-  assert.deepEqual(divergent.check.body, quiet.check.body);
+  assert.equal(divergent.check.body.conclusion, quiet.check.body.conclusion);
+  assert.equal(divergent.check.body.output.text, quiet.check.body.output.text);
+  assert.match(divergent.check.body.output.summary, /^Review round limit reached\./u);
 });
 
 test('neutralizing quoted marker syntax preserves the existing findings body budget', async (t) => {
@@ -138,14 +140,61 @@ test('neutralizing quoted marker syntax preserves the existing findings body bud
   assert.equal(post.body.body, expected.body.body);
 });
 
-test('a clean divergent review adds no PR comment, receipt lookup or check output', async (t) => {
+test('a third distinct scored review shows the cap in Checks without a PR comment', async (t) => {
   const f = churnFixture(t);
-  for (const sha of ['first', 'second', 'third']) f.save(sha);
+  for (const sha of ['first', 'second']) f.save(sha);
+  f.save('other', { verdict: { decision: 'ambiguous', reason: 'verdict_unavailable' } });
   const { conclusion, post } = await f.publish();
   assert.equal(conclusion, 'success');
   assert.equal(post, undefined);
   assert.deepEqual(f.reads, []);
   assert.deepEqual(f.bodies.map(({ method }) => method), ['PATCH']);
+  assert.match(f.bodies[0].body.output.summary, /^Review round limit reached\./u);
+});
+for (const lostAfterCommit of [true, false]) test(`capped check recovery after lost response (remote accepted: ${lostAfterCommit})`, async (t) => {
+  const f = churnFixture(t);
+  for (const sha of ['first', 'second', head]) f.save(sha);
+  const row = { id: 8, pr: 1, head_sha: head, check_run_id: 10, check_external_id: 'review:1:fixture',
+    conclusion: 'failure' };
+  const path = `/repos/${f.publisher.github.repo}/check-runs/10`;
+  const live = { id: 10, app: { id: 1001 }, name: 'codex-review', head_sha: head, external_id: row.check_external_id,
+    conclusion: 'failure', status: 'completed', completed_at: 'before', output: { title: 'Old failure', summary: 'Old evidence', text: 'Old details' } };
+  const patches = [];
+  let lose = true, writable = false;
+  const guard = async (phase) => {
+    if (phase === 'before_send' && !writable) throw new Error('publication_cancelled');
+  };
+  f.publisher.github.request = async (method, endpoint, body, fence) => {
+    assert.equal(endpoint, path);
+    if (method === 'GET') return live;
+    await fence('before_send');
+    assert.equal(method, 'PATCH');
+    assert.deepEqual(Object.keys(body), ['output']);
+    patches.push(body);
+    if (!lose || lostAfterCommit) live.output = body.output;
+    if (lose) { lose = false; throw new Error('lost response'); }
+  };
+  await assert.rejects(f.publisher.refreshRoundCap(row, guard), /publication_cancelled/u);
+  assert.equal(patches.length, 0);
+  writable = true;
+  await assert.rejects(f.publisher.refreshRoundCap(row, guard), /lost response/u);
+  const restarted = new Publisher({ github: f.publisher.github, store: f.publisher.store });
+  await restarted.refreshRoundCap(row, guard);
+  await restarted.refreshRoundCap(row, guard);
+  assert.equal(patches.length, lostAfterCommit ? 1 : 2);
+  if (!lostAfterCommit) assert.deepEqual(patches[0], patches[1]);
+  assert.match(live.output.summary, /^Review round limit reached\.[\s\S]*Old evidence$/u);
+  assert.equal(live.output.text, 'Old details');
+  assert.equal(live.conclusion, 'failure');
+  assert.equal(live.completed_at, 'before');
+  for (const override of [{ application: true }, { head_sha: 'b'.repeat(40) }, { external_id: 'foreign' }]) {
+    const original = { app: live.app, head_sha: live.head_sha, external_id: live.external_id };
+    Object.assign(live, override.application ? { app: { id: 900 } } : override);
+    live.output = { title: 'Other check', summary: 'Do not write' };
+    await restarted.refreshRoundCap(row, guard);
+    assert.equal(live.output.summary, 'Do not write');
+    Object.assign(live, original);
+  }
 });
 test('clean, closure, non-pass, out-of-hunk and draft paths never submit approval or change requests', async () => {
   const f = fixture();

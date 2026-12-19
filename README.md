@@ -119,6 +119,20 @@ post an authorized `/rereview` comment to start another review.
 For ready PRs, delayed push notifications for older commits do not replace
 the review of the current commit.
 
+After three distinct substantive published heads, fresh reviews verify existing
+finding IDs only. Failed or unscored attempts and carried reviews do not count.
+The current `codex-review` Details tells project Main to take over; for a draft
+the bot refreshes this notice when the PR is ready for review, even on the same
+head. No new PR conversation message or mention is sent for the cap.
+
+A possible new P0 or unclassified blocking claim requires independent review.
+It will not get a new automated finding ID or an approval, even after a
+same-head rerun omits it. Main can hold the PR, inspect the exact change, ask for
+a fix on a new head, or close the PR. A verified fix to an existing finding can
+still settle. The banner does not enforce a merge gate or revoke prior App
+approval. Before enabling this policy, verify that the consumer's required
+checks enforce exact-head non-pass on every merge path, including native queues.
+
 The bot adds a Fleet divergence marker at four distinct source-reviewed heads.
 Repeat reviews on a head and carried-forward results do not add rounds. The
 marker reports review rounds, not diff growth or same-file recurrence. Fleet

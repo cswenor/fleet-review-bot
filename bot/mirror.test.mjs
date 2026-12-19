@@ -12,6 +12,7 @@ import { Publisher } from './publish.mjs';
 import { findingsForPublication, scoreVerdict } from './verdict.mjs';
 import { VerdictService } from './verdict-service.mjs';
 import { Approval } from './approval.mjs';
+import { Scheduler } from './scheduler.mjs';
 import { REPOSITORY, REVIEW_APP_ID, REVIEW_BOT } from './identity.mjs';
 const mainSha = 'a'.repeat(40);
 const headSha = 'b'.repeat(40);
@@ -22,19 +23,22 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
   for (const [kind, expected] of [
     ['advisory', 'success'], ['real blocker', 'failure'], ['missing inspection', 'neutral'],
     ['runner failure', 'neutral'], ['provider refusal', 'failure'], ['judge unavailable', 'neutral'],
-    ['legacy full', 'failure'], ['legacy delta', 'failure'],
+    ['legacy full', 'failure'], ['legacy delta', 'failure'], ['capped candidate', 'failure'], ['capped clean', 'success'],
   ]) await t.test(kind, async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'calibration-'));
     const store = new Store(':memory:');
     t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+    const legacy = kind.startsWith('legacy'), delta = kind === 'legacy delta', capped = kind.startsWith('capped');
+    if (capped) for (const sha of ['c', 'd', 'e']) store.run(`INSERT INTO reviews (pr,head_sha,base_ref,status,result_json)
+      VALUES (1,?,'main','completed',?)`, sha.repeat(40),
+    JSON.stringify({ result: { pass: true }, verdict: { decision: 'block' } }));
     const row = store.update(store.enqueue({ pr: 1, head_sha: headSha, base_ref: 'main', due: 0, reason: 'opened' }, 0).id,
       { status: 'running', run_id: 'fixture', check_run_id: 7 });
-    const legacy = kind.startsWith('legacy'), delta = kind === 'legacy delta';
     const file = 'retry.mjs', patch = delta ? 'review/delta.patch' : 'review/diff.patch', source = `review/head/${file}`;
     const workRoot = join(root, 'work'), sessionsRoot = join(root, 'sessions'), writes = [];
     const github = { repo: REPOSITORY, appId: REVIEW_APP_ID, paginate: async () => [],
       async request(method, path, body, fence) {
-        await fence('before_send');
+        await fence?.('before_send');
         if (method === 'GET') return { state: 'open', node_id: 'PR1',
           head: { sha: headSha, repo: { full_name: this.repo } }, base: { ref: 'main', repo: { full_name: this.repo } } };
         writes.push({ path, body });
@@ -47,7 +51,8 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
       title: 'Retry loses saved position', scenario: 'The next attempt skips committed work.',
       confidence: 'medium', counterargument_checked: 'The receipt may already preserve the old position.' };
     const report = { reviewed_sha: headSha, inputs_sufficient: true, prior_findings_checked: true, suggestions: [],
-      findings: legacy ? [{ ...finding, confidence: undefined, counterargument_checked: undefined,
+      ...(capped && { possible_new_p0: kind === 'capped candidate' }),
+      findings: capped ? [{ ...finding, severity: 'P2' }] : legacy ? [{ ...finding, confidence: undefined, counterargument_checked: undefined,
         ...(delta && { file: 'untouched.mjs', category: 'data_integrity', p0_scope_exception: 'data-loss' }) }] : [
         finding,
         { ...finding, severity: 'P3', title: 'Rename helper' },
@@ -72,7 +77,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     await Promise.all([
       writeFile(join(work, 'metadata.json'), JSON.stringify({ base_sha: mainSha, priorFindingIds: [],
         policy: { revision: mainSha }, review_route: { scope: delta ? 'delta' : 'full', model, thinking: 'medium' },
-        ...(!legacy && { finding_calibration: 1 }) })),
+        ...(!legacy && { finding_calibration: 1 }), ...(capped && { verifyPriorOnly: true }) })),
       writeFile(join(work, 'repo', 'review', 'inspection.json'), JSON.stringify({
         inspectionPatch: patch, inspectionTargets: { [file]: [source] }, exportedEntries: [patch, source],
       })),
@@ -88,7 +93,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
     const verdict = new VerdictService({ mirror: { thresholds: async () => thresholds }, judgeToken: 'fixture-token',
       log: () => {}, judgeImpl: async ({ body }) => {
         if (kind === 'judge unavailable') throw new Error('test outage');
-        const effective = legacy ? ['blocking'] : kind === 'real blocker' ? ['P2', 'blocking'] : ['P2'];
+        const effective = capped ? [] : legacy ? ['blocking'] : kind === 'real blocker' ? ['P2', 'blocking'] : ['P2'];
         assert.deepEqual(body.state.finding_resolutions.map(({ severity }) => severity), effective);
         const wireReport = body.state.review_report.replace(/^```json\n|\n```$/gu, '');
         assert.deepEqual(JSON.parse(wireReport).findings.map(({ severity }) => severity), effective);
@@ -97,16 +102,27 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
           answers: { blocking_defect: { noul: blocking },
             most_severe: { probabilities: { blocking, non_blocking: 1 - blocking, none: 0 } } } };
       } });
-    review.verdict = await verdict.evaluate(review);
-    if (kind === 'real blocker' || legacy) assert.equal(review.verdict.decision, 'block');
-    store.recordVerdict(row, review);
     const publisher = new Publisher({ github, store });
-    const conclusion = await publisher.completed(row, review, review.diff);
-    store.completePublication(row, review, conclusion, 1);
+    if (capped) {
+      const scheduler = new Scheduler({ github, store, publisher, mirror, verdict, mergeLaneEnabled: false });
+      await scheduler.publishNow(store.review(row.id), review);
+    } else {
+      review.verdict = await verdict.evaluate(review);
+      if (kind === 'real blocker' || legacy) assert.equal(review.verdict.decision, 'block');
+      store.recordVerdict(row, review);
+      const conclusion = await publisher.completed(row, review, review.diff);
+      store.completePublication(row, review, conclusion, 1);
+    }
     const approval = new Approval({ github, store, mode: 'approve', admit: async () => true });
     await approval.run({ ...store.review(row.id), publication_id: review.publication_id }, review);
     const check = writes.find(({ path }) => path.endsWith('/check-runs/7')).body;
     assert.equal(check.conclusion, expected);
+    if (capped) {
+      assert.match(check.output.summary, /^Review round limit reached\./u);
+      assert.equal(check.output.summary.includes('A possible new P0'), kind === 'capped candidate');
+      assert.deepEqual(store.findings(row.pr), []);
+      assert.equal(writes.some(({ body }) => body.event === 'COMMENT'), false);
+    }
     assert.deepEqual(writes.filter(({ body }) => body.event === 'APPROVE').map(({ body }) => body.commit_id),
       expected === 'success' ? [headSha] : []);
     assert.deepEqual(store.findings(row.pr, true).map(({ title }) => title),
@@ -333,11 +349,20 @@ test('real mirror exports the exact API head even while the pull ref lags', asyn
 
   await writeFile(join(source, 'feature.txt'), 'second review\n');
   const followup = commit('Follow-up to reviewed head');
-  const prepareUpdate = (id, prior, { context = pr, allowDelta = true } = {}) => mirror.prepare(
-    { ...sameHead, head_sha: followup, run_id: id }, context, [], prior, null, null, allowDelta);
+  const prepareUpdate = (id, prior, { context = pr, allowDelta = true, verifyPriorOnly = false } = {}) => mirror.prepare(
+    { ...sameHead, head_sha: followup, run_id: id }, context, [], prior, null, null, allowDelta, false, verifyPriorOnly);
   const delta = await prepareUpdate('delta', original);
   assert.equal(delta.review_route.scope, 'delta');
   assert.deepEqual(delta.review_route.full_review, { head_sha: current, thinking: 'high' });
+  for (const allowDelta of [false, true]) {
+    const run = `capped-${allowDelta}`;
+    await prepareUpdate(run, original, { allowDelta, verifyPriorOnly: true });
+    const rendering = await readFile(join(root, 'work', run, 'repo', 'review', 'prompt.md'), 'utf8');
+    assert.match(rendering, allowDelta ? /Read review\/delta\.patch first/u : /Read review\/diff\.patch first/u);
+    assert.match(rendering, /Verify the supplied prior IDs only/u);
+    assert.match(rendering, /"possible_new_p0":false/u);
+    assert.doesNotMatch(rendering, /inspect new regressions|On round 1/u);
+  }
   await t.test('a published origin mismatch forces full review after replay', async (t) => {
     const ledger = new Store(':memory:');
     t.after(() => ledger.close());
