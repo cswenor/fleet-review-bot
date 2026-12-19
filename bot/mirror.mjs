@@ -61,10 +61,13 @@ function sameReviewPolicy(current, previous) {
     .every((key) => current[key] === previous?.[key]);
 }
 
-function fixScoresMatchBase(prior, priorBase, baseSha) {
-  // A verified fix can depend on surviving source outside the normalized PR patch.
-  // The score receipt does not prove that source stayed the same across bases.
-  return !prior.verdict.validatedCodeFixIds?.length || priorBase === baseSha;
+function canReuseFixContext(prior, priorBase, baseSha) {
+  if (priorBase === baseSha) return true;
+  // A delta or capped review can omit fixes already settled in the ledger.
+  // Only an unrestricted review with an explicit empty fix score list can
+  // be reused across bases; missing legacy evidence is not an empty list.
+  const fixes = prior.verdict.validatedCodeFixIds;
+  return prior.review_route.scope === 'full' && !prior.verifyPriorOnly && Array.isArray(fixes) && fixes.length === 0;
 }
 
 export class Mirror {
@@ -245,7 +248,7 @@ export class Mirror {
       const policy = await this.policyReceipt(mainSha);
       if (!sameReviewPolicy(policy, prior.policy)) return null;
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
-      if ((settledBaseline && baseSha !== previous.base_sha) || !fixScoresMatchBase(prior, previous.base_sha, baseSha)) return null;
+      if ((settledBaseline && baseSha !== previous.base_sha) || !canReuseFixContext(prior, previous.base_sha, baseSha)) return null;
       const commits = (await this.git('log', '--reverse', '--format=%H%x00%s', `${baseSha}..${row.head_sha}`)).trimEnd()
         .split('\n').filter(Boolean).map((line) => { const [sha, subject] = line.split('\0'); return { sha, subject }; });
       const review = { ...prior, head_sha: row.head_sha, base_sha: baseSha, commits, diff: '',
@@ -351,7 +354,7 @@ export class Mirror {
         && previous.head_sha !== row.head_sha && (!settledBaseline || baseSha === previous.base_sha)
         ? this.#matchingPrior(row, previous, pr) : null;
       const reusableBaseline = baselineReview && sameReviewPolicy(policy, baselineReview.policy)
-        && fixScoresMatchBase(baselineReview, previous.base_sha, baseSha);
+        && canReuseFixContext(baselineReview, previous.base_sha, baseSha);
       const conflictDelta = allowConflictDelta && reusableBaseline && baseSha !== previous.base_sha
         ? await this.#conflictDelta(row, previous, baselineReview, mainSha, baseSha) : null;
       const deltaBase = conflictDelta || (allowDelta && reusableBaseline && !baselineReview.carried_forward_from)

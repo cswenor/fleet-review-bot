@@ -150,7 +150,7 @@ test('signed waivers use the configured human identity and publish a literal dis
   assert.equal(f.store.active(1), undefined);
 });
 
-for (const sync of ['merge', 'rebase', 'changed citation', 'unreviewed waiver']) {
+for (const sync of ['merge', 'rebase', 'changed citation', 'unreviewed waiver', 'capped review']) {
   test(`main sync ${sync}: publish only previously reviewed dispositions on unchanged evidence`, async (t) => {
     const f = await dispositionFixture(t, { citation: ' via `caller.mjs:1`.' });
     await f.comment(26);
@@ -167,7 +167,9 @@ for (const sync of ['merge', 'rebase', 'changed citation', 'unreviewed waiver'])
     };
     f.scheduler.mirror.result = async () => {
       const priorFindings = f.store.findings(1, true);
-      return { ...verdictReport(f), head_sha: f.head, base_sha: f.base, findingClosures: sources,
+      const report = verdictReport(f);
+      return { ...report, head_sha: f.head, base_sha: f.base, findingClosures: sources,
+        review_route: { ...report.review_route, scope: 'full' }, verifyPriorOnly: sync === 'capped review',
         pr_context_sha256: prContextDigest(f.pr), priorFindingIds: ['F1'], priorFindings,
         findings: [{ ...priorFindings[0], status: 'disposition_unchanged' }] };
     };
@@ -187,7 +189,7 @@ for (const sync of ['merge', 'rebase', 'changed citation', 'unreviewed waiver'])
     const head_sha = f.git('rev-parse', 'HEAD');
     f.pr.head.sha = head_sha;
 
-    const reviewAgain = changed || sync === 'unreviewed waiver';
+    const reviewAgain = changed || sync === 'unreviewed waiver' || sync === 'capped review';
     f.scheduler.mirror.prepare = async (_row, _pr, priors, _previous, _since, _same, allowDelta, _baseline, resolveClosures) => {
       assert.ok(reviewAgain, 'clean sync with reviewed dispositions must not start a reviewer');
       assert.equal(allowDelta, false);
