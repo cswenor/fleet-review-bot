@@ -1132,7 +1132,7 @@ export class Scheduler {
       // bypass that rejection by reusing the older completed review.
       const reusable = previous && previousReport?.carry?.kind !== 'deferral_settlement'
         && !this.store.hasBaselineOriginRejectionAfter(row.pr, previous.id);
-      const proof = !closures.length && previous && reusable && (sameHead || branchUpdate)
+      const proof = previous && reusable && ((sameHead && !closures.length) || branchUpdate)
         && (this.revision === null || previous.bot_revision === this.revision)
         && !explicitCheckRerequest && !needsRerequestReview() ? await this.mirror.carry(row, previous, pr, settledBaseline) : null;
       if (preparation.revoked || this.pendingCommentRereview(row)) return;
@@ -1142,15 +1142,14 @@ export class Scheduler {
       const commentsSince = judged.length ? Math.min(...judged) : previous?.finished_at ?? null;
       const ledgerMatches = (report) => this.#matchingFindingLedger(report, findings);
       const sameHeadProof = sameHead && ledgerMatches(proof) ? proof : null;
-      const carried = branchUpdate && ledgerMatches(proof)
-        // A legacy advisory-only change request needs a fresh verdict.
-        && (proof.verdict?.decision !== 'block' || findings.length > 0) ? proof : null;
+      const carried = branchUpdate && proof
+        ? await this.#carryWithFindingClosures(row, proof, closures, findings) : null;
       if (carried) {
         if (preparation.revoked || !await this.executionFence(row) || preparation.revoked || this.pendingCommentRereview(row)) return;
         await this.attachCi(row, carried);
         pr = await this.#executionPr(row);
         if (!pr || preparation.revoked || this.pendingCommentRereview(row)) return;
-        if (!needsRerequestReview()
+        if (!needsRerequestReview() && this.store.findingClosuresCurrent(carried)
           && prContextDigest(pr) === carried.pr_context_sha256) {
           row = this.store.update(row.id, { base_sha: carried.base_sha });
           if (this.preparing.get(row.id) === preparation) this.preparing.delete(row.id);
@@ -1236,6 +1235,19 @@ export class Scheduler {
       if (workspacePrepared && !runnerRequested) await this.#discardUnstartedWorkspace(row);
     }
   }
+  async #carryWithFindingClosures(row, proof, closures, findings) {
+    const sources = new Set(proof.withdrawalClosures);
+    for (const { closure } of proof.findings) if (closure) sources.add(closure.source);
+    // Do not skip the first review of a new waiver, or carry a stale disposition.
+    if (sources.size !== closures.length || closures.some(({ source }) => !sources.has(source))) return null;
+    const closedIds = new Set(closures.map(({ finding }) => finding.id));
+    const blockers = findings.filter(({ id, severity }) => severity === 'blocking' && !closedIds.has(id));
+    // A legacy advisory-only change request needs a fresh verdict.
+    if (!this.#matchingFindingLedger(proof, blockers) || (proof.verdict?.decision === 'block' && !blockers.length)) return null;
+    if (closures.length && (await this.#checkFindingClosures(row, proof.base_sha, closures)).length !== closures.length) return null;
+    return proof;
+  }
+
   async #checkFindingClosures(row, baseSha, closures) {
     const paths = [...new Set(closures.flatMap(({ entries }) => entries.map(({ path }) => path)))];
     const current = new Map((await this.mirror.findingEntries(row.head_sha, baseSha, paths)).map((entry) => [entry.path, entry]));
@@ -1430,6 +1442,9 @@ export class Scheduler {
     }
     if (review && requiresCurrentPrContext(review) && prContextDigest(pr) !== review.pr_context_sha256) {
       throw new Error('pr_context_changed');
+    }
+    if (review?.carried_forward_from && !this.store.findingClosuresCurrent(review)) {
+      throw new Error('review_policy_changed');
     }
     return true;
   }
@@ -1726,8 +1741,8 @@ export class Scheduler {
       let completed;
       try { completed = await this.#publishNow(row, review); }
       catch (error) {
-        if (error.message !== 'pr_context_changed') throw error;
-        return this.fail(row, 'pr_context_changed', true);
+        if (!['pr_context_changed', 'review_policy_changed'].includes(error.message)) throw error;
+        return this.fail(row, error.message, true);
       }
       if (!completed) return;
       this.dirtySweep({ pr: row.pr, headSha: row.head_sha });

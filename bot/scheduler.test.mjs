@@ -149,6 +149,72 @@ test('signed waivers use the configured human identity and publish a literal dis
   assert.equal(f.store.active(1), undefined);
 });
 
+for (const sync of ['merge', 'rebase', 'changed citation', 'unreviewed waiver']) {
+  test(`main sync ${sync}: publish only previously reviewed dispositions on unchanged evidence`, async (t) => {
+    const f = await dispositionFixture(t, { citation: ' via `caller.mjs:1`.' });
+    await f.comment(26);
+    const waiver = f.store.active(1);
+    f.gitMirror.fetchHead = async () => {};
+    f.gitMirror.policyReceipt = async () => ({ revision: f.base });
+    f.gitMirror.reviewRound1Thinking = 'medium';
+    f.scheduler.mirror.carry = f.gitMirror.carry.bind(f.gitMirror);
+    let sources;
+    f.scheduler.mirror.prepare = async (_row, _pr, _prior, _previous, _since, _same, allowDelta, _baseline, resolveClosures) => {
+      assert.equal(allowDelta, false);
+      sources = await resolveClosures(f.base);
+      return { base_sha: f.base };
+    };
+    f.scheduler.mirror.result = async () => {
+      const priorFindings = f.store.findings(1, true);
+      return { ...verdictReport(f), head_sha: f.head, base_sha: f.base, findingClosures: sources,
+        pr_context_sha256: prContextDigest(f.pr), priorFindingIds: ['F1'], priorFindings,
+        findings: [{ ...priorFindings[0], status: 'disposition_unchanged' }] };
+    };
+    if (sync !== 'unreviewed waiver') {
+      await f.scheduler.start(waiver);
+      f.store.executionExited(f.store.review(waiver.id), { state: 'exited', durationMs: 1 });
+      await f.scheduler.poll(f.store.review(waiver.id));
+      assert.equal(f.store.review(waiver.id).conclusion, 'success');
+    }
+
+    f.git('switch', 'main');
+    const changed = sync === 'changed citation';
+    const main = await f.commit(changed ? 'caller.mjs' : 'upstream.mjs', 'export const updated = true;\n');
+    f.git('switch', 'feature');
+    if (sync === 'rebase') f.git('rebase', 'main');
+    else f.git('merge', '--no-ff', '--no-edit', 'main');
+    const head_sha = f.git('rev-parse', 'HEAD');
+    f.pr.head.sha = head_sha;
+
+    const reviewAgain = changed || sync === 'unreviewed waiver';
+    f.scheduler.mirror.prepare = async (_row, _pr, priors, _previous, _since, _same, allowDelta, _baseline, resolveClosures) => {
+      assert.ok(reviewAgain, 'clean sync with reviewed dispositions must not start a reviewer');
+      assert.equal(allowDelta, false);
+      assert.deepEqual(priors.map(({ id }) => id), ['F1']);
+      assert.deepEqual((await resolveClosures(main)).map(({ source }) => source), changed ? [] : ['comment:26']);
+      return { base_sha: main };
+    };
+    f.scheduler.verdict.evaluate = () => assert.fail('carrying must not call the judge');
+    f.scheduler.verdict.carry = async (proof) => proof.verdict;
+    const queued = await f.scheduler.enqueue({ pr: 1, head_sha, base_ref: 'main', due: 0, reason: 'synchronize' });
+    await f.scheduler.start(queued);
+    const row = f.store.review(queued.id);
+    assert.equal(f.store.findingClosure('comment:26').revocation_head, changed ? head_sha : null);
+    if (reviewAgain) {
+      assert.equal(row.status, 'running');
+      assert.equal(row.result_json, null);
+      return;
+    }
+    assert.equal(row.conclusion, 'success');
+    assert.equal(row.head_sha, head_sha);
+    assert.equal(row.base_sha, main);
+    assert.notEqual(row.check_run_id, f.store.review(waiver.id).check_run_id);
+    assert.equal(JSON.parse(row.result_json).carried_forward_from, f.head);
+    assert.match(f.checks.at(-1).output.text, /F1 blocking waived/u);
+    assert.match(f.checks.at(-1).output.summary, new RegExp(head_sha, 'u'));
+  });
+}
+
 test('a reopened blocker found by a full-file read cannot inherit its old waiver on the next review', async t => {
   const f = await dispositionFixture(t);
   await f.comment(24);

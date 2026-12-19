@@ -62,6 +62,40 @@ test('indentation-only conflict resolution forces a fresh review', async (t) => 
   const headSha = f.git('rev-parse', 'HEAD').trim();
   assert.equal(await canCarryForward({ ...f, mainSha, headSha }), false);
 });
+test('a later main sync does not hide edits in an earlier sync merge', async (t) => {
+  const f = await repo(t);
+  f.git('switch', 'main');
+  await writeFile(join(f.dir, 'main.txt'), 'upstream\n');
+  f.git('add', '.'); f.git('commit', '-m', 'main advances');
+  f.git('switch', 'change'); f.git('merge', '--no-ff', '--no-commit', 'main');
+  await writeFile(join(f.dir, 'main.txt'), 'manual merge edit\n');
+  f.git('add', '.'); f.git('commit', '-m', 'edited merge');
+  f.git('switch', 'main');
+  await writeFile(join(f.dir, 'main.txt'), 'second upstream version\n');
+  f.git('add', '.'); f.git('commit', '-m', 'main advances again');
+  const mainSha = f.git('rev-parse', 'HEAD').trim();
+  f.git('switch', 'change');
+  assert.throws(() => f.git('merge', '--no-ff', 'main'));
+  f.git('restore', '--source=main', '--staged', '--worktree', 'main.txt');
+  f.git('commit', '-m', 'merge restores upstream version');
+  const headSha = f.git('rev-parse', 'HEAD').trim();
+  assert.equal(await f.patchFingerprint(f.priorBase, f.priorHead), await f.patchFingerprint(mainSha, headSha));
+  assert.equal(await canCarryForward({ ...f, mainSha, headSha }), false);
+});
+test('rebasing onto main cannot hide intermediate PR edits that cancel out', async (t) => {
+  const f = await repo(t);
+  f.git('switch', 'main');
+  await writeFile(join(f.dir, 'main.txt'), 'upstream\n');
+  f.git('add', '.'); f.git('commit', '-m', 'main advances');
+  const mainSha = f.git('rev-parse', 'HEAD').trim();
+  f.git('switch', 'change'); f.git('rebase', 'main');
+  await writeFile(join(f.dir, 'temporary.txt'), 'extra PR work\n');
+  f.git('add', '.'); f.git('commit', '-m', 'add code');
+  f.git('rm', 'temporary.txt'); f.git('commit', '-m', 'remove code');
+  const headSha = f.git('rev-parse', 'HEAD').trim();
+  assert.equal(await f.patchFingerprint(f.priorBase, f.priorHead), await f.patchFingerprint(mainSha, headSha));
+  assert.equal(await canCarryForward({ ...f, mainSha, headSha }), false);
+});
 test('ordinary PR commits never carry forward even when content returns to the old patch', async (t) => {
   const f = await repo(t); f.git('commit', '--allow-empty', '-m', 'ordinary commit');
   assert.equal(await canCarryForward({ ...f, mainSha: f.priorBase, headSha: f.git('rev-parse', 'HEAD').trim() }), false);

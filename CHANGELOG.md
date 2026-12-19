@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.20
+
+- On a clean merge or rebase from `main` with the same normalized PR patch, publish the previous review on the new head without rerunning the reviewer. Previously published waivers and withdrawals carry only while their cited files still match. Conflict resolutions and changed patches take the normal review path (Fleet TASK-579).
+
 ## 0.2.19
 
 - After three distinct published substantive review heads, fresh reviews still verify prior finding IDs. New findings below P0 are summary-only advisories; a new P0 still blocks and the check directs project Main to triage the exact head (Fleet TASK-586).
