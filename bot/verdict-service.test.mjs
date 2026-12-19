@@ -154,6 +154,47 @@ test('a cited specification fix can settle its prior blocker without settling an
   assert.equal((await f.service.carry(f.review)).decision, 'approve');
 });
 
+test('Email Sherpa #989 F2 asks Jev to assess the cited product guarantee without changing the approval cutoff', async () => {
+  const { service, review } = fixture();
+  const model = 'jev-1.14.0';
+  service.mirror.thresholds = async () => ({ ...thresholds, model, calibratedModel: model, approveSevereMax: 0.01 });
+  review.head_sha = '9e9f90cdbb599f51c7f02ca532148ce4b8b96bd7';
+  const original = {
+    id: 'F2', severity: 'blocking', category: 'correctness', file: 'src/server/gmail-training-signals.ts', line: 311,
+    title: 'A checkpointed Sherpa read suppresses a later Gmail archive',
+    scenario: "After sync consumes a Sherpa reader action's UNREAD removal, replay leaves the thread snapshot newer than the checkpoint's pass-start timestamp. The next sync can consume an exact Gmail archive without exporting a gmail_unattributed row, even though the reader action was created and dispatched before the checkpoint.",
+  };
+  review.priorFindings = [original];
+  review.findings = [{ ...original, status: 'resolved', introduced_by_pr: true,
+    resolution_reason: 'The veto is unchanged. The updated capture specification at docs/decision-training.md:7-15 and docs/decision-training.md:149-152 explicitly permits this omission: the snapshot timestamp cannot distinguish checkpoint replay from late Sherpa settlement, so the first archive need not be exported and is not backfilled. The two cases at src/server/gmail-sync.test.ts:704-742 assert omission immediately after replay, capture after a quiet checkpoint, and canonical archive processing in both cases. The reported missing row is therefore outside the documented capture guarantee, not a canonical state divergence.' }];
+  review.reportText = JSON.stringify({ findings: review.findings });
+  let priorScore = 0.73;
+  const requests = [];
+  service.judgeImpl = async ({ body }) => {
+    requests.push(body);
+    return { model, answers: {
+      blocking_defect: { type: 'noul', noul: 0.1 },
+      most_severe: { type: 'choice', choice: 'none', confidence: 1, probabilities: { blocking: 0, non_blocking: 0, none: 1 } },
+      prior_resolved_F2: { type: 'noul', noul: priorScore },
+    } };
+  };
+
+  const recorded = await service.evaluate(review);
+  const [request] = requests;
+  assert.match(request.questions.prior_resolved_F2.instructions, /specification change.+actual product guarantee.+code or tests.+matches that guarantee/u);
+  assert.match(request.questions.prior_resolved_F2.instructions, /whether the same defect counts as blocking is not a fix/u);
+  assert.deepEqual(request.state.prior_findings, [original]);
+  assert.deepEqual(request.state.finding_resolutions, review.findings);
+  assert.equal(recorded.decision, 'ambiguous');
+  assert.deepEqual(recorded.validatedCodeFixIds, []);
+
+  // This is a gate boundary, not a prediction of the revised prompt's live score.
+  priorScore = 0.8;
+  const verified = await service.evaluate(review);
+  assert.equal(verified.decision, 'approve');
+  assert.deepEqual(verified.validatedCodeFixIds, ['F2']);
+});
+
 const withdrawalEvidence = {
   original: { id: 'F1', severity: 'blocking', file: 'route.mjs', title: 'Missing permission check',
     scenario: 'Dispatch can run without checking the caller.' },
