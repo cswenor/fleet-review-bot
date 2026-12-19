@@ -154,12 +154,14 @@ export class GitHubApp {
     }
   }
   async send(method, path, body, token, guard = async () => {}, logicalRecorded = false, informational = null, onDispatch,
-    receiptRevocation = false, retryServerErrors = true) {
+    receiptRevocation = false, retryServerErrors = true, beforeDispatch) {
     if (!logicalRecorded) recordLogicalRequest({ appId: this.appId, method });
     if (!path.startsWith('/') || path.startsWith('//')) throw new Error('GitHub path must be relative');
     for (let attempt = 0; attempt < 3; attempt++) {
       // Authorization still wins over a local backoff; no API call is made in either case.
       await requestGuard(guard, 'before_send', method, path);
+      // Synchronous: no promise can change local authority before fetch, even on retry.
+      beforeDispatch?.();
       localAdmission(() => this.available(), method, path, attempt > 0);
       const signal = AbortSignal.timeout(this.timeoutMs);
       let response;
@@ -298,7 +300,7 @@ export class GitHubApp {
           headSha: options.headSha, pr: options.pr }) : null;
       try {
         return await this.send(method, path, body, token, guard, true, informational, options.onDispatch,
-          options.receiptRevocation === true && method === 'PATCH', options.retryServerErrors !== false);
+          options.receiptRevocation === true && method === 'PATCH', options.retryServerErrors !== false, options.beforeDispatch);
       }
       finally { informational?.release(); }
     });

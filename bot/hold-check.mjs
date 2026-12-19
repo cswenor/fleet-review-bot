@@ -142,9 +142,16 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
   const pull = event.pull_request;
   const target = group?.head_sha ?? pull?.head?.sha;
   requireData(SHA.test(target), 'Missing event target SHA');
+  const approvals = publishStatus && reviewApp ? new Map() : null;
+  const requireCurrentApprovals = approvals && (() => {
+    for (const proof of approvals.values()) {
+      requireData(reviewAllowed(...proof), 'Exact-head App approval no longer authorizes publication');
+    }
+  });
   const status = async (sha, state, description, diagnostic, synthetic = false, confirmedVeto = false) => {
     requireData(SHA.test(sha), 'Invalid status SHA');
-    if (publishStatus) return publishStatus(sha, state, description, diagnostic, synthetic, confirmedVeto);
+    if (publishStatus) return publishStatus(sha, state, description, diagnostic, synthetic, confirmedVeto,
+      state === 'success' ? requireCurrentApprovals : undefined);
     await github.rest.repos.createCommitStatus({ ...repo, sha, state, context: 'merge-gate', description,
       target_url: `${context.serverUrl ?? 'https://github.com'}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}` });
   };
@@ -232,6 +239,7 @@ export async function runHoldCheck({ github, context, core, reviewApp = '', publ
         && latest?.review.state === 'DISMISSED' && latest.review.commit_id === sha) confirmedVeto = true;
     }
     requireData(approved, 'Missing configured Review App exact-head approval');
+    approvals?.set(`${number}:${sha}:${latest.review.id}`, [number, sha, latest.review.id]);
   };
   let stage = 'setup';
   let reason = 'evaluation_failed';

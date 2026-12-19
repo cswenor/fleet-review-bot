@@ -114,7 +114,7 @@ export class ApprovalGate {
 
   // The origin records evaluation provenance, not current approval. Ordinary
   // writes and origin-less revocations cannot clear known group context.
-  async publish(sha, state, description, diagnostic, origin = 'ordinary', receiptOnly = false) {
+  async publish(sha, state, description, diagnostic, origin = 'ordinary', receiptOnly = false, beforeDispatch) {
     if (diagnostic) {
       const { stage, reason, group_head, member_head } = diagnostic;
       this.log({ event: 'app_approval_group_failed', stage, reason, group_head, ...(member_head ? { member_head } : {}) });
@@ -153,7 +153,7 @@ export class ApprovalGate {
     // head needs an in-progress check; a temporary failure ejects healthy queues.
     if (pending && existing) return;
     this.#stampOrigin(sha, origin);
-    return this.#writeCheck(sha, existing, state, description, receiptOnly);
+    return this.#writeCheck(sha, existing, state, description, receiptOnly, beforeDispatch);
   }
 
   async #findCheck(sha) {
@@ -181,7 +181,8 @@ export class ApprovalGate {
     }
   }
 
-  async #writeCheck(sha, existing, state, description, receiptOnly = false) {
+  async #writeCheck(sha, existing, state, description, receiptOnly = false, beforeDispatch) {
+    beforeDispatch?.();
     const pending = state === 'pending';
     const conclusion = state === 'success' ? 'success' : 'failure';
     if (!pending && existing?.status === 'completed' && existing.conclusion === conclusion) return;
@@ -198,13 +199,20 @@ export class ApprovalGate {
     }
     const method = existing ? 'PATCH' : 'POST';
     const path = existing ? `${this.base}/check-runs/${existing.id}` : `${this.base}/check-runs`;
-    try {
+    let invalidated = false;
+    const invalidateReceipt = () => {
       // The remote write may succeed without a response, or outlive this process.
       // A restart must read GitHub, never trust the previous local conclusion.
       this.store?.run('UPDATE approval_gate_heads SET check_run_id=NULL,conclusion=NULL WHERE app_id=? AND repo=? AND head_sha=?',
         this.github.appId, this.github.repo, sha);
+      invalidated = true;
+    };
+    try {
+      // If the success guard refuses before dispatch, keep the known ID for denial.
+      if (!beforeDispatch) invalidateReceipt();
       const receipt = await this.github.request(method, path, body, undefined,
-        receiptOnly && method === 'PATCH' ? { receiptRevocation: true } : undefined);
+        beforeDispatch ? { beforeDispatch, onDispatch: invalidateReceipt }
+          : receiptOnly && method === 'PATCH' ? { receiptRevocation: true } : undefined);
       if (!Number.isSafeInteger(receipt?.id) || receipt.head_sha !== sha
         || receipt.app?.id !== Number(this.github.appId) || receipt.name !== APPROVAL_GATE
         || receipt.status !== body.status || (!pending && receipt.conclusion !== conclusion)) {
@@ -223,7 +231,7 @@ export class ApprovalGate {
           this.github.appId, this.github.repo, sha);
         return false;
       }
-      this.checks.set(sha, undefined); // Reconcile an ambiguous write by reading.
+      if (invalidated) this.checks.set(sha, undefined); // Reconcile an ambiguous write by reading.
       throw error;
     }
   }
@@ -276,7 +284,7 @@ export class ApprovalGate {
         if (!this.#protectsSyntheticHead(sha)) this.#stampOrigin(sha, 'unverified_synthetic');
       },
       noteBlockedPullHead, signedVeto, nativeBlock, onPullHeadChanged, onLiveReplacement,
-      publishStatus: async (sha, state, description, diagnostic, synthetic, confirmedVeto) => {
+      publishStatus: async (sha, state, description, diagnostic, synthetic, confirmedVeto, beforeDispatch) => {
         if (state === 'pending' || eventName === 'merge_group' || synthetic) this.#observe(sha);
         let origin;
         if (eventName === 'merge_group') {
@@ -297,7 +305,7 @@ export class ApprovalGate {
             this.remember(sha, []);
           }
         }
-        const published = await this.publish(sha, state, description, diagnostic, origin);
+        const published = await this.publish(sha, state, description, diagnostic, origin, false, beforeDispatch);
         if (state === 'success' && published !== false) onHeadVerified?.(sha);
         return published;
       },
@@ -506,21 +514,32 @@ export class ApprovalGate {
   async revokeRefusedHead(head) {
     // Persist the source and confirmed dependent denials before spending
     // requests on unknown receipts. Their next live sweep reevaluates them.
-    const known = [head], unknown = [];
+    const cached = [], cold = [], unknown = [];
+    const noteKnown = (sha) => (this.checks.get(sha) ? cached : cold).push(sha);
+    noteKnown(head);
     for (const sha of this.affectedPull(null, head)) {
-      if (sha !== head) (this.dependencies.get(sha) == null ? unknown : known).push(sha);
+      if (sha === head) continue;
+      if (this.dependencies.get(sha) == null) unknown.push(sha);
+      else noteKnown(sha);
     }
-    await this.revokeKnown(known);
+    await this.#revokeHeads([...cached, ...cold], null, true);
     try { await this.revokeKnown(unknown); }
     catch { this.log({ event: 'app_approval_refusal_revocation_incomplete', head }); }
   }
 
   async revokeKnown(heads = this.checks.keys(), syntheticOrigin = null) {
+    return this.#revokeHeads([...heads], syntheticOrigin);
+  }
+
+  async #revokeHeads(heads, syntheticOrigin, receiptOnly = false) {
     let failed = false;
-    for (const sha of [...heads]) {
+    for (const sha of heads) {
       const origin = syntheticOrigin ?? (this.checks.has(sha) || this.origins.has(sha) ? null : 'ordinary');
-      try { await this.publish(sha, 'failure', 'Live approval membership unavailable; prior authority revoked', undefined, origin); }
-      catch { failed = true; }
+      try {
+        const published = await this.publish(sha, 'failure', 'Live approval membership unavailable; prior authority revoked',
+          undefined, origin, receiptOnly);
+        if (receiptOnly && published === false) failed = true;
+      } catch { failed = true; }
     }
     if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
   }
