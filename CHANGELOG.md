@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.17
+
 - New P0/P1 findings block only with high confidence and a checked counterargument. Other blocking claims become advisory P2 findings; new P3 observations appear in the summary only (Fleet TASK-557).
 
 ## 0.2.16
