@@ -499,6 +499,32 @@ test('simplicity requires a replacement and introduction flag; open existing cod
   }
 });
 
+test('Email Sherpa #819 F10/F11: complexity alone stays advisory; proved Home breakage can block', () => {
+  const file = 'src/server/pipeline/owner-read.ts';
+  const base = { id: null, status: 'new', severity: 'blocking', category: 'simplicity', file,
+    confidence: 'high', introduced_by_pr: true };
+  const savepoint = { ...base, line: 1095, title: 'Use Drizzle nested transactions for optional-read savepoints',
+    scenario: 'An optional query timeout rolls back the manual savepoint; a rollback error would leave the outer transaction unrecovered.',
+    stock_replacement: 'Use the existing nested transaction API.',
+    counterargument_checked: 'The outer transaction rejects on connection termination. The claim does not establish a reachable cleanup failure that nesting avoids.' };
+  const overload = { ...base, line: 1815, title: 'Remove the test-only second implementation of Home snapshot revisions',
+    scenario: 'The parity test exercises an alternate overload while Home uses withOwnerHomeSnapshot.',
+    stock_replacement: 'Exercise withOwnerHomeSnapshot from the parity test.',
+    counterargument_checked: 'Production does not pass includeRevision. The duplicated path does not change the result Home serves.' };
+  const check = (findings, calibrateSimplicity) => {
+    const session = parseSession(fixture({ result: { ...report, findings } }));
+    session.toolReads.push({ toolName: 'read', path: `review/head/${file}` });
+    return classify(session, { ...inspectionFixture([file]), calibrateSimplicity }).findings.map(({ severity }) => severity);
+  };
+  assert.deepEqual(check([savepoint, overload], true), ['P2', 'P2']);
+  assert.deepEqual(check([savepoint, overload], false), ['blocking', 'blocking'], 'old prompt attempts retain their contract');
+  assert.deepEqual(check([{ ...savepoint,
+    scenario: 'An ordinary optional statement timeout leaves the outer transaction aborted because the new helper never rolls back; Home then cannot load its required reads.',
+    counterargument_checked: 'Catching the timeout in the page does not clear PostgreSQL’s aborted state.',
+    blocking_impact: 'broken_core_acceptance' }, { ...overload, blocking_impact: 'maintenance_cost' }], true),
+  ['blocking', 'P2']);
+});
+
 test('a baseline disposition requires an existing blocker, both scoped reads, and a trusted policy citation', () => {
   const finding = { id: 'F1', severity: 'blocking', category: 'simplicity', file: 'src/example.mjs', line: 12,
     title: 'Unused wrapper', scenario: 'The wrapper is unchanged baseline code outside the reviewed diff.',

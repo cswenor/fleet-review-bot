@@ -1,5 +1,6 @@
 import { validJob } from './runner.mjs';
 import { freshDowngradeDirectiveLine, freshDowngradeSeverities } from './review-policy.mjs';
+import { SIMPLICITY_BLOCKING_IMPACTS } from './prompt.mjs';
 
 const PRIMARY_MODEL = 'openai-codex/gpt-6.2-sol';
 const FALLBACK_MODEL = 'anthropic/claude-opus-5-5';
@@ -217,18 +218,24 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
   });
 }
 
-function effectiveReport(report, deltaPaths, calibrateNewFindings) {
+function effectiveReport(report, deltaPaths, calibrateNewFindings, calibrateSimplicity, priorAdvisories) {
   const findings = [];
   let { suggestions } = report;
   for (let finding of report.findings) {
     // Existing blocker IDs settle through the prior-finding rules, not calibration.
     if (finding.status === 'new') {
-      if (calibrateNewFindings && finding.severity === 'blocking' && (finding.confidence !== 'high'
-        || typeof finding.counterargument_checked !== 'string' || !finding.counterargument_checked.trim())) {
+      if (finding.severity === 'blocking' && ((calibrateNewFindings && (finding.confidence !== 'high'
+        || typeof finding.counterargument_checked !== 'string' || !finding.counterargument_checked.trim()))
+        || (calibrateSimplicity && finding.category === 'simplicity'
+          && !SIMPLICITY_BLOCKING_IMPACTS.includes(finding.blocking_impact)))) {
         finding = { ...finding, severity: 'P2' };
       }
       if (deltaPaths && !Object.hasOwn(deltaPaths, finding.file)
         && !(finding.severity === 'blocking' && ['security', 'data-loss', 'outage'].includes(finding.p0_scope_exception))) continue;
+      if (finding.severity === 'P2' && priorAdvisories.some((prior) =>
+        prior.file === finding.file && prior.category === finding.category
+        && (prior.id === finding.repeats_advisory
+          || (prior.title === finding.title && prior.scenario === finding.scenario)))) continue;
       if (calibrateNewFindings && finding.severity === 'P3') {
         if (suggestions === report.suggestions) suggestions = suggestions.slice();
         suggestions.push({ file: finding.file, line: finding.line, text: `P3: ${finding.title}\n\n${finding.scenario}` });
@@ -243,7 +250,8 @@ function effectiveReport(report, deltaPaths, calibrateNewFindings) {
 export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = false, exitCode, signal,
   headSha, inspectionPatch, inspectionTargets = {}, exportedEntries = [], priorFindings = [], reviewPolicyHash,
   reviewCriteriaHash, trustedFullReviewPolicy, policyDirectiveLine = freshDowngradeDirectiveLine(trustedFullReviewPolicy), priorPolicies = {},
-  reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true, calibrateNewFindings = false }) {
+  reviewModel = PRIMARY_MODEL, reviewThinking = 'medium', allowModelFallback = true, calibrateNewFindings = false,
+  calibrateSimplicity = false, priorAdvisories = [] }) {
   if (session.providerRefused) return { pass: false, reasons: ['provider_refused'] };
   const reasons = [];
   if (exitCode !== 0) reasons.push('exit_nonzero');
@@ -314,7 +322,8 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   }
   const pass = reasons.length === 0;
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired },
-    ...(pass && effectiveReport(session.json, patch === 'review/delta.patch' ? inspectionTargets : null, calibrateNewFindings)),
+    ...(pass && effectiveReport(session.json, patch === 'review/delta.patch' ? inspectionTargets : null,
+      calibrateNewFindings, calibrateSimplicity, priorAdvisories)),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),
     ...(pass && freshPolicyFallbackIds.length > 0 && { freshPolicyFallbackIds }),

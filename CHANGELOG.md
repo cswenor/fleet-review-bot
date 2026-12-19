@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New simplicity findings block only when they demonstrate P0/P1 harm. P2 findings appear in the summary, not as inline comments, and the bot checks prior rounds for repeats (Fleet TASK-561).
+
 ## 0.2.17
 
 - New P0/P1 findings block only with high confidence and a checked counterargument. Other blocking claims become advisory P2 findings; new P3 observations appear in the summary only (Fleet TASK-557).

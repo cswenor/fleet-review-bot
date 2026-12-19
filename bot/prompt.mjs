@@ -1,5 +1,9 @@
 import { freshDowngradeSeverities } from './review-policy.mjs';
 
+export const SIMPLICITY_BLOCKING_IMPACTS = Object.freeze([
+  'secret_leak', 'cross_user_exposure', 'data_loss_or_corruption', 'broken_core_acceptance', 'broken_build_or_ci',
+]);
+
 export function buildPrompt({ repo, pr, baseSha, headSha, commits, priorFindings, replies, mainSha,
   reviewPolicy, delta = false, deltaContext = false }) {
   if (typeof reviewPolicy !== 'string' || !reviewPolicy.trim()) throw new Error('policy_unavailable');
@@ -104,8 +108,24 @@ Report contract; a report that breaks it cannot pass review:
   The finding's \`file\` field, a bare line number, or “Lines 62–77” is not a citation.
   Changing the severity or whether the same defect counts as blocking is not a fix.
 - A \`simplicity\` finding needs a non-empty \`stock_replacement\` that says how it covers the scenario.
-  Set \`introduced_by_pr\` to true for machinery this PR adds. Put unrelated existing-code
-  complexity notes in \`suggestions\`, not new P3 findings.${delta ? `
+  Set \`introduced_by_pr\` to true for machinery this PR adds. Redundancy, bespoke
+  machinery, maintenance cost, and test-only duplication are not by themselves P0/P1.
+  For a new blocking simplicity claim, name the concrete failure in \`scenario\` and add
+  the string field \`blocking_impact\` to that finding. Its allowed values are:
+  ${SIMPLICITY_BLOCKING_IMPACTS.join(', ')}.
+  Use these for actual secret leakage, cross-user data exposure, data loss or
+  corruption, broken core acceptance, or broken build/CI, respectively. A
+  supported trigger and consequence must meet the trusted policy as well.
+  A preference for the stock replacement is not evidence that it prevents the failure.
+  Without that impact, record a concrete new simplicity concern as P2 in \`findings\`
+  for summary-only publication, even if the repository would otherwise use
+  suggestions for it. Put unrelated existing-code complexity notes in \`suggestions\`.
+- \`priorFindings.advisories\` lists already reported P2 findings as read-only context.
+  Do not repeat them in findings or suggestions. Match the root cause and consequence,
+  even when wording or lines change. If a candidate P2 paraphrases one at the same
+  file and category, omit it or set \`repeats_advisory\` to that advisory ID on the
+  new finding; the bot drops the repeat. These IDs do not need settlement. A new
+  blocker or a materially different advisory is not a repeat.${delta ? `
 - Anchor each new delta finding to a changed repo-relative path in \`file\`; explain
   effects on other files in \`scenario\`. For an unambiguous P0 outside the delta,
   use severity \`blocking\` and add \`"p0_scope_exception":"security|data-loss|outage"\`

@@ -29,17 +29,17 @@ test('sanitizer breaks all mentions, redacts gateway bearer and credential forms
   assert.equal(output.includes('fixture-gateway-token'), false); assert.match(output, /\[redacted\]/u);
   assert.equal(sanitize('x'.repeat(200), { limit: 40 }).length, 40);
 });
-test('new advisory hunk findings are sanitized exact-head RIGHT-side COMMENT reviews on a passing check', async () => {
+test('new advisory hunk findings are sanitized in the exact-head review summary, never inline', async () => {
   const f = fixture();
   assert.equal(await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff), 'success');
   const post = f.bodies.find((call) => call.path.endsWith('/reviews'));
   assert.equal(post.body.commit_id, head); assert.equal(post.body.event, 'COMMENT');
-  assert.equal(post.body.comments[0].side, 'RIGHT'); assert.equal(post.body.comments[0].line, 2);
-  assert.match(post.body.comments[0].body, /P2:/u);
+  assert.deepEqual(post.body.comments, []);
+  assert.match(post.body.body, /\| F1 \| P2 \| new \| src\/file\.mjs:2 \|/u);
   assert.match(post.body.body, /P2\/P3 are advisory/u);
   assert.equal(JSON.stringify(post.body).includes('@bors'), false);
   assert.equal(JSON.stringify(post.body).includes('fixture-gateway-token'), false);
-  assert.ok(f.updates.some((args) => args.includes(30)));
+  assert.equal(f.updates.some((args) => args.includes(30)), false);
 });
 
 function churnFixture(t) {
@@ -247,6 +247,7 @@ test('rejected inline anchors fall back once to the same exact-head body and com
 
 test('a second 422 is rejected without another inline attempt or a completed check', async () => {
   const f = fixture(); let posts = 0;
+  f.review.findings = [{ ...finding, severity: 'blocking' }];
   const error = Object.assign(new Error('invalid review'), { github: { status: 422 } });
   f.publisher.github.request = async (method, path, body) => {
     f.bodies.push({ method, path, body }); posts++; throw error;
@@ -299,6 +300,7 @@ test('fallback adopts an ambiguous body-only POST instead of posting another rev
 
 for (const cancelAt of ['rejection', 'fallback']) test(`cancellation at ${cancelAt} never completes the check or sends another review`, async () => {
   const f = fixture(); let posts = 0; let cancelled = false;
+  f.review.findings = [{ ...finding, severity: 'blocking' }];
   const guard = async () => { if (cancelled) throw new Error('publication_cancelled'); };
   f.publisher.github.request = async (method, path, body) => {
     assert.equal(method, 'POST');
@@ -317,6 +319,7 @@ for (const cancelAt of ['rejection', 'fallback']) test(`cancellation at ${cancel
 
 test('a known-unsent body-only budget refusal propagates without a recovery read or completing the check', async () => {
   const f = fixture(); let reservations = 0; let requests = 0; let reads = 0;
+  f.review.findings = [{ ...finding, severity: 'blocking' }];
   const error = Object.assign(new Error('local budget'), { code: 'github_budget_deferred', retryAt: 2000 });
   const app = new GitHubApp({ appId: 1001, repo: f.publisher.github.repo, privateKey,
     budget: { reserve() { if (++reservations === 2) throw error; }, settle() {} },
@@ -333,6 +336,7 @@ test('a known-unsent body-only budget refusal propagates without a recovery read
 
 for (const status of [502, undefined]) test(`unavailable fallback ${status ?? 'network'} propagates for durable publication retry`, async () => {
   const f = fixture(); let posts = 0;
+  f.review.findings = [{ ...finding, severity: 'blocking' }];
   const error = Object.assign(new Error('fallback unavailable'), status === undefined ? {} : { github: { status } });
   f.publisher.github.request = async (method, path, body) => {
     assert.equal(method, 'POST');
