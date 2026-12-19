@@ -506,8 +506,7 @@ export class ApprovalGate {
   async revokeRefusedHead(head) {
     // Persist the source and confirmed dependent denials before spending
     // requests on unknown receipts. Their next live sweep reevaluates them.
-    await this.revokeKnown([head]);
-    const known = [], unknown = [];
+    const known = [head], unknown = [];
     for (const sha of this.affectedPull(null, head)) {
       if (sha !== head) (this.dependencies.get(sha) == null ? unknown : known).push(sha);
     }

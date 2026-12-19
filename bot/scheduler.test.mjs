@@ -1853,6 +1853,33 @@ for (const refused of [true, false]) {
     assert.equal(check.output.summary.startsWith('provider refused; no review performed'), refused);
   });
 }
+test('provider refusal survives a queued same-head rereview that cancels publication', async (t) => {
+  const f = await fixture(t);
+  const old = f.store.enqueue({ pr: 1, head_sha: sha('c'), base_ref: 'main', due: 0, reason: 'opened' }, 1);
+  const running = f.store.update(old.id, { status: 'running', run_id: `${old.id}-cccccccccccc-12345678` });
+  const publishing = f.store.executionExited(running, { state: 'exited', exitCode: 0 });
+  const mirrorStarted = Promise.withResolvers(), mirrorResult = Promise.withResolvers();
+  f.scheduler.mirror.result = () => { mirrorStarted.resolve(); return mirrorResult.promise; };
+  const polled = f.scheduler.pollNow(publishing);
+  await mirrorStarted.promise;
+  const rereview = Promise.withResolvers();
+  const replacement = f.scheduler.serialize(async () => {
+    await rereview.promise;
+    await f.scheduler.cancel(old.pr, 'rerequested');
+    return f.store.enqueue({ pr: old.pr, head_sha: old.head_sha, base_ref: 'main', due: 0, reason: 'rerequested' }, 2);
+  });
+  const revoked = [];
+  f.scheduler.approvalGate = { revokeRefusedHead: async (head) => revoked.push(head) };
+  mirrorResult.resolve({ result: { pass: false, reasons: ['provider_refused'] }, findings: [] });
+  rereview.resolve();
+  const fresh = await replacement;
+  await polled;
+  assert.equal(f.store.review(old.id).status, 'cancelled');
+  assert.equal(f.store.active(old.pr).id, fresh.id);
+  assert.equal(f.store.nativeApprovalSurvivesRefusal(old.pr, old.head_sha, 12), false);
+  assert.deepEqual(revoked, [old.head_sha]);
+});
+
 test('newer head cancels running reviewer and its check', async (t) => {
   const f = await fixture(t);
   const old = await f.scheduler.enqueue({ base_ref: 'main', pr: 1, head_sha: sha('a'), due: 0, reason: 'opened' });

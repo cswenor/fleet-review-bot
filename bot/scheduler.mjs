@@ -1495,18 +1495,16 @@ export class Scheduler {
       if (['github_timeout', 'mirror_timeout'].includes(error.message) || error.retryAt) throw error;
       return this.serialize(() => this.fail(row, 'review_evidence_failed'));
     }
-    // Read-only fences during evidence preparation; all authority mutations below
-    // remain on the publication/maintenance queue.
-    if (this.store.review(row.id)?.status !== 'publishing' || this.pendingCancels.has(row.id) || this.mode === 'off') return;
-    if (row.base_ref === 'main' && review.result.reasons?.includes('provider_refused')) {
+    if (review.result.reasons?.includes('provider_refused') && this.store.recordProviderRefusal(row, review)) {
+      this.batchLane?.invalidateCandidates({ pr: row.pr, headSha: row.head_sha });
       return this.serialize(() => {
         const current = this.store.review(row.id);
-        if (current.status !== 'publishing' || current.run_id !== row.run_id) return;
-        this.store.publicationIntent(row, review);
-        this.batchLane?.invalidateCandidates({ pr: row.pr, headSha: row.head_sha });
-        return this.publishNow(this.store.review(row.id), review);
+        if (current.status !== 'publishing') return this.approvalGate?.revokeRefusedHead(row.head_sha);
+        return this.publishNow(current, review);
       });
     }
+    // Read-only fences during evidence preparation; publication waits for the queue.
+    if (this.store.review(row.id)?.status !== 'publishing' || this.pendingCancels.has(row.id) || this.mode === 'off') return;
     await this.attachCi(row, review);
     if (!await this.executionFence(row)) return;
     if (review.result.pass && !review.findingsAssigned

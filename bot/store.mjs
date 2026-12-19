@@ -363,6 +363,17 @@ export class Store {
       return this.review(current.id);
     });
   }
+  recordProviderRefusal(row, review) {
+    return this.transaction(() => {
+      const current = this.review(row.id);
+      if (current?.base_ref !== 'main' || current.run_id !== row.run_id
+        || current.pr !== row.pr || current.head_sha !== row.head_sha) return false;
+      // Supersession owns check output, not whether this attempt observed a refusal.
+      this.run('UPDATE reviews SET provider_refused=1 WHERE id=?', current.id);
+      if (current.status === 'publishing') this.publicationIntent(current, review);
+      return true;
+    });
+  }
   publicationIntent(row, review) {
     return this.transaction(() => {
       const current = this.review(row.id);
@@ -405,9 +416,6 @@ export class Store {
       intent.publication_id = current.publication_id ?? current.id;
       intent.publication_state ??= 'pending';
       this.update(current.id, { status: 'publishing', result_json: JSON.stringify(intent) });
-      if (current.base_ref === 'main' && intent.result.reasons?.includes('provider_refused')) {
-        this.run('UPDATE reviews SET provider_refused=1 WHERE id=?', current.id);
-      }
       Object.assign(review, intent);
     });
   }

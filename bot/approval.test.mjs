@@ -69,7 +69,7 @@ test('a provider refusal requires a new full-review APPROVE and allows exact-mar
     const queued = add();
     if (base !== 'main') f.store.run('UPDATE reviews SET base_ref=? WHERE id=?', base, queued.id);
     const row = f.store.update(queued.id, { status: 'publishing' });
-    f.store.publicationIntent(row, { result: { pass: false, reasons: ['provider_refused'] } });
+    f.store.recordProviderRefusal(row, { result: { pass: false, reasons: ['provider_refused'] } });
     f.store.update(row.id, { status: 'cancelled' });
   };
   const full = { ...f.report, review_route: { scope: 'full' } };

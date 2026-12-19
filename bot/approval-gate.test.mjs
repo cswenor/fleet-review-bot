@@ -217,7 +217,7 @@ test('a restored refusal fences shared and group checks until qualifying approva
     assert.equal(result(f, group).conclusion, 'success');
     store.run('UPDATE approval_gate_heads SET dependencies_json=NULL WHERE head_sha=?', unknown);
     const refusal = store.enqueue({ pr: 2, head_sha: source, base_ref: 'main', due: 0, reason: 'opened' }, 1);
-    store.publicationIntent(store.update(refusal.id, { status: 'publishing' }),
+    store.recordProviderRefusal(store.update(refusal.id, { status: 'publishing' }),
       { result: { pass: false, reasons: ['provider_refused'] } });
     store.update(refusal.id, { status: 'completed' });
     store.close();
@@ -253,6 +253,22 @@ test('a restored refusal fences shared and group checks until qualifying approva
   await gate.reconcile();
   assert.equal(result(f, source).conclusion, 'success');
   assert.equal(result(f, group).conclusion, 'success');
+});
+
+test('refusal still revokes a known queue check if GitHub rejects the source check write', async () => {
+  const source = sha('a'), group = sha('d');
+  const queue = [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
+    pullRequest: { number: 1, headRefOid: source } }];
+  const refs = [{ ref: 'refs/heads/gh-readonly-queue/main/pr-1-fixture', object: { sha: group } }];
+  const f = fixture({ queue, refs });
+  await f.gate.reconcile();
+  const request = f.github.request;
+  f.github.request = (method, path, body) => {
+    if (method === 'PATCH' && path.endsWith(`/check-runs/${result(f, source).id}`)) throw new Error('Exact source write refused');
+    return request(method, path, body);
+  };
+  await assert.rejects(f.gate.revokeRefusedHead(source), /could not be fully revoked/u);
+  assert.equal(result(f, group).conclusion, 'failure');
 });
 
 test('App approval cannot authorize unsupported base branches or their synthetic heads', async () => {
