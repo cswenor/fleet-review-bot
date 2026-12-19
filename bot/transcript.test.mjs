@@ -421,7 +421,8 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
   const head = `review/head/${file}`;
   const base = `review/base/${file}`;
   const other = 'review/head/.omp/skills/fleet/references/review-and-publication.md';
-  const check = ({ cite = file, path = head, rows = [1, 2, 3, 4, 5, 6, 7], truncation, ...args } = {}) => {
+  const check = ({ cite = file, path = head, rows = [1, 2, 3, 4, 5, 6, 7], raw = false, meta,
+    totalLines = 7, preview, ...args } = {}) => {
     const finding = { id: 'F1', severity: 'blocking', category: 'contract', file, line: 3,
       title: 'Manual publication rejects policy-approved PRs without a local review session',
       scenario: 'Publication routes without a local reviewer still invoke the guard.',
@@ -429,8 +430,9 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
     return classify(parseSession(rewriteFixture((entries) => {
       entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args = { path, ...args };
       const { message } = entries.find((entry) => entry.message?.toolCallId === 'read-1');
-      message.details = { displayContent: { lineNumbers: rows }, ...(truncation && { meta: { truncation } }) };
-      if (truncation) message.content = [{ type: 'text', text: '1:Title\n2:\n…\n7:Next section' }];
+      const text = 'Use the local review guard only after an accepted session.\nCheck CI.\nObtain Main GO.\nDo not use the guard for exempt PRs.';
+      message.details = { displayContent: { text, lineNumbers: rows }, raw, totalLines, meta };
+      if (raw || preview) message.content = [{ type: 'text', text: preview ?? text }];
     }, { result: { ...report, findings: [finding] } })), {
       priorFindings: [{ id: 'F1', severity: 'blocking' }],
       inspectionTargets: { [file]: [head], other: [other] },
@@ -438,10 +440,15 @@ test('matters#151: a resolution can cite lines read in a head-only export', () =
     });
   };
   assert.deepEqual(check().reasons, []);
-  assert.deepEqual(check({ cite: head, path: `${head}:2-7` }).reasons, []);
-  for (const input of [{ rows: [] }, { rows: [1, 2, 3, null, 6, 7] }, { rows: [1, 2, 3, 4, 5] },
+  const rawRead = { cite: head, path: `${head}:3-6:raw`, rows: [3, 4, 5, 6], raw: true };
+  assert.deepEqual(check(rawRead).reasons, []);
+  for (const input of [{ rows: [] }, { rows: [1, 2, 3, null, null, 6, 7] }, { rows: [1, 2, 3, 4, 5] },
     { path: other }, { path: base }, { rev: 'HEAD' }, { cite: head, path: other },
-    { truncation: { direction: 'middle', truncatedBy: 'middle', artifactId: 'fixture-spill' } }]) {
+    { ...rawRead, preview: 'A preview of the source.\n\n[File not scanned to EOF]' },
+    { meta: { truncation: { direction: 'middle', truncatedBy: 'middle', artifactId: 'fixture-spill' } },
+      preview: '1:Title\n2:\n…\n7:Next section' },
+    { meta: { limits: { columnTruncated: { maxColumn: 768, lines: { first: 4, last: 4 } } } },
+      preview: '4:The guard applies…' }]) {
     assert.ok(check(input).reasons.includes('prior_findings_incomplete'), JSON.stringify(input));
   }
 });

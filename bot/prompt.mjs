@@ -138,9 +138,10 @@ Report contract; a report that breaks it cannot pass review:
   documentation, specification, or configuration): \`repo/relative/path:line\`,
   \`path:start-end\`, or \`path:line,line\`. Name an exported file (a
   \`review/head/\` prefix is allowed). If a file is only available under
-  \`review/head/\` (such as stripped agent instructions), read that copy with
-  numbered output covering the cited lines. If the read is truncated, reread
-  the cited lines in a smaller range before citing it.
+  \`review/head/\` (such as stripped agent instructions), read that complete
+  copy or use a closed raw range such as \`review/head/<file>:3-6:raw\` covering
+  the citation. If a read is clipped or truncated, reread the cited lines in
+  a smaller raw range before citing them.
   For a deletion within a surviving file,
   cite the surrounding lines at the removal site on the pinned head. For a
   whole-file deletion, read and cite \`review/base/<file>:line\` or the exported

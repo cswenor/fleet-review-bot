@@ -50,13 +50,19 @@ function verifiedConflictRange(started, content, patch) {
   return content[0].text === patch.slice(first - 1, last).join('\n') ? [first, last] : null;
 }
 
-// OMP retains the original row map when it spills output and delivers only a
-// preview. Require an untruncated result before using the displayed row map.
+// OMP can preserve the original row map when it spills or clips the output.
 function displayedReadRanges(message) {
-  const { displayContent, summary, meta } = message.details ?? {};
-  if (summary || meta?.truncation || !Array.isArray(displayContent?.lineNumbers)) return [];
+  const { displayContent, summary, meta, raw, totalLines } = message.details ?? {};
+  const rows = displayContent?.lineNumbers;
+  if (summary || meta?.truncation || meta?.limits?.columnTruncated || !Array.isArray(rows)) return [];
+  if (raw) {
+    // A one-range raw read has no row prefixes; the rendered text must match
+    // the row map's text without a preview notice appended.
+    if (message.content?.length !== 1 || message.content[0].type !== 'text'
+      || message.content[0].text !== displayContent.text) return [];
+  } else if (rows.length !== totalLines) return [];
   const ranges = [];
-  for (const row of displayContent.lineNumbers) {
+  for (const row of rows) {
     if (!Number.isSafeInteger(row) || row < 1) continue;
     const last = ranges.at(-1);
     if (last && row === last[1] + 1) last[1] = row;
