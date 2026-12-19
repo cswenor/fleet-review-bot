@@ -2,7 +2,7 @@
 
 ## 0.2.26
 
-- A delayed `/rereview` that is already covered by a published review of the current head leaves any newer queued or running review untouched (Fleet TASK-616).
+- When processing a delayed `/rereview`, the bot accepts a qualifying published review of the current head instead of rescheduling or superseding active work (Fleet TASK-616).
 
 ## 0.2.25
 
