@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.30
+
+- A prior finding can be resolved by citing lines the reviewer read in a head-only export, such as a vendored `.omp` runbook absent from the review checkout (Fleet TASK-623).
+
 ## 0.2.29
 
 - Carry the prior review after a clean `git rebase --rebase-merges` onto `main` when the PR patch is unchanged and the preserved two-parent merges replay without manual edits. An octopus merge recreated by the rebase prevents carry; an unchanged octopus merge in already-reviewed history does not by itself block carry after a later clean two-parent merge from `main` (Fleet TASK-609).

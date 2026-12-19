@@ -137,7 +137,10 @@ Report contract; a report that breaks it cannot pass review:
   scenario. Cite the exact changed lines in the affected artifact (code,
   documentation, specification, or configuration): \`repo/relative/path:line\`,
   \`path:start-end\`, or \`path:line,line\`. Name an exported file (a
-  \`review/head/\` prefix is allowed). For a deletion within a surviving file,
+  \`review/head/\` prefix is allowed). If a file is only available under
+  \`review/head/\` (such as stripped agent instructions), read that copy with
+  numbered output covering the cited lines before citing it.
+  For a deletion within a surviving file,
   cite the surrounding lines at the removal site on the pinned head. For a
   whole-file deletion, read and cite \`review/base/<file>:line\` or the exported
   \`review/original/<finding-ID>.txt:line\` if the file was added and then removed
