@@ -618,8 +618,9 @@ export class Scheduler {
         number, row.id, row.head_sha, row.base_ref)) return done('head_changed');
     const reason = sanitize(operation.reason, { secrets: this.publisher?.secrets, neutralizeMentions: false });
     if (!this.store.recordFindingClosure(number, finding_id, { source, kind: 'waived', actor: commenter.login,
-      reason, head_sha: row.head_sha, base_sha: row.base_sha, finding, entries, delivery_id: operation.delivery_id, recorded_at: this.now() })) {
-      return done('already_closed');
+      reason, head_sha: row.head_sha, base_sha: row.base_sha, finding, entries, delivery_id: operation.delivery_id,
+      recorded_at: this.now() }, row.id)) {
+      return done('finding_changed_or_closed');
     }
     await this.commentRereview({ ...operation, due: this.now(), trigger: 'waiver' }, pr);
     return done('recorded');

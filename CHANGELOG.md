@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.34
+
+- `/waive` no longer applies to a finding rewritten by a same-head re-review before that re-review publishes (Fleet TASK-605).
+
 ## 0.2.33
 
 - A raw read that selects only a real blank line can now support a citation resolving a prior finding (Fleet TASK-631).
