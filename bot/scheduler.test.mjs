@@ -5478,6 +5478,81 @@ test('unauthorized commenters, drafts and non-main targets never queue', async (
   assert.equal(f.store.get('SELECT count(*) AS n FROM reviews').n, 0);
   assert.deepEqual(c.outcomes, ['unauthorized', 'unauthorized', 'ineligible', 'ineligible', 'ineligible']);
 });
+for (const next of ['push after restart', 'new command', 'same-ID redelivery', 'push after an unauthorized command']) {
+  test(`exhausted /rereview resolves with a ${next}`, async (t) => {
+    const f = await fixture(t), { pr } = commentFixture(f);
+    let scheduler = f.scheduler;
+    const unauthorized = next === 'push after an unauthorized command';
+    const comment = (id, user = pr.user) => minimalPayload({ action: 'created', repository: { full_name: f.github.repo },
+      issue: { number: 1, pull_request: true }, comment: {
+        id, body: '/rereview', user: { ...user, type: 'User' }, created_at: new Date(scheduler.now()).toISOString(),
+      } });
+    const first = comment(901, unauthorized ? { id: 99, login: 'other' } : pr.user);
+    const errors = [new Error('github_timeout'), Object.assign(new Error('GitHub unavailable'), { github: { status: 503 } }),
+      Object.assign(new Error('budget deferred'), { code: 'github_budget_deferred' })];
+    const reads = [];
+    f.github.request = async (_method, path) => {
+      reads.push(path);
+      if (errors.length) throw errors.shift();
+      return structuredClone(pr);
+    };
+    const delivery = () => f.store.get("SELECT * FROM deliveries WHERE id='comment-1'");
+    const send = async (id, event, payload) => {
+      f.store.receiveDelivery(id, event, payload, scheduler.now());
+      await scheduler.processDelivery(id);
+    };
+    await assert.rejects(send('comment-1', 'issue_comment', first), /github_timeout/u);
+    for (const time of [1015000, 1030000]) {
+      f.setNow(time);
+      await scheduler.retryReceivedNow();
+    }
+    assert.equal(reads.length, 3);
+    assert.equal(delivery().attempts, 3);
+    assert.equal(delivery().state, 'received');
+    assert.equal(f.store.active(1), undefined);
+
+    if (next === 'push after restart') {
+      scheduler = new Scheduler({ store: f.store, github: f.github, publisher: scheduler.publisher,
+        mirror: scheduler.mirror, fetchImpl: scheduler.fetch, now: scheduler.now,
+        workRoot: scheduler.workRoot, sessionsRoot: scheduler.sessionsRoot });
+    }
+    f.setNow(1630000);
+    // An exhausted PR1 lookup must not run ahead of an unrelated dismissal.
+    scheduler.approvalGate = {
+      isSignedRevocation: (_event, payload) => payload.action === 'dismissed',
+      delivery: async (_event, payload, charge) => {
+        if (payload.action !== 'dismissed') return;
+        charge();
+        await f.github.request('GET', `/repos/${f.github.repo}/pulls/${payload.pull_request.number}`);
+      },
+    };
+    const maintenance = scheduler.serialize(() => scheduler.retryReceivedNow());
+    await Promise.all([maintenance, send('dismissal', 'pull_request_review', minimalPayload({ action: 'dismissed',
+      repository: { full_name: f.github.repo }, pull_request: { ...pr, number: 2 },
+    }))]);
+    assert.deepEqual(reads.slice(3), [`/repos/${f.github.repo}/pulls/2`]);
+    assert.equal(delivery().state, 'received');
+
+    if (next.startsWith('push')) {
+      pr.head.sha = sha('e');
+      await send('push', 'pull_request', minimalPayload({ action: 'synchronize',
+        repository: { full_name: f.github.repo }, pull_request: pr }));
+    } else if (next === 'new command') {
+      await send('comment-2', 'issue_comment', comment(902));
+    } else await send('comment-1', 'issue_comment', first);
+    assert.equal(reads.length, 5, 'recovery reuses the event’s one live PR lookup');
+    assert.equal(delivery().state, 'processed');
+    assert.equal(delivery().payload_json, JSON.stringify(first));
+
+    const queued = f.store.active(1);
+    assert.equal(queued.reason, unauthorized ? 'synchronize' : 'comment_rereview');
+    f.setNow(scheduler.now() + 20000);
+    await scheduler.executionPump();
+    assert.equal(f.store.review(queued.id).status, 'running');
+    assert.equal(f.store.review(queued.id).head_sha, pr.head.sha);
+    assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
+  });
+}
 test('explicit commands are not capped on the same head after attempts fail', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
   for (let index = 0; index < 5; index++) {

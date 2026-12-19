@@ -30,6 +30,10 @@ const COMMENT_COVERAGE_MARGIN_MS = 30000;
 // Reasons eligible for branch-update carry, which does not read comments.
 const CARRY_REASONS = ['synchronize', 'reconcile'];
 const minorFinding = (finding) => ['P2', 'P3'].includes(finding.severity);
+const commentRereviewOperation = (payload) => routeEvent('issue_comment', payload).find(({ type }) => type === 'commentRereview');
+const commentAuthorized = ({ commenter = {} }, pr) => (commenter.id !== undefined && commenter.id === pr.user?.id)
+  || HUMAN_APPROVERS.some((user) => user.id === commenter.id && user.login === commenter.login)
+  || builderUser(commenter);
 
 class PriorityDiscoveryUnavailable extends Error {
   constructor(cause) {
@@ -317,8 +321,11 @@ export class Scheduler {
     const delivery = this.store.get('SELECT * FROM deliveries WHERE id=?', id);
     if (!delivery || delivery.state === 'processed') return;
     const rerequest = this.store.get('SELECT * FROM rerequests WHERE delivery_id=?', id);
-    if (delivery.attempts >= 3 && !rerequest) throw new Error('Delivery retries exhausted');
     let payload;
+    if (delivery.attempts >= 3 && !rerequest) {
+      if (delivery.event === 'issue_comment' && delivery.payload_json) payload = JSON.parse(delivery.payload_json);
+      if (!payload || !commentRereviewOperation(payload)) throw new Error('Delivery retries exhausted');
+    }
     let revocation = false;
     let deferred = false;
     let charged = false;
@@ -329,7 +336,7 @@ export class Scheduler {
     };
     try {
       if (!rerequest) {
-        payload = JSON.parse(delivery.payload_json);
+        payload ??= JSON.parse(delivery.payload_json);
         // Lifecycle events retain their write-ahead attempt accounting.
         const signed = this.approvalGate?.isSignedRevocation(delivery.event, payload);
         revocation = signed;
@@ -353,7 +360,7 @@ export class Scheduler {
     if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
       appId: this.github.appId, now: this.now(), completed,
     })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(
-      operation.type === 'waiveFinding' ? { ...operation, delivery_id: id } : operation));
+      ['waiveFinding', 'commentRereview'].includes(operation.type) ? { ...operation, delivery_id: id } : operation));
     this.store.processedDelivery(id, this.now());
   }
   #waitForSynchronizeTerminal(event, payload) {
@@ -411,7 +418,11 @@ export class Scheduler {
     }
     if (operation.type === 'ignore') { this.log({ event: operation.reason }); return; }
     if (!this.mergeLaneEnabled && operation.type === 'ciCompleted') return;
-    if (operation.type === 'commentRereview') return this.commentRereview(operation);
+    if (operation.type === 'commentRereview') {
+      const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
+      if (!await this.#recoverExhaustedComments(pr, operation)) return this.commentRereview(operation, pr);
+      return;
+    }
     if (operation.type === 'waiveFinding') return this.#waiveFinding(operation);
     if (operation.pr === undefined && ['enqueue', 'ciCompleted'].includes(operation.type)) {
       for (const pr of await resolvePullRequests(this.github, operation)) {
@@ -427,6 +438,7 @@ export class Scheduler {
         const pr = await this.#readReviewPr(operation.pr);
         if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main'
           || pr.head?.repo?.full_name !== this.github.repo || pr.head.sha !== operation.head_sha) return;
+        if (await this.#recoverExhaustedComments(pr, operation)) return;
       }
       return this.enqueue(operation);
     }
@@ -624,6 +636,36 @@ export class Scheduler {
     await this.commentRereview({ ...operation, due: this.now(), trigger: 'waiver' }, pr);
     return done('recorded');
   }
+  #commentCovered(pr, operation) {
+    return Number.isFinite(operation.created_at)
+      && this.store.hasPublishedCommentCoverage(pr.number, pr.head.sha, operation.created_at + COMMENT_COVERAGE_MARGIN_MS);
+  }
+  async #recoverExhaustedComments(pr, operation) {
+    if (this.frozenCarrier(operation.pr, operation.head_sha) || pr.state !== 'open' || pr.draft
+      || pr.base?.ref !== 'main' || pr.head?.repo?.full_name !== this.github.repo) return false;
+    const recovered = [];
+    const currentCommand = operation.type === 'commentRereview';
+    let selected = currentCommand && commentAuthorized(operation, pr) ? operation : null;
+    const time = ({ created_at }) => Number.isFinite(created_at) ? created_at : Infinity;
+    for (const delivery of this.store.all(`SELECT id,payload_json FROM deliveries WHERE state='received' AND attempts>=3
+      AND id IS NOT ? AND event='issue_comment' AND json_extract(payload_json,'$.issue.number')=?`,
+      operation.delivery_id ?? null, operation.pr)) {
+      const old = commentRereviewOperation(JSON.parse(delivery.payload_json));
+      if (!old) continue;
+      recovered.push(delivery.id);
+      if (commentAuthorized(old, pr) && (!selected || time(old) > time(selected))) selected = old;
+    }
+    if (!recovered.length) return false;
+    // One command can cover all older authorized commands. Reuse this event's
+    // PR read and queue action; an already-covered command must not eat a push.
+    const handled = Boolean(selected && (currentCommand || !this.#commentCovered(pr, selected)));
+    if (handled) await this.commentRereview({ ...selected, due: operation.due }, pr);
+    this.store.transaction(() => {
+      const now = this.now();
+      for (const id of recovered) this.store.processedDelivery(id, now);
+    });
+    return handled;
+  }
   async commentRereview(operation, livePr) {
     if (this.frozenCarrier(operation.pr, operation.head_sha)) return;
     const done = (outcome) => { this.log({ event: 'comment_rereview', pr: operation.pr, trigger: operation.trigger, outcome }); };
@@ -632,16 +674,9 @@ export class Scheduler {
     if (pr.state !== 'open' || pr.draft || pr.base?.ref !== 'main' || pr.head?.repo?.full_name !== this.github.repo) {
       return done('ineligible');
     }
-    const commenter = operation.commenter ?? {};
-    const authorized = (commenter.id !== undefined && commenter.id === pr.user?.id)
-      || HUMAN_APPROVERS.some((user) => user.id === commenter.id && user.login === commenter.login)
-      || builderUser(commenter);
-    if (!authorized) return done('unauthorized');
+    if (!commentAuthorized(operation, pr)) return done('unauthorized');
     const head = pr.head.sha;
-    if (!waiver && Number.isFinite(operation.created_at)
-      && this.store.hasPublishedCommentCoverage(pr.number, head, operation.created_at + COMMENT_COVERAGE_MARGIN_MS)) {
-      return done('covered');
-    }
+    if (!waiver && this.#commentCovered(pr, operation)) return done('covered');
     this.fastCiRetry.delete(head);
     let active = this.store.active(pr.number);
     if (active?.head_sha === head && (waiver || !this.#commentMayBeSeen(operation, active))) active = this.#requeuePreparation(active);
