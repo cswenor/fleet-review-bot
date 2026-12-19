@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.42
+
+- Refresh `app-approval` immediately after the bot posts its exact-head approval. Signed review webhooks and periodic reconciliation still recover a failed check if GitHub has not yet exposed the approval or the immediate check update fails (Fleet TASK-652).
+
 ## 0.2.40
 
 - When the comparison base changes, the bot runs a fresh full review instead of reusing a narrowed review or a receipt missing fix evidence. A narrowed review can omit a previously verified fix that still depends on the old base (Fleet TASK-648).
