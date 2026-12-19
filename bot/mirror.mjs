@@ -5,7 +5,7 @@ import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
 import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
-import { prContextDigest, sanitize } from './evidence.mjs';
+import { intersectsRedaction, prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
 import { DEFAULT_REVIEW_MAX_TIME, validJob, validReviewMaxTime } from './runner.mjs';
 import { freshDowngradeDirectiveLine, omitDirectiveFromPolicyDiff, reviewCriteriaHash } from './review-policy.mjs';
@@ -279,7 +279,7 @@ export class Mirror {
     const [head, base] = await Promise.all([this.#findingTree(headSha, paths), this.#findingTree(baseSha, paths)]);
     return paths.map((path) => ({ path, head: head.get(path) ?? null, base: base.get(path) ?? null }));
   }
-  async fixExcerpt(review, proof, id) {
+  async fixExcerpt(review, proof, id, secrets) {
     const { kind, file, path, start, end } = proof;
     try {
       const head = (await this.#findingTree(review.head_sha, [file])).get(file);
@@ -296,13 +296,16 @@ export class Mirror {
       if (!/^[0-9a-f]{40}$/u.test(oid ?? '') || Number(await this.git('cat-file', '-s', oid)) > 1024 * 1024) return;
       const bytes = await this.git('show', oid);
       if (bytes.includes(0) || !isUtf8(bytes)) return;
+      const text = bytes.toString('utf8');
       let offset = 0, first;
-      for (let line = 1; offset < bytes.length; line++) {
-        const newline = bytes.indexOf(10, offset);
-        const limit = newline < 0 ? bytes.length : newline;
+      for (let line = 1; offset < text.length; line++) {
+        const newline = text.indexOf('\n', offset);
+        const limit = newline < 0 ? text.length : newline;
         if (line === start) first = offset;
         if (line === end) {
-          if (limit - first <= MAX_FIX_EXCERPT_BYTES) return { kind, path, start, end, text: bytes.toString('utf8', first, limit) };
+          if (limit - first > MAX_FIX_EXCERPT_BYTES || intersectsRedaction(text, first, limit, secrets)) return;
+          const excerpt = text.slice(first, limit);
+          if (Buffer.byteLength(excerpt) <= MAX_FIX_EXCERPT_BYTES) return { kind, path, start, end, text: excerpt };
           return;
         }
         offset = limit + 1;

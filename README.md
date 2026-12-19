@@ -254,8 +254,8 @@ trigger, observable consequence, violated requirement or boundary, and exact
 file/line evidence. Re-review must account for each prior blocker. For each
 proposed fix, the independent reviewer should inspect the affected artifact
 (code, documentation, specification, or configuration) and cite the change.
-The judge evaluates whether the review gives a concrete, cited explanation of
-how that change addresses the blocker; it does not inspect the artifact itself.
+The judge evaluates the explanation against the exact cited excerpt, not the
+whole artifact.
 
 **Known limitation (Fleet TASK-332):** Fix validation uses the latest
 description under a finding ID. If a re-review reused the ID for a different

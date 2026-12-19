@@ -84,7 +84,7 @@ export class VerdictService {
             || !verificationIntact(explanation, pinnedOptions)) continue;
           const proof = parseFixProof(fixing_citation, prior);
           if (!proof) continue;
-          const excerpt = await this.mirror.fixExcerpt(review, proof, id);
+          const excerpt = await this.mirror.fixExcerpt(review, proof, id, pinnedOptions.secrets);
           if (!excerpt || !verificationIntact(excerpt, pinnedOptions)) continue;
           fixEvidence[id] = { explanation, excerpt };
           if (proof.kind === 'base') baseDeletionPaths[id] = proof.file;

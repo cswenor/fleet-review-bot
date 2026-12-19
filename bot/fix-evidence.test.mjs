@@ -61,7 +61,7 @@ test('typed proofs through prepared Git workspace, judge HTTP and guarded SQLite
   const replaced = commit('Original head replaced a base file with a directory');
   git('switch', '-qc', 'base-with-moved-blocker', original);
   await rm(join(root, 'origin.yml'));
-  await put('new.yml', 'Current defective configuration\n');
+  await put('new.yml', 'Current defective configuration\n-----BEGIN PRIVATE KEY-----\nsynthetic-private-key-body\n-----END PRIVATE KEY-----\n');
   const base = commit('Comparison base has moved blocker');
   git('update-ref', 'refs/heads/main', base);
   git('switch', '-qc', 'head');
@@ -70,7 +70,7 @@ test('typed proofs through prepared Git workspace, judge HTTP and guarded SQLite
   await put('docs spec.md', 'The documented guarantee is restored.\n\n');
   await put('review/config.yml', 'disabled: false\n');
   await put('code.mjs', 'export const limit = 1;\n');
-  await put('mixed.txt', 'redaction-fixture-marker\n');
+  await put('mixed.txt', 'redaction-fixture-marker\nmultiline-secret-start\nmultiline-secret-end\nSafe sibling evidence — ✓\n');
   await put('data.bin', Buffer.from([255, 0, 10]));
   await symlink('code.mjs', join(root, 'link.mjs'));
   await rm(join(root, 'new.yml'));
@@ -100,6 +100,9 @@ test('typed proofs through prepared Git workspace, judge HTTP and guarded SQLite
     { name: 'bare reserved namespace and absent original read', doc: proof('head', paths[3]), originalRead: 'none', open: ['F1', 'F3'] },
     { name: 'nonregular, redacted and binary source', doc: proof('head', 'link.mjs'),
       config: proof('head', 'mixed.txt'), code: proof('head', 'data.bin'), open: ['F1', 'F4', 'F5'] },
+    { name: 'partial secrets stay off the wire but a safe range in the same file is eligible',
+      doc: proof('head', 'mixed.txt', 3), base: proof('base', 'review/base/new.yml', 3),
+      config: proof('head', 'mixed.txt', 4), configText: 'Safe sibling evidence — ✓', open: ['F1', 'F2'] },
     { name: 'blank explanation leaves intact source ineligible', explanation: ' \n', open: ['F1'] },
     { name: 'redacted explanation and missing pinned path never use prose', explanation: 'redaction-fixture-marker',
       config: proof('head', 'absent.md'), open: ['F1', 'F4'] },
@@ -129,7 +132,8 @@ test('typed proofs through prepared Git workspace, judge HTTP and guarded SQLite
         findings: priors.map((prior) => {
           const n = Number(prior.id.slice(1)) - 1;
           return { ...prior, status: 'resolved', fixing_citation: n === 0 && Object.hasOwn(scenario, 'doc') ? scenario.doc
-            : n === 3 && scenario.config ? scenario.config : n === 4 && scenario.code ? scenario.code : proofs[n],
+            : n === 1 && scenario.base ? scenario.base : n === 3 && scenario.config ? scenario.config
+              : n === 4 && scenario.code ? scenario.code : proofs[n],
           resolution_reason: n === 0 ? scenario.explanation ?? 'Corrected the documented behavior (see Lines 62–77).'
             : 'Removed the cause of the reported failure.' };
         }) };
@@ -142,15 +146,17 @@ test('typed proofs through prepared Git workspace, judge HTTP and guarded SQLite
       let calls = 0;
       const ids = findings.map(({ id }) => id);
       const expected = scenario.unknown ? ids : scenario.cancel ? ids.slice(1) : ids.filter((id) => !scenario.open?.includes(id));
-      const verdict = new VerdictService({ mirror, judgeToken: 'fixture-judge', secrets: ['redaction-fixture-marker'],
+      const verdict = new VerdictService({ mirror, judgeToken: 'fixture-judge',
+        secrets: ['redaction-fixture-marker', 'multiline-secret-start\nmultiline-secret-end'],
         fetchImpl: async (_url, { body }) => {
           calls++;
-          assert.doesNotMatch(body, /redaction-fixture-marker|Working-tree content/u);
+          assert.doesNotMatch(body, /redaction-fixture-marker|Working-tree content|synthetic-private-key-body|multiline-secret-end/u);
           const { state, questions } = JSON.parse(body);
           assert.deepEqual(Object.keys(questions).filter((key) => key.startsWith('prior_resolved_')).sort(), expected.map((id) => `prior_resolved_${id}`));
           assert.deepEqual(Object.keys(state.fix_evidence ?? {}).sort(), expected);
           for (const [n, text] of scenario.texts?.entries() ?? []) assert.equal(state.fix_evidence[ids[n]].excerpt.text, text);
           if (Object.hasOwn(scenario, 'docText')) assert.equal(state.fix_evidence.F1.excerpt.text, scenario.docText);
+          if (scenario.configText) assert.equal(state.fix_evidence.F4.excerpt.text, scenario.configText);
           return Response.json({ model, usage: {}, answers: { blocking_defect: { noul: 0 },
             most_severe: { probabilities: { blocking: 0, non_blocking: 0, none: 1 } },
             ...Object.fromEntries(ids.map((id) => [`prior_resolved_${id}`, { noul: 1 }])) } });

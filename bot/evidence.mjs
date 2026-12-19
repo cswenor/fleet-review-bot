@@ -4,6 +4,28 @@ import { findingsForPublication } from './verdict.mjs';
 import { DEFAULT_REVIEW_MAX_TIME } from './runner.mjs';
 
 const LARGE_PR_CHANGED_LINES = 10_000;
+const PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu;
+const TOKEN = /sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_.-]*/gu;
+
+function isSecret(value) { return typeof value === 'string' && value.length > 0; }
+
+// Check the original text so a range cannot omit the prefix or delimiter
+// that makes the sanitizer recognize a multiline or otherwise partial secret.
+export function intersectsRedaction(text, start, end, secrets) {
+  if (start === end) return false;
+  for (const secret of secrets) {
+    if (!isSecret(secret)) continue;
+    const match = text.indexOf(secret, Math.max(0, start - secret.length + 1));
+    if (match !== -1 && match < end) return true;
+  }
+  for (const pattern of [PRIVATE_KEY, TOKEN]) {
+    for (const match of text.matchAll(pattern)) {
+      if (match.index >= end) break;
+      if (match.index + match[0].length > start) return true;
+    }
+  }
+  return false;
+}
 
 export function prContextDigest(pr) {
   return createHash('sha256').update(JSON.stringify([pr.title, pr.body ?? ''])).digest('hex');
@@ -16,9 +38,8 @@ export function requiresCurrentPrContext(review) {
 
 export function sanitize(text, { secrets = [], limit = 65000, neutralizeMentions = true } = {}) {
   let result = String(text ?? '');
-  for (const secret of secrets.filter((value) => typeof value === 'string' && value.length)) result = result.split(secret).join('[redacted]');
-  result = result.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu, '[redacted]')
-    .replace(/sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_.-]*/gu, '[redacted]');
+  for (const secret of secrets.filter(isSecret)) result = result.split(secret).join('[redacted]');
+  result = result.replace(PRIVATE_KEY, '[redacted]').replace(TOKEN, '[redacted]');
   if (neutralizeMentions) result = result.replace(/@(?=[A-Za-z0-9_-])/gu, '@\u200B');
   const suffix = '\n…[truncated]';
   return result.length > limit ? result.slice(0, Math.max(0, limit - suffix.length)) + suffix : result;
