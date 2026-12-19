@@ -102,7 +102,7 @@ export function parseSession(jsonlText) {
   return session;
 }
 
-function validReport(report) {
+function validReport(report, calibrateSimplicity) {
   return report && /^[0-9a-f]{40}$/u.test(report.reviewed_sha)
     && typeof report.inputs_sufficient === 'boolean' && typeof report.prior_findings_checked === 'boolean'
     && Array.isArray(report.findings) && report.findings.every((finding) =>
@@ -111,7 +111,9 @@ function validReport(report) {
       && ['correctness', 'security', 'data_integrity', 'contract', 'test', 'simplicity'].includes(finding.category)
       && (finding.category !== 'simplicity' || (typeof finding.stock_replacement === 'string'
         && finding.stock_replacement.trim().length > 0 && typeof finding.introduced_by_pr === 'boolean'
-        && (finding.introduced_by_pr || finding.severity === 'P3' || finding.status === 'resolved')))
+        && (finding.introduced_by_pr || finding.severity === 'P3' || finding.status === 'resolved')
+        && (!calibrateSimplicity || finding.status !== 'new' || finding.severity !== 'blocking'
+          || finding.blocking_impact === 'none' || SIMPLICITY_BLOCKING_IMPACTS.includes(finding.blocking_impact))))
       && ['new', 'still_open', 'resolved'].includes(finding.status)
       && (finding.baseline_base_line == null || (finding.status === 'resolved'
         && finding.severity === 'blocking' && finding.introduced_by_pr === false
@@ -227,7 +229,7 @@ function effectiveReport(report, deltaPaths, calibrateNewFindings, calibrateSimp
       if (finding.severity === 'blocking' && ((calibrateNewFindings && (finding.confidence !== 'high'
         || typeof finding.counterargument_checked !== 'string' || !finding.counterargument_checked.trim()))
         || (calibrateSimplicity && finding.category === 'simplicity'
-          && !SIMPLICITY_BLOCKING_IMPACTS.includes(finding.blocking_impact)))) {
+          && finding.blocking_impact === 'none'))) {
         finding = { ...finding, severity: 'P2' };
       }
       if (deltaPaths && !Object.hasOwn(deltaPaths, finding.file)
@@ -277,7 +279,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   else if (session.exitKind !== 'normal') reasons.push('abnormal_exit');
   if (session.stopReason !== 'stop') reasons.push('stop_reason_not_stop');
   if (session.jsonState === 'missing') reasons.push('json_missing');
-  else if (session.malformed || !validReport(session.json) || session.json.findings.some((finding) =>
+  else if (session.malformed || !validReport(session.json, calibrateSimplicity) || session.json.findings.some((finding) =>
     finding.status !== 'new' && !priorFindings.some(({ id }) => id === finding.id))) {
     reasons.push('json_invalid');
   } else {

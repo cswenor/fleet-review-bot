@@ -49,11 +49,17 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
       stock_replacement: 'Use one WorldState field inventory.',
       title: 'Keep one WorldState clone implementation',
       scenario: 'Derived Clone and clone_with_scheduling_prefix define separate copy semantics; a future edit may update only one.' };
+    const formatter = { ...clone, title: 'Share the budget formatter', scenario: 'Two unrelated formatters can drift.',
+      stock_replacement: 'Use the display budget formatter in both callers.' };
     let advisories;
     if (refile) {
-      const earlier = store.enqueue({ pr: 1, head_sha: mainSha, base_ref: 'main', due: 0, reason: 'synchronize' }, 0);
-      store.saveFindings(earlier, [clone]);
-      store.update(earlier.id, { status: 'completed', conclusion: 'success' });
+      const seedCancelled = (sha, finding, receipt) => {
+        const earlier = store.enqueue({ pr: 1, head_sha: sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 0);
+        store.saveFindings(earlier, [finding]);
+        store.update(earlier.id, { status: 'cancelled', result_json: JSON.stringify(receipt) });
+      };
+      seedCancelled(mainSha, clone, { postedReviewId: 31 });
+      seedCancelled('c'.repeat(40), formatter, {});
       advisories = store.priorAdvisories(1);
       assert.deepEqual(store.priorAdvisories(2), []);
     }
@@ -64,8 +70,7 @@ test('calibrated runner evidence controls the ledger, check and exact-head appro
         { ...clone, line: 17 },
         { ...clone, line: 18, repeats_advisory: 'F1', title: 'Give WorldState cloning one field inventory',
           scenario: 'Future fields could be wrong only in rollback bases because derived and rollback clones copy fields independently.' },
-        { ...clone, title: 'Share the budget formatter', scenario: 'Two unrelated formatters can drift.',
-          stock_replacement: 'Use the display budget formatter in both callers.' },
+        formatter,
       ] : legacy ? [{ ...finding, confidence: undefined, counterargument_checked: undefined,
         ...(delta && { file: 'untouched.mjs', category: 'data_integrity', p0_scope_exception: 'data-loss' }) }] : [
         finding,

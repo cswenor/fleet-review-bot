@@ -58,7 +58,7 @@ ${reviewPolicy}
 
 End with exactly one fenced json block, using this schema:
 \`\`\`json
-{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","confidence":"high|medium","counterargument_checked":"","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved","resolution_reason":"","stock_replacement":"required for simplicity","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
+{"reviewed_sha":"${headSha}","inputs_sufficient":true,"findings":[{"id":"F1 or null for new","severity":"blocking|P2|P3","confidence":"high|medium","counterargument_checked":"","category":"correctness|security|data_integrity|contract|test|simplicity","file":"path","line":1,"title":"","scenario":"","status":"new|still_open|resolved","resolution_reason":"","stock_replacement":"required for simplicity","blocking_impact":"required for new blocking simplicity claims; otherwise omit","introduced_by_pr":true,"baseline_base_line":"omit except for unchanged-baseline prior blockers; then positive integer"}],"suggestions":[{"file":"","line":0,"text":""}],"prior_findings_checked":true}
 \`\`\`
 Report contract; a report that breaks it cannot pass review:
 - For a new blocking claim, record \`confidence\` in the evidence (not the impact) and
@@ -112,14 +112,16 @@ Report contract; a report that breaks it cannot pass review:
   machinery, maintenance cost, and test-only duplication are not by themselves P0/P1.
   For a new blocking simplicity claim, name the concrete failure in \`scenario\` and add
   the string field \`blocking_impact\` to that finding. Its allowed values are:
-  ${SIMPLICITY_BLOCKING_IMPACTS.join(', ')}.
+  ${SIMPLICITY_BLOCKING_IMPACTS.join(', ')}, or \`none\`.
   Use these for actual secret leakage, cross-user data exposure, data loss or
   corruption, broken core acceptance, or broken build/CI, respectively. A
   supported trigger and consequence must meet the trusted policy as well.
   A preference for the stock replacement is not evidence that it prevents the failure.
   Without that impact, record a concrete new simplicity concern as P2 in \`findings\`
   for summary-only publication, even if the repository would otherwise use
-  suggestions for it. Put unrelated existing-code complexity notes in \`suggestions\`.
+  suggestions for it. The bot demotes a blocking claim with explicit \`none\` to
+  P2; a missing or invalid rating on a new blocking simplicity claim invalidates
+  the report. Put unrelated existing-code complexity notes in \`suggestions\`.
 - \`priorFindings.advisories\` lists already reported P2 findings as read-only context.
   Do not repeat them in findings or suggestions. Match the root cause and consequence,
   even when wording or lines change. If a candidate P2 paraphrases one at the same

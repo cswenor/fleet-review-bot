@@ -891,7 +891,9 @@ export class Store {
   priorAdvisories(pr) {
     return this.all(`SELECT f.finding_id AS id, f.file, f.category, f.title, f.scenario
       FROM findings f JOIN reviews r ON r.id=f.first_review_id AND r.pr=f.pr
-      WHERE f.pr=? AND f.severity='P2' AND f.status='new' AND r.status='completed'
+      WHERE f.pr=? AND f.severity='P2' AND f.status='new'
+        AND (r.status='completed' OR (r.status='cancelled' AND CASE WHEN json_valid(r.result_json)
+          THEN json_type(r.result_json, '$.postedReviewId')='integer' ELSE 0 END))
       ORDER BY f.first_review_id, f.finding_id`, pr);
   }
   saveFindings(row, findings) {
