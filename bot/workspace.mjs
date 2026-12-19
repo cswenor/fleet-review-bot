@@ -314,7 +314,8 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   const commits = (await git('log', '--reverse', '--format=%H%x00%s', range)).toString().trimEnd()
     .split('\n').filter(Boolean).map((line) => { const [sha, subject] = line.split('\0'); return { sha, subject }; });
   const prior = { prior_head_sha: priorFindings?.prior_head_sha ?? null,
-    findings: priorFindings?.findings ?? [], replies: replies ?? [] };
+    findings: priorFindings?.findings ?? [], replies: replies ?? [],
+    ...(priorFindings?.advisories?.length && { advisories: priorFindings.advisories }) };
   await put('pr.json', JSON.stringify({ repo: pr.repo, number: pr.number, title: pr.title, body: pr.body,
     base_sha: baseSha, head_sha: headSha, commits }, null, 2));
   await put('prior-findings.json', JSON.stringify(prior, null, 2));

@@ -221,7 +221,8 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
-  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false) {
+  prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false,
+    advisories = []) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -241,7 +242,7 @@ export class Mirror {
       const deltaBase = baselineReview && !baselineReview.carried_forward_from && sameReviewPolicy(policy, baselineReview.policy)
         ? previous.head_sha : undefined;
       const replies = await this.closure({ number: row.pr, findings, commentsSince });
-      const prior = { prior_head_sha: previous?.head_sha ?? null, findings };
+      const prior = { prior_head_sha: previous?.head_sha ?? null, findings, advisories };
       const outDir = join(this.workRoot, row.run_id);
       const exported = await exportWorkspace({ gitDir: this.gitDir, mainRef: mainSha, baseSha,
         headSha: row.head_sha, pr: { repo: this.github.repo, number: row.pr, title: pr.title, body: pr.body ?? '' },
@@ -257,7 +258,7 @@ export class Mirror {
         originalArtifactIds: exported.originalArtifactIds,
         unknownOriginalSourceIds: exported.unknownOriginalSourceIds,
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
-        policy, review_route, finding_calibration: 1,
+        policy, review_route, finding_calibration: 2,
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
           .map(({ id, blocker_policy }) => [id, blocker_policy])),
         pr_context_sha256: prContextDigest(pr) };
@@ -329,7 +330,8 @@ export class Mirror {
     session.toolReads = session.toolReads.map((read) => typeof read.path === 'string' && read.path.startsWith(prefix)
       ? { ...read, path: read.path.slice(prefix.length) } : read);
     // An exit receipt can outlive the image that prepared the review prompt.
-    const calibrateNewFindings = metadata.finding_calibration === 1;
+    const calibrateSimplicity = metadata.finding_calibration === 2;
+    const calibrateNewFindings = calibrateSimplicity || metadata.finding_calibration === 1;
     const { findings = [], suggestions = [], ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
       reviewPolicyHash: metadata.policy.review_policy_sha256,
@@ -337,7 +339,7 @@ export class Mirror {
       policyDirectiveLine: freshDowngradeDirectiveLine(metadata.policy.review_policy_text),
       trustedFullReviewPolicy: metadata.review_route.scope === 'full' ? metadata.policy.review_policy_text : undefined,
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
-      allowModelFallback: false, calibrateNewFindings,
+      allowModelFallback: false, calibrateNewFindings, calibrateSimplicity, priorAdvisories: prior.advisories,
       maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });
     // Keep the historical judge input for old workspaces; new ones supply the
     // same calibrated severities to the judge and the ledger.
