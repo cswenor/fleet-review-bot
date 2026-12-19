@@ -6,6 +6,52 @@ import { join } from 'node:path';
 import { Store } from './store.mjs';
 import { DatabaseSync } from 'node:sqlite';
 
+test('review cap counts distinct durable, scored fresh heads in the source PR sequences', async (t) => {
+  // GitHub Bot COMMENT receipts from Matters #134/#143 and Email Sherpa #819.
+  const sequences = [
+    ['46a778a3d74a16273e9d4b5f7cc6f84d0f45c64c', '1a43ded3bcce5a1f27dad50e27c5222e608ef981',
+      'e2978fad866e704d00db2de40de1264555d5ee5c', '253bbc5755ecf9159f1be1945d577bdc7f14ccea',
+      'f3439bc200bfc250da8ab0b5baba8e0b0baef9e1', '54b2fdcedaa84f345bd69fed63f5251a6f0bed3a',
+      '647b2e51aca35157bb9501156ab269f06d587e23'],
+    ['d38346b45eb73b0d70d9d50377dc7da98aefd4fb', 'b598c769c751671cd3ed268efc8324169dec37c5',
+      '4da2f8f4bed14e018fc03e03a193f7b0c3e504b9', '4502ac2ca778f146dbcfc580c0910201986ae887',
+      'b0a27a164bcd2b64ad128943125d6cda1619d44b'],
+    ['fa85568ba9f00fc7571b90bf60d44afaf10500f1', '8a331de24cf400c961706a94792c8df0d2bc010b',
+      '143db0a1b2cf63e77a622cb2bd66d9633c6108ab', '6b096aed36ac4da485a0cca639a2cc91ae3c2df8',
+      '6a16b3b25a2c297700f2bd705a1f2c236c93a5ad'],
+  ];
+  const root = await mkdtemp(join(tmpdir(), 'review-cap-')), path = join(root, 'state.sqlite');
+  let store = new Store(path);
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  const receipt = { publication_state: 'completed', result: { pass: true }, verdict: { decision: 'block' } };
+  const publish = (pr, head_sha, report = receipt, status = 'completed', check_run_id = 17) => {
+    const row = store.enqueue({ pr, head_sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 0);
+    store.update(row.id, { status, check_run_id, result_json: JSON.stringify(report) });
+  };
+  for (const [index, heads] of sequences.entries()) {
+    const pr = index + 1;
+    publish(pr, heads[0]);
+    publish(pr, heads[0]); // same-head retry/redelivery
+    publish(pr, heads[1]);
+    publish(pr, heads[2], { ...receipt, publication_state: 'review_posted', postedReviewId: 7 }, 'cancelled');
+    publish(pr, heads[2], { ...receipt, publication_state: 'pending' });
+    publish(pr, heads[2], { ...receipt, result: { pass: false } });
+    publish(pr, heads[2], { ...receipt, verdict: { decision: 'ambiguous', reason: 'verdict_unavailable' } });
+    publish(pr, heads[2], { ...receipt, verdict: { decision: 'ambiguous' } });
+    publish(pr, heads[2], { ...receipt, carried_forward_from: heads[1] });
+    publish(pr, heads[2], receipt, 'completed', null);
+    assert.equal(store.hasReachedReviewCap(pr), false, 'no non-substantive attempt adds the third head');
+    publish(pr, heads[2]);
+    store.close();
+    store = new Store(path);
+    for (const head of heads.slice(3)) {
+      assert.equal(store.hasReachedReviewCap(pr), true, `next fresh review on ${head} is capped`);
+      publish(pr, head);
+    }
+    assert.equal(store.hasReachedReviewCap(pr + 1), false, 'PR history is independent');
+  }
+});
+
 test('rollback receipt backfill fails closed when legacy history is missing or exceeds the scan budget', (t) => {
   const store = new Store(':memory:');
   t.after(() => store.close());

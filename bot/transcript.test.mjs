@@ -134,6 +134,30 @@ test('a delta admits changed findings, known prior IDs and only the explicit blo
   assert.match(fullReview.suggestions[0].text, /^P3: Out-of-delta P3/u);
 });
 
+test('a capped delta retains a P0 outage and rejects malformed priority without a verdict', () => {
+  const finding = { id: null, status: 'new', severity: 'blocking', category: 'correctness',
+    file: 'untouched.mjs', line: 12, title: 'Retry takes the service offline',
+    scenario: 'New retries permanently exhaust the existing worker pool.',
+    confidence: 'high', counterargument_checked: 'The per-job limit does not bound total retries.',
+    p0_scope_exception: 'outage' };
+  const adjudicate = (priority) => {
+    const result = { ...report, findings: [{ ...finding, priority }] };
+    const session = parseSession(fixture({ result }).replace('review/diff.patch', 'review/delta.patch'));
+    const { inspectionTargets, exportedEntries } = inspectionFixture(['src/example.mjs']);
+    return classify(session, { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch'],
+      verifyPriorOnly: true });
+  };
+  const accepted = adjudicate('P0');
+  assert.equal(accepted.pass, true);
+  assert.deepEqual(accepted.findings.map(({ severity }) => severity), ['blocking']);
+  for (const priority of [undefined, 'P1', 'P2']) {
+    const invalid = adjudicate(priority);
+    assert.equal(invalid.pass, false);
+    assert.ok(invalid.reasons.includes('json_invalid'));
+    assert.equal(invalid.findings, undefined);
+  }
+});
+
 test('new blocking authority needs high confidence and a nonblank counterargument, without re-rating priors', () => {
   const finding = { id: null, status: 'new', severity: 'blocking', category: 'correctness',
     file: 'src/example.mjs', line: 12, title: 'A cancelled retry advances cursor', scenario: 'The retry drops the record.',
