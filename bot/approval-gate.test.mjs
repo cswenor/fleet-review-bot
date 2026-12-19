@@ -171,6 +171,38 @@ test('a confirmed held replacement uses reserve before queue discovery after a l
   assert.equal(budget.snapshot().revocationReserve.used, 1);
 });
 
+test('a nonlanding replacement denial is reconciled after exact dependencies and before discovery', async (t) => {
+  const listed = sha('a'), replacement = sha('b'), group = sha('d');
+  const queue = [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
+    pullRequest: { number: 1, headRefOid: listed } }];
+  const refs = [{ ref: 'refs/heads/gh-readonly-queue/main/pr-1-fixture', object: { sha: group } }];
+  const f = fixture({ pulls: [pr(1), pr(2, replacement)], queue, refs });
+  await f.gate.reconcile();
+  const replacementCheck = `${root}/check-runs/${result(f, replacement).id}`;
+  const groupCheck = `${root}/check-runs/${result(f, group).id}`;
+  queue.length = 0;
+  f.pulls.pop();
+  f.advance();
+  let failedAt;
+  const { wire } = meterSweep(t, f, (method, path, _body, fallback) => {
+    if (method === 'GET' && path === `${root}/pulls/1`) {
+      return Response.json({ ...pr(1, replacement), labels: [{ name: 'hold' }] });
+    }
+    if (method === 'PATCH' && path === replacementCheck && failedAt === undefined) {
+      failedAt = wire.length - 1;
+      return new Response('temporarily unavailable', { status: 503 });
+    }
+    return fallback();
+  });
+  await f.gate.reconcile();
+  assert.deepEqual(wire.slice(failedAt, failedAt + 5), [
+    ['PATCH', replacementCheck], ['PATCH', groupCheck], ['GET', `${root}/commits/${replacement}/check-runs`],
+    ['PATCH', replacementCheck], ['POST', '/graphql'],
+  ]);
+  assert.equal(result(f, replacement).conclusion, 'failure');
+  assert.equal(result(f, group).conclusion, 'failure');
+});
+
 test('an unrelated ambiguous denial and unreadable receipt do not prevent visible queue recovery', async (t) => {
   const head = sha('a'), unrelated = sha('b'), group = sha('d');
   const queue = [{ position: 1, baseCommit: { oid: sha('c') }, headCommit: { oid: group },
@@ -418,6 +450,39 @@ test('a cancelled refusal reconciles a nonlanding server rejection before return
   ]);
   assert.equal(result(f, source).conclusion, 'failure');
   assert.deepEqual(store.pendingRefusalRevocations(), []);
+});
+
+test('pending refusal keeps the unsent exact check receipt across a different refusal’s 429', async (t) => {
+  const first = sha('a'), second = sha('b');
+  const f = fixture({ pulls: [pr(1, first), pr(2, second)] });
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const buildGate = () => new ApprovalGate({ store, github: f.github, now: f.gate.now });
+  await buildGate().reconcile();
+  for (const pull of f.pulls) {
+    const row = store.enqueue({ pr: pull.number, head_sha: pull.head.sha, base_ref: 'main', due: 0, reason: 'opened' }, 1);
+    store.recordProviderRefusal(store.update(row.id, { status: 'cancelled' }),
+      { result: { pass: false, reasons: ['provider_refused'] } });
+  }
+  const firstCheck = `${root}/check-runs/${result(f, first).id}`;
+  const secondCheck = `${root}/check-runs/${result(f, second).id}`;
+  const { wire, budget, leaveOrdinary } = meterSweep(t, f, (method, path, _body, fallback) => {
+    if (method === 'PATCH' && path === firstCheck) {
+      return new Response('{"message":"secondary rate limit"}', { status: 429, headers: { 'Retry-After': '60' } });
+    }
+    return fallback();
+  }, { reserve: 2 });
+  leaveOrdinary(0);
+  await assert.rejects(buildGate().reconcile());
+  assert.deepEqual(wire, [['PATCH', firstCheck]]);
+  assert.equal(result(f, second).conclusion, 'success');
+
+  f.advance();
+  assert.throws(() => budget.reserve('review'), { code: 'github_budget_deferred' });
+  await assert.rejects(buildGate().reconcile());
+  assert.deepEqual(wire, [['PATCH', firstCheck], ['PATCH', secondCheck]]);
+  assert.equal(result(f, second).conclusion, 'failure');
+  assert.equal(budget.snapshot().revocationReserve.used, 2);
 });
 
 test('refusal still revokes a known queue check if GitHub rejects the source check write', async () => {

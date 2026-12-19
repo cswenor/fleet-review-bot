@@ -170,7 +170,7 @@ export class ApprovalGate {
     return latest;
   }
 
-  async #denySweepReceipt(sha, description, greenOnly = false) {
+  async #denySweepReceipt(sha, description, greenOnly = false, uncertain) {
     let check = this.checks.get(sha);
     const cold = check === undefined;
     if (cold) check = await this.#findCheck(sha);
@@ -184,8 +184,13 @@ export class ApprovalGate {
         check.id, 'failure', this.github.appId, this.github.repo, sha);
       return;
     }
-    if (await this.#writeCheck(sha, check, 'failure', description, true, undefined, true) === false) {
-      throw new Error('Approval-gate receipt revocation deferred');
+    try {
+      if (await this.#writeCheck(sha, check, 'failure', description, true, undefined, true) === false) {
+        throw new Error('Approval-gate receipt revocation deferred');
+      }
+    } catch (error) {
+      if (!uncertain || deferredSweep(error) || this.checks.get(sha) !== undefined) throw error;
+      uncertain.set(sha, description);
     }
   }
 
@@ -232,7 +237,8 @@ export class ApprovalGate {
     } catch (error) {
       const presentation = githubPriority() === 'presentation';
       const cachedDenial = state === 'failure' && existing && this.checks.get(sha) === existing;
-      if (error.code === 'github_budget_deferred' && (presentation || cachedDenial)
+      const budgetDeferred = error.code === 'github_budget_deferred';
+      if (((budgetDeferred && (presentation || cachedDenial)) || (error.code === 'github_rate_limited' && cachedDenial))
         && githubRequestNotDispatched(error, method, path)) {
         // A proven-unsent revocation can retry the same PATCH from reserve,
         // even after restart and while ordinary check lookup is still blocked.
@@ -240,7 +246,7 @@ export class ApprovalGate {
           'UPDATE approval_gate_heads SET check_run_id=?,conclusion=? WHERE app_id=? AND repo=? AND head_sha=?',
           existing.id, ['success', 'failure'].includes(existing.conclusion) ? existing.conclusion : null,
           this.github.appId, this.github.repo, sha);
-        if (presentation) return false;
+        if (presentation && budgetDeferred) return false;
         throw error;
       }
       if (invalidated) this.checks.set(sha, undefined); // Reconcile an ambiguous write by reading.
@@ -381,8 +387,9 @@ export class ApprovalGate {
         } catch { /* Keep the original scoped failure. */ }
       }
     }
+    const uncertain = new Map();
     const revoke = async (sha, description, greenOnly) => {
-      try { await this.#denySweepReceipt(sha, description, greenOnly); }
+      try { await this.#denySweepReceipt(sha, description, greenOnly, uncertain); }
       catch (error) { failure ??= error; }
     };
     for (const sha of replacements ?? []) {
@@ -394,7 +401,8 @@ export class ApprovalGate {
         await revoke(sha, 'Known queue receipt depends on a blocked PR');
       }
     }
-    if (failure) throw failure;
+    const recoveryError = await this.#recoverDenials(uncertain);
+    if (failure ?? recoveryError) throw failure ?? recoveryError;
   }
 
   #observeReplacement(sha) {
@@ -608,25 +616,31 @@ export class ApprovalGate {
 
   async #revokeHeads(heads, syntheticOrigin, receiptOnly = false) {
     let failed = false;
-    const uncertain = receiptOnly ? [] : null;
+    const uncertain = receiptOnly ? new Map() : null;
+    const description = 'Live approval membership unavailable; prior authority revoked';
     for (const sha of heads) {
       const origin = syntheticOrigin ?? (this.checks.has(sha) || this.origins.has(sha) ? null : 'ordinary');
       try {
-        const published = await this.publish(sha, 'failure', 'Live approval membership unavailable; prior authority revoked',
-          undefined, origin, receiptOnly, undefined, receiptOnly);
+        const published = await this.publish(sha, 'failure', description, undefined, origin, receiptOnly, undefined, receiptOnly);
         if (receiptOnly && published === false) failed = true;
       } catch (error) {
-        if (uncertain && !deferredSweep(error) && this.checks.get(sha) === undefined) uncertain.push(sha);
+        if (uncertain && !deferredSweep(error) && this.checks.get(sha) === undefined) uncertain.set(sha, description);
         else failed = true;
       }
     }
+    const recoveryError = uncertain?.size ? await this.#recoverDenials(uncertain) : undefined;
+    if (failed || recoveryError) throw new Error('Known approval-gate authority could not be fully revoked');
+  }
+
+  async #recoverDenials(uncertain) {
     // A nonlanding write should not wait for the next sweep when capacity
     // remains. Try other exact IDs first, then confirm the uncertain IDs.
-    for (const sha of uncertain ?? []) {
-      try { await this.#denySweepReceipt(sha, 'Live approval membership unavailable; prior authority revoked'); }
-      catch { failed = true; }
+    let failure;
+    for (const [sha, description] of uncertain) {
+      try { await this.#denySweepReceipt(sha, description); }
+      catch (error) { failure ??= error; }
     }
-    if (failed) throw new Error('Known approval-gate authority could not be fully revoked');
+    return failure;
   }
 
   deferSweep(reason) {
