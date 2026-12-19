@@ -15,6 +15,12 @@ const thresholds = { model, calibratedModel: model, block: 0.5, approveBlockingM
 const proof = (kind, path, start = 1, end = start) => ({ kind, path, start, end });
 const sha = 'a'.repeat(40);
 
+function startControl(stateRoot, workRoot = stateRoot) {
+  return spawnSync(process.execPath, ['bot/server.mjs'], { encoding: 'utf8', timeout: 5000,
+    env: { ...process.env, STATE_ROOT: stateRoot, WORK_ROOT: workRoot, IMAGE_REVISION: sha,
+      REVIEW_BOT_MODE: 'off', GITHUB_WEBHOOK_SECRET: '' } });
+}
+
 function transcript(metadata, report, paths, originalRead) {
   const read = (path, details, isError = false) => [
     { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: path, toolName: 'read', args: { path } } },
@@ -80,6 +86,51 @@ test('typed proofs through prepared Git workspace, judge HTTP and guarded SQLite
   const mirror = new Mirror({ github: { repo: 'fixture/repo' }, stateRoot: root, workRoot, sessionsRoot });
   mirror.gitDir = join(root, '.git');
   mirror.fetchHead = async () => {};
+  await t.test('a control crash during the metadata write cannot leave a partial startup receipt', async () => {
+    const store = new Store(join(root, 'bot.sqlite'));
+    try {
+      const queued = store.enqueue({ base_ref: 'main', pr: 1, head_sha: head, due: 0, reason: 'synchronize' }, 0);
+      const row = store.update(queued.id, { status: 'running', run_id: 'interrupted', bot_revision: sha });
+      // Fault injection in the child only: write a prefix at the actual
+      // receipt destination, then exit before the rest of the write.
+      const options = { stateRoot: root, workRoot, sessionsRoot, github: { repo: 'fixture/repo' } };
+      const child = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+        import fs from 'node:fs/promises';
+        import { syncBuiltinESMExports } from 'node:module';
+        const { open, writeFile } = fs;
+        const receipt = ${JSON.stringify(join(workRoot, row.run_id, 'metadata.json'))};
+        const staging = (path) => path === receipt || path === receipt + '.tmp';
+        fs.writeFile = async (path, data, options) => {
+          if (!staging(path)) return writeFile(path, data, options);
+          await writeFile(path, '{', options);
+          process.exit(79);
+        };
+        fs.open = async (path, ...args) => {
+          const file = await open(path, ...args);
+          if (staging(path)) {
+            const write = file.writeFile.bind(file);
+            file.writeFile = async () => {
+              await write('{');
+              await file.sync();
+              process.exit(79);
+            };
+          }
+          return file;
+        };
+        syncBuiltinESMExports();
+        const { Mirror } = await import('./bot/mirror.mjs');
+        const mirror = new Mirror(${JSON.stringify(options)});
+        mirror.gitDir = ${JSON.stringify(join(root, '.git'))};
+        mirror.fetchHead = async () => {};
+        await mirror.prepare(${JSON.stringify(row)}, { base: { ref: 'main' }, title: 'Changes' }, [], null, null);
+      `], { encoding: 'utf8', timeout: 5000 });
+      assert.equal(child.status, 79, child.stderr);
+      const restarted = startControl(root, workRoot);
+      assert.equal(restarted.status, 1);
+      assert.match(restarted.stderr, /Invalid webhook secret/u, 'startup proceeds past the cutover guard');
+      assert.deepEqual(store.review(row.id), row);
+    } finally { store.close(); }
+  });
   const paths = ['docs spec.md', 'old.yml', 'origin.yml', 'review/config.yml', 'code.mjs'];
   const proofs = [proof('head', paths[0]), proof('base', 'review/base/new.yml'), proof('original', 'review/original/F3.txt'),
     proof('head', `review/head/${paths[3]}`), proof('head', paths[4])];
@@ -103,6 +154,8 @@ test('typed proofs through prepared Git workspace, judge HTTP and guarded SQLite
     { name: 'partial secrets stay off the wire but a safe range in the same file is eligible',
       doc: proof('head', 'mixed.txt', 3), base: proof('base', 'review/base/new.yml', 3),
       config: proof('head', 'mixed.txt', 4), configText: 'Safe sibling evidence — ✓', open: ['F1', 'F2'] },
+    { name: 'oversized ordinary-fix payload cannot crowd out its siblings',
+      explanation: 'oversized-fix-payload-'.repeat(4096), open: ['F1'], budget: 24000 },
     { name: 'blank explanation leaves intact source ineligible', explanation: ' \n', open: ['F1'] },
     { name: 'redacted explanation and missing pinned path never use prose', explanation: 'redaction-fixture-marker',
       config: proof('head', 'absent.md'), open: ['F1', 'F4'] },
@@ -151,7 +204,15 @@ test('typed proofs through prepared Git workspace, judge HTTP and guarded SQLite
         fetchImpl: async (_url, { body }) => {
           calls++;
           assert.doesNotMatch(body, /redaction-fixture-marker|Working-tree content|synthetic-private-key-body|multiline-secret-end/u);
+          if (scenario.budget && Buffer.byteLength(body) > scenario.budget) {
+            return Response.json({ detail: { error_type: 'max_tokens_exceeded' } }, { status: 400 });
+          }
           const { state, questions } = JSON.parse(body);
+          const judgeReport = JSON.parse(state.review_report);
+          for (const surface of [judgeReport.findings, state.finding_resolutions]) {
+            assert.deepEqual(surface, ids.map((id) => ({ id, status: 'resolved', severity: 'blocking' })));
+          }
+          assert.doesNotMatch(body, /oversized-fix-payload-/u);
           assert.deepEqual(Object.keys(questions).filter((key) => key.startsWith('prior_resolved_')).sort(), expected.map((id) => `prior_resolved_${id}`));
           assert.deepEqual(Object.keys(state.fix_evidence ?? {}).sort(), expected);
           for (const [n, text] of scenario.texts?.entries() ?? []) assert.equal(state.fix_evidence[ids[n]].excerpt.text, text);
@@ -186,15 +247,15 @@ test('control startup refuses old staged, unjudged and checkpointed attempts wit
   t.after(() => store.close());
   const queue = (pr) => store.enqueue({ base_ref: 'main', pr, head_sha: sha, due: 0, reason: 'synchronize' }, 0);
   const completed = store.update(queue(9).id, { status: 'completed', result_json: JSON.stringify({ historical: true }) });
-  const start = () => spawnSync(process.execPath, ['bot/server.mjs'], { encoding: 'utf8', timeout: 5000,
-    env: { ...process.env, STATE_ROOT: root, WORK_ROOT: root, IMAGE_REVISION: sha, REVIEW_BOT_MODE: 'off', GITHUB_WEBHOOK_SECRET: '' } });
-  for (const [index, kind] of ['staged', 'unjudged', 'checkpointed'].entries()) {
-    const saved = kind === 'staged' ? null : JSON.stringify({ result: { pass: true }, findings: [],
+  const start = () => startControl(root);
+  for (const [index, kind] of ['staged', 'malformed', 'unjudged', 'checkpointed'].entries()) {
+    const preparing = kind === 'staged' || kind === 'malformed';
+    const saved = preparing ? null : JSON.stringify({ result: { pass: true }, findings: [],
       ...(kind === 'checkpointed' && { verdict: { decision: 'approve', validatedCodeFixIds: ['F1'] } }) });
-    const status = kind === 'staged' ? 'running' : 'publishing';
+    const status = preparing ? 'running' : 'publishing';
     const run_id = `old-${kind}`;
     await mkdir(join(root, run_id));
-    await writeFile(join(root, run_id, 'metadata.json'), '{}');
+    await writeFile(join(root, run_id, 'metadata.json'), kind === 'malformed' ? '{' : '{}');
     const row = store.update(queue(index + 1).id, { status, run_id, result_json: saved });
     const exit = start();
     assert.equal(exit.status, 1);
@@ -202,7 +263,7 @@ test('control startup refuses old staged, unjudged and checkpointed attempts wit
     assert.deepEqual(store.review(row.id), row);
     assert.deepEqual(store.review(completed.id), completed);
     // With a current receipt startup proceeds to the existing config validation.
-    if (kind === 'staged') await writeFile(join(root, run_id, 'metadata.json'), JSON.stringify({ fix_evidence_protocol: FIX_EVIDENCE_PROTOCOL }));
+    if (preparing) await writeFile(join(root, run_id, 'metadata.json'), JSON.stringify({ fix_evidence_protocol: FIX_EVIDENCE_PROTOCOL }));
     else store.update(row.id, { result_json: JSON.stringify({ ...JSON.parse(saved), fix_evidence_protocol: FIX_EVIDENCE_PROTOCOL }) });
   }
   assert.match(start().stderr, /Invalid webhook secret/u);

@@ -33,8 +33,13 @@ export async function requireCurrentFixEvidenceAttempts(store, workRoot, revisio
     } else if (row.run_id) {
       const metadata = await readFile(join(workRoot, row.run_id, 'metadata.json'), 'utf8')
         .catch((error) => { if (error.code !== 'ENOENT') throw error; });
-      if (metadata !== undefined ? JSON.parse(metadata).fix_evidence_protocol === FIX_EVIDENCE_PROTOCOL
-        : revision && row.bot_revision === revision && !row.execution_exit_json) continue;
+      if (metadata === undefined) {
+        if (revision && row.bot_revision === revision && !row.execution_exit_json) continue;
+      } else {
+        let parsed;
+        try { parsed = JSON.parse(metadata); } catch { /* Invalid receipt is not a missing one. */ }
+        if (parsed?.fix_evidence_protocol === FIX_EVIDENCE_PROTOCOL) continue;
+      }
     }
     throw new Error(`Review ${row.id} has a pending attempt without the current fix-evidence protocol; reconcile it with the owning image before upgrading`);
   }

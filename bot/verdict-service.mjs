@@ -74,11 +74,11 @@ export class VerdictService {
       const evidence = authorizedEvidence({ policyChanges, withdrawals, withdrawalEvidence: review.withdrawalEvidence,
         trustedPolicy: baselineIds.length ? substantivePolicy(review.policy.review_policy_text) : undefined }, pinnedOptions);
       const fixEvidence = {}, baseDeletionPaths = {};
+      const ordinaryIds = new Set(fixIds.filter((id) => !withdrawals.has(id)));
       if (review.fix_evidence_protocol === FIX_EVIDENCE_PROTOCOL) {
-        const proposed = new Set(fixIds);
         for (const prior of priors) {
           const { id } = prior;
-          if (!proposed.has(id) || withdrawals.has(id)) continue;
+          if (!ordinaryIds.has(id)) continue;
           const { fixing_citation, resolution_reason: explanation } = resolved.get(id);
           if (typeof explanation !== 'string' || !explanation.trim() || Buffer.byteLength(explanation) > MAX_FIX_EXCERPT_BYTES
             || !verificationIntact(explanation, pinnedOptions)) continue;
@@ -91,12 +91,20 @@ export class VerdictService {
         }
       }
       const eligibleFixIds = fixIds.filter((id) => Object.hasOwn(evidence.withdrawalEvidence, id) || Object.hasOwn(fixEvidence, id));
-      const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText,
+      // Ordinary-fix payloads enter only through fix_evidence. Rebuild the
+      // report on the wire instead of reusing its unfiltered JSON.
+      const structuredFindings = ordinaryIds.size ? review.findings.map((finding) => {
+        const { id, status, severity } = finding;
+        return status === 'resolved' && ordinaryIds.has(id) ? { id, status, severity } : finding;
+      }) : review.findings;
+      const reportText = ordinaryIds.size
+        ? JSON.stringify({ findings: structuredFindings, suggestions: review.suggestions ?? [] }) : review.reportText;
+      const body = buildVerdictRequest({ prTitle: review.prTitle, reportText,
         priorFindings: priors.filter(({ id }) => eligibleFixIds.includes(id))
           .map((prior) => evidence.withdrawalEvidence[prior.id]?.original ?? prior),
         policyPriors: priors.filter(({ id }) => judgePolicyIds.includes(id)),
         baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), ...evidence, fixEvidence,
-        replies: review.replies, structuredFindings: review.findings, model: thresholds.model });
+        replies: review.replies, structuredFindings, model: thresholds.model });
       const clean = (value) => sanitize(value, options);
       for (const [key, value] of Object.entries(body.state)) {
         if (!PINNED_EVIDENCE.has(key)) body.state[key] = redactJudgeState(value, clean);

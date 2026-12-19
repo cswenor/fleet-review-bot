@@ -1,7 +1,7 @@
 import { executeProcess } from './subprocess.mjs';
 import { createHash } from 'node:crypto';
 import { canCarryForward, conflictResolutionDelta, fingerprintDiff, rollbackRemovedPaths } from './carry-forward.mjs';
-import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
+import { mkdir, writeFile, readdir, readFile, lstat, open, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
 import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
@@ -436,7 +436,16 @@ export class Mirror {
         && metadata.pr_context_sha256 === sameHeadProof.pr_context_sha256) {
         metadata.sameHeadRereview = true;
       }
-      await writeFile(join(outDir, 'metadata.json'), JSON.stringify(metadata), { flag: 'wx', mode: 0o644 });
+      // Only a complete, synced receipt may become visible to startup recovery.
+      const stagedPath = join(outDir, 'metadata.json.tmp');
+      const staged = await open(stagedPath, 'wx', 0o644);
+      try {
+        await staged.writeFile(JSON.stringify(metadata));
+        await staged.sync();
+      } finally { await staged.close(); }
+      await rename(stagedPath, join(outDir, 'metadata.json'));
+      const directory = await open(outDir, 'r');
+      try { await directory.sync(); } finally { await directory.close(); }
       return metadata;
     });
     this.chain = work.catch(() => {});

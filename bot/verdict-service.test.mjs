@@ -217,7 +217,8 @@ test('Email Sherpa #989 F2 asks Jev to assess the cited product guarantee withou
   assert.match(request.questions.prior_resolved_F2.instructions, /runtime behavior.+satisfies the actual guarantee/u);
   assert.match(request.questions.prior_resolved_F2.instructions, /whether the same defect counts as blocking is not a fix/u);
   assert.deepEqual(request.state.prior_findings, [original]);
-  assert.deepEqual(request.state.finding_resolutions, review.findings);
+  assert.deepEqual(request.state.finding_resolutions, [{ id: 'F2', status: 'resolved', severity: 'blocking' }]);
+  assert.equal(request.state.fix_evidence.F2.explanation, review.findings[0].resolution_reason);
   assert.equal(recorded.decision, 'ambiguous');
   assert.deepEqual(recorded.validatedCodeFixIds, []);
 
@@ -578,7 +579,10 @@ test('large PR diff stays out of the actual HTTP body; an unavailable baseline q
     assert.doesNotMatch(wire, /baseline_pr_diff|baseline_evidence|raw source line|fixture-judge-token/u);
     const { state, questions } = JSON.parse(wire);
     assert.deepEqual(state.baseline_priors, [baseline]);
-    assert.equal(state.review_report, review.reportText);
+    const projected = [review.findings[0], { id: 'F2', status: 'resolved', severity: 'blocking' }];
+    assert.deepEqual(JSON.parse(state.review_report).findings, projected);
+    assert.deepEqual(state.finding_resolutions, projected);
+    assert.equal(state.fix_evidence.F2.explanation, 'Added the missing guard.');
     assert.equal(Boolean(questions.baseline_unchanged_F1), shouldSettle);
     assert.ok(questions.prior_resolved_F2);
     assert.deepEqual(verdict.validatedBaselineIds, shouldSettle ? ['F1'] : []);
