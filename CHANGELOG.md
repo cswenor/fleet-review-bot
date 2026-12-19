@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.23
+
+- When checking whether a prior finding is resolved, the judge now considers cited changes to the product guarantee backed by matching code or tests. Reclassifying the same defect does not count as a fix. Approval thresholds are unchanged (Fleet TASK-548).
+
 ## 0.2.22
 
 - After a merge or linear rebase from `main`, review only verified text-conflict resolutions and recheck prior findings when Git replay proves there were no other PR edits. Waivers and withdrawals still reopen when their cited files change. Unproven syncs take the normal review path (Fleet TASK-595).
