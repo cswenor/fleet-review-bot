@@ -204,6 +204,51 @@ function markerRanges(source, left, right) {
   return start ? [] : ranges;
 }
 
+// Use half-open line offsets, including Git's empty-side insertion anchors.
+function textHunks(patch) {
+  const headers = [...patch.matchAll(/(?<=^|\n)@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@[^\n]*\n/gu)];
+  return headers.map(([header, oldLine, oldCount = '1', newLine, newCount = '1'], i) => {
+    const span = (line, count) => {
+      const first = Number(line) - (count === '0' ? 0 : 1);
+      return [first, first + Number(count)];
+    };
+    return { old: span(oldLine, oldCount), new: span(newLine, newCount),
+      edits: patch.slice(headers[i].index + header.length, headers[i + 1]?.index) };
+  });
+}
+
+function projectRanges(ranges, hunks) {
+  return ranges.map(([first, last]) => {
+    const lo = first - 1;
+    let offset = 0, length = last - lo;
+    for (const { old: [start, end], new: [a, b] } of hunks) {
+      if (start > last || (start === last && end > start)) break;
+      const shift = (b - a) - (end - start);
+      if (end <= lo && start < lo) offset += shift;
+      else if (start < lo || end > last) return null;
+      else length += shift;
+    }
+    return [lo + offset, lo + offset + length];
+  });
+}
+
+function outsideEdits(patch, spans, alignment) {
+  const outside = [];
+  for (const { new: [start, end], edits } of textHunks(patch)) {
+    if (spans.some(([lo, hi]) => start === end ? lo < start && start < hi : lo <= start && end <= hi)) continue;
+    // Anchor the remaining edits to the common automatic tree. If Git didn't
+    // align an outside edit to unchanged lines, don't try to equate it.
+    let offset = 0;
+    for (const { old: [a, b], new: [lo, hi] } of alignment) {
+      if (end <= lo && start < lo) break;
+      if (start >= hi && end > hi) offset = b - hi;
+      else return null;
+    }
+    outside.push(`${start + offset}:${end + offset}\n${edits}`);
+  }
+  return outside.join('');
+}
+
 // Compare each actual replay tree to Git's automatic tree. Only ordinary text
 // conflicts qualify, and even in those files only Git's marked spans may differ.
 export async function conflictResolutionDelta({ git, mergeTree, patchFingerprint, mainSha, priorHead, priorBase, newBase, headSha }) {
@@ -214,6 +259,7 @@ export async function conflictResolutionDelta({ git, mergeTree, patchFingerprint
   let lastResolution;
   const diff = (from, to, ...args) => git('--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff',
     '--no-textconv', '--no-renames', '--ignore-submodules=none', from, to, ...args);
+  const textDiff = (from, to, path) => diff(from, to, '--text', '--unified=0', '--no-indent-heuristic', '--', path);
   const check = async (left, right, head, verifyNet = false) => {
     const { stdout, conflicted } = await mergeTree(left, right);
     const [tree, ...fields] = stdout.split('\0');
@@ -235,21 +281,27 @@ export async function conflictResolutionDelta({ git, mergeTree, patchFingerprint
       if (verifyNet) {
         // The entire automatic file, including the marked spans and their
         // positions, must agree. Per-step proof already bound the final blob.
-        if (resolved.get(path) !== source) return false;
+        const final = resolved.get(path);
+        if (final?.source !== source) return false;
+        const oldHunks = textHunks(await textDiff(tree, priorHead, path));
+        const oldSpans = projectRanges(ranges, oldHunks);
+        if (oldSpans.some((span) => span === null)) return false;
+        const oldOutside = outsideEdits(await textDiff(priorBase, priorHead, path), oldSpans, oldHunks);
+        if (oldOutside === null
+          || oldOutside !== outsideEdits(await textDiff(newBase, headSha, path), final.spans, final.hunks)) return false;
         continue;
       }
       const after = await git('show', `${head}:${path}`);
       if (/[\0\uFFFD]/u.test(after) || after.includes(`<<<<<<< ${left}`) || after.includes(`>>>>>>> ${right}`)) return false;
-      const patch = await diff(tree, head, '--text', '--unified=0', '--no-indent-heuristic', '--', path);
+      const patch = await textDiff(tree, head, path);
       patchBytes += Buffer.byteLength(patch);
       if (patchBytes > 1024 * 1024) return false;
-      const hunks = [...patch.matchAll(/^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/gmu)];
-      if (!hunks.length || !hunks.every(([, start, count = '1']) => {
-        const first = Number(start);
-        const length = Number(count);
-        return ranges.some(([lo, hi]) => length ? first >= lo && first + length - 1 <= hi : first >= lo - 1 && first <= hi);
-      })) return false;
-      resolved.set(path, source);
+      const hunks = textHunks(patch);
+      if (!hunks.length || !hunks.every(({ old: [start, end] }) =>
+        ranges.some(([first, last]) => start >= first - 1 && end <= last))) return false;
+      const spans = projectRanges(ranges, hunks);
+      if (spans.some((span) => span === null)) return false;
+      resolved.set(path, { source, spans, hunks });
       patches.push(`Conflict resolution in ${head}\n${patch}`);
     }
     lastResolution = head;
@@ -276,5 +328,6 @@ export async function conflictResolutionDelta({ git, mergeTree, patchFingerprint
       `${newBase}^{tree}`, '-p', priorBase, '-m', 'Review carry net replay')).trim();
     if (!await check(onto, priorHead, headSha, true)) return null;
   }
-  return { paths, patch: patches.join('\n') };
+  return { paths, patch: patches.join('\n'), sourceRanges: Object.fromEntries([...resolved].map(([path, { spans }]) =>
+    [path, spans.filter(([lo, hi]) => lo < hi).map(([lo, hi]) => `${lo + 1}-${hi}`)])) };
 }

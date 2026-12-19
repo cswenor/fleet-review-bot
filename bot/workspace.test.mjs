@@ -14,11 +14,12 @@ function successfulReview(headSha, paths, conflictPatch) {
     { type: 'model_change', model: 'openai-codex/gpt-6.2-sol', resolvedModelIsFallback: false },
     { type: 'thinking_level_change', thinkingLevel: 'medium' },
     ...paths.flatMap((read, index) => {
-      const [path, text = 'source'] = Array.isArray(read) ? read : [read];
+      const [path, text = 'source', lines] = Array.isArray(read) ? read : [read];
       return [
         { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: `read-${index}`, toolName: 'read', args: { path } } },
         { type: 'message', message: { role: 'toolResult', toolCallId: `read-${index}`, toolName: 'read',
-          isError: false, content: [{ type: 'text', text }] } },
+          isError: false, content: [{ type: 'text', text }],
+          ...(lines && { details: { raw: true, totalLines: 3, displayContent: { text, lineNumbers: lines } } }) } },
       ];
     }),
     { type: 'message', message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-6.2-sol',
@@ -268,7 +269,7 @@ test('delta inspection credits changed source, including deletions absent from b
   await writeFile(join(source, '.omp/config.yml'), 'main config');
   await writeFile(join(source, '.omp/unadvised-review.yml'), 'main overlay');
   git('add', '.'); git('commit', '-qm', 'main'); const baseSha = git('rev-parse', 'HEAD');
-  await writeFile(join(source, 'unchanged.mjs'), 'export const original = 1;\n');
+  await writeFile(join(source, 'unchanged.mjs'), 'export const original = 1;\nrunLeft();\nrunRight();\n');
   await writeFile(join(source, 'unchanged.mjs:1'), 'export const literal = 2;\n');
   await writeFile(join(source, 'deleted.mjs'), 'export const removed = true;\n');
   git('add', '.'); git('commit', '-qm', 'first review'); const deltaBase = git('rev-parse', 'HEAD');
@@ -292,15 +293,20 @@ test('delta inspection credits changed source, including deletions absent from b
 
   const conflict = await exportWorkspace({ ...options, deltaBase, headSha: deltaBase,
     outDir: join(source, 'inspect-conflict'),
-    conflictDelta: { paths: ['unchanged.mjs', 'unchanged.mjs:1', 'deleted.mjs'], patch: 'first hunk\nsecond hunk\n' } });
+    conflictDelta: { paths: ['unchanged.mjs', 'unchanged.mjs:1', 'deleted.mjs'], patch: 'first hunk\nsecond hunk\n',
+      sourceRanges: { 'unchanged.mjs': ['2-3'], 'unchanged.mjs:1': [], 'deleted.mjs': [] } } });
   const conflictInspection = JSON.parse(await readFile(join(conflict.reviewDir, 'inspection.json'), 'utf8'));
   const conflictPatch = await readFile(join(conflict.reviewDir, 'delta.patch'), 'utf8');
   const checkConflict = (...reads) => classifyRun({ session: successfulReview(deltaBase, reads, conflictPatch),
     stdout: '', exitCode: 0, headSha: deltaBase, ...conflictInspection });
   const first = ['review/delta.patch:1:raw', 'first hunk'];
   const second = ['review/delta.patch:raw:2-2', 'second hunk'];
-  const sources = ['review/head/unchanged.mjs', 'review/head/unchanged.mjs:1:raw', 'review/head/deleted.mjs'];
+  const otherFiles = ['review/head/unchanged.mjs:1:raw', 'review/head/deleted.mjs'];
+  const sources = [['review/head/unchanged.mjs:2:raw', 'runLeft();', [2]],
+    ['review/head/unchanged.mjs:3:raw', 'runRight();', [3]], ...otherFiles];
   assert.equal(checkConflict(first, second, ...sources).pass, true);
+  assert.ok(checkConflict(first, second, ['review/head/unchanged.mjs:raw:1-1', 'export const original = 1;', [1]], ...otherFiles)
+    .reasons.includes('no_source_inspection'));
   assert.ok(checkConflict(first, second, ...sources.slice(1)).reasons.includes('no_source_inspection'));
   assert.ok(checkConflict(first, ...sources).reasons.includes('no_source_inspection'));
   assert.ok(checkConflict(first, second, sources[0]).reasons.includes('no_source_inspection'));

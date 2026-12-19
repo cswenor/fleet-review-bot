@@ -18,8 +18,9 @@ deletion, review/prior/ (or review/symlinks/prior/) holds historical source, not
 This delta shows only manual conflict resolutions, comparing Git's automatic merge trees
 (including conflict markers) to the committed resolutions at each replay step. Read
 the entire review/delta.patch with explicit raw line ranges (for example
-review/delta.patch:1-40:raw), continuing if any output is truncated. Inspect every
-affected file in review/head/ at the final head. The marker side
+review/delta.patch:1-40:raw), continuing if any output is truncated. Read every
+affected file in review/head/ at the final head, covering all line ranges listed
+in conflictSourceRanges in review/inspection.json. The marker side
 and intermediate commits are historical context, not evidence of a final-head fix.` : ''}`
     : `Read review/diff.patch first, then review/head/, review/base/ and the checkout for context.${verifyPriorOnly ? '' : `
 On round 1, when you identify a problem, check relevant sibling routes, callers and
