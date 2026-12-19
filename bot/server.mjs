@@ -19,6 +19,7 @@ import { BatchMirror } from './batch-mirror.mjs';
 import { batchLimit } from './batch-plan.mjs';
 import { readSelectionDrainRequest } from './merge-drain.mjs';
 import { sanitize } from './evidence.mjs';
+import { DEFAULT_REVIEW_MAX_TIME, validReviewMaxTime } from './runner.mjs';
 
 export function mergeBatchConfig(env) {
   const enabled = env.MERGE_BATCH_ENABLED ?? 'false';
@@ -212,6 +213,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   }
   const concurrency = Number(env.REVIEW_CONCURRENCY ?? 2);
   const retentionDays = Number(env.RETENTION_DAYS ?? 180);
+  const reviewMaxTime = Number(env.REVIEW_MAX_TIME_SECONDS ?? DEFAULT_REVIEW_MAX_TIME);
+  if (!validReviewMaxTime(reviewMaxTime)) throw new Error('REVIEW_MAX_TIME_SECONDS must be an integer from 600 to 1800');
   if (!Number.isInteger(concurrency) || concurrency < 1 || !Number.isInteger(retentionDays) || retentionDays < 1) throw new Error('Invalid runtime limits');
   const stateRoot = env.STATE_ROOT ?? '/state';
   const workRoot = env.WORK_ROOT ?? '/work';
@@ -250,7 +253,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const { batchAuthor, batchMirror } = createMergeClients(env, stateRoot, laneConfig.mergeLaneEnabled);
   if (mode !== 'off') {
     mirror = new Mirror({ github, stateRoot, workRoot, sessionsRoot, secrets,
-      reviewModel: env.REVIEW_MODEL, reviewThinking: env.REVIEW_THINKING, reviewRound1Thinking: env.REVIEW_ROUND1_THINKING });
+      reviewModel: env.REVIEW_MODEL, reviewThinking: env.REVIEW_THINKING, reviewRound1Thinking: env.REVIEW_ROUND1_THINKING,
+      reviewMaxTime });
     verdict = new VerdictService({ mirror, token, judgeToken, log,
       secrets: [secret, encodedKey, env.BUILDER_GITHUB_APP_PRIVATE_KEY_B64] });
     if (laneConfig.mergeLaneEnabled) shepherd = new Shepherd({ github, store, secrets, log });

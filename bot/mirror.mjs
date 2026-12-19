@@ -7,7 +7,7 @@ import { exportWorkspace } from './workspace.mjs';
 import { parseSession, classifyRun, matchesReviewRoute } from './transcript.mjs';
 import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
-import { validJob } from './runner.mjs';
+import { DEFAULT_REVIEW_MAX_TIME, validJob, validReviewMaxTime } from './runner.mjs';
 import { freshDowngradeDirectiveLine, omitDirectiveFromPolicyDiff, reviewCriteriaHash } from './review-policy.mjs';
 import { SHADOW_REVIEW } from './identity.mjs';
 
@@ -65,11 +65,12 @@ export class Mirror {
   constructor({ github, stateRoot = '/state', workRoot = '/work', sessionsRoot = '/sessions', secrets = [],
     reviewModel = 'openai-codex/gpt-6.2-sol', reviewThinking = 'medium',
     reviewRound1Thinking = reviewThinking === 'medium' ? 'high' : reviewThinking,
-    executeImpl = executeProcess, timeouts = { fetch: 120000, git: 30000 } }) {
+    reviewMaxTime = DEFAULT_REVIEW_MAX_TIME, executeImpl = executeProcess, timeouts = { fetch: 120000, git: 30000 } }) {
+    if (!validReviewMaxTime(reviewMaxTime)) throw new Error('Invalid review deadline');
     if (![reviewThinking, reviewRound1Thinking].every((thinking) => validJob({
-      model: reviewModel, thinking, maxTime: 600,
+      model: reviewModel, thinking, maxTime: reviewMaxTime,
     }))) throw new Error('Invalid review model or thinking');
-    Object.assign(this, { github, stateRoot, workRoot, sessionsRoot, secrets, reviewModel, reviewThinking, reviewRound1Thinking,
+    Object.assign(this, { github, stateRoot, workRoot, sessionsRoot, secrets, reviewModel, reviewThinking, reviewRound1Thinking, reviewMaxTime,
       execute: executeImpl, timeouts });
     this.gitDir = join(stateRoot, 'mirror.git');
     this.chain = Promise.resolve();
@@ -329,8 +330,12 @@ export class Mirror {
         head_sha: previous.head_sha,
         thinking: baselineReview.review_route.thinking,
       };
-      await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: 600 }), { flag: 'wx', mode: 0o644 });
+      await writeFile(join(outDir, 'job.json'), JSON.stringify({ model: this.reviewModel, thinking, maxTime: this.reviewMaxTime }), { flag: 'wx', mode: 0o644 });
+      const { additions, deletions } = pr;
+      const pr_changed_lines = [additions, deletions].every((count) => Number.isSafeInteger(count) && count >= 0)
+        ? additions + deletions : null;
       const metadata = { base_sha: baseSha, commits: exported.commits, priorFindingIds: findings.map((finding) => finding.id),
+        max_time: this.reviewMaxTime, pr_changed_lines,
         originalArtifactIds: exported.originalArtifactIds,
         unknownOriginalSourceIds: exported.unknownOriginalSourceIds,
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
@@ -407,6 +412,7 @@ export class Mirror {
     session.toolReads = session.toolReads.map((read) => typeof read.path === 'string' && read.path.startsWith(prefix)
       ? { ...read, path: read.path.slice(prefix.length) } : read);
     // An exit receipt can outlive the image that prepared the review prompt.
+    const maxTime = metadata.max_time ?? DEFAULT_REVIEW_MAX_TIME;
     const calibrateSimplicity = metadata.finding_calibration === 2;
     const calibrateNewFindings = calibrateSimplicity || metadata.finding_calibration === 1;
     const { findings = [], suggestions = [], ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
@@ -418,7 +424,7 @@ export class Mirror {
       reviewModel: metadata.review_route.model, reviewThinking: metadata.review_route.thinking,
       allowModelFallback: false, calibrateNewFindings, calibrateSimplicity, priorAdvisories: prior.advisories,
       verifyPriorOnly: metadata.verifyPriorOnly === true,
-      maxTimeExpired: exit.durationMs >= 600000 && !session.exitKind });
+      maxTimeExpired: exit.durationMs >= maxTime * 1000 && !session.exitKind });
     // Keep the historical judge input for old workspaces; new ones supply the
     // same calibrated severities to the judge and the ledger.
     const reportText = !result.pass ? session.finalText : calibrateNewFindings ? JSON.stringify({ findings, suggestions })

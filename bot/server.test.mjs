@@ -7,7 +7,7 @@ import { Readable } from 'node:stream';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createConnection } from 'node:net';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.mjs';
 import { Scheduler } from './scheduler.mjs';
@@ -20,6 +20,16 @@ const invoke = (server, method, url, body, headers = {}) => new Promise((done) =
   const req = Readable.from(body ? [Buffer.from(body)] : []); Object.assign(req, { method, url, headers });
   let status;
   server.emit('request', req, { writeHead: (value) => { status = value; }, end: (value) => done({ status, body: JSON.parse(value) }) });
+});
+
+test('control plane refuses out-of-range review deadline settings before startup', () => {
+  for (const value of ['599', '1801', '600.5', '', 'invalid']) {
+    const child = spawnSync(process.execPath, [fileURLToPath(new URL('./server.mjs', import.meta.url))], {
+      env: { ...process.env, REVIEW_BOT_MODE: 'off', REVIEW_MAX_TIME_SECONDS: value }, encoding: 'utf8', timeout: 2000,
+    });
+    assert.equal(child.status, 1, child.stderr);
+    assert.match(child.stderr, /REVIEW_MAX_TIME_SECONDS must be an integer from 600 to 1800/u);
+  }
 });
 
 for (const truncatedRejection of [false, true])
