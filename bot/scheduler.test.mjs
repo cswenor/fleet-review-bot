@@ -5553,6 +5553,71 @@ for (const next of ['push after restart', 'new command', 'same-ID redelivery', '
     assert.equal(f.calls.filter(([method]) => method === 'POST').length, 1);
   });
 }
+for (const stage of ['fresh command lookup', 'fresh command queue write', 'same-ID redelivery queue write']) {
+  test(`push during ${stage} keeps the exhausted command for the new head`, { timeout: 5000 }, async (t) => {
+    const f = await fixture(t), { pr } = commentFixture(f);
+    const comment = (id) => minimalPayload({ action: 'created', repository: { full_name: f.github.repo },
+      issue: { number: 1, pull_request: true }, comment: { id, body: '/rereview',
+        created_at: new Date(f.scheduler.now()).toISOString(), user: { ...pr.user, type: 'User' } } });
+    const first = comment(901);
+    f.store.receiveDelivery('exhausted', 'issue_comment', first, f.scheduler.now());
+    f.store.run("UPDATE deliveries SET attempts=3 WHERE id='exhausted'");
+    const oldReceipt = () => f.store.get("SELECT state FROM deliveries WHERE id='exhausted'").state;
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    t.after(() => release.resolve());
+    let receiptAtPushRead;
+    f.github.request = async () => {
+      const live = structuredClone(pr);
+      if (live.head.sha === sha('e')) receiptAtPushRead = oldReceipt();
+      else if (stage === 'fresh command lookup') {
+        entered.resolve();
+        await release.promise;
+      }
+      return live;
+    };
+    if (stage.endsWith('queue write')) {
+      const queued = f.scheduler.publisher.queued;
+      f.scheduler.publisher.queued = async (row) => {
+        if (row.head_sha === sha('c')) {
+          entered.resolve();
+          await release.promise;
+        }
+        return queued(row);
+      };
+    }
+    const send = async (id, event, payload) => {
+      f.store.receiveDelivery(id, event, payload, f.scheduler.now());
+      await f.scheduler.processDelivery(id);
+    };
+    const recovery = stage.startsWith('fresh') ? send('fresh', 'issue_comment', comment(902))
+      : send('exhausted', 'issue_comment', first);
+    await entered.promise;
+    pr.head.sha = sha('e');
+    const push = send('push', 'pull_request', minimalPayload({ action: 'synchronize',
+      repository: { full_name: f.github.repo }, pull_request: pr }));
+    release.resolve();
+    await Promise.all([recovery, push]);
+    assert.equal(receiptAtPushRead, 'received');
+    assert.equal(oldReceipt(), 'processed');
+    assert.equal(f.store.active(1)?.head_sha, pr.head.sha);
+    assert.equal(f.store.active(1)?.reason, 'comment_rereview');
+  });
+}
+test('ordinary /rereview maintenance replay does not recover another exhausted command', async (t) => {
+  const f = await fixture(t), { pr } = commentFixture(f);
+  const receive = (id, time, user) => f.store.receiveDelivery(id, 'issue_comment', minimalPayload({
+    action: 'created', repository: { full_name: f.github.repo }, issue: { number: 1, pull_request: true },
+    comment: { id: time, body: '/rereview', user: { ...user, type: 'User' }, created_at: new Date(time).toISOString() },
+  }), time);
+  receive('older', 900000, { id: 99, login: 'other' });
+  receive('exhausted', 950000, pr.user);
+  f.store.run("UPDATE deliveries SET attempts=1 WHERE id='older'");
+  f.store.run("UPDATE deliveries SET attempts=3 WHERE id='exhausted'");
+  await f.scheduler.retryReceivedNow();
+  assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='older'").state, 'processed');
+  assert.equal(f.store.get("SELECT state FROM deliveries WHERE id='exhausted'").state, 'received');
+  assert.equal(f.store.active(1), undefined);
+});
 test('explicit commands are not capped on the same head after attempts fail', async (t) => {
   const f = await fixture(t), c = commentFixture(f);
   for (let index = 0; index < 5; index++) {

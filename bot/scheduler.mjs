@@ -359,8 +359,14 @@ export class Scheduler {
     const completed = pr ? Boolean(this.store.latest(pr.number ?? payload.number, pr.head?.sha)) : false;
     if (this.mode !== 'off') for (const operation of this.deliveryOperations(delivery.event, payload, {
       appId: this.github.appId, now: this.now(), completed,
-    })) await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(
-      ['waiveFinding', 'commentRereview'].includes(operation.type) ? { ...operation, delivery_id: id } : operation));
+    })) {
+      const comment = operation.type === 'commentRereview';
+      const context = comment || operation.reason === 'synchronize'
+        ? { ...operation, delivery_id: id, replay, exhaustedDelivery: delivery.attempts >= 3 }
+        : operation.type === 'waiveFinding' ? { ...operation, delivery_id: id } : operation;
+      const outcome = await withRequestPhase('deliveries', operation.pr ?? null, () => this.apply(context));
+      if (comment && outcome === false) return;
+    }
     this.store.processedDelivery(id, this.now());
   }
   #waitForSynchronizeTerminal(event, payload) {
@@ -420,7 +426,9 @@ export class Scheduler {
     if (!this.mergeLaneEnabled && operation.type === 'ciCompleted') return;
     if (operation.type === 'commentRereview') {
       const pr = await this.github.request('GET', `/repos/${this.github.repo}/pulls/${operation.pr}`);
-      if (!await this.#recoverExhaustedComments(pr, operation)) return this.commentRereview(operation, pr);
+      if (operation.exhaustedDelivery && this.#commentRecoverySuperseded(pr, operation.pr)) return false;
+      if (!await this.#recoverExhaustedComments(pr, operation)) await this.commentRereview(operation, pr);
+      if (operation.exhaustedDelivery && this.#commentRecoverySuperseded(pr, operation.pr)) return false;
       return;
     }
     if (operation.type === 'waiveFinding') return this.#waiveFinding(operation);
@@ -640,8 +648,13 @@ export class Scheduler {
     return Number.isFinite(operation.created_at)
       && this.store.hasPublishedCommentCoverage(pr.number, pr.head.sha, operation.created_at + COMMENT_COVERAGE_MARGIN_MS);
   }
+  #commentRecoverySuperseded(pr, number) {
+    const push = this.#latestPendingPush(number);
+    return push && push.head_sha !== pr.head?.sha;
+  }
   async #recoverExhaustedComments(pr, operation) {
-    if (this.frozenCarrier(operation.pr, operation.head_sha) || pr.state !== 'open' || pr.draft
+    if (operation.replay || !operation.delivery_id || this.#commentRecoverySuperseded(pr, operation.pr)
+      || this.frozenCarrier(operation.pr, operation.head_sha) || pr.state !== 'open' || pr.draft
       || pr.base?.ref !== 'main' || pr.head?.repo?.full_name !== this.github.repo) return false;
     const recovered = [];
     const currentCommand = operation.type === 'commentRereview';
@@ -660,6 +673,9 @@ export class Scheduler {
     // PR read and queue action; an already-covered command must not eat a push.
     const handled = Boolean(selected && (currentCommand || !this.#commentCovered(pr, selected)));
     if (handled) await this.commentRereview({ ...selected, due: operation.due }, pr);
+    // A push can be received while the queue write is in flight. Its handler
+    // must still see the command and upgrade the new head to a full review.
+    if (this.#commentRecoverySuperseded(pr, operation.pr)) return handled;
     this.store.transaction(() => {
       const now = this.now();
       for (const id of recovered) this.store.processedDelivery(id, now);

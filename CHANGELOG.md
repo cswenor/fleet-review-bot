@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.29
+
+- After repeated `/rereview` delivery failures, the next push or `/rereview` on that PR lets the bot check the pending command using the normal PR lookup. Redelivering the original command also works. The bot keeps the command pending until it can evaluate it (Fleet TASK-617).
+
 ## 0.2.28
 
 - The Fleet divergence advisory counts only completed, published fresh reviews. Cancelled and in-flight attempts do not count, even if they posted a findings comment (Fleet TASK-615).
