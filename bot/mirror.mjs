@@ -9,6 +9,13 @@ import { prContextDigest, sanitize } from './evidence.mjs';
 import { builderUser } from './approval.mjs';
 import { validJob } from './runner.mjs';
 import { freshDowngradeDirectiveLine, omitDirectiveFromPolicyDiff, reviewCriteriaHash } from './review-policy.mjs';
+import { SHADOW_REVIEW } from './identity.mjs';
+
+const regularEntry = (entry) => /^(?:100644|100755) blob [0-9a-f]{40}$/u.test(entry ?? '');
+const sourceCitation = ({ path, lines }) => {
+  const alias = /^review\/(head|base)\/(.+)$/u.exec(path);
+  return { path, lines, side: alias?.[1] ?? 'head', file: alias?.[2] ?? path };
+};
 
 async function loadTrustedSource({ git, mainSha, path, reason, criteriaHash = false }) {
   try {
@@ -221,8 +228,74 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
+  async findingEntries(headSha, baseSha, paths) {
+    const tree = async (sha) => {
+      if (!/^[0-9a-f]{40}$/u.test(sha ?? '')) throw new Error('Unpinned finding evidence');
+      const output = await this.git('--literal-pathspecs', 'ls-tree', '--full-tree', '-z', sha, '--', ...paths);
+      return new Map(output.split('\0').filter(Boolean).map((entry) => {
+        const tab = entry.indexOf('\t');
+        return [entry.slice(tab + 1), entry.slice(0, tab)];
+      }));
+    };
+    const [head, base] = await Promise.all([tree(headSha), tree(baseSha)]);
+    return paths.map((path) => ({ path, head: head.get(path) ?? null, base: base.get(path) ?? null }));
+  }
+  async withdrawalEvidence(row, baseSha, findings, priors) {
+    const result = {};
+    for (const finding of findings) {
+      if (finding.disposition !== 'withdrawn') continue;
+      const original = priors.find(({ id }) => id === finding.id);
+      const origin = original?.blocker_origin;
+      if (!origin?.matches_current) continue;
+      const citations = finding.withdrawal_citations.map(sourceCitation);
+      const paths = [...new Set([original.file, ...citations.map(({ file }) => file)])];
+      const entries = await this.findingEntries(row.head_sha, baseSha, paths);
+      const historical = row.head_sha === origin.sha && baseSha === origin.base_sha ? entries
+        : await this.findingEntries(origin.sha, origin.base_sha, paths).catch(() => null);
+      if (!historical || !entries.every(({ head, base }, i) => (regularEntry(head) || regularEntry(base))
+        && head === historical[i].head && base === historical[i].base)) continue;
+      const excerpts = [];
+      const blobs = new Map();
+      let lineBudget = 40;
+      for (const { path, lines, side, file } of citations) {
+        const entry = entries.find((candidate) => candidate.path === file)[side];
+        if (!regularEntry(entry)) break;
+        const ranges = lines.split(',').map((range) => {
+          const [first, last = first] = range.split('-').map(Number);
+          return [first, last];
+        });
+        lineBudget -= ranges.reduce((sum, [first, last]) => sum + last - first + 1, 0);
+        if (lineBudget < 0 || !Number.isSafeInteger(lineBudget)) break;
+        const oid = entry.split(' ')[2];
+        if (!blobs.has(oid)) blobs.set(oid, (await this.git('show', oid)).toString('utf8').split('\n'));
+        const blob = blobs.get(oid);
+        if (ranges.some(([, last]) => last > blob.length)) break;
+        const text = ranges.map(([first, last]) => blob.slice(first - 1, last).join('\n')).join('\n…\n');
+        if (!text.trim() || text.length > 8000) break;
+        excerpts.push({ path, lines, text });
+      }
+      if (excerpts.length && excerpts.length === citations.length) result[finding.id] = { original, entries, excerpts };
+    }
+    return result;
+  }
+  async reopenedFindingClosures(headSha, baseSha, closures, reopenCitations) {
+    const reopened = [];
+    for (const { source, head_sha, base_sha, finding } of closures) {
+      if (!reopenCitations?.[finding.id] || (headSha === head_sha && baseSha === base_sha)) continue;
+      const citations = reopenCitations[finding.id].map(sourceCitation);
+      const paths = [...new Set(citations.map(({ file }) => file))];
+      const prior = await this.findingEntries(head_sha, base_sha, paths).catch(() => null);
+      if (!prior) continue;
+      const current = await this.findingEntries(headSha, baseSha, paths);
+      if (citations.some(({ file, side }) => {
+        const i = paths.indexOf(file);
+        return regularEntry(current[i][side]) && current[i][side] !== prior[i][side];
+      })) reopened.push(source);
+    }
+    return reopened;
+  }
   prepare(row, pr, findings, previous, commentsSince, sameHeadProof = null, allowDelta = false, settledBaseline = false,
-    advisories = []) {
+    resolveClosures, advisories = []) {
     // One mirror fetch/export at a time: main must not change mid-policy receipt.
     const work = this.chain.then(async () => {
       if (row.base_ref !== 'main' || pr.base?.ref !== 'main') throw new Error('Unsupported review target');
@@ -235,6 +308,11 @@ export class Mirror {
       await this.fetchHead(row.pr, row.head_sha);
       const mainSha = (await this.git('rev-parse', '--verify', 'refs/heads/main^{commit}')).trim();
       const baseSha = (await this.git('merge-base', mainSha, row.head_sha)).trim();
+      const findingClosures = resolveClosures ? await resolveClosures(baseSha) : [];
+      if (findingClosures.length) findings = findings.map((finding) => {
+        const closure = findingClosures.find(({ finding: closed }) => closed.id === finding.id);
+        return closure ? { ...finding, disposition: closure.kind } : finding;
+      });
       const policy = await this.policyReceipt(mainSha);
       const baselineReview = allowDelta && previous?.status === 'completed' && previous.head_sha !== row.head_sha
         && (!settledBaseline || baseSha === previous.base_sha)
@@ -259,6 +337,7 @@ export class Mirror {
         unknownOriginalSourceIds: exported.unknownOriginalSourceIds,
         prior_review: previous ? { check_run_id: previous.check_run_id, head_sha: previous.head_sha } : null,
         policy, review_route, finding_calibration: 2,
+        ...(findingClosures.length && { findingClosures }),
         priorPolicies: Object.fromEntries(findings.filter(({ blocker_policy }) => blocker_policy)
           .map(({ id, blocker_policy }) => [id, blocker_policy])),
         pr_context_sha256: prContextDigest(pr) };
@@ -345,7 +424,13 @@ export class Mirror {
     // same calibrated severities to the judge and the ledger.
     const reportText = !result.pass ? session.finalText : calibrateNewFindings ? JSON.stringify({ findings, suggestions })
       : metadata.review_route.scope === 'delta' ? JSON.stringify({ findings }) : session.finalText;
-    return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript,
+    const withdrawalEvidence = !SHADOW_REVIEW && result.pass && findings.some(({ disposition }) => disposition === 'withdrawn')
+      ? await this.withdrawalEvidence(row, metadata.base_sha, findings, prior.findings) : undefined;
+    const { reopenCitations } = result;
+    delete result.reopenCitations;
+    const reopenedClosures = metadata.findingClosures?.length && reopenCitations
+      ? await this.reopenedFindingClosures(row.head_sha, metadata.base_sha, metadata.findingClosures, reopenCitations) : undefined;
+    return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript, withdrawalEvidence, reopenedClosures,
       prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings, suggestions, exit,
       diff: await readFile(join(work, 'repo', 'review', 'diff.patch'), 'utf8') };
   }

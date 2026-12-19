@@ -3,19 +3,23 @@ import { sanitize } from './evidence.mjs';
 import { substantivePolicy } from './review-policy.mjs';
 
 function settlementInputs(review) {
-  const policyIds = review.result.policyReclassifiedIds ?? [], baselineIds = review.result.baselineIds ?? [];
-  const priors = review.priorFindings.filter(({ severity }) => severity === 'blocking');
-  const resolved = new Set(review.findings.filter(({ status }) => status === 'resolved').map(({ id }) => id));
+  const closed = new Set(review.findings.filter(({ closure }) => closure).map(({ id }) => id));
+  const policyIds = (review.result.policyReclassifiedIds ?? []).filter((id) => !closed.has(id));
+  const baselineIds = (review.result.baselineIds ?? []).filter((id) => !closed.has(id));
+  const priors = review.priorFindings.filter(({ id, severity }) => severity === 'blocking' && !closed.has(id));
+  const resolved = new Map(review.findings.filter(({ status }) => status === 'resolved').map((finding) => [finding.id, finding]));
   const fixIds = priors.filter(({ id }) => resolved.has(id) && !baselineIds.includes(id) && !policyIds.includes(id))
     .map(({ id }) => id);
-  return { priors, fixIds, policyIds, baselineIds };
+  const withdrawals = new Map(fixIds.filter((id) => resolved.get(id).disposition === 'withdrawn')
+    .map((id) => [id, resolved.get(id)]));
+  return { priors, fixIds, policyIds, baselineIds, withdrawals };
 }
 
 function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines, carry }) {
   return scoreVerdict({ answers: response.answers, thresholds, model: response.model, structuredFindings: review.findings,
     fixIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines,
-    freshPolicyReclassifiedIds: carry ? undefined : review.result.freshPolicyReclassifiedIds,
-    freshPolicyFallbackIds: carry ? undefined : review.result.freshPolicyFallbackIds });
+    freshPolicyReclassifiedIds: carry ? undefined : review.result.freshPolicyReclassifiedIds?.filter((id) => policyIds.includes(id)),
+    freshPolicyFallbackIds: carry ? undefined : review.result.freshPolicyFallbackIds?.filter((id) => policyIds.includes(id)) });
 }
 
 function redactJudgeState(value, clean) {
@@ -32,17 +36,21 @@ function verificationIntact(value, options) {
     Object.entries(value).every(([key, item]) => verificationIntact(key, options) && verificationIntact(item, options));
 }
 
-function authorizedEvidence({ policyChanges, trustedPolicy }, options) {
+function authorizedEvidence({ policyChanges, trustedPolicy, withdrawals, withdrawalEvidence }, options) {
   const intact = (value) => verificationIntact(value, options);
   return {
     policyChanges: Object.fromEntries(Object.entries(policyChanges).filter(([, value]) => intact(value))),
     trustedPolicy: typeof trustedPolicy === 'string' && trustedPolicy.trim() && intact(trustedPolicy)
       ? trustedPolicy : undefined,
+    withdrawalEvidence: Object.fromEntries([...withdrawals].flatMap(([id, finding]) => {
+      const evidence = withdrawalEvidence?.[id];
+      return evidence && intact(evidence) && intact(finding.resolution_reason) ? [[id, evidence]] : [];
+    })),
   };
 }
 
 // These fields have already been checked byte-for-byte before authorizing a question.
-const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'trusted_policy']);
+const PINNED_EVIDENCE = new Set(['trusted_policy_changes', 'trusted_policy', 'withdrawal_evidence']);
 
 export class VerdictService {
   constructor({ mirror, token, judgeToken, log = (entry) => console.error(JSON.stringify(entry)),
@@ -57,15 +65,17 @@ export class VerdictService {
       if (typeof this.judgeToken !== 'string' || !this.judgeToken || /\s/u.test(this.judgeToken)) throw new Error('Missing hosted judge credential');
       const thresholds = await this.mirror.thresholds(review.policy.revision);
       const inputs = settlementInputs(review);
-      const { priors, fixIds, policyIds, baselineIds } = inputs;
+      const { priors, fixIds, policyIds, baselineIds, withdrawals } = inputs;
       const judgePolicyIds = policyIds.filter((id) => !review.result.freshPolicyReclassifiedIds?.includes(id));
       const policyChanges = judgePolicyIds.length ? await this.mirror.policyChanges(review, judgePolicyIds) : {};
       const options = { secrets: [this.token, this.judgeToken, ...this.secrets], limit: Infinity };
-      const evidence = authorizedEvidence({ policyChanges,
+      const evidence = authorizedEvidence({ policyChanges, withdrawals, withdrawalEvidence: review.withdrawalEvidence,
         trustedPolicy: baselineIds.length ? substantivePolicy(review.policy.review_policy_text) : undefined },
       { ...options, neutralizeMentions: false });
+      const eligibleFixIds = fixIds.filter((id) => !withdrawals.has(id) || Object.hasOwn(evidence.withdrawalEvidence, id));
       const body = buildVerdictRequest({ prTitle: review.prTitle, reportText: review.reportText,
-        priorFindings: priors.filter(({ id }) => fixIds.includes(id)),
+        priorFindings: priors.filter(({ id }) => eligibleFixIds.includes(id))
+          .map((prior) => evidence.withdrawalEvidence[prior.id]?.original ?? prior),
         policyPriors: priors.filter(({ id }) => judgePolicyIds.includes(id)),
         baselinePriors: priors.filter(({ id }) => baselineIds.includes(id)), ...evidence,
         replies: review.replies, structuredFindings: review.findings, model: thresholds.model });
@@ -78,7 +88,7 @@ export class VerdictService {
       const response = await this.judgeImpl({ gatewayUrl: 'https://api.typesafe.ai', token: this.judgeToken, body, fetchImpl: this.fetchImpl });
       return { ...response, request_ids: [response.requestId], thresholds,
         ...score(review, response, thresholds, inputs, {
-          policy: Object.keys(evidence.policyChanges),
+          eligibleFixIds, policy: Object.keys(evidence.policyChanges),
           baselines: evidence.trustedPolicy ? baselineIds : [],
         }) };
     } catch (error) {

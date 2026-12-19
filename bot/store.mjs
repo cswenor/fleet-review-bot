@@ -144,6 +144,10 @@ export class Store {
         head_sha TEXT NOT NULL,check_run_id INTEGER,conclusion TEXT,PRIMARY KEY(app_id,repo,head_sha));
       CREATE TABLE IF NOT EXISTS findings(pr INTEGER,finding_id TEXT,first_review_id INTEGER,last_review_id INTEGER,
         severity TEXT,file TEXT,line INTEGER,title TEXT,scenario TEXT,status TEXT,comment_id INTEGER,PRIMARY KEY(pr,finding_id));
+      CREATE TABLE IF NOT EXISTS finding_closures(source TEXT PRIMARY KEY,pr INTEGER NOT NULL,finding_id TEXT NOT NULL,
+        receipt_json TEXT NOT NULL, revocation_head TEXT);
+      CREATE UNIQUE INDEX IF NOT EXISTS active_finding_closure ON finding_closures(pr,finding_id)
+        WHERE revocation_head IS NULL;
       CREATE TABLE IF NOT EXISTS shepherd(pr INTEGER PRIMARY KEY,comment_id INTEGER,status_sha256 TEXT,updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS update_attempts(pr INTEGER NOT NULL,head_sha TEXT NOT NULL,main_sha TEXT NOT NULL,
         outcome TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(pr,head_sha,main_sha));
@@ -352,9 +356,11 @@ export class Store {
       }
       const intent = JSON.parse(JSON.stringify(review));
       if (intent.result.pass && !intent.findingsAssigned && !intent.carried_forward_from) {
+        for (const source of intent.reopenedClosures ?? []) this.revokeFindingClosure(source, current.head_sha);
+        delete intent.reopenedClosures;
         const proposed = new Set(intent.result.policyReclassifiedIds);
         const blockers = new Set(this.findings(current.pr, true).map(({ id }) => id));
-        const requiresVerdict = (finding) => proposed.has(finding.id) || (blockers.has(finding.id)
+        const requiresVerdict = (finding) => finding.closure || proposed.has(finding.id) || (blockers.has(finding.id)
           && (finding.status === 'resolved' || finding.severity !== 'blocking'));
         const assigned = this.saveFindings(current, intent.findings.filter((finding) => !requiresVerdict(finding)));
         let index = 0;
@@ -391,8 +397,8 @@ export class Store {
     const { verdict, result } = review;
     const proposed = new Set(result.policyReclassifiedIds);
     // Fresh re-ratings govern this publication, not the next review's blocker ledger.
-    const candidates = review.findings.filter(({ id, status }) =>
-      (status === 'resolved' || proposed.has(id)) && !result.freshPolicyReclassifiedIds?.includes(id));
+    const candidates = review.findings.filter(({ id, status, closure }) =>
+      !closure && (status === 'resolved' || proposed.has(id)) && !result.freshPolicyReclassifiedIds?.includes(id));
     if (!candidates.length) return { accepted, unverified };
     const blockers = new Map(this.findings(pr, true).map((blocker) => [blocker.id, blocker]));
     const validated = new Set(verdict?.reason ? undefined : verdict?.validatedPolicyReclassifiedIds);
@@ -411,6 +417,11 @@ export class Store {
           && matchesBlockerOrigin(finding, review.priorFindings?.find((prior) => prior.id === id), blockers.get(id))) {
           accepted.push(finding);
         }
+      } else if (finding.disposition === 'withdrawn') {
+        if (review.withdrawalEvidence?.[id]?.entries.length && verdict?.validatedCodeFixIds?.includes(id)
+          && !verdict.reason && matchesBlockerOrigin(finding, review.priorFindings?.find((prior) => prior.id === id), blockers.get(id))) {
+          accepted.push(finding);
+        } else unverified.push(id);
       } else if (!review.unknownOriginalSourceIds?.includes(id) && verifiesCodeFix(verdict, id)) accepted.push(finding);
       else unverified.push(id);
     }
@@ -446,7 +457,8 @@ export class Store {
       if (unverified.length) review.unverifiedResolvedIds = unverified;
       else delete review.unverifiedResolvedIds;
       // Approval consumes the durable verdict, not the failed review check.
-      if (review.verdict?.decision === 'approve' && unverified.some((id) => review.unknownOriginalSourceIds?.includes(id))) {
+      if (review.verdict?.decision === 'approve' && unverified.some((id) => review.unknownOriginalSourceIds?.includes(id)
+        || review.findings.some((finding) => finding.id === id && finding.disposition === 'withdrawn'))) {
         review.verdict.decision = 'block';
       }
     }
@@ -485,10 +497,17 @@ export class Store {
       // Settle blockers only with the finally guarded completion.
       const removed = [];
       if (accepted.length) {
-        this.saveFindings(current, accepted);
+        this.saveFindings(current, accepted.filter(({ disposition }) => disposition !== 'withdrawn'));
         const baselines = new Set(review.result.baselineIds);
-        for (const { id, status } of accepted) {
-          if (baselines.has(id)) {
+        for (const { id, status, disposition, resolution_reason } of accepted) {
+          if (disposition === 'withdrawn') {
+            const { original, entries } = review.withdrawalEvidence[id];
+            const source = `review:${current.id}:${id}`;
+            if (this.recordFindingClosure(row.pr, id, { source, kind: 'withdrawn',
+              reason: resolution_reason, head_sha: current.head_sha, base_sha: current.base_sha, finding: original, entries })) {
+              (review.withdrawalClosures ??= []).push(source);
+            }
+          } else if (baselines.has(id)) {
             this.run('UPDATE findings SET baseline_settled=1 WHERE pr=? AND finding_id=?', row.pr, id);
           } else if (status === 'resolved' && review.originalArtifactIds?.includes(id)) {
             removed.push(review.priorFindings?.find((prior) => prior.id === id)?.blocker_origin?.file);
@@ -500,6 +519,7 @@ export class Store {
         ? this.#rollbackHistory(row.pr, review, { rollback_removed_paths: removed })
         : this.#rollbackHistory(row.pr, review);
       review.rollback_history_seeded = true;
+      delete review.withdrawalEvidence;
       this.update(row.id, { status: 'completed', conclusion, result_json: JSON.stringify(review), finished_at: now });
     });
   }
@@ -865,10 +885,45 @@ export class Store {
   hasSettledBaseline(pr) {
     return Boolean(this.get('SELECT 1 FROM findings WHERE pr=? AND baseline_settled=1 LIMIT 1', pr));
   }
-  blockerDescription(pr, id) {
+  recordFindingClosure(pr, id, receipt) {
+    // The ledger's last review identifies the exact finding revision, not just
+    // the ID. The receipt also preserves its published text and Git evidence.
+    const finding = this.get('SELECT last_review_id FROM findings WHERE pr=? AND finding_id=? AND status<>?',
+      pr, id, 'resolved');
+    return Boolean(finding && this.run(`INSERT INTO finding_closures(source,pr,finding_id,receipt_json) VALUES(?,?,?,?)
+      ON CONFLICT DO NOTHING`, receipt.source, pr, id,
+    JSON.stringify({ ...receipt, finding_revision: finding.last_review_id })).changes === 1);
+  }
+  findingClosure(source) {
+    const row = this.get('SELECT * FROM finding_closures WHERE source=?', source);
+    return row && { ...row, receipt: JSON.parse(row.receipt_json) };
+  }
+  activeFindingClosures(pr) {
+    return this.all('SELECT receipt_json FROM finding_closures WHERE pr=? AND revocation_head IS NULL ORDER BY finding_id', pr)
+      .map(({ receipt_json }) => JSON.parse(receipt_json));
+  }
+  isFindingClosureCurrent(source) {
+    return Boolean(this.get(`SELECT 1 FROM finding_closures c JOIN findings f ON f.pr=c.pr AND f.finding_id=c.finding_id
+      WHERE c.source=? AND c.revocation_head IS NULL AND f.status<>'resolved'
+        AND f.last_review_id=json_extract(c.receipt_json, '$.finding_revision')`, source));
+  }
+  findingClosuresCurrent(review) {
+    const current = (source) => this.isFindingClosureCurrent(source);
+    return (review.withdrawalClosures ?? []).every(current)
+      && (review.findings ?? []).every(({ closure }) => !closure || current(closure.source));
+  }
+  revokeFindingClosure(source, headSha) {
+    this.run('UPDATE finding_closures SET revocation_head=? WHERE source=? AND revocation_head IS NULL', headSha, source);
+  }
+  originalFinding(pr, id) {
     const first = this.get(`SELECT r.result_json FROM findings f
       JOIN reviews r ON r.pr=f.pr AND r.id=f.first_review_id WHERE f.pr=? AND f.finding_id=?`, pr, id);
-    return originalBlocker(first?.result_json, id);
+    return first?.result_json ? JSON.parse(first.result_json).findings?.find((finding) =>
+      finding.id === id && finding.status === 'new') : undefined;
+  }
+  blockerDescription(pr, id) {
+    const original = this.originalFinding(pr, id);
+    return original?.severity === 'blocking' ? original : undefined;
   }
   #blockerOrigin(row) {
     const first = this.get('SELECT head_sha, base_sha, result_json FROM reviews WHERE pr=? AND id=?', row.pr, row.first_review_id);
@@ -878,12 +933,18 @@ export class Store {
       matches_current: original.file === row.file && original.category === row.category
         && original.title === row.title && original.scenario === row.scenario };
   }
-  findings(pr, blockersOnly = false) {
+  findings(pr, blockersOnly = false, includeWaivedAdvisories = false) {
+    const advisoryIds = includeWaivedAdvisories ? new Set(this.all(
+      `SELECT DISTINCT f.finding_id FROM finding_closures f JOIN findings original
+       ON f.pr=original.pr AND f.finding_id=original.finding_id
+       WHERE f.pr=? AND original.severity<>'blocking' AND original.status<>'resolved'`, pr)
+      .map(({ finding_id }) => finding_id)) : null;
     return this.all('SELECT * FROM findings WHERE pr=? ORDER BY first_review_id,finding_id', pr)
       .map((row) => this.restoreOpenBlocker(row))
-      .filter((row) => !blockersOnly || (row.severity === 'blocking' && row.status !== 'resolved'))
+      .filter((row) => !blockersOnly || (row.status !== 'resolved'
+        && (row.severity === 'blocking' || advisoryIds?.has(row.finding_id))))
       .map((row) => ({ ...row, id: row.finding_id,
-        ...(blockersOnly && { blocker_policy: row.blocker_policy
+        ...(blockersOnly && row.severity === 'blocking' && { blocker_policy: row.blocker_policy
           ?? this.blockerPolicyReceipt(row.last_review_id, row.finding_id),
         blocker_origin: this.#blockerOrigin(row) }),
         introduced_by_pr: row.introduced_by_pr === null ? null : Boolean(row.introduced_by_pr) }));

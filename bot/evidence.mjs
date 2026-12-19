@@ -55,16 +55,20 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
   const table = ['| id | severity | status | file:line | title |', '|---|---|---|---|---|'];
   const details = [];
   for (const finding of findings) {
-    const { id, severity, status, resolution_reason } = finding;
+    const { id, severity, status, resolution_reason, disposition, closure } = finding;
+    const label = status === 'resolved' ? disposition ?? status : status;
+    const reason = disposition === 'waived' && closure
+      ? `Approver ${closure.actor}: ${String(resolution_reason).replace(/[^\p{L}\p{N}\s]/gu, (char) => `&#${char.codePointAt(0)};`)}`
+      : resolution_reason;
     const useOrigin = review.priorFindingIds?.includes(id) && (status === 'still_open'
       || (status === 'resolved' && !review.result?.baselineIds?.includes(id)));
     const description = useOrigin ? blockerDescription?.(id) : finding;
     const location = description ? `${useOrigin ? 'originally ' : ''}${description.file}:${description.line}` : '';
     const title = description?.title ?? `finding ${id}`;
-    table.push(`| ${id} | ${severity} | ${status} | ${location} | ${title} |`);
-    details.push(`${id} ${severity} ${status}${location ? `: ${location}` : ''}\n${title}`
+    table.push(`| ${id} | ${severity} | ${label} | ${location} | ${title} |`);
+    details.push(`${id} ${severity} ${label}${location ? `: ${location}` : ''}\n${title}`
       + (description ? `\nCategory: ${description.category ?? 'unavailable'}\nScenario: ${description.scenario}` : '')
-      + `\nResolution: ${resolution_reason ?? ''}`
+      + `\nResolution: ${reason ?? ''}`
       + (description?.category === 'simplicity'
         ? `\nStock replacement: ${description.stock_replacement}\nIntroduced by PR: ${description.introduced_by_pr}` : ''));
   }

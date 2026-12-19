@@ -576,6 +576,115 @@ test('a baseline disposition requires an existing blocker, both scoped reads, an
   }
 });
 
+const withdrawalPrior = { id: 'F1', severity: 'blocking', category: 'correctness', file: 'src/example.mjs',
+  title: 'Guard bypass', scenario: 'The request reaches the store before authorization.', line: 12,
+  blocker_origin: { matches_current: true } };
+const withdrawal = { ...withdrawalPrior, status: 'withdrawn', line: 14,
+  resolution_reason: 'The original path was already gated by `review/head/src/example.mjs:4-6,9`.' };
+function classifyWithdrawal(finding = withdrawal, prior = withdrawalPrior, rewrite = () => {}, extra = {}) {
+  const session = parseSession(rewriteFixture(rewrite, { result: { ...report, findings: [finding] } }));
+  return classify(session, { priorFindings: [prior], ...extra });
+}
+const changedRead = (entries) => entries.find(({ data }) => data?.toolCallId === 'read-1').data.args;
+
+test('a withdrawal preserves the blocker identity and emits only checked pinned citations', () => {
+  const result = classifyWithdrawal({ ...withdrawal, disposition: 'waived', closure: { reason: 'runner claim' },
+    resolution_reason: 'Both `review/head/src/example.mjs:4-6,9` and `review/base/src/example.mjs:4-9` show the guard.',
+    withdrawal_citations: [{ path: 'invented', lines: '4' }] }, withdrawalPrior, (entries) => {
+    changedRead(entries).path = '/work/repo/review/head/src/example.mjs:raw:L4-L6,9';
+    entries.splice(entries.findIndex(({ message }) => message?.role === 'assistant'), 0,
+      { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: 'base-read', toolName: 'read',
+        args: { path: './review/base/src/example.mjs:4-9:raw' } } },
+      { type: 'message', message: { role: 'toolResult', toolCallId: 'base-read', toolName: 'read', isError: false } });
+  });
+  assert.deepEqual(result.reasons, []);
+  const [finding] = result.findings;
+  assert.equal(finding.status, 'resolved');
+  assert.equal(finding.disposition, 'withdrawn');
+  assert.equal(finding.closure, undefined);
+  assert.deepEqual(finding.withdrawal_citations,
+    [{ path: 'review/head/src/example.mjs', lines: '4-6,9' }, { path: 'review/base/src/example.mjs', lines: '4-9' }]);
+  assert.equal(result.baselineIds, undefined);
+  assert.equal(result.policyReclassifiedIds, undefined);
+});
+
+test('a withdrawal cannot restate the alleged defect or stand in for a baseline or policy proposal', () => {
+  for (const override of [{ id: 'F2' }, { severity: 'P2' }, { file: 'other.mjs' }, { category: 'contract' },
+    { title: 'Different title' }, { scenario: 'Different trigger' }, { baseline_base_line: 12 },
+    { resolution_reason: withdrawal.resolution_reason + ' Reclassified under .github/review-policy.md:4.' }]) {
+    const result = classifyWithdrawal({ ...withdrawal, ...override });
+    assert.equal(result.pass, false, JSON.stringify(override));
+    assert.equal(result.findings, undefined);
+  }
+  for (const override of [{ severity: 'P2' }, { status: 'resolved' }, { blocker_origin: { matches_current: false } },
+    { blocker_origin: undefined }]) {
+    assert.equal(classifyWithdrawal(withdrawal, { ...withdrawalPrior, ...override }).pass, false, JSON.stringify(override));
+  }
+});
+
+test('all withdrawal citations must be explicitly pinned and covered by successful reads', () => {
+  const citation = 'review/head/src/example.mjs:4-6,9';
+  for (const reason of ['No source supplied.', 'Guarded by src/example.mjs:4-6.', 'Guarded by ./review/head/src/example.mjs:4-6.',
+    'Guarded by review/head/src/example.mjs:6-4.', 'Guarded by review/head/src/example.mjs:1-41.',
+    'Guarded by review/base/src/example.mjs:4-6.', `${citation} and review/prior/src/example.mjs:4-6`,
+    `${citation} and src/example.mjs:4-6`, `${citation} and review/head/src/example.mjs:12-`,
+    `${citation} and review/head/src/not-exported.mjs:4`]) {
+    assert.ok(classifyWithdrawal({ ...withdrawal, resolution_reason: reason }).reasons.includes('prior_findings_incomplete'), reason);
+  }
+  for (const selector of ['', ':raw', ':4-6', ':1-8', ':img']) {
+    assert.ok(classifyWithdrawal(withdrawal, withdrawalPrior, (entries) => {
+      changedRead(entries).path = `review/head/src/example.mjs${selector}`;
+    }).reasons.includes('prior_findings_incomplete'), selector);
+  }
+  for (const mode of ['rev', 'failed']) {
+    assert.ok(classifyWithdrawal(withdrawal, withdrawalPrior, (entries) => {
+      if (mode === 'rev') changedRead(entries).rev = 'main';
+      else entries.find(({ message }) => message?.toolCallId === 'read-1').message.isError = true;
+    }).reasons.includes('prior_findings_incomplete'), mode);
+  }
+  const inspection = inspectionFixture(['src/example.mjs']);
+  assert.ok(classifyWithdrawal(withdrawal, withdrawalPrior, (entries) => {
+    changedRead(entries).path = 'review/head/src/example.mjs:4-6,9:raw';
+  }, { exportedEntries: [...inspection.exportedEntries, citation] }).reasons.includes('prior_findings_incomplete'));
+});
+
+test('checkout citations support unchanged-file withdrawals and fresh reopen evidence', () => {
+  const citation = { path: 'src/unchanged-caller.mjs', lines: '4-6' };
+  const inspection = inspectionFixture(['src/example.mjs']);
+  const addCallerRead = (entries) => entries.push(
+    { type: 'custom', customType: 'tool_execution_start', data: { toolCallId: 'caller-read', toolName: 'read',
+      args: { path: `${citation.path}:${citation.lines}:raw` } } },
+    { type: 'message', message: { role: 'toolResult', toolCallId: 'caller-read', toolName: 'read', isError: false } });
+  const options = { ...inspection, exportedEntries: [...inspection.exportedEntries, citation.path] };
+  const reason = `The guard is called in ${citation.path}:${citation.lines}.`;
+  const result = classifyWithdrawal({ ...withdrawal, resolution_reason: reason }, withdrawalPrior, addCallerRead, options);
+  assert.deepEqual(result.findings?.[0].withdrawal_citations, [citation]);
+
+  const prior = { ...withdrawalPrior, disposition: 'withdrawn' };
+  const reopened = classifyWithdrawal({ ...withdrawal, status: 'still_open', resolution_reason: reason }, prior, addCallerRead, options);
+  assert.equal(reopened.findings?.[0].status, 'still_open');
+  assert.deepEqual(reopened.reopenCitations, { F1: [citation] });
+
+  const unchanged = { ...withdrawal, status: 'disposition_unchanged' };
+  assert.equal(classifyWithdrawal(unchanged, prior).pass, true);
+  assert.equal(classifyWithdrawal(unchanged, withdrawalPrior).pass, false);
+  assert.equal(classifyWithdrawal({ ...unchanged, scenario: 'New reachability' }, prior).pass, false);
+});
+
+test('ordinary fixes and new findings cannot carry runner-provided disposition metadata', () => {
+  const { blocker_origin, ...ordinary } = withdrawal;
+  const forged = { ...ordinary, disposition: 'withdrawn', closure: { reason: 'not authorized' },
+    withdrawal_citations: [{ path: 'review/head/invented', lines: '1' }] };
+  const result = classify(parseSession(fixture({ result: { ...report, findings: [
+    { ...forged, status: 'resolved', resolution_reason: 'Fixed in src/example.mjs:4.' },
+    { ...forged, status: 'new', severity: 'P2', id: null },
+  ] } })), { priorFindings: [withdrawalPrior] });
+  assert.deepEqual(result.reasons, []);
+  for (const finding of result.findings) {
+    for (const field of ['disposition', 'closure', 'withdrawal_citations']) assert.equal(Object.hasOwn(finding, field), false);
+  }
+});
+
 test('tool selectors do not truncate literal colon-containing Git paths', () => {
   const session = parseSession(fixture());
   const source = 'src/renderer:raw-data.mjs';

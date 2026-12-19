@@ -61,7 +61,8 @@ export function parseSession(jsonlText) {
     if (entry.type === 'custom' && entry.customType === 'tool_execution_start') {
       const { toolCallId, toolName, args } = entry.data;
       if (typeof toolCallId === 'string' && ['read', 'grep', 'glob'].includes(toolName)) {
-        pendingTools.set(toolCallId, { toolName, path: args?.path ?? args?.pattern ?? null });
+        pendingTools.set(toolCallId, { toolName, path: args?.path ?? args?.pattern ?? null,
+          ...(args?.rev != null && { unpinned: true }) });
       }
     }
     if (entry.type === 'message' && entry.message?.role === 'toolResult') {
@@ -111,17 +112,18 @@ function validReport(report, calibrateSimplicity) {
       && ['correctness', 'security', 'data_integrity', 'contract', 'test', 'simplicity'].includes(finding.category)
       && (finding.category !== 'simplicity' || (typeof finding.stock_replacement === 'string'
         && finding.stock_replacement.trim().length > 0 && typeof finding.introduced_by_pr === 'boolean'
-        && (finding.introduced_by_pr || finding.severity === 'P3' || finding.status === 'resolved')
+        && (finding.introduced_by_pr || finding.severity === 'P3'
+          || ['resolved', 'withdrawn', 'disposition_unchanged'].includes(finding.status))
         && (!calibrateSimplicity || finding.status !== 'new' || finding.severity !== 'blocking'
           || SIMPLICITY_BLOCKING_IMPACTS.includes(finding.blocking_impact))))
-      && ['new', 'still_open', 'resolved'].includes(finding.status)
+      && ['new', 'still_open', 'resolved', 'withdrawn', 'disposition_unchanged'].includes(finding.status)
       && (finding.baseline_base_line == null || (finding.status === 'resolved'
         && finding.severity === 'blocking' && finding.introduced_by_pr === false
         && Number.isSafeInteger(finding.baseline_base_line) && finding.baseline_base_line > 0))
       && typeof finding.file === 'string' && Number.isInteger(finding.line) && finding.line >= 1
       && typeof finding.title === 'string' && typeof finding.scenario === 'string'
       && (typeof finding.resolution_reason === 'string'
-        || (finding.status !== 'resolved' && finding.resolution_reason == null)))
+        || (!['resolved', 'withdrawn'].includes(finding.status) && finding.resolution_reason == null)))
     && Array.isArray(report.suggestions) && report.suggestions.every((suggestion) =>
       typeof suggestion?.file === 'string' && Number.isInteger(suggestion.line) && suggestion.line >= 0
       && typeof suggestion.text === 'string');
@@ -143,14 +145,55 @@ function isReadSelector(suffix) {
     || (isRange(parts[0]) && parts[1] === 'raw'));
 }
 
-export function* resolutionCitations(text) {
+const citationMatches = (text) => text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu);
+
+export function* resolutionCitations(text, { includePrior = false } = {}) {
   if (typeof text !== 'string') return;
-  for (const match of text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu)) {
+  for (const match of citationMatches(text)) {
     const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
-    if (!path.includes('://') && !/^review\/(?:symlinks\/)?prior\//u.test(path) && isReadSelector(`:${match[2]}`)) {
+    if (!path.includes('://') && (includePrior || !/^review\/(?:symlinks\/)?prior\//u.test(path)) && isReadSelector(`:${match[2]}`)) {
       yield { path, lines: match[2] };
     }
   }
+}
+
+const MAX_WITHDRAWAL_LINES = 40;
+
+function readRanges(suffix) {
+  if (!isReadSelector(suffix)) return [];
+  const selector = suffix.split(':').find((part) => /\d/u.test(part));
+  if (!selector) return [];
+  return selector.split(',').flatMap((part) => {
+    const match = /^L?([1-9]\d*)(?:(-|\.\.|\+)L?([1-9]\d*))?$/u.exec(part);
+    if (!match) return [];
+    const start = Number(match[1]);
+    const end = match[2] === '+' ? start + Number(match[3]) - 1 : Number(match[3] ?? start);
+    return Number.isSafeInteger(start) && Number.isSafeInteger(end) ? [[start, end]] : [];
+  });
+}
+
+function pinnedCitations(reason, files, readLines) {
+  const citations = [];
+  let citedLines = 0;
+  for (const [, path, selector] of reason.matchAll(/(?:^|[\s`(])([^\s`()]+):(L?[+-]?\d[^\s`();]*)(?=$|[\s`();])/gu)) {
+    const lines = selector.replace(/[.,]$/u, '');
+    if ((path.startsWith('review/') && !/^review\/(?:head|base)\//u.test(path))
+      || path === '.github/review-policy.md' || path.includes('://') || !files.has(path)
+      || !/^[1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*$/u.test(lines)) return null;
+    if (citations.some((citation) => citation.path === path && citation.lines === lines)) continue;
+    const ranges = readRanges(`:${lines}`);
+    if (ranges.length !== lines.split(',').length) return null;
+    const read = readLines(path, lines);
+    for (const [start, end] of ranges) {
+      citedLines += end - start + 1;
+      if (citedLines > MAX_WITHDRAWAL_LINES) return null;
+      for (let line = start; line <= end; line++) {
+        if (!read.some(([first, last]) => line >= first && line <= last)) return null;
+      }
+    }
+    citations.push({ path, lines });
+  }
+  return citations.length ? citations : null;
 }
 
 const policyCitation = new Set(['.github/review-policy.md']);
@@ -165,8 +208,8 @@ function citesPolicyCriterion(text, directiveLine) {
   return false;
 }
 
-function completePriorFindings(report, priors, entries, inspected, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies,
-  policyReclassifiedIds, baselineIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds, freshPolicyFallbackIds) {
+function completePriorFindings(report, priors, entries, inspected, readLines, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine,
+  priorPolicies, policyReclassifiedIds, baselineIds, trustedFullReviewPolicy, freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawals, reopens) {
   if (report?.prior_findings_checked !== true || !Array.isArray(report.findings)) return false;
   const directories = new Set();
   for (const entry of entries) {
@@ -185,6 +228,20 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
   return priors.every((prior) => {
     const { id, severity } = prior;
     const finding = byId.get(id);
+    if (finding?.status === 'disposition_unchanged') {
+      return ['waived', 'withdrawn'].includes(prior.disposition) && finding.severity === severity
+        && finding.file === prior.file && finding.category === prior.category
+        && finding.title === prior.title && finding.scenario === prior.scenario;
+    }
+    if (finding?.status === 'withdrawn') {
+      if (severity !== 'blocking' || prior.status === 'resolved' || finding.severity !== 'blocking'
+        || prior.blocker_origin?.matches_current !== true || finding.file !== prior.file
+        || finding.category !== prior.category || finding.title !== prior.title || finding.scenario !== prior.scenario) return false;
+      const citations = pinnedCitations(finding.resolution_reason, files, readLines);
+      if (!citations) return false;
+      withdrawals.set(id, citations);
+      return true;
+    }
     if (finding?.baseline_base_line !== undefined) {
       if (severity !== 'blocking' || !files.has(`review/base/${finding.file}`)
         || !files.has(`review/head/${finding.file}`)
@@ -202,6 +259,10 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
       return false;
     }
     if (finding?.status !== 'still_open') return false;
+    if (prior.disposition) {
+      const citations = pinnedCitations(finding.resolution_reason, files, readLines);
+      if (citations) reopens.set(id, citations);
+    }
     if (severity !== 'blocking' || finding.severity === 'blocking') return true;
     const receipt = priorPolicies[id];
     const compareCriteria = receipt?.criteria_sha256 !== undefined && reviewCriteriaHash !== undefined;
@@ -220,7 +281,7 @@ function completePriorFindings(report, priors, entries, inspected, reviewPolicyH
   });
 }
 
-function effectiveReport(report, deltaPaths, calibrateNewFindings, priorAdvisories) {
+function effectiveReport(report, deltaPaths, calibrateNewFindings, priorAdvisories, withdrawals) {
   const findings = [];
   let { suggestions } = report;
   for (let finding of report.findings) {
@@ -242,7 +303,8 @@ function effectiveReport(report, deltaPaths, calibrateNewFindings, priorAdvisori
         continue;
       }
     }
-    findings.push(finding);
+    const citations = withdrawals.get(finding.id);
+    findings.push(citations ? { ...finding, status: 'resolved', disposition: 'withdrawn', withdrawal_citations: citations } : finding);
   }
   return { findings, suggestions };
 }
@@ -276,14 +338,18 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   if (!session.exitKind) reasons.push('no_session_exit');
   else if (session.exitKind !== 'normal') reasons.push('abnormal_exit');
   if (session.stopReason !== 'stop') reasons.push('stop_reason_not_stop');
+  const reportValid = validReport(session.json, calibrateSimplicity);
   if (session.jsonState === 'missing') reasons.push('json_missing');
-  else if (session.malformed || !validReport(session.json, calibrateSimplicity) || session.json.findings.some((finding) =>
+  else if (session.malformed || !reportValid || session.json.findings.some((finding) =>
     finding.status !== 'new' && !priorFindings.some(({ id }) => id === finding.id))) {
     reasons.push('json_invalid');
   } else {
     for (const finding of session.json.findings) {
       finding.resolution_reason ??= '';
       if (finding.baseline_base_line === null) delete finding.baseline_base_line;
+      delete finding.disposition;
+      delete finding.closure;
+      delete finding.withdrawal_citations;
     }
   }
   if (session.json && session.json.reviewed_sha !== headSha) reasons.push('sha_mismatch');
@@ -291,17 +357,26 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const entries = exportedEntries instanceof Set ? exportedEntries : new Set(exportedEntries);
   const changedTargets = Object.values(inspectionTargets).flat().filter((target) => entries.has(target));
   const reads = session.toolReads.filter((read) => read.toolName === 'read' && typeof read.path === 'string')
-    .map((read) => read.path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''));
-  const inspected = (target) => entries.has(target) && reads.some((path) => path === target
+    .map(({ path, unpinned }) => ({ path: path.replace(/^\/work\/repo\//u, '').replace(/^(?:\.\/)+/u, ''), unpinned }));
+  const inspected = (target) => entries.has(target) && reads.some(({ path }) => path === target
     || (!entries.has(path) && path.startsWith(`${target}:`) && isReadSelector(path.slice(target.length))));
+  const readLines = (target, lines) => entries.has(`${target}:${lines}`) ? [] : reads.flatMap(({ path, unpinned }) => {
+    if (unpinned || !path.startsWith(`${target}:`) || entries.has(path)) return [];
+    // A longer literal name can take precedence over a multi-part selector.
+    for (let colon = path.lastIndexOf(':'); colon > target.length; colon = path.lastIndexOf(':', colon - 1)) {
+      if (entries.has(path.slice(0, colon)) && isReadSelector(path.slice(colon))) return [];
+    }
+    return readRanges(path.slice(target.length));
+  });
   // Workspaces staged before the scope receipt used patch presence to select it.
   const patch = inspectionPatch ?? (entries.has('review/delta.patch') ? 'review/delta.patch' : 'review/diff.patch');
   const policyReclassifiedIds = [], baselineIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [];
+  const withdrawals = new Map(), reopens = new Map();
   if (session.json?.prior_findings_checked === false
-      || (priorFindings.length > 0 && !completePriorFindings(session.json, priorFindings, entries, inspected,
-        reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies, policyReclassifiedIds, baselineIds,
-        inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined,
-        freshPolicyReclassifiedIds, freshPolicyFallbackIds))) {
+      || (priorFindings.length > 0 && (!reportValid || !completePriorFindings(session.json, priorFindings, entries,
+        inspected, readLines, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies,
+        policyReclassifiedIds, baselineIds, inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined,
+        freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawals, reopens)))) {
     reasons.push('prior_findings_incomplete');
   }
   if (!inspected(patch) || !changedTargets.some(inspected)) reasons.push('no_source_inspection');
@@ -323,9 +398,10 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const pass = reasons.length === 0;
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired },
     ...(pass && effectiveReport(session.json, patch === 'review/delta.patch' ? inspectionTargets : null,
-      calibrateNewFindings, priorAdvisories)),
+      calibrateNewFindings, priorAdvisories, withdrawals)),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),
     ...(pass && freshPolicyFallbackIds.length > 0 && { freshPolicyFallbackIds }),
-    ...(pass && baselineIds.length > 0 && { baselineIds }) };
+    ...(pass && baselineIds.length > 0 && { baselineIds }),
+    ...(pass && reopens.size > 0 && { reopenCitations: Object.fromEntries(reopens) }) };
 }

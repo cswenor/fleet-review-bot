@@ -154,6 +154,95 @@ test('a cited specification fix can settle its prior blocker without settling an
   assert.equal((await f.service.carry(f.review)).decision, 'approve');
 });
 
+const withdrawalEvidence = {
+  original: { id: 'F1', severity: 'blocking', file: 'route.mjs', title: 'Missing permission check',
+    scenario: 'Dispatch can run without checking the caller.' },
+  entries: [{ path: 'review/base/route.mjs', sha }],
+  excerpts: [{ path: 'review/base/route.mjs', lines: '4-5', text: '4 requirePermission(caller, "@read");\n5 dispatch();' }],
+};
+function withdrawalReview() {
+  const f = fixture();
+  f.review.priorFindings = [{ ...withdrawalEvidence.original, scenario: 'Mutable display differs from the original.' },
+    { id: 'F2', severity: 'blocking' }];
+  f.review.findings = [{ ...withdrawalEvidence.original, status: 'resolved', disposition: 'withdrawn',
+    resolution_reason: 'The guard already predates this PR; see review/base/route.mjs:4-5.',
+    withdrawal_citations: [{ path: 'review/base/route.mjs', lines: '4-5' }] },
+  { id: 'F2', severity: 'blocking', status: 'resolved', resolution_reason: 'Fixed in rules.mjs:8.' }];
+  f.review.withdrawalEvidence = { F1: structuredClone(withdrawalEvidence) };
+  return f;
+}
+
+test('the judge evaluates withdrawal against pinned excerpts and the immutable original, at the same gate as a fix', async () => {
+  const { service, review } = withdrawalReview();
+  let confidence = 0.79;
+  service.judgeImpl = async ({ body }) => {
+    assert.deepEqual(body.state.withdrawal_evidence, { F1: withdrawalEvidence });
+    assert.deepEqual(body.state.prior_findings[0], withdrawalEvidence.original);
+    assert.match(body.questions.prior_resolved_F1.instructions, /withdrawal_evidence\[F1\]\.original was mistaken, not fixed afterward/u);
+    assert.match(body.questions.prior_resolved_F1.instructions, /unchanged baseline defect, a policy or severity change/u);
+    assert.match(body.questions.prior_resolved_F2.instructions, /how the change addresses the prior finding/u);
+    return { model: thresholds.model, answers: { ...answers,
+      prior_resolved_F1: { noul: confidence }, prior_resolved_F2: { noul: 1 } } };
+  };
+  review.verdict = await service.evaluate(review);
+  assert.equal(review.verdict.decision, 'ambiguous');
+  assert.deepEqual(review.verdict.validatedCodeFixIds, ['F2']);
+  const [unverified] = findingsForPublication(review);
+  assert.equal(unverified.status, 'still_open');
+  assert.equal(unverified.disposition, undefined);
+  assert.match(unverified.resolution_reason, /cited counter-evidence/u);
+  confidence = thresholds.priorResolvedMin;
+  review.verdict = await service.evaluate(review);
+  assert.equal(review.verdict.decision, 'approve');
+  assert.deepEqual(review.verdict.validatedCodeFixIds, ['F1', 'F2']);
+  assert.equal(findingsForPublication(review)[0].disposition, 'withdrawn');
+  assert.equal(findingsForPublication({ ...review, unverifiedResolvedIds: ['F1'] })[0].status, 'still_open');
+});
+
+test('missing or redacted pinned evidence cannot validate a withdrawal, even with an unsolicited positive answer', async () => {
+  for (const mode of ['missing', 'excerpt', 'original', 'path', 'rationale']) {
+    const { service, review } = withdrawalReview();
+    if (mode === 'missing') delete review.withdrawalEvidence;
+    if (mode === 'excerpt') review.withdrawalEvidence.F1.excerpts[0].text += ' fixture-token';
+    if (mode === 'original') review.withdrawalEvidence.F1.original.title += ' fixture-token';
+    if (mode === 'path') review.withdrawalEvidence.F1.entries[0].path += ' fixture-token';
+    if (mode === 'rationale') review.findings[0].resolution_reason += ' fixture-token';
+    service.judgeImpl = async ({ body }) => {
+      assert.equal(body.state.withdrawal_evidence, undefined, mode);
+      assert.equal(body.questions.prior_resolved_F1, undefined, mode);
+      assert.ok(body.questions.prior_resolved_F2);
+      assert.doesNotMatch(JSON.stringify(body.state), /fixture-token/u);
+      return { model: thresholds.model, answers: { ...answers,
+        prior_resolved_F1: { noul: 1 }, prior_resolved_F2: { noul: 1 } } };
+    };
+    const receipt = await service.evaluate(review);
+    assert.equal(receipt.decision, 'ambiguous', mode);
+    assert.deepEqual(receipt.validatedCodeFixIds, ['F2'], mode);
+  }
+});
+
+test('authorized closure overlays are not new judge proposals', async () => {
+  const { service, review } = withdrawalReview();
+  for (const [index, disposition] of ['withdrawn', 'waived'].entries()) {
+    Object.assign(review.findings[index], { disposition, closure: { reason: 'Previously accepted' } });
+  }
+  review.result.policyReclassifiedIds = review.result.freshPolicyFallbackIds = ['F1'];
+  review.result.baselineIds = ['F2'];
+  service.mirror.policyChanges = async () => assert.fail('Overlays must not load a policy diff');
+  service.judgeImpl = async ({ body }) => {
+    assert.deepEqual(Object.keys(body.questions), ['blocking_defect', 'most_severe']);
+    assert.equal(body.state.withdrawal_evidence, undefined);
+    assert.equal(body.state.policy_reclassified_priors, undefined);
+    assert.equal(body.state.baseline_priors, undefined);
+    return { model: thresholds.model, answers };
+  };
+  const receipt = await service.evaluate(review);
+  assert.equal(receipt.decision, 'approve');
+  assert.deepEqual(receipt.validatedCodeFixIds, []);
+  assert.equal(receipt.temporaryPolicyIds, undefined);
+  assert.deepEqual(findingsForPublication({ ...review, verdict: receipt }), review.findings);
+});
+
 test('the judge receives per-ID trusted policy diffs separately from prior code fixes', async () => {
   const { service, review } = fixture();
   review.priorFindings = ['F1', 'F2', 'F3'].map((id) => ({ id, severity: 'blocking' }));
