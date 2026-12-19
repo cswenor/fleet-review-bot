@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.37
+
+- When a blocker is resolved by a deletion supported by a verified citation to the pinned base, restoring the deleted file requires a fresh review even if the remaining PR diff is unchanged. Existing rules for resolving blockers are unchanged (Fleet TASK-588).
+
 ## 0.2.36
 
 - A conflict-only review falls back to full review when main absorbs a previously reviewed edit outside the conflict. It also requires the reviewer to read every final resolution line, even when the patch only removes markers (Fleet TASK-612).

@@ -460,7 +460,7 @@ export class Mirror {
     const maxTime = metadata.max_time ?? DEFAULT_REVIEW_MAX_TIME;
     const calibrateSimplicity = metadata.finding_calibration === 2;
     const calibrateNewFindings = calibrateSimplicity || metadata.finding_calibration === 1;
-    const { findings = [], suggestions = [], ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
+    const { findings = [], suggestions = [], baseDeletionCandidates, ...result } = classifyRun({ session, stdout: exit.stdoutTail, stderr: exit.stderrTail, exitCode: exit.exitCode,
       signal: exit.signal, headSha: row.head_sha, ...inspection, priorFindings: prior.findings,
       reviewPolicyHash: metadata.policy.review_policy_sha256,
       reviewCriteriaHash: metadata.policy.review_policy_criteria_sha256, priorPolicies: metadata.priorPolicies,
@@ -476,11 +476,19 @@ export class Mirror {
       : metadata.review_route.scope === 'delta' ? JSON.stringify({ findings }) : session.finalText;
     const withdrawalEvidence = !SHADOW_REVIEW && result.pass && findings.some(({ disposition }) => disposition === 'withdrawn')
       ? await this.withdrawalEvidence(row, metadata.base_sha, findings, prior.findings) : undefined;
+    let baseDeletionPaths;
+    if (baseDeletionCandidates?.length) {
+      const paths = [...new Set(baseDeletionCandidates.map(([, file]) => file))];
+      const entries = await this.findingEntries(row.head_sha, metadata.base_sha, paths);
+      const deleted = new Set(entries.filter(({ head, base }) => head === null && regularEntry(base)).map(({ path }) => path));
+      if (deleted.size) baseDeletionPaths = Object.fromEntries(baseDeletionCandidates.filter(([, file]) => deleted.has(file)));
+    }
     const { reopenCitations } = result;
     delete result.reopenCitations;
     const reopenedClosures = metadata.findingClosures?.length && reopenCitations
       ? await this.reopenedFindingClosures(row.head_sha, metadata.base_sha, metadata.findingClosures, reopenCitations) : undefined;
     return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript, withdrawalEvidence, reopenedClosures,
+      ...(baseDeletionPaths && { baseDeletionPaths }),
       prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings, suggestions, exit,
       diff: await readFile(join(work, 'repo', 'review', 'diff.patch'), 'utf8') };
   }

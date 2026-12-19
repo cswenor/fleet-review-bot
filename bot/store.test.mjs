@@ -88,6 +88,34 @@ test('rollback receipt backfill fails closed when legacy history is missing or e
   assert.equal(complete(3), null, 'a missing older receipt cannot prove an empty history');
 });
 
+test('original and base evidence for the same deletion share one rollback history slot', (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  function complete(pr, report, conclusion) {
+    const row = store.enqueue({ pr, base_ref: 'main', head_sha: 'a'.repeat(40), due: 0, reason: 'synchronize' }, 0);
+    const running = store.update(row.id, { status: 'running' });
+    store.publicationIntent(running, report);
+    store.recordVerdict(running, report);
+    store.completePublication(running, report, conclusion, 1);
+    return JSON.parse(store.latest(pr).result_json).rollback_removed_paths;
+  }
+  for (const count of [100, 101]) {
+    const paths = Array.from({ length: count }, (_, i) => `rules/${i}.yml`);
+    const result = { pass: true };
+    complete(count, { result, findings: paths.map((file) => ({ status: 'new', severity: 'blocking', file,
+      line: 1, title: 'Broken rule', scenario: 'Accepts an invalid input' })) }, 'failure');
+    const priorFindings = store.findings(count, true);
+    const ids = priorFindings.map(({ id }) => id);
+    const rollback = complete(count, { result, priorFindings, originalArtifactIds: ids,
+      findings: priorFindings.map((finding) => ({ ...finding, status: 'resolved' })),
+      baseDeletionPaths: Object.fromEntries(priorFindings.map(({ id, file }) => [id, file])),
+      verdict: { decision: 'approve', validatedCodeFixIds: ids } }, 'success');
+    if (count === 100) assert.deepEqual(rollback?.slice().sort(), paths.sort());
+    else assert.equal(rollback, null);
+    assert.deepEqual(complete(count, { result, findings: [] }, 'success'), rollback);
+  }
+});
+
 test('native CI failure quarantine migrates additively and latches the first receipt across reopen', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'native-ci-failure-')), path = join(root, 'state.sqlite');
   let store = new Store(path);
