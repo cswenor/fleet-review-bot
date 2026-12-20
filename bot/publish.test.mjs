@@ -44,10 +44,10 @@ test('new advisory hunk findings are sanitized in the exact-head review summary,
 });
 
 test('published ambiguity distinguishes automatic re-review, human override and unavailable verdict', async () => {
-  const queued = 'verdict: ambiguous; automatic re-review queued. Wait for codex-review to complete before requesting an override.';
+  const retry = 'verdict: ambiguous; the bot will try an automatic re-review. No override requested at this stage.';
   const human = `verdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})`;
   for (const [waitingForHuman, reason, expected] of [
-    [false, undefined, [queued]],
+    [false, undefined, [retry]],
     [true, undefined, [human]],
     [false, 'verdict_unavailable', []],
   ]) {

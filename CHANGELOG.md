@@ -2,7 +2,7 @@
 
 ## 0.2.43
 
-- Ambiguous verdicts that trigger an automatic re-review now tell readers to wait for `codex-review` before requesting an override. Verdicts that require a human after re-review keep their existing override instructions (Fleet TASK-657).
+- An initial ambiguous verdict now tells readers that the bot will try an automatic re-review and is not asking for an override yet. Verdicts that require a human after re-review keep their existing override instructions (Fleet TASK-657).
 
 ## 0.2.42
 
