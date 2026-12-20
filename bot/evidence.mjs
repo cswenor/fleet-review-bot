@@ -98,7 +98,10 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
             ? `Project Main: triage the new P0 on this exact head (${review.head_sha}).\n\n` : '\n') : '')
       + fields.map(([key, value]) => `${key}: ${clean(value)}`).join('\n')
       + (review.carried_forward_from ? `\ncarried_forward_from ${review.carried_forward_from}` : '')
-      + (review.waitingForHuman ? `\nverdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})` : '')
+      + (review.waitingForHuman ? `\nverdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})`
+        : review.result?.pass && review.verdict?.decision === 'ambiguous' && !review.verdict.reason
+          ? '\nverdict: ambiguous; automatic re-review queued. Wait for codex-review to complete before requesting an override.'
+          : '')
       + (findings.some(({ severity }) => severity === 'P2' || severity === 'P3')
         ? '\nP2/P3 are advisory; no fix, deferral, or reply is required.' : '')
       + '\n\n' + table.join('\n'), { secrets }),

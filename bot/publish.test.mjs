@@ -5,6 +5,7 @@ import { Publisher, rightSideLines } from './publish.mjs';
 import { generateKeyPairSync } from 'node:crypto';
 import { GitHubApp } from './github-app.mjs';
 import { Store } from './store.mjs';
+import { APPROVER_NAMES } from './identity.mjs';
 const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 const head = 'a'.repeat(40);
 const finding = { id: 'F1', severity: 'P2', status: 'new', file: 'src/file.mjs', line: 2,
@@ -40,6 +41,26 @@ test('new advisory hunk findings are sanitized in the exact-head review summary,
   assert.equal(JSON.stringify(post.body).includes('@bors'), false);
   assert.equal(JSON.stringify(post.body).includes('fixture-gateway-token'), false);
   assert.equal(f.updates.some((args) => args.includes(30)), false);
+});
+
+test('published ambiguity distinguishes automatic re-review, human override and unavailable verdict', async () => {
+  const queued = 'verdict: ambiguous; automatic re-review queued. Wait for codex-review to complete before requesting an override.';
+  const human = `verdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})`;
+  for (const [waitingForHuman, reason, expected] of [
+    [false, undefined, [queued]],
+    [true, undefined, [human]],
+    [false, 'verdict_unavailable', []],
+  ]) {
+    const f = fixture();
+    f.review.verdict = { decision: 'ambiguous', reason };
+    f.review.waitingForHuman = waitingForHuman;
+    assert.equal(await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff), 'neutral');
+    const post = f.bodies.find((call) => call.path.endsWith('/reviews'));
+    const check = f.bodies.find((call) => call.path.endsWith('/check-runs/10'));
+    for (const output of [post.body.body, check.body.output.summary]) {
+      assert.deepEqual(output.split('\n').filter((line) => line.startsWith('verdict: ambiguous')), expected);
+    }
+  }
 });
 
 function churnFixture(t) {

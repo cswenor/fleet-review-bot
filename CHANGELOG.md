@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.43
+
+- Ambiguous verdicts that trigger an automatic re-review now tell readers to wait for `codex-review` before requesting an override. Verdicts that require a human after re-review keep their existing override instructions (Fleet TASK-657).
+
 ## 0.2.42
 
 - Refresh `app-approval` immediately after the bot posts its exact-head approval. Signed review webhooks and periodic reconciliation still recover a failed check if GitHub has not yet exposed the approval or the immediate check update fails (Fleet TASK-652).
