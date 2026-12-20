@@ -100,7 +100,7 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
       + (review.carried_forward_from ? `\ncarried_forward_from ${review.carried_forward_from}` : '')
       + (review.waitingForHuman ? `\nverdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})`
         : review.result?.pass && review.verdict?.decision === 'ambiguous' && !review.verdict.reason
-          ? '\nverdict: ambiguous; the bot will try an automatic re-review. No override requested at this stage.'
+          ? '\nverdict: ambiguous; eligible for automatic re-review. No override requested at this stage. If no new codex-review starts, comment /rereview.'
           : '')
       + (findings.some(({ severity }) => severity === 'P2' || severity === 'P3')
         ? '\nP2/P3 are advisory; no fix, deferral, or reply is required.' : '')
