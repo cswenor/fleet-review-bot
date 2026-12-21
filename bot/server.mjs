@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
-import { mkdir } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { mkdir, realpath } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { REPOSITORY, REVIEW_APP_ID, SHADOW_REVIEW } from './identity.mjs';
 import { verifySignature, minimalPayload } from './webhook.mjs';
@@ -28,6 +28,20 @@ export function mergeBatchConfig(env) {
   const batchCollectSeconds = Number(env.MERGE_BATCH_COLLECT_SECONDS ?? 180);
   if (!Number.isInteger(batchCollectSeconds) || batchCollectSeconds < 0 || batchCollectSeconds > 900) throw new Error('Invalid MERGE_BATCH_COLLECT_SECONDS');
   return { batchEnabled: enabled === 'true', batchMaxSize, batchCollectSeconds };
+}
+
+export async function effectiveWorkRetentionHours({ workRoot, sessionsRoot, workRetentionHours, retentionDays, log }) {
+  const roots = await Promise.all([realpath(workRoot), realpath(sessionsRoot)]).catch(() => null);
+  if (roots) {
+    const [work, sessions] = roots;
+    const contains = (parent, child) => {
+      const path = relative(parent, child);
+      return !isAbsolute(path) && path !== '..' && !path.startsWith(`..${sep}`);
+    };
+    if (!contains(work, sessions) && !contains(sessions, work)) return workRetentionHours;
+  }
+  log({ event: 'work_retention_fallback', reason: roots ? 'overlapping_roots' : 'unresolved_roots' });
+  return retentionDays * 24;
 }
 
 // Keep this independent of review/model admission: review-only needs no Builder.
@@ -226,6 +240,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const secret = env.GITHUB_WEBHOOK_SECRET;
   if (!secret || /\s/u.test(secret)) throw new Error('Invalid webhook secret');
   const log = (entry) => process.stdout.write(JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n');
+  const effectiveWorkHours = await effectiveWorkRetentionHours({ workRoot, sessionsRoot, workRetentionHours, retentionDays, log });
   const runnerUrl = env.RUNNER_URL ?? 'http://runner:8081';
   const gatewayUrl = env.GATEWAY_URL ?? 'http://gateway:4000';
   const token = env.OMP_GATEWAY_TOKEN;
@@ -262,7 +277,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (laneConfig.mergeLaneEnabled) shepherd = new Shepherd({ github, store, secrets, log });
   }
   const scheduler = new Scheduler({ store, github, publisher, mirror, verdict, approval, approvalGate,
-    runnerUrl, mode, admission, concurrency, retentionDays, workRetentionHours, workRoot, sessionsRoot, log, shepherd, revision,
+    runnerUrl, mode, admission, concurrency, retentionDays, workRetentionHours: effectiveWorkHours,
+    workRoot, sessionsRoot, log, shepherd, revision,
     batchAuthor, batchMirror, ...batchConfig, ...laneConfig,
     reconcileIntervalMs: Number(env.RECONCILE_INTERVAL_MS ?? 60000),
     fastCiChecks: (env.REVIEW_FAST_CI_CHECKS ?? '').split(',').map((name) => name.trim()).filter(Boolean),

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -11,7 +11,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.mjs';
 import { Scheduler } from './scheduler.mjs';
-import { admitStartupMode, createAdmission, createWebhookServer, mergeBatchConfig } from './server.mjs';
+import { admitStartupMode, createAdmission, createWebhookServer, effectiveWorkRetentionHours, mergeBatchConfig } from './server.mjs';
 import { readSelectionDrainRequest } from './merge-drain.mjs';
 import { GitHubBudget, withGitHubPriority } from './github-budget.mjs';
 import { GitHubApp } from './github-app.mjs';
@@ -39,6 +39,30 @@ test('control plane refuses invalid work retention before startup', () => {
     });
     assert.equal(child.status, 1, child.stderr);
     assert.match(child.stderr, /WORK_RETENTION_HOURS must be an integer of at least 1/u);
+  }
+});
+
+test('short work retention requires disjoint resolved roots', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'work-retention-roots-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const work = join(root, 'work'), nested = join(work, 'sessions'), sibling = join(root, 'work-sessions');
+  const alias = join(root, 'alias');
+  await mkdir(nested, { recursive: true });
+  await mkdir(sibling);
+  await symlink(work, alias);
+  for (const [workRoot, sessionsRoot, reason] of [
+    [work, work, 'overlapping_roots'],
+    [work, alias, 'overlapping_roots'],
+    [work, nested, 'overlapping_roots'],
+    [nested, work, 'overlapping_roots'],
+    [work, join(root, 'missing'), 'unresolved_roots'],
+    [work, sibling, null],
+  ]) {
+    const warnings = [];
+    assert.equal(await effectiveWorkRetentionHours({
+      workRoot, sessionsRoot, workRetentionHours: 1, retentionDays: 2, log: ({ reason }) => warnings.push(reason),
+    }), reason ? 48 : 1);
+    assert.deepEqual(warnings, reason ? [reason] : []);
   }
 });
 
