@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, mkdir, writeFile, readdir, utimes } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, writeFile, readdir, symlink, utimes } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -796,6 +796,34 @@ for (const [options, hours] of [[{}, 24], [{ workRetentionHours: 1 }, 1]]) {
     assert.deepEqual(await readdir(join(f.root, 'sessions')), [old]);
   });
 }
+
+test('work pruning preserves shared or transcript-bearing run directories', async (t) => {
+  for (const kind of ['shared', 'transcript', 'unreadable sessions']) {
+    const logs = [];
+    const f = await fixture(t, { log: (event) => logs.push(event) });
+    const workRoot = join(f.root, 'work'), sessionsRoot = join(f.root, 'sessions');
+    const run = join(workRoot, '1-aaaaaaaaaaaa-12345678');
+    await mkdir(run);
+    if (kind === 'shared') {
+      await rm(sessionsRoot, { recursive: true });
+      await symlink(workRoot, sessionsRoot);
+    } else if (kind === 'transcript') {
+      await writeFile(join(run, 'session.jsonl'), 'transcript\n');
+    } else {
+      await rm(sessionsRoot, { recursive: true });
+      await writeFile(sessionsRoot, '');
+    }
+    const now = Date.UTC(2026, 0, 1);
+    const mtime = new Date(now - 2 * 86400000);
+    await utimes(run, mtime, mtime);
+    f.setNow(now);
+    if (kind === 'unreadable sessions') await assert.rejects(f.scheduler.prune(), { code: 'ENOTDIR' });
+    else await f.scheduler.prune();
+    assert.deepEqual(await readdir(workRoot), ['1-aaaaaaaaaaaa-12345678'], kind);
+    const reason = { shared: 'session_directory', transcript: 'transcript_present', 'unreadable sessions': 'session_lookup_failed' };
+    assert.deepEqual(logs, [{ event: 'work_prune_skipped', reason: reason[kind] }], kind);
+  }
+});
 
 for (const deliveryPruned of [false, true]) {
   test(`receipt aging never redirects an unresolved draft rerun to a sibling (already pruned: ${deliveryPruned})`, async t => {

@@ -2371,18 +2371,42 @@ export class Scheduler {
     if (conflicting === null) this.reconcileSoon(60000);
     else await this.publishStatus(inspection, undefined);
   }
+  async #workPruneSkipReason(path, name, info) {
+    // Different mount paths can refer to the same run directory.
+    try {
+      const session = await lstat(join(this.sessionsRoot, name), { bigint: true });
+      if (session.dev === info.dev && session.ino === info.ino) return 'session_directory';
+    } catch (error) {
+      if (error.code !== 'ENOENT') return 'session_lookup_failed';
+    }
+    try {
+      if ((await readdir(path)).some((entry) => entry.endsWith('.jsonl'))) return 'transcript_present';
+    } catch {
+      return 'work_read_failed';
+    }
+    return null;
+  }
   async prune() {
     const now = this.now();
     const sessionCutoff = now - this.retentionDays * 86400000;
     const workCutoff = now - this.workRetentionHours * 3600000;
     this.approvalGate?.prune(sessionCutoff);
     const active = new Set(this.store.all("SELECT run_id FROM reviews WHERE status IN ('running','queued','publishing')").map((row) => row.run_id));
-    for (const [root, cutoff] of [[this.workRoot, workCutoff], [this.sessionsRoot, sessionCutoff]]) {
+    for (const [root, cutoff, isWork] of [[this.workRoot, workCutoff, true], [this.sessionsRoot, sessionCutoff, false]]) {
+      const statOptions = { bigint: isWork };
       for (const name of await readdir(root)) {
         if (!RUN_ID.test(name) || active.has(name)) continue;
         const path = join(root, name);
-        const info = await lstat(path);
-        if (info.isDirectory() && !info.isSymbolicLink() && info.mtimeMs < cutoff) await rm(path, { recursive: true });
+        const info = await lstat(path, statOptions);
+        if (!info.isDirectory() || !(info.mtimeMs < cutoff)) continue;
+        if (isWork) {
+          const reason = await this.#workPruneSkipReason(path, name, info);
+          if (reason) {
+            this.log({ event: 'work_prune_skipped', reason });
+            continue;
+          }
+        }
+        await rm(path, { recursive: true });
       }
     }
     // Keep approval-fencing comments, synchronize receipts that can still
