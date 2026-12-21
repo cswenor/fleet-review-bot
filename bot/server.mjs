@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
-import { mkdir, realpath, stat } from 'node:fs/promises';
-import { join, resolve, sep } from 'node:path';
+import { mkdir } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { REPOSITORY, REVIEW_APP_ID, SHADOW_REVIEW } from './identity.mjs';
 import { verifySignature, minimalPayload } from './webhook.mjs';
@@ -20,6 +20,7 @@ import { batchLimit } from './batch-plan.mjs';
 import { readSelectionDrainRequest } from './merge-drain.mjs';
 import { sanitize } from './evidence.mjs';
 import { DEFAULT_REVIEW_MAX_TIME, validReviewMaxTime } from './runner.mjs';
+import { workCleanupBlockReason } from './work-storage.mjs';
 
 export function mergeBatchConfig(env) {
   const enabled = env.MERGE_BATCH_ENABLED ?? 'false';
@@ -220,21 +221,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const reviewMaxTime = Number(env.REVIEW_MAX_TIME_SECONDS ?? DEFAULT_REVIEW_MAX_TIME);
   if (!validReviewMaxTime(reviewMaxTime)) throw new Error('REVIEW_MAX_TIME_SECONDS must be an integer from 600 to 1800');
   if (!Number.isInteger(concurrency) || concurrency < 1 || !Number.isInteger(retentionDays) || retentionDays < 1) throw new Error('Invalid runtime limits');
-  const roots = [env.STATE_ROOT ?? '/state', env.WORK_ROOT ?? '/work', env.SESSIONS_ROOT ?? '/sessions'];
-  await Promise.all(roots.map(path => mkdir(path, { recursive: true })));
-  const [stateRoot, workRoot, sessionsRoot] = await Promise.all(roots.map(path => realpath(path)));
-  const [stateDir, workDir, sessionsDir] = await Promise.all([stateRoot, workRoot, sessionsRoot].map(path => stat(path, { bigint: true })));
-  // A bind mount can alias another root even if realpath returns different paths.
-  const sameDir = (a, b) => a.dev === b.dev && a.ino === b.ino;
-  const contains = (parent, child) => child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
-  if (sameDir(workDir, sessionsDir) || sameDir(workDir, stateDir)
-    || contains(workRoot, sessionsRoot) || contains(sessionsRoot, workRoot) || contains(workRoot, stateRoot)) {
-    throw new Error('WORK_ROOT must not overlap SESSIONS_ROOT or contain STATE_ROOT');
-  }
+  const stateRoot = env.STATE_ROOT ?? '/state';
+  const workRoot = env.WORK_ROOT ?? '/work';
+  const sessionsRoot = env.SESSIONS_ROOT ?? '/sessions';
+  await Promise.all([stateRoot, workRoot, sessionsRoot].map(path => mkdir(path, { recursive: true })));
   const store = new Store(join(stateRoot, 'bot.sqlite'));
   const secret = env.GITHUB_WEBHOOK_SECRET;
   if (!secret || /\s/u.test(secret)) throw new Error('Invalid webhook secret');
   const log = (entry) => process.stdout.write(JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n');
+  const cleanupBlockReason = await workCleanupBlockReason(workRoot, sessionsRoot, stateRoot);
+  if (cleanupBlockReason) log({ event: 'work_cleanup_disabled', reason: cleanupBlockReason });
   const runnerUrl = env.RUNNER_URL ?? 'http://runner:8081';
   const gatewayUrl = env.GATEWAY_URL ?? 'http://gateway:4000';
   const token = env.OMP_GATEWAY_TOKEN;
@@ -272,6 +268,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   }
   const scheduler = new Scheduler({ store, github, publisher, mirror, verdict, approval, approvalGate,
     runnerUrl, mode, admission, concurrency, retentionDays, workRetentionHours, workRoot, log, shepherd, revision,
+    workCleanupEnabled: cleanupBlockReason === null,
     batchAuthor, batchMirror, ...batchConfig, ...laneConfig,
     reconcileIntervalMs: Number(env.RECONCILE_INTERVAL_MS ?? 60000),
     fastCiChecks: (env.REVIEW_FAST_CI_CHECKS ?? '').split(',').map((name) => name.trim()).filter(Boolean),

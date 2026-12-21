@@ -70,14 +70,14 @@ export class Scheduler {
   #runnerLossRevocations = new Map();
 
   constructor({ store, github, publisher, mirror, verdict, approval, admission, fetchImpl = fetch, runnerUrl = 'http://runner:8081', mode = 'advisory',
-    concurrency = 2, retentionDays = 180, workRetentionHours = 2, workRoot = '/work', now = Date.now, log = () => {},
+    concurrency = 2, retentionDays = 180, workRetentionHours = 2, workCleanupEnabled = true, workRoot = '/work', now = Date.now, log = () => {},
     shepherd = null, approvalGate = null, revision = null, batchAuthor = null, batchMirror = null, batchMaxSize = 5,
     batchCollectSeconds = 180, batchEnabled = false, mergeLaneEnabled = true, batchReadProof, batchConfirmTree, readMergeDrain = async () => null,
     reconcileIntervalMs = 60000, fastCiChecks = [] }) {
     if (typeof mergeLaneEnabled !== 'boolean') throw new Error('Invalid mergeLaneEnabled');
     if (!Number.isInteger(reconcileIntervalMs) || reconcileIntervalMs < 60000 || reconcileIntervalMs > 300000) throw new Error('Invalid reconcile interval (60000–300000 ms)');
     Object.assign(this, { store, github, publisher, mirror, verdict, approval, admission, fetch: fetchImpl, runnerUrl, mode, concurrency,
-      retentionDays, workRetentionHours, workRoot, now, log, revision, readMergeDrain, reconcileIntervalMs, mergeLaneEnabled, approvalGate });
+      retentionDays, workRetentionHours, workCleanupEnabled, workRoot, now, log, revision, readMergeDrain, reconcileIntervalMs, mergeLaneEnabled, approvalGate });
     this.shepherd = mergeLaneEnabled ? shepherd : null;
     this.lastReconcileAt = 0;
     this.lastReconcileOkAt = null;
@@ -974,6 +974,7 @@ export class Scheduler {
   }
 
   async #discardUnstartedWorkspace(row) {
+    if (!this.workCleanupEnabled) return;
     try { await rm(join(this.workRoot, row.run_id), { recursive: true, force: true }); }
     catch (error) { this.log({ event: 'unstarted_workspace_cleanup_failed', review: row.id, cause: safeErrorCause(error) }); }
   }
@@ -2374,7 +2375,7 @@ export class Scheduler {
     else await this.publishStatus(inspection, undefined);
   }
   #startWorkPrune() {
-    if (this.workPrune || this.now() < this.nextWorkPruneAt) return;
+    if (!this.workCleanupEnabled || this.workPrune || this.now() < this.nextWorkPruneAt) return;
     this.nextWorkPruneAt = this.now() + WORK_PRUNE_INTERVAL_MS;
     this.workPrune = this.#pruneWork()
       .catch(error => this.log({ event: 'work_prune_failed', cause: safeErrorCause(error) }))

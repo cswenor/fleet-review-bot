@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -16,6 +16,7 @@ import { readSelectionDrainRequest } from './merge-drain.mjs';
 import { GitHubBudget, withGitHubPriority } from './github-budget.mjs';
 import { GitHubApp } from './github-app.mjs';
 import { REVIEW_APP_ID, REPOSITORY } from './identity.mjs';
+import { backingOverlap, workCleanupBlockReason } from './work-storage.mjs';
 const invoke = (server, method, url, body, headers = {}) => new Promise((done) => {
   const req = Readable.from(body ? [Buffer.from(body)] : []); Object.assign(req, { method, url, headers });
   let status;
@@ -42,28 +43,41 @@ test('control plane refuses invalid work retention before touching storage', () 
   }
 });
 
-test('control plane refuses overlapping checkout and evidence roots before starting', async (t) => {
+test('work cleanup requires disjoint, identifiable storage roots', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'review-overlapping-roots-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const work = join(root, 'work'), sessions = join(root, 'sessions'), state = join(root, 'state');
   const run = join(work, '1-aaaaaaaaaaaa-12345678');
   await mkdir(run, { recursive: true });
-  const evidence = join(run, 'transcript.jsonl');
-  await writeFile(evidence, 'keep');
+  await mkdir(sessions);
+  await mkdir(state);
   const alias = join(root, 'alias');
   await symlink(work, alias);
-  for (const [workRoot, sessionsRoot, stateRoot] of [
-    [work, work, state], [work, alias, state], [work, run, state], [run, work, state],
-    [work, sessions, work], [work, sessions, run],
-  ]) {
-    const child = spawnSync(process.execPath, [fileURLToPath(new URL('./server.mjs', import.meta.url))], {
-      env: { ...process.env, REVIEW_BOT_MODE: 'off', WORK_ROOT: workRoot, SESSIONS_ROOT: sessionsRoot, STATE_ROOT: stateRoot },
-      encoding: 'utf8', timeout: 2000,
-    });
-    assert.equal(child.status, 1, child.stderr);
-    assert.match(child.stderr, /WORK_ROOT must not overlap SESSIONS_ROOT or contain STATE_ROOT/u);
-    assert.equal(await readFile(evidence, 'utf8'), 'keep');
+  assert.equal(await workCleanupBlockReason(alias, sessions, state), null);
+  for (const roots of [[work, work, state], [work, alias, state], [work, run, state],
+    [run, work, state], [work, sessions, work], [work, sessions, run]]) {
+    assert.equal(await workCleanupBlockReason(...roots), 'storage_overlap');
   }
+  assert.equal(await workCleanupBlockReason(work, sessions, join(root, 'missing')), 'storage_identity_unavailable');
+});
+
+test('work backing paths overlap a nested bind even when mountpoints are disjoint', () => {
+  const mounts = [
+    '10 1 0:27 / / rw - overlay overlay rw',
+    '11 10 8:1 /bot\\040data /work rw - ext4 /dev/sda1 rw',
+    '12 10 8:1 /bot\\040data/1-aaaaaaaaaaaa-12345678/evidence /sessions rw - ext4 /dev/sda1 rw',
+    '13 10 8:1 /bot-state /state rw - ext4 /dev/sda1 rw',
+    '14 10 8:1 /bot\\040data-old /archive rw - ext4 /dev/sda1 rw',
+    '15 10 0:4 net:[123] /run/netns/example rw - nsfs nsfs rw',
+  ].join('\n');
+  const work = { canonical: '/work', mountID: '11' };
+  const sessions = { canonical: '/sessions', mountID: '12' };
+  const state = { canonical: '/state', mountID: '13' };
+  const archive = { canonical: '/archive', mountID: '14' };
+  assert.equal(backingOverlap(mounts, work, [archive, state]), false);
+  assert.equal(backingOverlap(mounts, work, [sessions, state]), true);
+  assert.equal(backingOverlap(mounts, sessions, [work, state]), true);
+  assert.throws(() => backingOverlap(mounts, work, [{ ...state, mountID: '99' }]), /mount unavailable/u);
 });
 
 for (const truncatedRejection of [false, true])
