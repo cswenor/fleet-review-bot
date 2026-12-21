@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
-import { mkdir } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { mkdir, realpath, stat } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { REPOSITORY, REVIEW_APP_ID, SHADOW_REVIEW } from './identity.mjs';
 import { verifySignature, minimalPayload } from './webhook.mjs';
@@ -220,10 +220,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const reviewMaxTime = Number(env.REVIEW_MAX_TIME_SECONDS ?? DEFAULT_REVIEW_MAX_TIME);
   if (!validReviewMaxTime(reviewMaxTime)) throw new Error('REVIEW_MAX_TIME_SECONDS must be an integer from 600 to 1800');
   if (!Number.isInteger(concurrency) || concurrency < 1 || !Number.isInteger(retentionDays) || retentionDays < 1) throw new Error('Invalid runtime limits');
-  const stateRoot = env.STATE_ROOT ?? '/state';
-  const workRoot = env.WORK_ROOT ?? '/work';
-  const sessionsRoot = env.SESSIONS_ROOT ?? '/sessions';
-  await Promise.all([stateRoot, workRoot].map((path) => mkdir(path, { recursive: true })));
+  const roots = [env.STATE_ROOT ?? '/state', env.WORK_ROOT ?? '/work', env.SESSIONS_ROOT ?? '/sessions'];
+  await Promise.all(roots.map(path => mkdir(path, { recursive: true })));
+  const [stateRoot, workRoot, sessionsRoot] = await Promise.all(roots.map(path => realpath(path)));
+  const [stateDir, workDir, sessionsDir] = await Promise.all([stateRoot, workRoot, sessionsRoot].map(path => stat(path, { bigint: true })));
+  // A bind mount can alias another root even if realpath returns different paths.
+  const sameDir = (a, b) => a.dev === b.dev && a.ino === b.ino;
+  const contains = (parent, child) => child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+  if (sameDir(workDir, sessionsDir) || sameDir(workDir, stateDir)
+    || contains(workRoot, sessionsRoot) || contains(sessionsRoot, workRoot) || contains(workRoot, stateRoot)) {
+    throw new Error('WORK_ROOT must not overlap SESSIONS_ROOT or contain STATE_ROOT');
+  }
   const store = new Store(join(stateRoot, 'bot.sqlite'));
   const secret = env.GITHUB_WEBHOOK_SECRET;
   if (!secret || /\s/u.test(secret)) throw new Error('Invalid webhook secret');

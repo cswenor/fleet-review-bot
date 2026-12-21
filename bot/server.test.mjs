@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -39,6 +39,30 @@ test('control plane refuses invalid work retention before touching storage', () 
     });
     assert.equal(child.status, 1, child.stderr);
     assert.match(child.stderr, /WORK_RETENTION_HOURS must be an integer from 1 to 24/u);
+  }
+});
+
+test('control plane refuses overlapping checkout and evidence roots before starting', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'review-overlapping-roots-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const work = join(root, 'work'), sessions = join(root, 'sessions'), state = join(root, 'state');
+  const run = join(work, '1-aaaaaaaaaaaa-12345678');
+  await mkdir(run, { recursive: true });
+  const evidence = join(run, 'transcript.jsonl');
+  await writeFile(evidence, 'keep');
+  const alias = join(root, 'alias');
+  await symlink(work, alias);
+  for (const [workRoot, sessionsRoot, stateRoot] of [
+    [work, work, state], [work, alias, state], [work, run, state], [run, work, state],
+    [work, sessions, work], [work, sessions, run],
+  ]) {
+    const child = spawnSync(process.execPath, [fileURLToPath(new URL('./server.mjs', import.meta.url))], {
+      env: { ...process.env, REVIEW_BOT_MODE: 'off', WORK_ROOT: workRoot, SESSIONS_ROOT: sessionsRoot, STATE_ROOT: stateRoot },
+      encoding: 'utf8', timeout: 2000,
+    });
+    assert.equal(child.status, 1, child.stderr);
+    assert.match(child.stderr, /WORK_ROOT must not overlap SESSIONS_ROOT or contain STATE_ROOT/u);
+    assert.equal(await readFile(evidence, 'utf8'), 'keep');
   }
 });
 
