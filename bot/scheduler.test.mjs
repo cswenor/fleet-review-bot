@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, mkdir, writeFile, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, writeFile, readdir, utimes } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -765,6 +765,36 @@ for (const state of ['open', 'closed']) {
       assert.equal(f.posts().length, state === 'open' ? 1 : 0);
     });
   }
+}
+
+for (const [options, hours] of [[{}, 24], [{ workRetentionHours: 1 }, 1]]) {
+  test(`pruning applies the ${hours}-hour work cutoff without shortening session retention`, async (t) => {
+    const f = await fixture(t, options);
+    const now = Date.UTC(2026, 0, 1);
+    f.setNow(now);
+    const hour = 3600000;
+    const old = '1-aaaaaaaaaaaa-12345678';
+    const boundary = '2-bbbbbbbbbbbb-12345678';
+    const active = '3-cccccccccccc-12345678';
+    const expiredSession = '4-dddddddddddd-12345678';
+    const row = f.store.enqueue({ pr: 3, head_sha: sha('c'), base_ref: 'main', due: now, reason: 'opened' }, now);
+    f.store.update(row.id, { status: 'running', run_id: active });
+    for (const [root, run, age] of [
+      ['work', old, (hours + 1) * hour],
+      ['work', boundary, hours * hour],
+      ['work', active, (hours + 1) * hour],
+      ['sessions', old, 179 * 24 * hour],
+      ['sessions', expiredSession, 181 * 24 * hour],
+    ]) {
+      const path = join(f.root, root, run);
+      const mtime = new Date(now - age);
+      await mkdir(path);
+      await utimes(path, mtime, mtime);
+    }
+    await f.scheduler.prune();
+    assert.deepEqual((await readdir(join(f.root, 'work'))).sort(), [boundary, active]);
+    assert.deepEqual(await readdir(join(f.root, 'sessions')), [old]);
+  });
 }
 
 for (const deliveryPruned of [false, true]) {

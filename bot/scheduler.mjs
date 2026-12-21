@@ -69,14 +69,15 @@ export class Scheduler {
   #runnerLossRevocations = new Map();
 
   constructor({ store, github, publisher, mirror, verdict, approval, admission, fetchImpl = fetch, runnerUrl = 'http://runner:8081', mode = 'advisory',
-    concurrency = 2, retentionDays = 180, workRoot = '/work', sessionsRoot = '/sessions', now = Date.now, log = () => {},
+    concurrency = 2, retentionDays = 180, workRetentionHours = 24,
+    workRoot = '/work', sessionsRoot = '/sessions', now = Date.now, log = () => {},
     shepherd = null, approvalGate = null, revision = null, batchAuthor = null, batchMirror = null, batchMaxSize = 5,
     batchCollectSeconds = 180, batchEnabled = false, mergeLaneEnabled = true, batchReadProof, batchConfirmTree, readMergeDrain = async () => null,
     reconcileIntervalMs = 60000, fastCiChecks = [] }) {
     if (typeof mergeLaneEnabled !== 'boolean') throw new Error('Invalid mergeLaneEnabled');
     if (!Number.isInteger(reconcileIntervalMs) || reconcileIntervalMs < 60000 || reconcileIntervalMs > 300000) throw new Error('Invalid reconcile interval (60000–300000 ms)');
     Object.assign(this, { store, github, publisher, mirror, verdict, approval, admission, fetch: fetchImpl, runnerUrl, mode, concurrency,
-      retentionDays, workRoot, sessionsRoot, now, log, revision, readMergeDrain, reconcileIntervalMs, mergeLaneEnabled, approvalGate });
+      retentionDays, workRetentionHours, workRoot, sessionsRoot, now, log, revision, readMergeDrain, reconcileIntervalMs, mergeLaneEnabled, approvalGate });
     this.shepherd = mergeLaneEnabled ? shepherd : null;
     this.lastReconcileAt = 0;
     this.lastReconcileOkAt = null;
@@ -2371,10 +2372,12 @@ export class Scheduler {
     else await this.publishStatus(inspection, undefined);
   }
   async prune() {
-    const cutoff = this.now() - this.retentionDays * 86400000;
-    this.approvalGate?.prune(cutoff);
+    const now = this.now();
+    const sessionCutoff = now - this.retentionDays * 86400000;
+    const workCutoff = now - this.workRetentionHours * 3600000;
+    this.approvalGate?.prune(sessionCutoff);
     const active = new Set(this.store.all("SELECT run_id FROM reviews WHERE status IN ('running','queued','publishing')").map((row) => row.run_id));
-    for (const root of [this.workRoot, this.sessionsRoot]) {
+    for (const [root, cutoff] of [[this.workRoot, workCutoff], [this.sessionsRoot, sessionCutoff]]) {
       for (const name of await readdir(root)) {
         if (!RUN_ID.test(name) || active.has(name)) continue;
         const path = join(root, name);

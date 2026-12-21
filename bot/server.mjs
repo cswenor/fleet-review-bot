@@ -213,9 +213,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   }
   const concurrency = Number(env.REVIEW_CONCURRENCY ?? 2);
   const retentionDays = Number(env.RETENTION_DAYS ?? 180);
+  const workRetentionHours = Number(env.WORK_RETENTION_HOURS ?? 24);
   const reviewMaxTime = Number(env.REVIEW_MAX_TIME_SECONDS ?? DEFAULT_REVIEW_MAX_TIME);
   if (!validReviewMaxTime(reviewMaxTime)) throw new Error('REVIEW_MAX_TIME_SECONDS must be an integer from 600 to 1800');
   if (!Number.isInteger(concurrency) || concurrency < 1 || !Number.isInteger(retentionDays) || retentionDays < 1) throw new Error('Invalid runtime limits');
+  if (!Number.isInteger(workRetentionHours) || workRetentionHours < 1) throw new Error('WORK_RETENTION_HOURS must be an integer of at least 1');
   const stateRoot = env.STATE_ROOT ?? '/state';
   const workRoot = env.WORK_ROOT ?? '/work';
   const sessionsRoot = env.SESSIONS_ROOT ?? '/sessions';
@@ -260,7 +262,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (laneConfig.mergeLaneEnabled) shepherd = new Shepherd({ github, store, secrets, log });
   }
   const scheduler = new Scheduler({ store, github, publisher, mirror, verdict, approval, approvalGate,
-    runnerUrl, mode, admission, concurrency, retentionDays, workRoot, sessionsRoot, log, shepherd, revision,
+    runnerUrl, mode, admission, concurrency, retentionDays, workRetentionHours, workRoot, sessionsRoot, log, shepherd, revision,
     batchAuthor, batchMirror, ...batchConfig, ...laneConfig,
     reconcileIntervalMs: Number(env.RECONCILE_INTERVAL_MS ?? 60000),
     fastCiChecks: (env.REVIEW_FAST_CI_CHECKS ?? '').split(',').map((name) => name.trim()).filter(Boolean),

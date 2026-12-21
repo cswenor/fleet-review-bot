@@ -32,6 +32,16 @@ test('control plane refuses out-of-range review deadline settings before startup
   }
 });
 
+test('control plane refuses invalid work retention before startup', () => {
+  for (const value of ['0', '-1', '1.5', '', 'invalid']) {
+    const child = spawnSync(process.execPath, [fileURLToPath(new URL('./server.mjs', import.meta.url))], {
+      env: { ...process.env, REVIEW_BOT_MODE: 'off', WORK_RETENTION_HOURS: value }, encoding: 'utf8', timeout: 2000,
+    });
+    assert.equal(child.status, 1, child.stderr);
+    assert.match(child.stderr, /WORK_RETENTION_HOURS must be an integer of at least 1/u);
+  }
+});
+
 for (const truncatedRejection of [false, true])
 test(`production CLI isolates a rejected historical cancellation (truncated body: ${truncatedRejection})`, { timeout: 20000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'review-off-cli-'));

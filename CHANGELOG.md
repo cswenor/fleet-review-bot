@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.44
+
+- Prune inactive review work directories after 24 hours by default (`WORK_RETENTION_HOURS`, whole hours, minimum 1). Session retention is unchanged (`RETENTION_DAYS`, default 180 days). (Fleet TASK-671)
+
 ## 0.2.43
 
 - An initial ambiguous verdict now explains that it is eligible for automatic re-review and that no override is requested yet. If no new `codex-review` starts, comment `/rereview`. Verdicts that require a human after re-review keep their existing override instructions (Fleet TASK-657).
