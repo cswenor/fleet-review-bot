@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, mkdir, writeFile, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, writeFile, readdir, readFile, symlink, utimes } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -4180,6 +4180,60 @@ test('fresh admission loss during polling leaves other confirmed approvals armed
   await f.scheduler.tick();
   assert.equal(f.scheduler.mode, 'advisory');
   assert.equal(f.store.approval(row.publication_id).armed, 1); assert.ok(native.pr.auto_merge);
+});
+
+test('work sweeps remove completed checkouts and age out inactive leftovers without touching evidence', async (t) => {
+  const hour = 3600000;
+  const f = await fixture(t, { mode: 'off', workRetentionHours: 1 });
+  const now = 200 * 86400000;
+  f.setNow(now);
+  const old = now - hour - 1;
+  const work = join(f.root, 'work'), sessions = join(f.root, 'sessions'), state = join(f.root, 'state');
+  const id = number => `${number}-cccccccccccc-12345678`;
+  let stopped = false;
+  const log = [];
+  f.scheduler.log = event => log.push(event);
+  f.scheduler.fetch = async (url, { method }) => {
+    assert.equal(method, 'GET');
+    if (url.endsWith(id(5))) return Response.json({ state: stopped ? 'exited' : 'running' });
+    if (url.endsWith(id(8)) && !stopped) throw new Error('runner offline');
+    assert.match(url, /\/runs\/[678]-/u);
+    return new Response(null, { status: 404 });
+  };
+  async function dir(root, name, when) {
+    await mkdir(join(root, name), { recursive: true });
+    await writeFile(join(root, name, 'keep'), 'evidence');
+    await utimes(join(root, name), new Date(when), new Date(when));
+  }
+  for (const [index, status] of ['completed', 'queued', 'running', 'publishing', 'cancelled', 'failed'].entries()) {
+    const number = index + 1;
+    const row = f.store.enqueue({ pr: number, head_sha: sha('c'), base_ref: 'main', due: now, reason: 'fixture' }, now);
+    f.store.update(row.id, { status, run_id: id(number), finished_at: status === 'failed' ? now : old });
+    await dir(work, id(number), status === 'completed' ? now : old);
+  }
+  await dir(work, id(7), now - hour + 60000);
+  await dir(work, id(8), old);
+  await dir(work, 'operator-note', old);
+  await dir(sessions, id(1), 0);
+  await dir(state, id(1), 0);
+  await symlink(join(sessions, id(1)), join(work, id(9)));
+  const remaining = async () => (await readdir(work)).sort();
+  await f.scheduler.tick();
+  assert.deepEqual(await remaining(), [2, 3, 4, 5, 6, 7, 8, 9].map(id).concat('operator-note'));
+  assert.ok(log.some(event => event.event === 'work_prune_runner_unavailable'));
+
+  stopped = true;
+  f.setNow(now + 60000);
+  await f.scheduler.tick();
+  assert.deepEqual(await remaining(), [2, 3, 4, 5, 6, 7, 8, 9].map(id).concat('operator-note'));
+  f.setNow(now + 300000);
+  await f.scheduler.tick();
+  assert.deepEqual(await remaining(), [2, 3, 4, 6, 9].map(id).concat('operator-note'));
+  f.setNow(now + hour);
+  await f.scheduler.tick();
+  await f.scheduler.prune();
+  assert.deepEqual(await remaining(), [2, 3, 4, 9].map(id).concat('operator-note'));
+  for (const root of [sessions, state]) assert.equal(await readFile(join(root, id(1), 'keep'), 'utf8'), 'evidence');
 });
 
 test('failed daily prune is counted and logged without starving queued dispatch', async (t) => {

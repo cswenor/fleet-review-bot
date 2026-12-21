@@ -22,6 +22,7 @@ import { SHADOW_REVIEW } from './identity.mjs';
 
 const UPGRADE_REREVIEWS_PER_HOUR = 6;
 const FAST_CI_RECHECK_MS = 60000;
+const WORK_PRUNE_INTERVAL_MS = 300000;
 const RUNNER_LOSS_BATCH = 8;
 const RUNNER_LOSS_REPLAY_INTERVAL_MS = 5000;
 const RUNNER_LOSS_REPEAT_BACKOFF_MS = 300000;
@@ -69,20 +70,22 @@ export class Scheduler {
   #runnerLossRevocations = new Map();
 
   constructor({ store, github, publisher, mirror, verdict, approval, admission, fetchImpl = fetch, runnerUrl = 'http://runner:8081', mode = 'advisory',
-    concurrency = 2, retentionDays = 180, workRoot = '/work', sessionsRoot = '/sessions', now = Date.now, log = () => {},
+    concurrency = 2, retentionDays = 180, workRetentionHours = 2, workRoot = '/work', now = Date.now, log = () => {},
     shepherd = null, approvalGate = null, revision = null, batchAuthor = null, batchMirror = null, batchMaxSize = 5,
     batchCollectSeconds = 180, batchEnabled = false, mergeLaneEnabled = true, batchReadProof, batchConfirmTree, readMergeDrain = async () => null,
     reconcileIntervalMs = 60000, fastCiChecks = [] }) {
     if (typeof mergeLaneEnabled !== 'boolean') throw new Error('Invalid mergeLaneEnabled');
     if (!Number.isInteger(reconcileIntervalMs) || reconcileIntervalMs < 60000 || reconcileIntervalMs > 300000) throw new Error('Invalid reconcile interval (60000–300000 ms)');
     Object.assign(this, { store, github, publisher, mirror, verdict, approval, admission, fetch: fetchImpl, runnerUrl, mode, concurrency,
-      retentionDays, workRoot, sessionsRoot, now, log, revision, readMergeDrain, reconcileIntervalMs, mergeLaneEnabled, approvalGate });
+      retentionDays, workRetentionHours, workRoot, now, log, revision, readMergeDrain, reconcileIntervalMs, mergeLaneEnabled, approvalGate });
     this.shepherd = mergeLaneEnabled ? shepherd : null;
     this.lastReconcileAt = 0;
     this.lastReconcileOkAt = null;
     this.startedAt = this.now();
     this.lastPruneAt = 0;
     this.pruneFailures = 0;
+    this.nextWorkPruneAt = -Infinity;
+    this.workPrune = null;
     this.busy = false;
     this.lastTickCompletedAt = this.now();
     this.operations = Promise.resolve();
@@ -2370,18 +2373,53 @@ export class Scheduler {
     if (conflicting === null) this.reconcileSoon(60000);
     else await this.publishStatus(inspection, undefined);
   }
+  #startWorkPrune() {
+    if (this.workPrune || this.now() < this.nextWorkPruneAt) return;
+    this.nextWorkPruneAt = this.now() + WORK_PRUNE_INTERVAL_MS;
+    this.workPrune = this.#pruneWork()
+      .catch(error => this.log({ event: 'work_prune_failed', cause: safeErrorCause(error) }))
+      .finally(() => { this.workPrune = null; });
+    return this.workPrune;
+  }
+  async #pruneWork() {
+    const cutoff = this.now() - this.workRetentionHours * 3600000;
+    let runnerUnavailable = false;
+    for (const entry of await readdir(this.workRoot, { withFileTypes: true })) {
+      const { name } = entry;
+      if (!entry.isDirectory() || !RUN_ID.test(name)) continue;
+      const id = Number(name.slice(0, name.indexOf('-')));
+      // A cancellation can mark the row terminal before preparation or polling returns.
+      if (this.starting.has(id) || this.preparing.has(id) || this.polling.has(id)) continue;
+      const current = this.store.get('SELECT run_id,status,finished_at FROM reviews WHERE id=?', id);
+      const review = current?.run_id === name ? current : null;
+      if (review && ['running', 'queued', 'publishing'].includes(review.status)) continue;
+      const path = join(this.workRoot, name);
+      if (review?.status !== 'completed') {
+        if (runnerUnavailable || review?.finished_at > cutoff) continue;
+        const info = await lstat(path).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        if (!info?.isDirectory() || info.mtimeMs > cutoff) continue;
+        // Failed, cancelled and orphaned jobs can still be running after a lost
+        // reply or an asynchronous stop. Age alone is not proof of runner exit.
+        try {
+          const response = await this.runner('GET', name);
+          if (response.status !== 404) {
+            if (!response.ok) throw new Error('Runner unavailable');
+            if ((await response.json()).state !== 'exited') continue;
+          }
+        } catch (error) {
+          runnerUnavailable = true;
+          this.log({ event: 'work_prune_runner_unavailable', cause: safeErrorCause(error) });
+          continue;
+        }
+      }
+      await rm(path, { recursive: true, force: true });
+    }
+  }
   async prune() {
     const cutoff = this.now() - this.retentionDays * 86400000;
     this.approvalGate?.prune(cutoff);
-    const active = new Set(this.store.all("SELECT run_id FROM reviews WHERE status IN ('running','queued','publishing')").map((row) => row.run_id));
-    for (const root of [this.workRoot, this.sessionsRoot]) {
-      for (const name of await readdir(root)) {
-        if (!RUN_ID.test(name) || active.has(name)) continue;
-        const path = join(root, name);
-        const info = await lstat(path);
-        if (info.isDirectory() && !info.isSymbolicLink() && info.mtimeMs < cutoff) await rm(path, { recursive: true });
-      }
-    }
     // Keep approval-fencing comments, synchronize receipts that can still
     // retry after a terminal wait, and unresolved check identities.
     this.store.run(`DELETE FROM deliveries WHERE received_at<?
@@ -2471,13 +2509,14 @@ export class Scheduler {
     // Every existing timer tick observes executions, even when the authority queue
     // is blocked. Per-row leases prevent duplicate polls and publications.
     const pump = this.executionPump().catch((cause) => { throw new SchedulerTickFailure('execution_pump', cause); });
-    if (this.busy) return pump;
+    const workPrune = this.#startWorkPrune();
+    if (this.busy) return Promise.all([pump, workPrune]);
     this.busy = true;
     const maintenance = this.serialize(() => this.tickNow())
       .then(async () => { this.lastTickCompletedAt = this.now(); await Promise.all(await this.refill()); })
       .catch((cause) => { throw new SchedulerTickFailure('maintenance', cause); })
       .finally(() => { this.busy = false; });
-    return Promise.all([pump, maintenance]);
+    return Promise.all([pump, maintenance, workPrune]);
   }
   async tickNow() {
     try {

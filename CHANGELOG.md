@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.44
+
+- Remove completed review checkouts on the next five-minute sweep. Failed, cancelled and orphaned checkouts default to a two-hour grace period and are removed only when no runner still uses them. Active review checkouts, session transcripts and state files are kept (Fleet TASK-669).
+
 ## 0.2.43
 
 - An initial ambiguous verdict now explains that it is eligible for automatic re-review and that no override is requested yet. If no new `codex-review` starts, comment `/rereview`. Verdicts that require a human after re-review keep their existing override instructions (Fleet TASK-657).
