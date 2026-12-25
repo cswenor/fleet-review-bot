@@ -40,6 +40,30 @@ const classify = (session, extra = {}) => classifyRun({ session, stdout: '', exi
   signal: null, headSha: sha, calibrateNewFindings: true, ...inspectionFixture(['src/example.mjs']), ...extra });
 const nativeCodexPayload = (part) => ({ type: 'openaiResponsesHistory', provider: 'openai-codex', dt: true,
   items: [{ type: 'message', role: 'assistant', status: 'completed', content: [part] }] });
+test('fix agreement proof credits only cited lines shown in pinned source', () => {
+  const prior = { id: 'F1', severity: 'blocking', status: 'still_open', file: 'src/example.mjs',
+    line: 4, title: 'Missing guard', scenario: 'Bad input passes', category: 'correctness' };
+  const classifyFix = (resolution_reason) => {
+    const session = parseSession(rewriteFixture((entries) => {
+      entries.find((entry) => entry.message?.toolCallId === 'read-1').message.details = {
+        totalLines: 5, displayContent: { lineNumbers: [1, 2, 3, 4, 5] },
+      };
+    }, { result: { ...report, findings: [{ ...prior, status: 'resolved', resolution_reason }] } }));
+    return classify(session, { priorFindings: [prior] });
+  };
+  assert.deepEqual(classifyFix('Added guard at review/head/src/example.mjs:4-5').displayedFixCitationIds, ['F1']);
+  for (const rationale of [
+    'Added guard at review/head/src/example.mjs:6',
+    'Added guard at review/head/src/example.mjs:4-6',
+    'Added guard at review/head/src/example.mjs:4 and src/example.mjs:5',
+    'Added guard at review/base/src/example.mjs:4',
+  ]) {
+    const result = classifyFix(rationale);
+    assert.equal(result.pass, true, 'normal review admission remains unchanged');
+    assert.equal(result.displayedFixCitationIds, undefined, rationale);
+  }
+});
+
 test('normal and fallback receipts derive served model from successful assistant usage', () => {
   for (const fallback of [false, true]) {
     const session = parseSession(fixture({ fallback }));

@@ -99,7 +99,7 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
             ? `Project Main: triage the new P0 on this exact head (${review.head_sha}).\n\n` : '\n') : '')
       + fields.map(([key, value]) => `${key}: ${clean(value)}`).join('\n')
       + (review.carried_forward_from ? `\ncarried_forward_from ${review.carried_forward_from}` : '')
-      + (agreement ? `\n${agreement.findingIds.join(', ')} accepted by two reviews of ${agreement.headSha} (earlier review record ${agreement.priorReviewId}). The fix scores did not meet the threshold.` : '')
+      + (agreement ? `\n${agreement.findingIds.join(', ')} accepted by two reviews of ${agreement.headSha} (earlier review record ${agreement.priorReviewId}). The original fix scores did not meet the ${agreement.priorResolvedMin} threshold.` : '')
       + (review.waitingForHuman ? `\nverdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})`
         : review.result?.pass && review.verdict?.decision === 'ambiguous' && !review.verdict.reason
           ? '\nverdict: ambiguous; eligible for automatic re-review. No override requested at this stage. If no new codex-review starts, comment /rereview.'

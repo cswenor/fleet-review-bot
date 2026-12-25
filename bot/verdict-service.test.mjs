@@ -85,8 +85,10 @@ function agreementFixture(t, { count = 1 } = {}) {
     mutate, judgeError, verdictOverride, answersOverride } = {}) => {
     const previous = store.latest(1), row = begin(head, attempt);
     const priorFindings = store.findings(1, true);
-    const review = { pr: 1, head_sha: head, base_sha: revision, result: { pass: true }, policy: { revision },
-      prTitle: 'Change', reportText: 'Fix verified.', replies: [], priorFindings, priorFindingIds: priorFindings.map(({ id }) => id),
+    const priorFindingIds = priorFindings.map(({ id }) => id);
+    const review = { pr: 1, head_sha: head, base_sha: revision,
+      result: { pass: true, displayedFixCitationIds: priorFindingIds }, policy: { revision },
+      prTitle: 'Change', reportText: 'Fix verified.', replies: [], priorFindings, priorFindingIds,
       prior_review: previous && { check_run_id: previous.check_run_id, head_sha: previous.head_sha },
       findings: priorFindings.map((finding) => ({ ...finding, status: 'resolved', resolution_reason: 'Added a guard at src/example.mjs:4' })) };
     mutate?.(review);
@@ -131,12 +133,12 @@ test('automatic exact-head re-review settles only corroborated low fixes and pub
   assert.deepEqual(store.findings(1, true), []);
   assert.equal(store.review(first.row.id).result_json, previous.result_json);
   const completed = JSON.parse(store.review(second.row.id).result_json);
-  const agreement = { findingIds: ['F1'], priorReviewId: first.row.id, headSha: sha };
+  const agreement = { findingIds: ['F1'], priorReviewId: first.row.id, headSha: sha, priorResolvedMin: 0.8 };
   assert.deepEqual(completed.verdict.sameHeadFixAgreement, agreement);
   assert.equal(completed.verdict.answers.prior_resolved_F1.noul, 0.79);
   assert.deepEqual(findingsForPublication(completed).map(({ status }) => status), ['resolved', 'resolved']);
   const githubReview = second.writes.find(({ method, path }) => method === 'POST' && path.endsWith('/reviews'));
-  assert.match(githubReview.body.body, /F1 accepted by two reviews of .*The fix scores did not meet the threshold\./u);
+  assert.match(githubReview.body.body, /F1 accepted by two reviews of .*The original fix scores did not meet the 0\.8 threshold\./u);
   assert.doesNotMatch(githubReview.body.body, /waiting for a human/u);
 
   completed.carry = { main_sha: sha };
@@ -146,6 +148,13 @@ test('automatic exact-head re-review settles only corroborated low fixes and pub
   assert.equal(carried.decision, 'approve');
   assert.deepEqual(carried.sameHeadFixAgreement, agreement);
   assert.equal(carried.answers.prior_resolved_F1.noul, 0.79);
+  service.mirror.thresholds = async () => ({ ...thresholds, priorResolvedMin: 0.795 });
+  const relaxed = await service.carry(completed);
+  assert.equal(relaxed.decision, 'approve');
+  assert.deepEqual(relaxed.sameHeadFixAgreement, agreement);
+  completed.verdict = relaxed;
+  service.mirror.thresholds = async () => thresholds;
+  assert.equal((await service.carry(completed)).decision, 'approve');
   service.mirror.thresholds = async () => ({ ...thresholds, priorResolvedMin: 0.85 });
   const changedThreshold = await service.carry(completed);
   assert.equal(changedThreshold.decision, 'ambiguous');
@@ -156,7 +165,11 @@ test('other review decisions and missing evidence never become agreement approva
   const modelMismatch = { model: 'uncalibrated' };
   const missingFix = { answersOverride: { prior_resolved_F1: undefined } };
   const invalidFix = { answersOverride: { prior_resolved_F1: { noul: -0.01 } } };
-  const noCitation = { mutate: ({ findings }) => { findings[0].resolution_reason = 'Fixed'; } };
+  const noCitation = { mutate: ({ findings, result }) => {
+    findings[0].resolution_reason = 'Fixed';
+    delete result.displayedFixCitationIds;
+  } };
+  const unreadCitation = { mutate: ({ result }) => { delete result.displayedFixCitationIds; } };
   const withdrawal = { mutate: ({ findings }) => { findings[0].disposition = 'withdrawn'; } };
   const unknownSource = { mutate: (review) => { review.unknownOriginalSourceIds = ['F1']; } };
   const stillOpen = { mutate: ({ findings }) => { findings[0].status = 'still_open'; } };
@@ -170,6 +183,8 @@ test('other review decisions and missing evidence never become agreement approva
     ['second still open', {}, stillOpen, 'block'],
     ['first missing citation', noCitation, {}],
     ['second missing citation', {}, noCitation],
+    ['first lacking displayed citation proof', unreadCitation, {}],
+    ['second lacking displayed citation proof', {}, unreadCitation],
     ['first withdrawal', withdrawal, {}],
     ['second withdrawal', {}, withdrawal],
     ['first unknown source', unknownSource, {}],

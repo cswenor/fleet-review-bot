@@ -479,7 +479,8 @@ export class Store {
     if (prior.publication_state !== 'completed' || !canAgreeOnFixes(prior, prior.unverifiedResolvedIds)
       || prior.verdict.model !== review.verdict.model
       || !unverified.every((id) => prior.unverifiedResolvedIds.includes(id))) return;
-    return { findingIds: unverified, priorReviewId: previous.id, headSha: row.head_sha };
+    return { findingIds: unverified, priorReviewId: previous.id, headSha: row.head_sha,
+      priorResolvedMin: review.verdict.thresholds.priorResolvedMin };
   }
   recordVerdict(row, review) {
     const current = this.#publishingReview(row);

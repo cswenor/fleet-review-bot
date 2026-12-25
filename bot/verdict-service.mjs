@@ -1,7 +1,6 @@
 import { buildVerdictRequest, callJev, onlyLowFixScores, scoreVerdict } from './verdict.mjs';
 import { sanitize } from './evidence.mjs';
 import { substantivePolicy } from './review-policy.mjs';
-import { resolutionCitations } from './transcript.mjs';
 
 function settlementInputs(review) {
   const closed = new Set(review.findings.filter(({ closure }) => closure).map(({ id }) => id));
@@ -21,12 +20,10 @@ export function canAgreeOnFixes(review, unverified = []) {
     || review.findings.some(({ severity, status }) => severity === 'blocking' && status !== 'resolved')) return false;
   const { fixIds, policyIds, baselineIds, withdrawals } = settlementInputs(review);
   const { verdict } = review;
-  // A passing transcript validated the citation against the workspace. Require
-  // a citation in the saved disposition too; do not infer one from a judge score.
+  // A passing transcript alone doesn't prove the cited lines were displayed.
   // A sub-threshold withdrawal has no judge-verified counter-evidence.
   return unverified.every((id) => fixIds.includes(id) && !withdrawals.has(id)
-    && !review.unknownOriginalSourceIds?.includes(id)
-    && !resolutionCitations(review.findings.find((finding) => finding.id === id).resolution_reason).next().done)
+    && !review.unknownOriginalSourceIds?.includes(id) && review.result.displayedFixCitationIds?.includes(id))
     && policyIds.every((id) => verdict.validatedPolicyReclassifiedIds?.includes(id))
     && baselineIds.every((id) => verdict.validatedBaselineIds?.includes(id))
     && onlyLowFixScores(verdict, fixIds, unverified);
@@ -128,11 +125,11 @@ export class VerdictService {
       const { validatedCodeFixIds, validatedBaselineIds, sameHeadFixAgreement, ...verdict } = review.verdict;
       const inputs = settlementInputs(review);
       inputs.policyIds = inputs.policyIds.filter((id) => !settledPolicyIds?.includes(id));
-      // Carry grants no new agreement. Reuse an accepted fix only through the
-      // usual carry proof and while the same calibration and limit still apply.
+      // Carry grants no new agreement. Keep the original acceptance limit so a
+      // relaxation and later restoration of that limit don't lose the evidence.
       const agreement = verdict.decision === 'approve' && !verdict.reason
         && verdict.model === thresholds.calibratedModel
-        && verdict.thresholds?.priorResolvedMin === thresholds.priorResolvedMin ? sameHeadFixAgreement : undefined;
+        && thresholds.priorResolvedMin <= sameHeadFixAgreement?.priorResolvedMin ? sameHeadFixAgreement : undefined;
       const rescored = score(review, verdict, thresholds, inputs,
         { eligibleFixIds: validatedCodeFixIds ?? [], carry: true, agreedFixIds: agreement?.findingIds });
       if (validatedCodeFixIds?.some((id) => !rescored.validatedCodeFixIds?.includes(id))
