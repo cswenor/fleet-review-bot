@@ -438,12 +438,14 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   };
   const readLines = (target, lines) => entries.has(`${target}:${lines}`) ? [] : reads.flatMap(({ path, unpinned }) =>
     !unpinned && path.startsWith(`${target}:`) && readTarget(path) === target ? readRanges(path.slice(target.length)) : []);
-  const displayedLines = (target, lines) => {
+  const displayedLines = (target, lines, alias) => {
     const cited = readRanges(`:${lines}`);
     if (cited.length !== lines.split(',').length) return false;
     const shown = [];
     for (const { path, displayed, blankRawLine, rawSourceLines } of reads) {
-      if ((!displayed && blankRawLine === undefined) || readTarget(path) !== target) continue;
+      if (!displayed && blankRawLine === undefined) continue;
+      const source = readTarget(path);
+      if (source !== target && source !== alias) continue;
       // Raw reads to EOF can display a sentinel after the final LF.
       const limit = rawSourceLines ?? Infinity;
       if (displayed) {
@@ -452,7 +454,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
           if (first <= limit) shown.push(last <= limit ? range : [first, limit]);
         }
       } else if (blankRawLine <= limit) {
-        const suffix = path.slice(target.length);
+        const suffix = path.slice(source.length);
         const selector = /^:raw:([^:,]+)$|^:([^:,]+):raw$/u.exec(suffix);
         const part = selector?.[1] ?? selector?.[2];
         if (!part) continue;
@@ -535,13 +537,15 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
       if (!file || status !== 'resolved' || disposition || baselineIds.includes(id)) continue;
       const base = `review/base/${file}`;
       const citations = [...resolutionCitations(resolution_reason)];
-      // Agreement needs stronger evidence than the normal judge path: each
-      // cited range must have actually been displayed in a pinned source read.
-      if (citations.length && citations.every(({ path, lines }) => {
-        if (path.startsWith('review/') && !/^review\/(?:head|base)\//u.test(path)
-          && path !== `review/original/${id}.txt`) return false;
-        const target = !path.startsWith('review/') && !entries.has(path) ? `review/head/${path}` : path;
-        return displayedLines(target, lines);
+      // Agreement needs at least one full citation from pinned source reads.
+      if (citations.some(({ path, lines }) => {
+        if (path.startsWith('review/head/')) {
+          const relative = path.slice('review/head/'.length);
+          // A nested review path is exported source, never the outer patch/metadata.
+          return displayedLines(path, lines, relative.startsWith('review/') ? undefined : relative);
+        }
+        if (!path.startsWith('review/')) return displayedLines(path, lines, `review/head/${path}`);
+        return (path.startsWith('review/base/') || path === `review/original/${id}.txt`) && displayedLines(path, lines);
       })) displayedFixCitationIds.push(id);
       if (entries.has(base) && !entries.has(`${base}/`)
         && citations.some(({ path, lines }) => path === base && displayedLines(path, lines))) {
