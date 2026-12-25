@@ -1,7 +1,6 @@
 import { DEFAULT_REVIEW_MAX_TIME, validJob } from './runner.mjs';
 import { freshDowngradeDirectiveLine, freshDowngradeSeverities } from './review-policy.mjs';
 import { SIMPLICITY_BLOCKING_IMPACTS } from './prompt.mjs';
-import { policyRoot } from './workspace.mjs';
 
 const P0_DELTA_EXCEPTIONS = ['security', 'data-loss', 'outage'];
 
@@ -439,14 +438,12 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   };
   const readLines = (target, lines) => entries.has(`${target}:${lines}`) ? [] : reads.flatMap(({ path, unpinned }) =>
     !unpinned && path.startsWith(`${target}:`) && readTarget(path) === target ? readRanges(path.slice(target.length)) : []);
-  const displayedLines = (target, lines, alias) => {
+  const displayedLines = (target, lines) => {
     const cited = readRanges(`:${lines}`);
     if (cited.length !== lines.split(',').length) return false;
     const shown = [];
     for (const { path, displayed, blankRawLine, rawSourceLines } of reads) {
-      if (!displayed && blankRawLine === undefined) continue;
-      const source = readTarget(path);
-      if (source !== target && source !== alias) continue;
+      if ((!displayed && blankRawLine === undefined) || readTarget(path) !== target) continue;
       // Raw reads to EOF can display a sentinel after the final LF.
       const limit = rawSourceLines ?? Infinity;
       if (displayed) {
@@ -455,7 +452,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
           if (first <= limit) shown.push(last <= limit ? range : [first, limit]);
         }
       } else if (blankRawLine <= limit) {
-        const suffix = path.slice(source.length);
+        const suffix = path.slice(target.length);
         const selector = /^:raw:([^:,]+)$|^:([^:,]+):raw$/u.exec(suffix);
         const part = selector?.[1] ?? selector?.[2];
         if (!part) continue;
@@ -536,24 +533,21 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     for (const { id, status, disposition, resolution_reason } of effective.findings) {
       const file = paths.get(id);
       if (!file || status !== 'resolved' || disposition || baselineIds.includes(id)) continue;
-      const base = `review/base/${file}`;
-      const citations = [...resolutionCitations(resolution_reason)];
-      // Agreement needs at least one full citation from pinned source reads.
-      if (citations.some(({ path, lines }) => {
-        if (path.startsWith('review/head/')) {
-          const relative = path.slice('review/head/'.length);
-          // Root review metadata and trusted runtime policy are not PR-head source.
-          return displayedLines(path, lines, relative.startsWith('review/') || policyRoot(relative) ? undefined : relative);
+      // Only the exported PR-head blob can prove display for agreement.
+      for (const { path, lines } of resolutionCitations(resolution_reason)) {
+        const head = path.startsWith('review/head/') ? path : !path.startsWith('review/') ? `review/head/${path}` : null;
+        if (head && displayedLines(head, lines)) {
+          displayedFixCitationIds.push(id);
+          break;
         }
-        if (!path.startsWith('review/')) {
-          const headPath = `review/head/${path}`;
-          return policyRoot(path) ? displayedLines(headPath, lines) : displayedLines(path, lines, headPath);
+      }
+      const target = `review/base/${file}`;
+      if (!entries.has(target) || entries.has(`${target}/`)) continue;
+      for (const { path, lines } of resolutionCitations(resolution_reason)) {
+        if (path === target && displayedLines(path, lines)) {
+          baseDeletionCandidates.push([id, file]);
+          break;
         }
-        return (path.startsWith('review/base/') || path === `review/original/${id}.txt`) && displayedLines(path, lines);
-      })) displayedFixCitationIds.push(id);
-      if (entries.has(base) && !entries.has(`${base}/`)
-        && citations.some(({ path, lines }) => path === base && displayedLines(path, lines))) {
-        baseDeletionCandidates.push([id, file]);
       }
     }
   }

@@ -72,31 +72,34 @@ test('fix agreement proof credits only cited lines shown in pinned source', () =
   }
 });
 
-test('trusted runner config cannot prove display of a cited PR-head config', () => {
-  const path = '.omp/config.yml', headPath = `review/head/${path}`;
-  const prior = { id: 'F1', severity: 'blocking', status: 'still_open', file: path, line: 2,
-    title: 'Missing setting', scenario: 'Project configuration lacks the setting', category: 'correctness' };
-  const classifyConfig = (citation, source) => {
+test('other copies of a file and file deletions cannot supply agreement proof', () => {
+  for (const [file, side, deleted] of [
+    ['src/example.mjs', 'base', false],
+    ['src/example.mjs', 'base', true],
+    ['src/example.mjs', 'root', false],
+    ['.omp/config.yml', 'root', false],
+  ]) {
+    const head = `review/head/${file}`, base = `review/base/${file}`;
+    const source = side === 'root' ? file : base;
+    const resolution_reason = side === 'root' ? `Fix at ${head}:2`
+      : deleted ? `Deleted file; see ${base}:2` : `Before at ${base}:2, fixed at ${head}:2`;
+    const prior = { id: 'F1', severity: 'blocking', status: 'still_open', file, line: 2,
+      title: 'Missing guard', scenario: 'Bad input passes', category: 'correctness' };
     const session = parseSession(rewriteFixture((entries) => {
       entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args.path = `${source}:1-3`;
       const read = entries.find((entry) => entry.message?.toolCallId === 'read-1').message;
-      read.content = [{ type: 'text', text: source === path ? 'Main configuration' : 'Different PR-head configuration' }];
+      read.content = [{ type: 'text', text: 'Different bytes than the PR-head blob' }];
       read.details = { totalLines: 3, displayContent: { lineNumbers: [1, 2, 3] } };
-    }, { result: { ...report, findings: [{ ...prior, status: 'resolved', resolution_reason: `Setting verified at ${citation}:2` }] } }));
-    const inspection = { priorFindings: [prior], inspectionTargets: { [path]: [headPath] },
-      exportedEntries: ['review/diff.patch', path, headPath] };
-    // Use a separate genuine changed-file read to satisfy ordinary inspection
-    // without proving that the reviewer read the proposed config bytes.
-    inspection.inspectionTargets['src/example.mjs'] = ['src/example.mjs'];
-    inspection.exportedEntries.push('src/example.mjs');
-    session.toolReads.push({ toolName: 'read', path: 'src/example.mjs:1' });
-    return classify(session, inspection);
-  };
-  for (const citation of [headPath, path]) {
-    const wrongSource = classifyConfig(citation, path);
-    assert.equal(wrongSource.pass, true);
-    assert.equal(wrongSource.displayedFixCitationIds, undefined, citation);
-    assert.deepEqual(classifyConfig(citation, headPath).displayedFixCitationIds, ['F1']);
+    }, { result: { ...report, findings: [{ ...prior, status: 'resolved', resolution_reason }] } }));
+    const inspection = inspectionFixture(['src/other.mjs']);
+    const copies = deleted ? [base] : [file, base, head];
+    inspection.inspectionTargets[file] = copies;
+    inspection.exportedEntries.push(...copies);
+    session.toolReads.push({ toolName: 'read', path: 'src/other.mjs:1' });
+    const result = classify(session, { ...inspection, priorFindings: [prior] });
+    assert.equal(result.pass, true, resolution_reason);
+    assert.equal(result.displayedFixCitationIds, undefined, resolution_reason);
+    if (side === 'base') assert.deepEqual(result.baseDeletionCandidates, [['F1', file]]);
   }
 });
 
