@@ -1,6 +1,7 @@
-import { buildVerdictRequest, callJev, scoreVerdict } from './verdict.mjs';
+import { buildVerdictRequest, callJev, onlyLowFixScores, scoreVerdict } from './verdict.mjs';
 import { sanitize } from './evidence.mjs';
 import { substantivePolicy } from './review-policy.mjs';
+import { resolutionCitations } from './transcript.mjs';
 
 function settlementInputs(review) {
   const closed = new Set(review.findings.filter(({ closure }) => closure).map(({ id }) => id));
@@ -15,9 +16,25 @@ function settlementInputs(review) {
   return { priors, fixIds, policyIds, baselineIds, withdrawals };
 }
 
-function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines, carry }) {
+export function canAgreeOnFixes(review, unverified = []) {
+  if (!review.result?.pass || review.carried_forward_from || !unverified.length || !review.verdict
+    || review.findings.some(({ severity, status }) => severity === 'blocking' && status !== 'resolved')) return false;
+  const { fixIds, policyIds, baselineIds, withdrawals } = settlementInputs(review);
+  const { verdict } = review;
+  // A passing transcript validated the citation against the workspace. Require
+  // a citation in the saved disposition too; do not infer one from a judge score.
+  // A sub-threshold withdrawal has no judge-verified counter-evidence.
+  return unverified.every((id) => fixIds.includes(id) && !withdrawals.has(id)
+    && !review.unknownOriginalSourceIds?.includes(id)
+    && !resolutionCitations(review.findings.find((finding) => finding.id === id).resolution_reason).next().done)
+    && policyIds.every((id) => verdict.validatedPolicyReclassifiedIds?.includes(id))
+    && baselineIds.every((id) => verdict.validatedBaselineIds?.includes(id))
+    && onlyLowFixScores(verdict, fixIds, unverified);
+}
+
+function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines, carry, agreedFixIds }) {
   return scoreVerdict({ answers: response.answers, thresholds, model: response.model, structuredFindings: review.findings,
-    fixIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines,
+    fixIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines, agreedFixIds,
     freshPolicyReclassifiedIds: carry ? undefined : review.result.freshPolicyReclassifiedIds?.filter((id) => policyIds.includes(id)),
     freshPolicyFallbackIds: carry ? undefined : review.result.freshPolicyFallbackIds?.filter((id) => policyIds.includes(id)) });
 }
@@ -108,16 +125,22 @@ export class VerdictService {
     const settlements = settledPolicyIds?.length ? { validatedPolicyReclassifiedIds: settledPolicyIds } : {};
     try {
       const thresholds = await this.mirror.thresholds(review.carry.main_sha);
-      const { validatedCodeFixIds, validatedBaselineIds, ...verdict } = review.verdict;
+      const { validatedCodeFixIds, validatedBaselineIds, sameHeadFixAgreement, ...verdict } = review.verdict;
       const inputs = settlementInputs(review);
       inputs.policyIds = inputs.policyIds.filter((id) => !settledPolicyIds?.includes(id));
+      // Carry grants no new agreement. Reuse an accepted fix only through the
+      // usual carry proof and while the same calibration and limit still apply.
+      const agreement = verdict.decision === 'approve' && !verdict.reason
+        && verdict.model === thresholds.calibratedModel
+        && verdict.thresholds?.priorResolvedMin === thresholds.priorResolvedMin ? sameHeadFixAgreement : undefined;
       const rescored = score(review, verdict, thresholds, inputs,
-        { eligibleFixIds: validatedCodeFixIds ?? [], carry: true });
+        { eligibleFixIds: validatedCodeFixIds ?? [], carry: true, agreedFixIds: agreement?.findingIds });
       if (validatedCodeFixIds?.some((id) => !rescored.validatedCodeFixIds?.includes(id))
         || validatedBaselineIds?.length) {
         rescored.decision = 'ambiguous';
       }
-      return { ...verdict, thresholds, ...rescored, ...settlements };
+      return { ...verdict, thresholds, ...rescored, ...settlements,
+        ...(agreement && rescored.decision === 'approve' && { sameHeadFixAgreement: agreement }) };
     } catch {
       return { decision: 'ambiguous', reason: 'verdict_unavailable', request_ids: [], ...settlements };
     }

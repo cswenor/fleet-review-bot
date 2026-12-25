@@ -34,6 +34,7 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
   const findings = findingsForPublication(review);
   const reads = evidence.toolReads ?? [];
   const fallback = (evidence.modelChanges ?? []).filter((change) => change.role === 'fallback');
+  const agreement = review.verdict?.sameHeadFixAgreement;
   const fields = [
     ['repo', review.repo], ['pr', review.pr], ['base_sha', review.base_sha], ['head_sha', review.head_sha],
     ['commit_set', review.commits ?? []], ['ci_run', review.ci ?? 'none'], ['policy.revision', policy.revision],
@@ -98,6 +99,7 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
             ? `Project Main: triage the new P0 on this exact head (${review.head_sha}).\n\n` : '\n') : '')
       + fields.map(([key, value]) => `${key}: ${clean(value)}`).join('\n')
       + (review.carried_forward_from ? `\ncarried_forward_from ${review.carried_forward_from}` : '')
+      + (agreement ? `\n${agreement.findingIds.join(', ')} accepted by two reviews of ${agreement.headSha} (earlier review record ${agreement.priorReviewId}). The fix scores did not meet the threshold.` : '')
       + (review.waitingForHuman ? `\nverdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})`
         : review.result?.pass && review.verdict?.decision === 'ambiguous' && !review.verdict.reason
           ? '\nverdict: ambiguous; eligible for automatic re-review. No override requested at this stage. If no new codex-review starts, comment /rereview.'
