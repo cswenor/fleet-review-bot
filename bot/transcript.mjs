@@ -1,6 +1,7 @@
 import { DEFAULT_REVIEW_MAX_TIME, validJob } from './runner.mjs';
 import { freshDowngradeDirectiveLine, freshDowngradeSeverities } from './review-policy.mjs';
 import { SIMPLICITY_BLOCKING_IMPACTS } from './prompt.mjs';
+import { policyRoot } from './workspace.mjs';
 
 const P0_DELTA_EXCEPTIONS = ['security', 'data-loss', 'outage'];
 
@@ -541,10 +542,13 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
       if (citations.some(({ path, lines }) => {
         if (path.startsWith('review/head/')) {
           const relative = path.slice('review/head/'.length);
-          // A nested review path is exported source, never the outer patch/metadata.
-          return displayedLines(path, lines, relative.startsWith('review/') ? undefined : relative);
+          // Root review metadata and trusted runtime policy are not PR-head source.
+          return displayedLines(path, lines, relative.startsWith('review/') || policyRoot(relative) ? undefined : relative);
         }
-        if (!path.startsWith('review/')) return displayedLines(path, lines, `review/head/${path}`);
+        if (!path.startsWith('review/')) {
+          const headPath = `review/head/${path}`;
+          return policyRoot(path) ? displayedLines(headPath, lines) : displayedLines(path, lines, headPath);
+        }
         return (path.startsWith('review/base/') || path === `review/original/${id}.txt`) && displayedLines(path, lines);
       })) displayedFixCitationIds.push(id);
       if (entries.has(base) && !entries.has(`${base}/`)
