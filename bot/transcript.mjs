@@ -526,13 +526,21 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const pass = reasons.length === 0;
   const effective = pass && effectiveReport(session.json, patch === 'review/delta.patch' ? inspectionTargets : null,
     calibrateNewFindings, priorAdvisories, withdrawals, verifyPriorOnly);
-  const baseDeletionCandidates = [];
+  const baseDeletionCandidates = [], displayedFixCitationIds = [];
   if (effective && priorFindings.length) {
     const paths = new Map(priorFindings.filter(({ severity }) => severity === 'blocking')
       .map(({ id, file }) => [id, file]));
     for (const { id, status, disposition, resolution_reason } of effective.findings) {
       const file = paths.get(id);
       if (!file || status !== 'resolved' || disposition || baselineIds.includes(id)) continue;
+      // Only the exported PR-head blob can prove display for agreement.
+      for (const { path, lines } of resolutionCitations(resolution_reason)) {
+        const head = path.startsWith('review/head/') ? path : !path.startsWith('review/') ? `review/head/${path}` : null;
+        if (head && displayedLines(head, lines)) {
+          displayedFixCitationIds.push(id);
+          break;
+        }
+      }
       const target = `review/base/${file}`;
       if (!entries.has(target) || entries.has(`${target}/`)) continue;
       for (const { path, lines } of resolutionCitations(resolution_reason)) {
@@ -546,6 +554,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   return { pass, reasons, evidence: { ...session, stdout, stderr, maxTimeExpired },
     ...effective,
     ...(baseDeletionCandidates.length > 0 && { baseDeletionCandidates }),
+    ...(displayedFixCitationIds.length > 0 && { displayedFixCitationIds }),
     ...(pass && policyReclassifiedIds.length > 0 && { policyReclassifiedIds }),
     ...(pass && freshPolicyReclassifiedIds.length > 0 && { freshPolicyReclassifiedIds }),
     ...(pass && freshPolicyFallbackIds.length > 0 && { freshPolicyFallbackIds }),

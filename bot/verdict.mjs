@@ -102,19 +102,33 @@ export async function callJev({ gatewayUrl, token, body, fetchImpl = fetch }) {
   }
 }
 
+const probability = (value) => Number.isFinite(value) && value >= 0 && value <= 1;
+
+function scoredAnswers(answers) {
+  const severe = answers?.most_severe?.probabilities;
+  return probability(answers?.blocking_defect?.noul) && severe
+    && ['blocking', 'non_blocking', 'none'].every((key) => probability(severe[key]));
+}
+
+export function onlyLowFixScores({ model, answers, thresholds, decision, reason, validatedCodeFixIds }, fixIds, lowIds) {
+  if (decision !== 'ambiguous' || reason || !thresholds?.calibratedModel || model !== thresholds.calibratedModel
+    || !scoredAnswers(answers) || !Array.isArray(validatedCodeFixIds) || !lowIds.length) return false;
+  const minimum = thresholds.priorResolvedMin;
+  return probability(minimum) && fixIds.length === validatedCodeFixIds.length + lowIds.length
+    && fixIds.every((id) => {
+      const value = answers[fixQuestion(id)]?.noul;
+      return probability(value) && (value < minimum ? lowIds.includes(id) : validatedCodeFixIds.includes(id));
+    });
+}
+
 export function scoreVerdict({ model, answers, thresholds, structuredFindings, fixIds = [], eligibleFixIds = fixIds,
   policyIds = [], policyEvidenceIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [],
-  baselineIds = [], baselineEvidenceIds = [] }) {
+  baselineIds = [], baselineEvidenceIds = [], agreedFixIds = [] }) {
   // The requested pin must still match the provider's returned calibration ID.
   // Provider misrouting never grants approval authority.
   const ambiguous = { decision: 'ambiguous' };
   if (thresholds.calibratedModel && model !== thresholds.calibratedModel) return ambiguous;
-  const blocking = answers?.blocking_defect?.noul;
-  const severe = answers?.most_severe?.probabilities;
-  const probability = (value) => Number.isFinite(value) && value >= 0 && value <= 1;
-  if (!probability(blocking) || !severe || !['blocking', 'non_blocking', 'none'].every((key) => probability(severe[key]))) {
-    return ambiguous;
-  }
+  if (!scoredAnswers(answers)) return ambiguous;
   const validates = (question, minimum = thresholds.priorResolvedMin) => {
     const value = answers?.[question]?.noul;
     return probability(value) && value >= minimum;
@@ -122,7 +136,8 @@ export function scoreVerdict({ model, answers, thresholds, structuredFindings, f
   const legacyValidated = (id) => policyEvidenceIds.includes(id) && validates(policyQuestion(id));
   const temporaryPolicyIds = freshPolicyFallbackIds.filter((id) => !legacyValidated(id));
   const evidence = {
-    validatedCodeFixIds: fixIds.filter((id) => eligibleFixIds.includes(id) && validates(fixQuestion(id))),
+    validatedCodeFixIds: fixIds.filter((id) => eligibleFixIds.includes(id)
+      && (validates(fixQuestion(id)) || (agreedFixIds.includes(id) && probability(answers[fixQuestion(id)]?.noul)))),
     ...(policyIds.length && { validatedPolicyReclassifiedIds: policyIds.filter((id) =>
       freshPolicyReclassifiedIds.includes(id) || temporaryPolicyIds.includes(id) || legacyValidated(id)) }),
     ...(temporaryPolicyIds.length && { temporaryPolicyIds }),

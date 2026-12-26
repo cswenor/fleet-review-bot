@@ -5,6 +5,7 @@ import { buildCheckOutput } from './evidence.mjs';
 import { VerdictService } from './verdict-service.mjs';
 import { Store } from './store.mjs';
 import { callJev, findingsForPublication } from './verdict.mjs';
+import { Publisher } from './publish.mjs';
 import { loadThresholds } from './mirror.mjs';
 const sha = 'a'.repeat(40), revision = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
@@ -71,6 +72,149 @@ test('carried verdict is re-scored against current trusted thresholds without a 
   assert.equal(receipt.decision, 'ambiguous'); assert.equal(receipt.thresholds.source, 'main@' + revision);
   assert.equal(f.calls.length, 1);
 });
+function agreementFixture(t, { count = 1 } = {}) {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const { service } = fixture();
+  const begin = (head_sha, ambiguousRereviews) => {
+    const row = store.enqueue({ pr: 1, base_ref: 'main', head_sha, due: 0,
+      reason: ambiguousRereviews ? 'ambiguous_rereview' : 'synchronize', ambiguousRereviews }, 1);
+    return store.update(row.id, { base_sha: revision, status: 'running', check_run_id: row.id });
+  };
+  const publish = async ({ head = sha, attempt = 0, model = thresholds.calibratedModel, scores = {},
+    mutate, judgeError, verdictOverride, answersOverride } = {}) => {
+    const previous = store.latest(1), row = begin(head, attempt);
+    const priorFindings = store.findings(1, true);
+    const priorFindingIds = priorFindings.map(({ id }) => id);
+    const review = { pr: 1, head_sha: head, base_sha: revision,
+      result: { pass: true, displayedFixCitationIds: priorFindingIds }, policy: { revision },
+      prTitle: 'Change', reportText: 'Fix verified.', replies: [], priorFindings, priorFindingIds,
+      prior_review: previous && { check_run_id: previous.check_run_id, head_sha: previous.head_sha },
+      findings: priorFindings.map((finding) => ({ ...finding, status: 'resolved', resolution_reason: 'Added a guard at src/example.mjs:4' })) };
+    mutate?.(review);
+    store.publicationIntent(row, review);
+    service.judgeImpl = async () => {
+      if (judgeError) throw new Error('Judge unavailable');
+      const fixes = Object.fromEntries(priorFindings.map(({ id }) => [`prior_resolved_${id}`, { noul: scores[id] ?? 0.79 }]));
+      return { model, answers: answersOverride === null ? null : { ...answers, ...fixes, ...answersOverride },
+        requestId: `judge-${row.id}` };
+    };
+    review.verdict = await service.evaluate(review);
+    Object.assign(review.verdict ?? {}, verdictOverride);
+    store.recordVerdict(row, review);
+    const writes = [];
+    const github = { repo: 'example-org/example-project', paginate: async () => [], request: async (method, path, body) => {
+      writes.push({ method, path, body });
+      return { id: 20 };
+    } };
+    const publisher = new Publisher({ github, store, now: () => 0 });
+    const conclusion = await publisher.completed(row, review, '');
+    review.publication_state = 'completed';
+    store.completePublication(row, review, conclusion, 2);
+    return { row, review, conclusion, writes };
+  };
+  return publish({ head: 'c'.repeat(40), mutate: (review) => {
+    review.findings = Array.from({ length: count }, (_, index) => ({ severity: 'blocking', status: 'new',
+      file: 'src/example.mjs', line: index + 1, title: `Fixture blocker ${index + 1}`, scenario: 'Guard missing' }));
+  } }).then(() => ({ store, service, publish }));
+}
+
+test('automatic exact-head re-review settles only corroborated low fixes and publishes why', async (t) => {
+  const { store, service, publish } = await agreementFixture(t, { count: 2 });
+  const first = await publish();
+  const previous = store.review(first.row.id);
+  assert.equal(first.review.verdict.decision, 'ambiguous');
+  assert.equal(first.review.waitingForHuman, false);
+  assert.deepEqual(store.findings(1, true).map(({ id }) => id), ['F1', 'F2']);
+
+  const second = await publish({ attempt: 1, scores: { F2: 0.90 } });
+  assert.equal(second.conclusion, 'success');
+  assert.equal(second.review.waitingForHuman, false);
+  assert.deepEqual(store.findings(1, true), []);
+  assert.equal(store.review(first.row.id).result_json, previous.result_json);
+  const completed = JSON.parse(store.review(second.row.id).result_json);
+  const agreement = { findingIds: ['F1'], priorReviewId: first.row.id, headSha: sha, priorResolvedMin: 0.8 };
+  assert.deepEqual(completed.verdict.sameHeadFixAgreement, agreement);
+  assert.equal(completed.verdict.answers.prior_resolved_F1.noul, 0.79);
+  assert.deepEqual(findingsForPublication(completed).map(({ status }) => status), ['resolved', 'resolved']);
+  const githubReview = second.writes.find(({ method, path }) => method === 'POST' && path.endsWith('/reviews'));
+  assert.match(githubReview.body.body, /F1 accepted by two reviews of .*The original fix scores did not meet the 0\.8 threshold\./u);
+  assert.doesNotMatch(githubReview.body.body, /waiting for a human/u);
+
+  completed.carry = { main_sha: sha };
+  completed.carried_forward_from = sha;
+  completed.head_sha = 'd'.repeat(40);
+  const carried = await service.carry(completed);
+  assert.equal(carried.decision, 'approve');
+  assert.deepEqual(carried.sameHeadFixAgreement, agreement);
+  assert.equal(carried.answers.prior_resolved_F1.noul, 0.79);
+  service.mirror.thresholds = async () => ({ ...thresholds, priorResolvedMin: 0.795 });
+  const relaxed = await service.carry(completed);
+  assert.equal(relaxed.decision, 'approve');
+  assert.deepEqual(relaxed.sameHeadFixAgreement, agreement);
+  completed.verdict = relaxed;
+  service.mirror.thresholds = async () => thresholds;
+  assert.equal((await service.carry(completed)).decision, 'approve');
+  service.mirror.thresholds = async () => ({ ...thresholds, priorResolvedMin: 0.85 });
+  const changedThreshold = await service.carry(completed);
+  assert.equal(changedThreshold.decision, 'ambiguous');
+  assert.equal(changedThreshold.sameHeadFixAgreement, undefined);
+});
+
+test('other review decisions and missing evidence never become agreement approvals', async (t) => {
+  const modelMismatch = { model: 'uncalibrated' };
+  const missingFix = { answersOverride: { prior_resolved_F1: undefined } };
+  const invalidFix = { answersOverride: { prior_resolved_F1: { noul: -0.01 } } };
+  const noCitation = { mutate: ({ findings, result }) => {
+    findings[0].resolution_reason = 'Fixed';
+    delete result.displayedFixCitationIds;
+  } };
+  const unreadCitation = { mutate: ({ result }) => { delete result.displayedFixCitationIds; } };
+  const withdrawal = { mutate: ({ findings }) => { findings[0].disposition = 'withdrawn'; } };
+  const unknownSource = { mutate: (review) => { review.unknownOriginalSourceIds = ['F1']; } };
+  const stillOpen = { mutate: ({ findings }) => { findings[0].status = 'still_open'; } };
+  const outage = { judgeError: true };
+  for (const [label, first, second, decision = 'ambiguous'] of [
+    ['different head', { head: 'e'.repeat(40) }, {}],
+    ['different earlier decision', { verdictOverride: { decision: 'block' } }, {}],
+    ['no automatic second review', {}, { attempt: 0 }],
+    ['wrong predecessor', {}, { mutate: (review) => { review.prior_review.check_run_id = 999; } }],
+    ['first still open', stillOpen, {}],
+    ['second still open', {}, stillOpen, 'block'],
+    ['first missing citation', noCitation, {}],
+    ['second missing citation', {}, noCitation],
+    ['first lacking displayed citation proof', unreadCitation, {}],
+    ['second lacking displayed citation proof', {}, unreadCitation],
+    ['first withdrawal', withdrawal, {}],
+    ['second withdrawal', {}, withdrawal],
+    ['first unknown source', unknownSource, {}],
+    ['second unknown source', {}, unknownSource],
+    ['first wrong model', modelMismatch, {}],
+    ['second wrong model', {}, modelMismatch],
+    ['first missing fix score', missingFix, {}],
+    ['second missing fix score', {}, missingFix],
+    ['first malformed fix score', invalidFix, {}],
+    ['second malformed fix score', {}, invalidFix],
+    ['first unavailable', outage, {}],
+    ['second unavailable', {}, outage],
+    ['malformed general answer', {}, { answersOverride: { blocking_defect: { noul: '0.1' } } }],
+    ['missing judge answer', {}, { answersOverride: null }],
+    ['another blocker', {}, { mutate: ({ findings }) => findings.push({ ...findings[0],
+      id: null, status: 'new', title: 'Unrelated fixture regression' }) }, 'block'],
+  ]) {
+    await t.test(label, async (t) => {
+      const { publish, store } = await agreementFixture(t);
+      await publish(first);
+      const { review, conclusion } = await publish({ attempt: 1, ...second });
+      assert.notEqual(conclusion, 'success');
+      assert.equal(review.verdict.decision, decision);
+      assert.equal(review.verdict.sameHeadFixAgreement, undefined);
+      assert.equal(review.waitingForHuman, decision === 'ambiguous' && !second.judgeError && second.attempt !== 0);
+      assert.ok(store.findings(1, true).length > 0);
+    });
+  }
+});
+
 test('thresholds load only the exact main revision', async () => {
   const calls = [];
   const result = await loadThresholds({ git: async (...args) => {

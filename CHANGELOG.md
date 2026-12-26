@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- When two reviews of the same commit agree that a prior blocker was fixed and cite the fix, the bot can approve instead of asking for a human if the fix score is the only thing holding it back. The review notes which fixes were accepted by agreement, not by score (Fleet TASK-653).
+
 ## 0.2.43
 
 - An initial ambiguous verdict now explains that it is eligible for automatic re-review and that no override is requested yet. If no new `codex-review` starts, comment `/rereview`. Verdicts that require a human after re-review keep their existing override instructions (Fleet TASK-657).

@@ -40,6 +40,69 @@ const classify = (session, extra = {}) => classifyRun({ session, stdout: '', exi
   signal: null, headSha: sha, calibrateNewFindings: true, ...inspectionFixture(['src/example.mjs']), ...extra });
 const nativeCodexPayload = (part) => ({ type: 'openaiResponsesHistory', provider: 'openai-codex', dt: true,
   items: [{ type: 'message', role: 'assistant', status: 'completed', content: [part] }] });
+test('fix agreement proof credits only cited lines shown in pinned source', () => {
+  const prior = { id: 'F1', severity: 'blocking', status: 'still_open', file: 'src/example.mjs',
+    line: 4, title: 'Missing guard', scenario: 'Bad input passes', category: 'correctness' };
+  const classifyFix = (resolution_reason) => {
+    const session = parseSession(rewriteFixture((entries) => {
+      for (const id of ['read-0', 'read-1']) {
+        entries.find((entry) => entry.message?.toolCallId === id).message.details = {
+          totalLines: 5, displayContent: { lineNumbers: [1, 2, 3, 4, 5] },
+        };
+      }
+    }, { result: { ...report, findings: [{ ...prior, status: 'resolved', resolution_reason }] } }));
+    return classify(session, { priorFindings: [prior] });
+  };
+  for (const rationale of [
+    'Added guard at review/head/src/example.mjs:4-5',
+    'Added guard at src/example.mjs:4-5',
+    'Added guard at src/example.mjs:4 and another reference at src/example.mjs:6',
+  ]) {
+    assert.deepEqual(classifyFix(rationale).displayedFixCitationIds, ['F1'], rationale);
+  }
+  for (const rationale of [
+    'Added guard at review/head/src/example.mjs:6',
+    'Added guard at review/head/src/example.mjs:4-6',
+    'Added guard at review/base/src/example.mjs:4',
+    'Added guard at review/diff.patch:1',
+  ]) {
+    const result = classifyFix(rationale);
+    assert.equal(result.pass, true, 'normal review admission remains unchanged');
+    assert.equal(result.displayedFixCitationIds, undefined, rationale);
+  }
+});
+
+test('other copies of a file and file deletions cannot supply agreement proof', () => {
+  for (const [file, side, deleted] of [
+    ['src/example.mjs', 'base', false],
+    ['src/example.mjs', 'base', true],
+    ['src/example.mjs', 'root', false],
+    ['.omp/config.yml', 'root', false],
+  ]) {
+    const head = `review/head/${file}`, base = `review/base/${file}`;
+    const source = side === 'root' ? file : base;
+    const resolution_reason = side === 'root' ? `Fix at ${head}:2`
+      : deleted ? `Deleted file; see ${base}:2` : `Before at ${base}:2, fixed at ${head}:2`;
+    const prior = { id: 'F1', severity: 'blocking', status: 'still_open', file, line: 2,
+      title: 'Missing guard', scenario: 'Bad input passes', category: 'correctness' };
+    const session = parseSession(rewriteFixture((entries) => {
+      entries.find((entry) => entry.data?.toolCallId === 'read-1').data.args.path = `${source}:1-3`;
+      const read = entries.find((entry) => entry.message?.toolCallId === 'read-1').message;
+      read.content = [{ type: 'text', text: 'Different bytes than the PR-head blob' }];
+      read.details = { totalLines: 3, displayContent: { lineNumbers: [1, 2, 3] } };
+    }, { result: { ...report, findings: [{ ...prior, status: 'resolved', resolution_reason }] } }));
+    const inspection = inspectionFixture(['src/other.mjs']);
+    const copies = deleted ? [base] : [file, base, head];
+    inspection.inspectionTargets[file] = copies;
+    inspection.exportedEntries.push(...copies);
+    session.toolReads.push({ toolName: 'read', path: 'src/other.mjs:1' });
+    const result = classify(session, { ...inspection, priorFindings: [prior] });
+    assert.equal(result.pass, true, resolution_reason);
+    assert.equal(result.displayedFixCitationIds, undefined, resolution_reason);
+    if (side === 'base') assert.deepEqual(result.baseDeletionCandidates, [['F1', file]]);
+  }
+});
+
 test('normal and fallback receipts derive served model from successful assistant usage', () => {
   for (const fallback of [false, true]) {
     const session = parseSession(fixture({ fallback }));

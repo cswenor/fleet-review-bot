@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { routeEvent } from './webhook.mjs';
 import { REVIEW_APP_ID } from './identity.mjs';
 import { rollbackRemovedPaths } from './carry-forward.mjs';
+import { canAgreeOnFixes } from './verdict-service.mjs';
 
 const MAX_LEGACY_ROLLBACK_RECEIPTS = 100;
 
@@ -461,6 +462,26 @@ export class Store {
     }
     return { accepted, unverified, blockers };
   }
+  #sameHeadFixAgreement(row, review, { accepted, unverified, blockers }) {
+    if (row.ambiguous_rereviews !== 1 || review.waitingForHuman || !canAgreeOnFixes(review, unverified)) return;
+    const covered = new Set(unverified);
+    for (const { id } of accepted) covered.add(id);
+    for (const { id, closure } of review.findings) {
+      if (closure || (review.result.freshPolicyReclassifiedIds?.includes(id)
+        && review.verdict.validatedPolicyReclassifiedIds?.includes(id))) covered.add(id);
+    }
+    for (const id of blockers.keys()) if (!covered.has(id)) return;
+    const previous = this.latest(row.pr);
+    if (!previous?.result_json || previous.id >= row.id || previous.head_sha !== row.head_sha
+      || previous.ambiguous_rereviews !== 0 || !previous.check_run_id
+      || review.prior_review?.check_run_id !== previous.check_run_id) return;
+    const prior = JSON.parse(previous.result_json);
+    if (prior.publication_state !== 'completed' || !canAgreeOnFixes(prior, prior.unverifiedResolvedIds)
+      || prior.verdict.model !== review.verdict.model
+      || !unverified.every((id) => prior.unverifiedResolvedIds.includes(id))) return;
+    return { findingIds: unverified, priorReviewId: previous.id, headSha: row.head_sha,
+      priorResolvedMin: review.verdict.thresholds.priorResolvedMin };
+  }
   recordVerdict(row, review) {
     const current = this.#publishingReview(row);
     if (review.verdict?.temporaryPolicyIds?.length) {
@@ -469,7 +490,8 @@ export class Store {
       ])];
     }
     if (!review.carried_forward_from) {
-      const { accepted, unverified } = this.#priorSettlements(review, row.pr);
+      const settlements = this.#priorSettlements(review, row.pr);
+      const { accepted, unverified } = settlements;
       const policyIds = review.verdict?.validatedPolicyReclassifiedIds;
       const baselineIds = review.verdict?.validatedBaselineIds;
       const settled = policyIds?.length || baselineIds?.length ? new Set(accepted.map(({ id }) => id)) : null;
@@ -488,10 +510,16 @@ export class Store {
           review.baseline_origin_rejected_ids = [...new Set([...review.baseline_origin_rejected_ids ?? [], ...rejected])];
         }
       }
-      if (unverified.length) review.unverifiedResolvedIds = unverified;
+      const agreement = this.#sameHeadFixAgreement(current, review, settlements);
+      if (agreement) {
+        review.verdict.decision = 'approve';
+        review.verdict.sameHeadFixAgreement = agreement;
+        review.verdict.validatedCodeFixIds = [...review.verdict.validatedCodeFixIds, ...unverified];
+      }
+      if (!agreement && unverified.length) review.unverifiedResolvedIds = unverified;
       else delete review.unverifiedResolvedIds;
       // Approval consumes the durable verdict, not the failed review check.
-      if (review.verdict?.decision === 'approve' && unverified.some((id) => review.unknownOriginalSourceIds?.includes(id)
+      if (!agreement && review.verdict?.decision === 'approve' && unverified.some((id) => review.unknownOriginalSourceIds?.includes(id)
         || review.findings.some((finding) => finding.id === id && finding.disposition === 'withdrawn'))) {
         review.verdict.decision = 'block';
       }

@@ -74,7 +74,9 @@ records from earlier releases.
 For analysis, use only completed neutral records from the dedicated App that
 match an enrolled `(PR, head SHA)` pair. HEAD SHA alone does not establish
 cohort membership. For each pair, use the latest completion, breaking ties by
-check ID. `ambiguous` means a scored judgment. An outage or unusable judge
+check ID. Same-head fix agreement is measured as it would be in a live verdict:
+accepted fixes count as settled.
+`ambiguous` means a scored judgment. An outage or unusable judge
 response uses `unavailable`, with `reason` set to `verdict_unavailable` or
 `judge_receipt_unscored` respectively.
 
