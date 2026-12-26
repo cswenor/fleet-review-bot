@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.44
 
 - When two reviews of the same commit agree that a prior blocker was fixed and cite the fix, the bot can approve instead of asking for a human if the fix score is the only thing holding it back. The review notes which fixes were accepted by agreement, not by score (Fleet TASK-653).
 
