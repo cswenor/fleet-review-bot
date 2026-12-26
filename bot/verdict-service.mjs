@@ -36,26 +36,27 @@ function addedPolicyLines(diff, directiveLine) {
 
 function citesOnlyAddedPolicyLines(reason, added) {
   if (!added?.size || typeof reason !== 'string') return false;
-  // Scan policy tokens before validating selectors. A citation parser that only
-  // returns valid ranges would silently drop a malformed second citation.
-  const citations = /(?<![\w./-])(?:(?:\.\/)+|\/work\/repo\/)?\.github\/review-policy\.md([:#])([^\s`();]*)/gu;
-  const continuedSelector = /[\s`]*(?:[\p{Dash_Punctuation}+,−…&]|\.\.|through\b|to\b|and\b)[\s`]*L?\d/uy;
-  let cited = false;
-  for (const citation of reason.matchAll(citations)) {
-    const [, separator, selector] = citation;
-    // Do not mistake the leading line of a spaced range or list for a single line.
-    continuedSelector.lastIndex = citation.index + citation[0].length;
-    if (separator !== ':' || continuedSelector.test(reason)) return false;
-    cited = true;
-    for (const range of selector.replace(/\.$/u, '').split(',')) {
-      const match = /^([1-9]\d*)(?:-([1-9]\d*))?$/u.exec(range);
-      if (!match) return false;
-      const first = Number(match[1]), last = Number(match[2] ?? match[1]);
-      if (!Number.isSafeInteger(last) || last < first || last - first >= added.size) return false;
-      for (let line = first; line <= last; line++) if (!added.has(line)) return false;
+  const citations = /(^|[\s`(])([^\s`():;,]+):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu;
+  let cited = false, allAdded = true;
+  const remainder = reason.replace(citations, (token, prefix, rawPath, selector) => {
+    const path = rawPath.replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
+    const policy = path === POLICY_PATH;
+    // Keep references to alternate policy paths, and line:N used as prose.
+    if (!policy && (path.includes(POLICY_PATH) || path === 'review-policy.md' || /^lines?$/iu.test(path))) return token;
+    for (const range of selector.split(',')) {
+      const [first, last = first] = range.split('-').map(Number);
+      if (!Number.isSafeInteger(last) || last < first) return token;
+      if (!policy) continue;
+      if (last - first >= added.size) allAdded = false;
+      else for (let line = first; line <= last; line++) if (!added.has(line)) allAdded = false;
     }
-  }
-  return cited;
+    cited ||= policy;
+    return prefix;
+  });
+  // Unexplained numbers or line references can extend a citation beyond the
+  // parsed selector. Refuse the lower threshold rather than infer their scope.
+  return cited && allAdded && !/\breview-policy\.md\b/iu.test(remainder)
+    && !/\p{Nd}|\blines?\b/iu.test(remainder.replace(/\b(?:F\d+|P[0-3])\b/gu, ''));
 }
 
 function settlementInputs(review) {
