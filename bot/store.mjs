@@ -460,6 +460,17 @@ export class Store {
       } else if (!review.unknownOriginalSourceIds?.includes(id) && verifiesCodeFix(verdict, id)) accepted.push(finding);
       else unverified.push(id);
     }
+    const acceptedByCitation = verdict?.policyAcceptedByNewCitationIds;
+    if (acceptedByCitation?.length && accepted.length < blockers.size) {
+      const covered = new Set(accepted.map(({ id }) => id));
+      for (const { id, closure } of review.findings) {
+        if (closure && this.isFindingClosureCurrent(closure.source)) covered.add(id);
+      }
+      // A passing score is provisional until the ledger verifies each settlement.
+      if ([...blockers.keys()].some((id) => !covered.has(id))) {
+        return { accepted: accepted.filter(({ id }) => !acceptedByCitation.includes(id)), unverified, blockers };
+      }
+    }
     return { accepted, unverified, blockers };
   }
   #sameHeadFixAgreement(row, review, { accepted, unverified, blockers }) {

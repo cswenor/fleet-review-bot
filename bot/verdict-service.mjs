@@ -39,9 +39,13 @@ function citesOnlyAddedPolicyLines(reason, added) {
   // Scan policy tokens before validating selectors. A citation parser that only
   // returns valid ranges would silently drop a malformed second citation.
   const citations = /(?<![\w./-])(?:(?:\.\/)+|\/work\/repo\/)?\.github\/review-policy\.md([:#])([^\s`();]*)/gu;
+  const continuedSelector = /[\s`]*(?:[\p{Dash_Punctuation}+,−…&]|\.\.|through\b|to\b|and\b)[\s`]*L?\d/uy;
   let cited = false;
-  for (const [, separator, selector] of reason.matchAll(citations)) {
-    if (separator !== ':') return false;
+  for (const citation of reason.matchAll(citations)) {
+    const [, separator, selector] = citation;
+    // Do not mistake the leading line of a spaced range or list for a single line.
+    continuedSelector.lastIndex = citation.index + citation[0].length;
+    if (separator !== ':' || continuedSelector.test(reason)) return false;
     cited = true;
     for (const range of selector.replace(/\.$/u, '').split(',')) {
       const match = /^([1-9]\d*)(?:-([1-9]\d*))?$/u.exec(range);

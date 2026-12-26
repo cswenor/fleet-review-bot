@@ -516,6 +516,9 @@ test('the lower downgrade bar requires complete, new target-policy citations and
     ['all lines of a range', 'approve', { citation: `${policyPath}:5-6`, score: 0.5 }],
     ['below block threshold', 'block', { score: 0.49 }],
     ['partially new range', 'block', { citation: `${policyPath}:4-5`, score: 0.7 }],
+    ['spaced range', 'block', { citation: `${policyPath}:5 - 7`, score: 0.7 }],
+    ['spaced en dash range', 'block', { citation: `\`${policyPath}:5\` – 7`, score: 0.7 }],
+    ['spaced line list', 'block', { citation: `${policyPath}:5 , 7`, score: 0.7 }],
     ['new and old citations', 'block', { citation: `\`${policyPath}:5\` and \`${policyPath}:4\`` }],
     ['partly old line list', 'block', { citation: `${policyPath}:5,6,7` }],
     ['malformed second citation', 'block', { citation: `${policyPath}:5 and ${policyPath}:6-` }],
@@ -603,6 +606,38 @@ test('new-citation downgrade settles in the ledger, publishes its score, and sur
   carried.verdict = await service.carry(carried);
   assert.equal(carried.verdict.decision, 'approve');
   assert.match(buildCheckOutput(carried).text, note);
+});
+
+test('an origin-rejected baseline keeps the lower-score downgrade open in the ledger', async (t) => {
+  const { service, review, scores } = citedDowngrade();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const request = { pr: 1, base_ref: 'main', head_sha: sha, due: 0, reason: 'rerequested' };
+  const queue = () => store.update(store.enqueue(request, 1).id, { status: 'running' });
+  const first = queue();
+  const [blocker] = review.priorFindings;
+  const original = { result: { pass: true }, findings: [
+    { ...blocker, id: null, status: 'new' },
+    { ...blocker, id: null, status: 'new', file: 'rules.mjs', title: 'Missing guard', scenario: 'A supported request is lost' },
+  ] };
+  store.publicationIntent(first, original);
+  store.completePublication(first, original, 'failure', 2);
+  review.priorFindings = store.findings(1, true);
+  review.findings.push({ ...review.priorFindings[1], status: 'resolved', scenario: 'A different request is delayed',
+    resolution_reason: `Unchanged under ${policyPath}:5.` });
+  review.result.baselineIds = ['F2'];
+  review.policy.review_policy_text = 'Only new regressions block.';
+  scores.baseline_unchanged_F2 = { noul: 1 };
+
+  const row = queue();
+  store.publicationIntent(row, review);
+  review.verdict = await service.evaluate(review);
+  store.recordVerdict(row, review);
+  assert.equal(review.verdict.decision, 'block');
+  assert.deepEqual(findingsForPublication(review).map(({ severity, status }) => [severity, status]),
+    [['blocking', 'still_open'], ['blocking', 'still_open']]);
+  store.completePublication(row, review, 'failure', 3);
+  assert.deepEqual(store.findings(1, true).map(({ id }) => id), ['F1', 'F2']);
 });
 
 test('synthetic replay of the twelve historical downgrade shapes', async (t) => {
