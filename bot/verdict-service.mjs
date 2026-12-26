@@ -1,6 +1,58 @@
 import { buildVerdictRequest, callJev, onlyLowFixScores, scoreVerdict } from './verdict.mjs';
 import { sanitize } from './evidence.mjs';
-import { substantivePolicy } from './review-policy.mjs';
+import { freshDowngradeDirectiveLine, substantivePolicy } from './review-policy.mjs';
+
+const POLICY_PATH = '.github/review-policy.md';
+
+function addedPolicyLines(diff, directiveLine) {
+  if (typeof diff !== 'string' || !diff.endsWith('\n')) return null;
+  const lines = diff.split('\n');
+  if (lines[0] !== `diff --git a/${POLICY_PATH} b/${POLICY_PATH}`) return null;
+  let start = 1;
+  while (/^(?:index |old mode |new mode )/u.test(lines[start])) start++;
+  if (lines[start++] !== `--- a/${POLICY_PATH}` || lines[start++] !== `+++ b/${POLICY_PATH}`) return null;
+
+  const added = new Set();
+  while (start < lines.length - 1) {
+    const header = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/u.exec(lines[start++]);
+    if (!header) return null;
+    let oldRemaining = Number(header[1] ?? 1);
+    let line = Number(header[2]);
+    let newRemaining = Number(header[3] ?? 1);
+    while (oldRemaining || newRemaining) {
+      const prefix = lines[start++]?.[0];
+      if (prefix !== ' ' && prefix !== '+' && prefix !== '-') return null;
+      if (prefix !== '+' && --oldRemaining < 0) return null;
+      if (prefix !== '-') {
+        if (--newRemaining < 0 || !Number.isSafeInteger(line) || line < 1) return null;
+        if (prefix === '+' && line !== directiveLine) added.add(line);
+        line++;
+      }
+      if (lines[start] === '\\ No newline at end of file') start++;
+    }
+  }
+  return added;
+}
+
+function citesOnlyAddedPolicyLines(reason, added) {
+  if (!added?.size || typeof reason !== 'string') return false;
+  // Scan policy tokens before validating selectors. A citation parser that only
+  // returns valid ranges would silently drop a malformed second citation.
+  const citations = /(?<![\w./-])(?:(?:\.\/)+|\/work\/repo\/)?\.github\/review-policy\.md([:#])([^\s`();]*)/gu;
+  let cited = false;
+  for (const [, separator, selector] of reason.matchAll(citations)) {
+    if (separator !== ':') return false;
+    cited = true;
+    for (const range of selector.replace(/\.$/u, '').split(',')) {
+      const match = /^([1-9]\d*)(?:-([1-9]\d*))?$/u.exec(range);
+      if (!match) return false;
+      const first = Number(match[1]), last = Number(match[2] ?? match[1]);
+      if (!Number.isSafeInteger(last) || last < first || last - first >= added.size) return false;
+      for (let line = first; line <= last; line++) if (!added.has(line)) return false;
+    }
+  }
+  return cited;
+}
 
 function settlementInputs(review) {
   const closed = new Set(review.findings.filter(({ closure }) => closure).map(({ id }) => id));
@@ -29,9 +81,11 @@ export function canAgreeOnFixes(review, unverified = []) {
     && onlyLowFixScores(verdict, fixIds, unverified);
 }
 
-function score(review, response, thresholds, { fixIds, policyIds, baselineIds }, { eligibleFixIds, policy, baselines, carry, agreedFixIds }) {
+function score(review, response, thresholds, { fixIds, policyIds, baselineIds },
+  { eligibleFixIds, policy, baselines, carry, agreedFixIds, newPolicyCitationIds }) {
   return scoreVerdict({ answers: response.answers, thresholds, model: response.model, structuredFindings: review.findings,
     fixIds, policyIds, baselineIds, eligibleFixIds, policyEvidenceIds: policy, baselineEvidenceIds: baselines, agreedFixIds,
+    newPolicyCitationIds,
     freshPolicyReclassifiedIds: carry ? undefined : review.result.freshPolicyReclassifiedIds?.filter((id) => policyIds.includes(id)),
     freshPolicyFallbackIds: carry ? undefined : review.result.freshPolicyFallbackIds?.filter((id) => policyIds.includes(id)) });
 }
@@ -100,9 +154,21 @@ export class VerdictService {
       // OMP 18.8.7 rejects pinned judge IDs. Use hosted TypeSafe without an alias
       // fallback; its credential remains in this trusted web process only.
       const response = await this.judgeImpl({ gatewayUrl: 'https://api.typesafe.ai', token: this.judgeToken, body, fetchImpl: this.fetchImpl });
+      const newPolicyCitationIds = [];
+      const policy = Object.keys(evidence.policyChanges);
+      if (policy.length) {
+        const directiveLine = freshDowngradeDirectiveLine(review.policy.review_policy_text);
+        const addedByDiff = new Map();
+        for (const { id, resolution_reason } of review.findings) {
+          if (!policy.includes(id) || !judgePolicyIds.includes(id) || review.result.freshPolicyFallbackIds?.includes(id)) continue;
+          const diff = evidence.policyChanges[id];
+          if (!addedByDiff.has(diff)) addedByDiff.set(diff, addedPolicyLines(diff, directiveLine));
+          if (citesOnlyAddedPolicyLines(resolution_reason, addedByDiff.get(diff))) newPolicyCitationIds.push(id);
+        }
+      }
       return { ...response, request_ids: [response.requestId], thresholds,
         ...score(review, response, thresholds, inputs, {
-          eligibleFixIds, policy: Object.keys(evidence.policyChanges),
+          eligibleFixIds, policy, newPolicyCitationIds,
           baselines: evidence.trustedPolicy ? baselineIds : [],
         }) };
     } catch (error) {

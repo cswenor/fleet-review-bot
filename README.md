@@ -274,9 +274,11 @@ trusted policy prevents baseline settlement but does not stop evaluation of prop
 A repair to the review-policy artifact can fix a defect in that artifact.
 Changing whether the same defect counts as blocking is instead a downgrade,
 which normally requires a trusted policy citation and separate judge validation against
-the trusted diff. The source reviewer and judge distinguish fixes from downgrades;
-the bot does not verify the cited artifact's line contents. A PR's own policy
-edits are not trusted evidence for a downgrade. A judge-validated downgrade
+the trusted diff. With no other open blocker, the bot can accept a lower judge score
+(at least `block` instead of `priorResolvedMin`) if every cited policy line was
+added or changed on the target branch since that finding. The published review
+identifies this reason and the score. A PR's own policy edits are not trusted
+evidence for a downgrade. A judge-validated downgrade
 settles a blocker only if the claim and current finding match the original
 file, category, title and failure scenario. The line may move. Missing or
 conflicting origin evidence keeps the finding open and blocking. This check

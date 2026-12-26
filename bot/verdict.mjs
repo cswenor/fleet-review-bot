@@ -122,7 +122,7 @@ export function onlyLowFixScores({ model, answers, thresholds, decision, reason,
 }
 
 export function scoreVerdict({ model, answers, thresholds, structuredFindings, fixIds = [], eligibleFixIds = fixIds,
-  policyIds = [], policyEvidenceIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [],
+  policyIds = [], policyEvidenceIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [], newPolicyCitationIds = [],
   baselineIds = [], baselineEvidenceIds = [], agreedFixIds = [] }) {
   // The requested pin must still match the provider's returned calibration ID.
   // Provider misrouting never grants approval authority.
@@ -144,9 +144,19 @@ export function scoreVerdict({ model, answers, thresholds, structuredFindings, f
     ...(baselineIds.length && { validatedBaselineIds: baselineIds.filter((id) =>
       baselineEvidenceIds.includes(id) && validates(baselineQuestion(id), thresholds.baselineUnchangedMin ?? thresholds.priorResolvedMin)) }),
   };
-  if ((policyIds.length && evidence.validatedPolicyReclassifiedIds.length !== policyIds.length)
-    || (baselineIds.length && evidence.validatedBaselineIds.length !== baselineIds.length)
-    || structuredFindings.some((finding) => finding.severity === 'blocking' && finding.status !== 'resolved')) {
+  const policyUnsettled = policyIds.length && evidence.validatedPolicyReclassifiedIds.length !== policyIds.length;
+  const baselineUnsettled = baselineIds.length && evidence.validatedBaselineIds.length !== baselineIds.length;
+  const openBlocker = structuredFindings.some((finding) => finding.severity === 'blocking' && finding.status !== 'resolved');
+  if (policyUnsettled && newPolicyCitationIds.length && !baselineUnsettled && !openBlocker
+    && evidence.validatedCodeFixIds.length === fixIds.length) {
+    const pending = policyIds.filter((id) => !evidence.validatedPolicyReclassifiedIds.includes(id));
+    // The lower bar is only for policy downgrades that would clear the last blockers.
+    if (pending.every((id) => policyEvidenceIds.includes(id) && newPolicyCitationIds.includes(id)
+      && validates(policyQuestion(id), thresholds.block))) {
+      return { decision: 'approve', ...evidence, validatedPolicyReclassifiedIds: policyIds, policyAcceptedByNewCitationIds: pending };
+    }
+  }
+  if (policyUnsettled || baselineUnsettled || openBlocker) {
     // A neutral result can leave an earlier exact-head approval in force.
     return { decision: 'block', ...evidence };
   }
@@ -165,7 +175,9 @@ export function findingsForPublication(review) {
   const unsettledBaseline = new Set(baseline.filter((id) => !review.verdict?.validatedBaselineIds?.includes(id)));
   const unverifiedWithdrawal = ({ id, closure, disposition }) => !closure && disposition === 'withdrawn'
     && (unverified.includes(id) || !review.verdict?.validatedCodeFixIds?.includes(id));
-  if (!unsettled.size && !unverified.length && !unsettledBaseline.size && !findings.some(unverifiedWithdrawal)) return findings;
+  const acceptedByCitation = review.verdict?.policyAcceptedByNewCitationIds?.filter((id) => validated.includes(id));
+  if (!unsettled.size && !unverified.length && !unsettledBaseline.size && !acceptedByCitation?.length
+    && !findings.some(unverifiedWithdrawal)) return findings;
   // Keep the original proposals intact for an infrastructure retry of the judge.
   return findings.map((finding) => {
     if (finding.closure) return finding;
@@ -180,7 +192,13 @@ export function findingsForPublication(review) {
       : !unverified.includes(finding.id) ? null
       : review.unknownOriginalSourceIds?.includes(finding.id) ? 'the original source could not be verified'
       : 'the judge did not verify the cited fix';
-    return reason ? { ...finding, severity: 'blocking', status: 'still_open',
-      resolution_reason: `The prior blocker remains open: ${reason}.` } : finding;
+    if (reason) return { ...finding, severity: 'blocking', status: 'still_open',
+      resolution_reason: `The prior blocker remains open: ${reason}.` };
+    if (acceptedByCitation?.includes(finding.id)) {
+      const score = review.verdict.answers[policyQuestion(finding.id)].noul;
+      return { ...finding, resolution_reason: `Downgrade accepted because the cited policy lines are new (judge score: ${score}).`
+        + (finding.resolution_reason ? ` ${finding.resolution_reason}` : '') };
+    }
+    return finding;
   });
 }

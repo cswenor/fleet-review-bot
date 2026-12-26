@@ -7,6 +7,7 @@ import { Store } from './store.mjs';
 import { callJev, findingsForPublication } from './verdict.mjs';
 import { Publisher } from './publish.mjs';
 import { loadThresholds } from './mirror.mjs';
+import { omitDirectiveFromPolicyDiff } from './review-policy.mjs';
 const sha = 'a'.repeat(40), revision = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
   approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 };
@@ -473,6 +474,157 @@ test('the judge receives per-ID trusted policy diffs separately from prior code 
   service.mirror.policyChanges = async () => { throw new Error('policy_unavailable'); };
   assert.equal((await service.evaluate(review)).reason, 'verdict_unavailable');
   assert.equal(calls, 3, 'missing trusted policy evidence never reaches the judge');
+});
+
+const policyPath = '.github/review-policy.md';
+const policyDiff = [
+  `diff --git a/${policyPath} b/${policyPath}`,
+  'index 0123456..abcdef0 100644',
+  `--- a/${policyPath}`,
+  `+++ b/${policyPath}`,
+  '@@ -4,3 +4,4 @@',
+  ' Keep the original standard.',
+  '-Block any error.',
+  '+Block errors on supported paths.',
+  '+Treat recoverable edge cases as advisory.',
+  ' Keep the approval requirements.',
+  '@@ -20,2 +21 @@',
+  '-Block all typos.',
+  ' Report style issues separately.',
+  '',
+].join('\n');
+
+function citedDowngrade({ citation = `${policyPath}:5`, score = 0.66, diff = policyDiff,
+  model = thresholds.model, openBlocker = false } = {}) {
+  const { service, review } = fixture({ model });
+  const blocker = { id: 'F1', severity: 'blocking', status: 'still_open', file: 'route.mjs', line: 4,
+    title: 'Retry gap', scenario: 'An uncommon retry fails', category: 'correctness' };
+  review.priorFindings = [blocker];
+  review.findings = [{ ...blocker, severity: 'P2', resolution_reason: `The current criterion is ${citation}.` }];
+  if (openBlocker) review.findings.push({ ...blocker, id: 'F2', status: 'new' });
+  review.reportText = 'Review of the retry path.';
+  review.result.policyReclassifiedIds = ['F1'];
+  service.mirror.policyChanges = async () => diff === null ? {} : { F1: diff };
+  const scores = { ...answers, blocking_defect: { noul: 0.22 }, policy_reclassified_F1: { noul: score } };
+  service.judgeImpl = async () => ({ model, answers: scores });
+  return { service, review, scores };
+}
+
+test('the lower downgrade bar requires complete, new target-policy citations and a valid score', async (t) => {
+  for (const [label, expected, options] of [
+    ['one changed line', 'approve', {}],
+    ['all lines of a range', 'approve', { citation: `${policyPath}:5-6`, score: 0.5 }],
+    ['below block threshold', 'block', { score: 0.49 }],
+    ['partially new range', 'block', { citation: `${policyPath}:4-5`, score: 0.7 }],
+    ['new and old citations', 'block', { citation: `\`${policyPath}:5\` and \`${policyPath}:4\`` }],
+    ['partly old line list', 'block', { citation: `${policyPath}:5,6,7` }],
+    ['malformed second citation', 'block', { citation: `${policyPath}:5 and ${policyPath}:6-` }],
+    ['descending range', 'block', { citation: `${policyPath}:6-5` }],
+    ['another file in place of trusted policy', 'block', { citation: 'docs/criteria.md:5' }],
+    ['not the canonical policy path', 'block', { citation: `review/head/${policyPath}:5` }],
+    ['deleted line', 'block', { citation: `${policyPath}:21` }],
+    ['another open blocker', 'block', { openBlocker: true }],
+    ['no trusted diff', 'block', { diff: null }],
+    ['unreadable diff', 'block', { diff: 'invalid patch' }],
+    ['last hunk truncated after cited lines', 'block', { diff: policyDiff.replace(' Report style issues separately.\n', '') }],
+    ['judge model mismatch', 'ambiguous', { model: 'jev-other' }],
+    ['invalid score', 'block', { score: 1.01 }],
+    ['standard threshold with old citation', 'approve', { score: 0.8, citation: `${policyPath}:4` }],
+  ]) {
+    await t.test(label, async () => {
+      const { service, review } = citedDowngrade(options);
+      assert.equal((await service.evaluate(review)).decision, expected);
+    });
+  }
+});
+
+test('each finding must use its own trusted policy diff and leave no blocker open', async () => {
+  const { service, review, scores } = citedDowngrade();
+  review.priorFindings.push({ ...review.priorFindings[0], id: 'F2' });
+  review.findings.push({ ...review.findings[0], id: 'F2' });
+  review.result.policyReclassifiedIds.push('F2');
+  scores.policy_reclassified_F2 = { noul: 0.7 };
+  service.mirror.policyChanges = async () => ({ F1: policyDiff, F2: policyDiff.replace('+4,4', '+14,4') });
+  assert.equal((await service.evaluate(review)).decision, 'block');
+  service.mirror.policyChanges = async () => ({ F1: policyDiff, F2: policyDiff });
+  assert.equal((await service.evaluate(review)).decision, 'approve');
+});
+
+test('a stripped fresh downgrade directive is not a new policy criterion', async () => {
+  const directive = '- Fresh full-review prior blocker downgrades: P2';
+  const diff = policyDiff.replace('@@ -4,3 +4,4 @@', '@@ -1,3 +1,5 @@')
+    .replace(' Keep the original standard.', `+${directive}\n Keep the original standard.`);
+  const { service, review } = citedDowngrade({ citation: `${policyPath}:1,3`,
+    diff: omitDirectiveFromPolicyDiff(diff, null, 1) });
+  review.policy.review_policy_text = `${directive}\nKeep the original standard.\nBlock errors on supported paths.\n`;
+  assert.equal((await service.evaluate(review)).decision, 'block');
+  review.findings[0].resolution_reason = `Substantive new criterion at ${policyPath}:3.`;
+  assert.equal((await service.evaluate(review)).decision, 'approve');
+  review.result.freshPolicyFallbackIds = ['F1'];
+  const temporary = await service.evaluate(review);
+  assert.equal(temporary.decision, 'approve');
+  assert.deepEqual(temporary.temporaryPolicyIds, ['F1'], 'the independent fresh rating stays temporary');
+});
+
+test('new-citation downgrade settles in the ledger, publishes its score, and survives carry', async (t) => {
+  const { service, review } = citedDowngrade();
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const request = { pr: 1, base_ref: 'main', head_sha: sha, due: 0, reason: 'rerequested' };
+  const queue = () => store.update(store.enqueue(request, 1).id, { status: 'running' });
+  const first = queue();
+  const original = { result: { pass: true }, findings: [{ ...review.priorFindings[0], id: null, status: 'new' }] };
+  store.publicationIntent(first, original);
+  store.completePublication(first, original, 'failure', 2);
+  Object.assign(review, { pr: 1, head_sha: sha, base_sha: revision, repo: 'example-org/example-project',
+    priorFindingIds: ['F1'], priorFindings: store.findings(1, true) });
+  const row = store.update(queue().id, { check_run_id: 10 });
+  store.publicationIntent(row, review);
+  review.verdict = await service.evaluate(review);
+  store.recordVerdict(row, review);
+
+  let posted;
+  const publisher = new Publisher({ store, github: { repo: review.repo, paginate: async () => [],
+    request: async (_method, path, body) => {
+      if (path.endsWith('/reviews')) posted = body.body;
+      return { id: 20 };
+    } } });
+  const note = /Downgrade accepted because the cited policy lines are new \(judge score: 0\.66\)/u;
+  const conclusion = await publisher.completed(row, review, '');
+  assert.equal(conclusion, 'success');
+  assert.match(posted, note);
+  store.completePublication(row, review, conclusion, 3);
+  assert.deepEqual(store.findings(1, true), []);
+
+  const carried = { ...JSON.parse(store.review(row.id).result_json),
+    carried_forward_from: sha, head_sha: 'c'.repeat(40), carry: { main_sha: revision } };
+  service.mirror.thresholds = async () => ({ ...thresholds, priorResolvedMin: 1, block: 0.75 });
+  service.judgeImpl = () => assert.fail('Carry must not call the judge');
+  carried.verdict = await service.carry(carried);
+  assert.equal(carried.verdict.decision, 'approve');
+  assert.match(buildCheckOutput(carried).text, note);
+});
+
+test('synthetic replay of the twelve historical downgrade shapes', async (t) => {
+  for (const [score, lines, openBlocker, expected] of [
+    [0.88, '5', false, 'approve'],
+    [0.87, '6', false, 'approve'],
+    [0.76, '5-6', true, 'block'],
+    [0.74, '5', false, 'approve'],
+    [0.74, '6', true, 'block'],
+    [0.72, '5', true, 'block'],
+    [0.66, '5', false, 'approve'],
+    [0.60, '5-6', false, 'approve'],
+    [0.54, '6', false, 'approve'],
+    [0.52, '4-6', false, 'block'],
+    [0.55, '5-7', false, 'block'],
+    [0.57, '4-7', false, 'block'],
+  ]) {
+    await t.test(`${score} at lines ${lines}${openBlocker ? ' with another blocker' : ''}: ${expected}`, async () => {
+      const { service, review } = citedDowngrade({ score, citation: `${policyPath}:${lines}`, openBlocker });
+      assert.equal((await service.evaluate(review)).decision, expected);
+    });
+  }
 });
 
 test('fresh advisory ratings require a valid verdict but only verified fixes settle durably', async (t) => {
