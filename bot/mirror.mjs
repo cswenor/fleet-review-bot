@@ -17,6 +17,28 @@ const sourceCitation = ({ path, lines }) => {
   return { path, lines, side: alias?.[1] ?? 'head', file: alias?.[2] ?? path };
 };
 
+async function withdrawalExcerpt({ path, lines }, ranges, entry, priorEntry, readLines) {
+  const location = `${path}:${lines}`;
+  const unreadable = `could not read the cited file or range at ${location}`;
+  const changed = `cited lines changed since the finding was first reported (${location})`;
+  if (!regularEntry(entry)) return { failure: unreadable };
+  const blob = await readLines(entry);
+  if (!blob || ranges.some(([, last]) => last > blob.length)) return { failure: unreadable };
+  const spans = ranges.map(([first, last]) => blob.slice(first - 1, last));
+  const text = spans.map((span) => Buffer.from(span.join('\n'), 'latin1').toString('utf8')).join('\n…\n');
+  if (!text.trim()) return { failure: unreadable };
+  if (text.length > 8000) return { failure: `cited excerpt exceeds 8000 characters at ${location}` };
+  if (priorEntry === null) return { failure: changed };
+  if (!regularEntry(priorEntry)) return { failure: unreadable };
+  if (entry !== priorEntry) {
+    const prior = await readLines(priorEntry);
+    if (!prior) return { failure: unreadable };
+    if (spans.some((span) => !prior.some((line, i) => line === span[0]
+      && span.every((value, j) => value === prior[i + j])))) return { failure: changed };
+  }
+  return { excerpt: { path, lines, text } };
+}
+
 async function loadTrustedSource({ git, mainSha, path, reason, criteriaHash = false }) {
   try {
     const mode = (await git('ls-tree', '--full-tree', '--format=%(objectmode)', mainSha, '--', path)).trim();
@@ -264,20 +286,20 @@ export class Mirror {
     this.chain = work.catch(() => {});
     return work;
   }
+  async #findingTree(sha, paths) {
+    if (!/^[0-9a-f]{40}$/u.test(sha ?? '')) throw new Error('Unpinned finding evidence');
+    const output = await this.git('--literal-pathspecs', 'ls-tree', '--full-tree', '-z', sha, '--', ...paths);
+    return new Map(output.split('\0').filter(Boolean).map((entry) => {
+      const tab = entry.indexOf('\t');
+      return [entry.slice(tab + 1), entry.slice(0, tab)];
+    }));
+  }
   async findingEntries(headSha, baseSha, paths) {
-    const tree = async (sha) => {
-      if (!/^[0-9a-f]{40}$/u.test(sha ?? '')) throw new Error('Unpinned finding evidence');
-      const output = await this.git('--literal-pathspecs', 'ls-tree', '--full-tree', '-z', sha, '--', ...paths);
-      return new Map(output.split('\0').filter(Boolean).map((entry) => {
-        const tab = entry.indexOf('\t');
-        return [entry.slice(tab + 1), entry.slice(0, tab)];
-      }));
-    };
-    const [head, base] = await Promise.all([tree(headSha), tree(baseSha)]);
+    const [head, base] = await Promise.all([this.#findingTree(headSha, paths), this.#findingTree(baseSha, paths)]);
     return paths.map((path) => ({ path, head: head.get(path) ?? null, base: base.get(path) ?? null }));
   }
   async withdrawalEvidence(row, baseSha, findings, priors) {
-    const result = {};
+    const withdrawalEvidence = {}, withdrawalFailures = {};
     for (const finding of findings) {
       if (finding.disposition !== 'withdrawn') continue;
       const original = priors.find(({ id }) => id === finding.id);
@@ -285,34 +307,59 @@ export class Mirror {
       if (!origin?.matches_current) continue;
       const citations = finding.withdrawal_citations.map(sourceCitation);
       const paths = [...new Set([original.file, ...citations.map(({ file }) => file)])];
-      const entries = await this.findingEntries(row.head_sha, baseSha, paths);
-      const historical = row.head_sha === origin.sha && baseSha === origin.base_sha ? entries
-        : await this.findingEntries(origin.sha, origin.base_sha, paths).catch(() => null);
-      if (!historical || !entries.every(({ head, base }, i) => (regularEntry(head) || regularEntry(base))
-        && head === historical[i].head && base === historical[i].base)) continue;
-      const excerpts = [];
+      const entries = await this.findingEntries(row.head_sha, baseSha, paths).catch(() => null);
+      if (!entries || !(regularEntry(entries[0].head) || regularEntry(entries[0].base))) {
+        withdrawalFailures[finding.id] = `could not read the finding file at ${original.file}:${original.line}`;
+        continue;
+      }
+      const currentByPath = new Map(entries.map((entry) => [entry.path, entry]));
+      const originalTrees = new Map();
       const blobs = new Map();
+      const readLines = async (entry) => {
+        const oid = entry.split(' ')[2];
+        if (!blobs.has(oid)) {
+          const raw = await this.git('show', oid).catch(() => null);
+          // Keep byte distinctions during comparison, even for non-UTF-8 source.
+          const lines = raw?.toString('latin1').split('\n');
+          if (lines?.at(-1) === '') lines.pop();
+          blobs.set(oid, lines);
+        }
+        return blobs.get(oid);
+      };
+      const excerpts = [];
       let lineBudget = 40;
-      for (const { path, lines, side, file } of citations) {
-        const entry = entries.find((candidate) => candidate.path === file)[side];
-        if (!regularEntry(entry)) break;
+      for (const citation of citations) {
+        const { path, lines, side, file } = citation;
         const ranges = lines.split(',').map((range) => {
           const [first, last = first] = range.split('-').map(Number);
           return [first, last];
         });
         lineBudget -= ranges.reduce((sum, [first, last]) => sum + last - first + 1, 0);
-        if (lineBudget < 0 || !Number.isSafeInteger(lineBudget)) break;
-        const oid = entry.split(' ')[2];
-        if (!blobs.has(oid)) blobs.set(oid, (await this.git('show', oid)).toString('utf8').split('\n'));
-        const blob = blobs.get(oid);
-        if (ranges.some(([, last]) => last > blob.length)) break;
-        const text = ranges.map(([first, last]) => blob.slice(first - 1, last).join('\n')).join('\n…\n');
-        if (!text.trim() || text.length > 8000) break;
-        excerpts.push({ path, lines, text });
+        if (lineBudget < 0 || !Number.isSafeInteger(lineBudget)) {
+          withdrawalFailures[finding.id] = `more than 40 cited lines at ${path}:${lines}`;
+          break;
+        }
+        const entry = currentByPath.get(file)[side];
+        let priorEntry = entry;
+        const [currentSha, originalSha] = side === 'head' ? [row.head_sha, origin.sha] : [baseSha, origin.base_sha];
+        if (currentSha !== originalSha) {
+          if (!originalTrees.has(side)) {
+            const citedPaths = [...new Set(citations.filter((item) => item.side === side).map((item) => item.file))];
+            originalTrees.set(side, await this.#findingTree(originalSha, citedPaths).catch(() => null));
+          }
+          const tree = originalTrees.get(side);
+          priorEntry = tree ? tree.get(file) ?? null : undefined;
+        }
+        const { excerpt, failure } = await withdrawalExcerpt(citation, ranges, entry, priorEntry, readLines);
+        if (failure) {
+          withdrawalFailures[finding.id] = failure;
+          break;
+        }
+        excerpts.push(excerpt);
       }
-      if (excerpts.length && excerpts.length === citations.length) result[finding.id] = { original, entries, excerpts };
+      if (excerpts.length && excerpts.length === citations.length) withdrawalEvidence[finding.id] = { original, entries, excerpts };
     }
-    return result;
+    return { withdrawalEvidence, withdrawalFailures };
   }
   async reopenedFindingClosures(headSha, baseSha, closures, reopenCitations) {
     const reopened = [];
@@ -482,7 +529,7 @@ export class Mirror {
     // same calibrated severities to the judge and the ledger.
     const reportText = !result.pass ? session.finalText : calibrateNewFindings ? JSON.stringify({ findings, suggestions })
       : metadata.review_route.scope === 'delta' ? JSON.stringify({ findings }) : session.finalText;
-    const withdrawalEvidence = !SHADOW_REVIEW && result.pass && findings.some(({ disposition }) => disposition === 'withdrawn')
+    const withdrawals = !SHADOW_REVIEW && result.pass && findings.some(({ disposition }) => disposition === 'withdrawn')
       ? await this.withdrawalEvidence(row, metadata.base_sha, findings, prior.findings) : undefined;
     let baseDeletionPaths;
     if (baseDeletionCandidates?.length) {
@@ -495,7 +542,7 @@ export class Mirror {
     delete result.reopenCitations;
     const reopenedClosures = metadata.findingClosures?.length && reopenCitations
       ? await this.reopenedFindingClosures(row.head_sha, metadata.base_sha, metadata.findingClosures, reopenCitations) : undefined;
-    return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript, withdrawalEvidence, reopenedClosures,
+    return { repo: this.github.repo, pr: row.pr, head_sha: row.head_sha, ...metadata, result, transcript, ...withdrawals, reopenedClosures,
       ...(baseDeletionPaths && { baseDeletionPaths }),
       prTitle: prData.title, reportText, priorFindings: prior.findings, replies: prior.replies, findings, suggestions, exit,
       diff: await readFile(join(work, 'repo', 'review', 'diff.patch'), 'utf8') };

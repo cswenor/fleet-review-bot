@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A reviewer can withdraw a mistaken blocker using cited lines that still match the original review, even if they moved or other lines in the file changed. The judge still verifies the withdrawal. If the bot cannot send the cited evidence to the judge, the review explains why (Fleet TASK-692).
+
 ## 0.2.44
 
 - When two reviews of the same commit agree that a prior blocker was fixed and cite the fix, the bot can approve instead of asking for a human if the fix score is the only thing holding it back. The review notes which fixes were accepted by agreement, not by score (Fleet TASK-653).

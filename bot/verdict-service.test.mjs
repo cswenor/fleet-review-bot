@@ -400,9 +400,10 @@ test('missing or redacted pinned evidence cannot validate a withdrawal, even wit
       return { model: thresholds.model, answers: { ...answers,
         prior_resolved_F1: { noul: 1 }, prior_resolved_F2: { noul: 1 } } };
     };
-    const receipt = await service.evaluate(review);
-    assert.equal(receipt.decision, 'ambiguous', mode);
-    assert.deepEqual(receipt.validatedCodeFixIds, ['F2'], mode);
+    review.verdict = await service.evaluate(review);
+    assert.equal(review.verdict.decision, 'ambiguous', mode);
+    assert.deepEqual(review.verdict.validatedCodeFixIds, ['F2'], mode);
+    assert.match(findingsForPublication(review)[0].resolution_reason, /did not receive a verified judge decision/u, mode);
   }
 });
 

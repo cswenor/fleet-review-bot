@@ -19,6 +19,7 @@ import { GitHubApp } from './github-app.mjs';
 import { createWebhookServer } from './server.mjs';
 import { createRunner } from './runner.mjs';
 import { classifyRun } from './transcript.mjs';
+import { VerdictService } from './verdict-service.mjs';
 import { GitHubBudget, GitHubBudgetDeferred } from './github-budget.mjs';
 const sha = (letter) => letter.repeat(40);
 const builder = { id: 1003, login: 'builder[bot]' };
@@ -45,7 +46,7 @@ async function fixture(t, options = {}) {
   return { root, store, scheduler, calls, github, setNow: (value) => { now = value; } };
 }
 
-async function dispositionFixture(t, { severity = 'blocking', citation = '' } = {}) {
+async function dispositionFixture(t, { severity = 'blocking', citation = '', baseCaller, headCaller } = {}) {
   const f = await fixture(t);
   const git = (...args) => execFileSync('git', ['-C', f.root, '-c', 'user.name=Fixture',
     '-c', 'user.email=fixture@example.invalid', ...args], { encoding: 'utf8' }).trim();
@@ -57,8 +58,9 @@ async function dispositionFixture(t, { severity = 'blocking', citation = '' } = 
     return git('rev-parse', 'HEAD');
   };
   await commit('guard.mjs', 'export const guard = false;\n');
-  const base = await commit('caller.mjs', 'export const callsGuard = true;\n');
+  const base = await commit('caller.mjs', baseCaller ?? 'export const callsGuard = true;\n');
   git('checkout', '-qb', 'feature');
+  if (headCaller) await commit('caller.mjs', headCaller);
   const head = await commit('feature.mjs', 'export const feature = true;\n');
   const gitMirror = new Mirror({ github: f.github, stateRoot: f.root, workRoot: join(f.root, 'work') });
   gitMirror.gitDir = join(f.root, '.git');
@@ -355,26 +357,120 @@ test('changes to an original secondary citation revoke a waiver before export, e
   assert.deepEqual(f.store.activeFindingClosures(1), []);
 });
 
-for (const validated of [true, false]) test(`withdrawal ${validated ? 'settles only at completion' : 'retains the original blocker'}`, async t => {
-  const f = await dispositionFixture(t);
-  const row = f.store.enqueue({ pr: 1, head_sha: f.head, base_ref: 'main', due: 0, reason: 'opened' }, 1007000);
-  f.store.update(row.id, { status: 'running', base_sha: f.base, check_run_id: 905 });
+const guardedCaller = 'export const callsGuard = true;';
+const movedCaller = `// The guard is used by this caller.\n${guardedCaller}\n`;
+const changedCitation = /cited lines changed since the finding was first reported/u;
+for (const scenario of [
+  { name: 'unchanged files', cite: ['caller.mjs:1'], excerpt: guardedCaller },
+  { name: 'moved lines, edited finding file, judge yes', cite: ['caller.mjs:2'],
+    caller: movedCaller, editFindingFile: true, excerpt: guardedCaller, revoke: true },
+  { name: 'moved lines, edited finding file, judge no', cite: ['caller.mjs:2'],
+    caller: movedCaller, editFindingFile: true, excerpt: guardedCaller, denied: true },
+  { name: 'one of two citations is new', cite: ['caller.mjs:2', 'caller.mjs:1'],
+    caller: movedCaller, failure: changedCitation },
+  { name: 'one character changed', cite: ['caller.mjs:1'],
+    caller: `${guardedCaller.replace('true', 'truE')}\n`, failure: changedCitation },
+  { name: 'one changed range', cite: ['caller.mjs:1,3-4'],
+    baseCaller: `${guardedCaller}\n\ncheckOne();\ncheckTwo();\n`,
+    caller: `${guardedCaller}\n\ncheckOne();\ncheckNew();\n`, failure: changedCitation },
+  { name: 'range was not contiguous', cite: ['caller.mjs:1-2'],
+    baseCaller: `${guardedCaller}\n// Originally separated\ncheck();\n`,
+    caller: `${guardedCaller}\ncheck();\n`, failure: changedCitation },
+  { name: 'new cited file', cite: ['added.mjs:1'],
+    addedFile: true, failure: changedCitation },
+  { name: 'over 40 lines', cite: ['caller.mjs:1-41'],
+    baseCaller: `${guardedCaller}\n`.repeat(41), failure: /more than 40 cited lines/u },
+  { name: 'over 8000 characters', cite: ['caller.mjs:1'],
+    baseCaller: `// ${'x'.repeat(8000)}\n`, failure: /exceeds 8000 characters/u },
+  { name: 'range outside the file', cite: ['caller.mjs:2'],
+    failure: /could not read the cited file or range/u },
+  { name: 'base citation uses the original base, not the original head', cite: ['review/base/caller.mjs:2'],
+    headCaller: 'export const callsGuard = false;\n', newBaseCaller: movedCaller, excerpt: guardedCaller },
+]) test(`withdrawal: ${scenario.name}`, async t => {
+  const f = await dispositionFixture(t, scenario);
+  let head = f.head, base = f.base;
+  if (scenario.newBaseCaller) {
+    f.git('switch', '-q', 'main');
+    base = await f.commit('caller.mjs', scenario.newBaseCaller);
+    f.git('switch', '-q', 'feature');
+    f.git('merge', '-q', '-s', 'ours', '--no-edit', 'main');
+    head = f.git('rev-parse', 'HEAD');
+  }
+  if (scenario.caller) head = await f.commit('caller.mjs', scenario.caller);
+  if (scenario.editFindingFile) head = await f.commit('guard.mjs', 'export const guard = false;\n// Called through the wrapper.\n');
+  if (scenario.addedFile) head = await f.commit('added.mjs', `${guardedCaller}\n`);
+  f.pr.head.sha = head;
+  const citations = scenario.cite;
+  const row = f.store.enqueue({ pr: 1, head_sha: head, base_ref: 'main', due: 0, reason: 'opened' }, 1007000);
+  f.store.update(row.id, { status: 'running', base_sha: base, check_run_id: 905 });
   const [original] = f.store.findings(1, true);
-  const finding = { ...original, status: 'resolved', disposition: 'withdrawn',
-    resolution_reason: 'Counter-evidence at caller.mjs:1', withdrawal_citations: [{ path: 'caller.mjs', lines: '1' }] };
-  const withdrawalEvidence = await f.gitMirror.withdrawalEvidence(row, f.base, [finding], [original]);
-  assert.equal(withdrawalEvidence.F1.excerpts[0].text, 'export const callsGuard = true;');
-  const laterFix = await f.commit('caller.mjs', 'export const callsGuard = false;\n');
-  assert.deepEqual(await f.gitMirror.withdrawalEvidence({ ...row, head_sha: laterFix }, f.base, [finding], [original]), {});
-  const review = { ...verdictReport(f), head_sha: f.head, base_sha: f.base, priorFindingIds: ['F1'], priorFindings: [original],
-    findings: [finding], withdrawalEvidence };
+
+  const model = f.scheduler.mirror.reviewModel;
+  const proposal = { ...original, status: 'withdrawn',
+    resolution_reason: `The caller already checks the guard: ${citations.map((location) => `\`${location}\``).join(', ')}.` };
+  const session = { exitKind: 'normal', stopReason: 'stop', servedModel: model, thinkingLevel: 'medium',
+    reportReceipt: { servedModel: model, usage: { totalTokens: 10 } }, modelChanges: [], assistantTurns: [],
+    json: { reviewed_sha: head, inputs_sufficient: true, prior_findings_checked: true, findings: [proposal], suggestions: [] },
+    toolReads: ['review/diff.patch', 'feature.mjs', ...citations.map((location) => `${location}:raw`)]
+      .map((path) => ({ toolName: 'read', path })) };
+  const { findings, suggestions, ...result } = classifyRun({ session, exitCode: 0, headSha: head,
+    inspectionTargets: { 'feature.mjs': ['feature.mjs'] }, priorFindings: [original],
+    exportedEntries: ['review/diff.patch', 'feature.mjs', ...citations.map((location) => location.split(':')[0])] });
+  assert.deepEqual(result.reasons, []);
+
+  const proof = await f.gitMirror.withdrawalEvidence(row, base, findings, [original]);
+  const review = { ...verdictReport(f), head_sha: head, base_sha: base, priorFindingIds: ['F1'], priorFindings: [original],
+    result, findings, suggestions, reportText: JSON.stringify({ findings }), ...proof };
   f.store.publicationIntent(row, review);
-  f.scheduler.verdict.evaluate = async () => ({ decision: validated ? 'approve' : 'ambiguous', validatedCodeFixIds: validated ? ['F1'] : [] });
+  const judgeRequests = [];
+  f.scheduler.verdict = new VerdictService({ judgeToken: 'fixture-judge-token',
+    mirror: { thresholds: async () => ({ model: 'jev-fixture', calibratedModel: 'jev-fixture', block: 0.5,
+      approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 }) },
+    judgeImpl: async ({ body }) => {
+      judgeRequests.push(body);
+      return { model: 'jev-fixture', requestId: 'fixture-judgment', answers: {
+        blocking_defect: { noul: 0.01 }, most_severe: { probabilities: { blocking: 0.01, non_blocking: 0.01, none: 0.98 } },
+        ...(body.questions.prior_resolved_F1 && { prior_resolved_F1: { noul: scenario.denied ? 0.79 : 0.8 } }),
+      } };
+    } });
   assert.deepEqual(f.store.activeFindingClosures(1), []);
   await f.scheduler.publishNow(f.store.review(row.id), review);
-  assert.equal(f.store.review(row.id).conclusion, validated ? 'success' : 'failure');
-  assert.equal(f.store.activeFindingClosures(1).length, Number(validated));
+
+  assert.equal(judgeRequests.length, 1);
+  const [request] = judgeRequests;
+  if (scenario.failure) {
+    assert.equal(request.questions.prior_resolved_F1, undefined);
+    assert.equal(request.state.withdrawal_evidence, undefined);
+  } else {
+    assert.match(request.questions.prior_resolved_F1.instructions, /verified unchanged on the corresponding side/u);
+    assert.deepEqual(request.state.withdrawal_evidence.F1.excerpts.map(({ text }) => text), [scenario.excerpt]);
+  }
+  const accepted = !scenario.failure && !scenario.denied;
+  const finished = f.store.review(row.id);
+  const published = f.checks.at(-1).output.text;
+  assert.equal(finished.conclusion, accepted ? 'success' : 'failure');
+  assert.match(published, accepted ? /F1 blocking withdrawn/u : /F1 blocking still_open/u);
+  if (scenario.denied) assert.match(published, /the cited counter-evidence did not verify the proposed withdrawal/u);
+  if (scenario.failure) {
+    assert.match(published, scenario.failure);
+    assert.ok(published.includes(citations.at(-1)));
+    assert.doesNotMatch(published, /the cited counter-evidence did not verify the proposed withdrawal/u);
+  }
+  const closures = f.store.activeFindingClosures(1);
+  assert.equal(closures.length, Number(accepted));
   assert.equal(f.store.findings(1, true)[0].id, 'F1');
+
+  if (scenario.revoke) {
+    const changed = await f.commit('caller.mjs', `${movedCaller}// Another edit after the withdrawal.\n`);
+    f.pr.head.sha = changed;
+    f.scheduler.mirror.prepare = async (_row, _pr, _prior, _previous, _since, _same, _delta, _baseline, resolveClosures) => {
+      assert.deepEqual(await resolveClosures(f.base), []);
+      return { base_sha: f.base };
+    };
+    const next = await f.scheduler.enqueue({ pr: 1, head_sha: changed, base_ref: 'main', due: 0, reason: 'synchronize' });
+    await f.scheduler.start(next);
+    assert.equal(f.store.findingClosure(closures[0].source).revocation_head, changed);
+  }
 });
 
 const fastRun = (id, name, conclusion = 'success', head_sha = sha('c'), status = 'completed') =>
