@@ -759,6 +759,7 @@ test('fix agreement credits any complete range of a valid citation; withdrawals 
     ['4,9', [3], false, false],
     ['4-6', [4, 5], false, false],
     ['4,x', [4], false, false],
+    ['4,9..12', [4], false, false],
     ['4,9007199254740992', [4], false, false],
     ['4,9', [4, 9], true, true],
   ]) {

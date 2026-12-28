@@ -202,9 +202,11 @@ const citationMatches = (text) => text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([
 export function* resolutionCitations(text, { includePrior = false, strictRanges = false } = {}) {
   if (typeof text !== 'string') return;
   for (const match of citationMatches(text)) {
-    // The comma may be prose punctuation, but do not credit a valid prefix of a malformed list.
-    const end = match.index + match[0].length;
-    if (strictRanges && text[end] === ',' && /[^\s`);.]/u.test(text[end + 1] ?? '')) continue;
+    // A comma or period may end prose, but cannot split a malformed selector.
+    if (strictRanges) {
+      const end = match.index + match[0].length;
+      if (/[,.]/u.test(text[end] ?? '') && /[^\s`);]/u.test(text[end + 1] ?? '')) continue;
+    }
     const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
     if (!path.includes('://') && (includePrior || !/^review\/(?:symlinks\/)?prior\//u.test(path)) && isReadSelector(`:${match[2]}`)) {
       yield { path, lines: match[2] };
