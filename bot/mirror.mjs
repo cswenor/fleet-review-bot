@@ -1,6 +1,6 @@
 import { executeProcess } from './subprocess.mjs';
 import { createHash } from 'node:crypto';
-import { canCarryForward, conflictResolutionDelta, fingerprintDiff, rollbackRemovedPaths } from './carry-forward.mjs';
+import { canCarryForward, conflictResolutionDelta, fingerprintDiff, rollbackRemovedPaths, textDiff, textHunks } from './carry-forward.mjs';
 import { mkdir, writeFile, readdir, readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exportWorkspace } from './workspace.mjs';
@@ -17,24 +17,27 @@ const sourceCitation = ({ path, lines }) => {
   return { path, lines, side: alias?.[1] ?? 'head', file: alias?.[2] ?? path };
 };
 
-async function withdrawalExcerpt({ path, lines }, ranges, entry, priorEntry, readLines) {
+const blobId = (entry) => entry.slice(-40);
+async function withdrawalExcerpt({ path, lines }, ranges, entry, priorEntry, readLines, readHunks) {
   const location = `${path}:${lines}`;
   const unreadable = `could not read the cited file or range at ${location}`;
   const changed = `cited lines changed since the finding was first reported (${location})`;
   if (!regularEntry(entry)) return { failure: unreadable };
   const blob = await readLines(entry);
   if (!blob || ranges.some(([, last]) => last > blob.length)) return { failure: unreadable };
-  const spans = ranges.map(([first, last]) => blob.slice(first - 1, last));
-  const text = spans.map((span) => Buffer.from(span.join('\n'), 'latin1').toString('utf8')).join('\n…\n');
+  const text = ranges.map(([first, last]) => blob.slice(first - 1, last).join('\n')).join('\n…\n');
   if (!text.trim()) return { failure: unreadable };
   if (text.length > 8000) return { failure: `cited excerpt exceeds 8000 characters at ${location}` };
   if (priorEntry === null) return { failure: changed };
   if (!regularEntry(priorEntry)) return { failure: unreadable };
-  if (entry !== priorEntry) {
-    const prior = await readLines(priorEntry);
-    if (!prior) return { failure: unreadable };
-    if (spans.some((span) => !prior.some((line, i) => line === span[0]
-      && span.every((value, j) => value === prior[i + j])))) return { failure: changed };
+  if (blobId(entry) !== blobId(priorEntry)) {
+    const hunks = await readHunks();
+    if (!hunks?.length) return { failure: unreadable };
+    if (ranges.some(([first, last]) => hunks.some(({ new: [start, end] }) => {
+      const lo = first - 1;
+      // A deletion changes the range only when its anchor is strictly inside.
+      return start === end ? lo < start && start < last : start < last && lo < end;
+    }))) return { failure: changed };
   }
   return { excerpt: { path, lines, text } };
 }
@@ -314,13 +317,12 @@ export class Mirror {
       }
       const currentByPath = new Map(entries.map((entry) => [entry.path, entry]));
       const originalTrees = new Map();
-      const blobs = new Map();
+      const blobs = new Map(), diffs = new Map();
       const readLines = async (entry) => {
-        const oid = entry.split(' ')[2];
+        const oid = blobId(entry);
         if (!blobs.has(oid)) {
           const raw = await this.git('show', oid).catch(() => null);
-          // Keep byte distinctions during comparison, even for non-UTF-8 source.
-          const lines = raw?.toString('latin1').split('\n');
+          const lines = raw?.toString('utf8').split('\n');
           if (lines?.at(-1) === '') lines.pop();
           blobs.set(oid, lines);
         }
@@ -350,7 +352,15 @@ export class Mirror {
           const tree = originalTrees.get(side);
           priorEntry = tree ? tree.get(file) ?? null : undefined;
         }
-        const { excerpt, failure } = await withdrawalExcerpt(citation, ranges, entry, priorEntry, readLines);
+        const readHunks = async () => {
+          const key = `${side}:${file}`;
+          if (!diffs.has(key)) {
+            const patch = await textDiff(this.git.bind(this), originalSha, currentSha, file).catch(() => null);
+            diffs.set(key, patch === null ? null : textHunks(patch));
+          }
+          return diffs.get(key);
+        };
+        const { excerpt, failure } = await withdrawalExcerpt(citation, ranges, entry, priorEntry, readLines, readHunks);
         if (failure) {
           withdrawalFailures[finding.id] = failure;
           break;

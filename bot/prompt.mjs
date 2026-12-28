@@ -141,9 +141,12 @@ Report contract; a report that breaks it cannot pass review:
   Use plain digits and ASCII hyphens, totaling no more than 40 cited lines.
   Read the cited pinned lines explicitly (e.g. \`src/routes.mjs:4-7:raw\`).
   Cite lines that already existed on the corresponding side when the finding
-  was first reported, not comments or tests added afterward. The lines may
-  have moved within the same file. The judge uses the exact excerpts and the
-  original finding. If a later change removed the defect, use \`resolved\`.
+  was first reported, not comments or tests added afterward. Line numbers may
+  shift with edits elsewhere, but a copied occurrence is not original evidence.
+  Git can mark either of two directly adjacent identical blocks as the new
+  copy. Do not rely on that ambiguity to call a fix a withdrawal. The judge
+  still checks the exact current excerpts against the original finding. If
+  a later change removed the defect, use \`resolved\`.
   If the original claim still holds, leave it \`still_open\`. Do not supply
   \`baseline_base_line\`.
 - If a prior blocker is confirmed unchanged baseline and the trusted policy says it does

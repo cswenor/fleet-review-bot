@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- A reviewer can withdraw a mistaken blocker using cited lines that still match the original review, even if they moved or other lines in the file changed. The judge still verifies the withdrawal. If the bot cannot send the cited evidence to the judge, the review explains why (Fleet TASK-692).
+- A reviewer can withdraw a mistaken blocker using cited lines the diff shows are unchanged since the original review, even if edits elsewhere shifted their line numbers. The judge still verifies the withdrawal. If pinned excerpts changed, exceed the limits, or cannot be read, the review explains why they were not sent to the judge (Fleet TASK-692).
 
 ## 0.2.44
 

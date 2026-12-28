@@ -116,11 +116,12 @@ of up to 200 characters. Post it after the current review has settled; if
 posted too early or on a superseded review, post a fresh comment after the
 current one completes. A waiver requests a fresh review, not an approval.
 Reviewers may also withdraw a prior blocker by citing pinned counter-evidence
-that the judge verifies. Every cited range must match whole, consecutive lines
-in the same file on the same side of the original review. Line numbers may
-move, and edits elsewhere do not disqualify the evidence. If the bot cannot
-verify a citation, the review says why the blocker remains open. Use a fix
-rather than a withdrawal when a later change removed the defect. Both
+that the judge verifies. The diff against the same side of the original review
+must show no changed or added line in a cited range and no deletion inside it.
+Edits elsewhere can shift the line numbers. When the bot refuses a pinned
+excerpt because it changed, exceeds the limits, or cannot be read, it explains
+why the blocker remains open. Use a fix rather than a withdrawal when a later
+change removed the defect. Both
 dispositions show in the review. A disposition no longer applies if the cited
 files change or a fresh review reopens the finding. Restoring the old bytes
 does not restore the old disposition.
