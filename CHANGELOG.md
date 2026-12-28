@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.45
 
 - A reviewer can withdraw a mistaken blocker using cited lines the diff shows are unchanged since the original review, even if edits elsewhere shifted their line numbers. The judge still verifies the withdrawal. If pinned excerpts changed, exceed the limits, or cannot be read, the review explains why they were not sent to the judge (Fleet TASK-692).
 
