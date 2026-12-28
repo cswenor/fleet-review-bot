@@ -204,8 +204,12 @@ function markerRanges(source, left, right) {
   return start ? [] : ranges;
 }
 
+const treeDiff = (git, from, to, ...args) => git('--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff',
+  '--no-textconv', '--no-renames', '--ignore-submodules=none', from, to, ...args);
+export const textDiff = (git, from, to, path) => treeDiff(git, from, to, '--text', '--unified=0', '--no-indent-heuristic', '--', path);
+
 // Use half-open line offsets, including Git's empty-side insertion anchors.
-function textHunks(patch) {
+export function textHunks(patch) {
   const headers = [...patch.matchAll(/(?<=^|\n)@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@[^\n]*\n/gu)];
   return headers.map(([header, oldLine, oldCount = '1', newLine, newCount = '1'], i) => {
     const span = (line, count) => {
@@ -257,9 +261,7 @@ export async function conflictResolutionDelta({ git, mergeTree, patchFingerprint
   const resolved = new Map();
   let patchBytes = 0;
   let lastResolution;
-  const diff = (from, to, ...args) => git('--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff',
-    '--no-textconv', '--no-renames', '--ignore-submodules=none', from, to, ...args);
-  const textDiff = (from, to, path) => diff(from, to, '--text', '--unified=0', '--no-indent-heuristic', '--', path);
+  const diff = (...args) => treeDiff(git, ...args);
   const check = async (left, right, head, verifyNet = false) => {
     const { stdout, conflicted } = await mergeTree(left, right);
     const [tree, ...fields] = stdout.split('\0');
@@ -283,17 +285,17 @@ export async function conflictResolutionDelta({ git, mergeTree, patchFingerprint
         // positions, must agree. Per-step proof already bound the final blob.
         const final = resolved.get(path);
         if (final?.source !== source) return false;
-        const oldHunks = textHunks(await textDiff(tree, priorHead, path));
+        const oldHunks = textHunks(await textDiff(git, tree, priorHead, path));
         const oldSpans = projectRanges(ranges, oldHunks);
         if (oldSpans.some((span) => span === null)) return false;
-        const oldOutside = outsideEdits(await textDiff(priorBase, priorHead, path), oldSpans, oldHunks);
+        const oldOutside = outsideEdits(await textDiff(git, priorBase, priorHead, path), oldSpans, oldHunks);
         if (oldOutside === null
-          || oldOutside !== outsideEdits(await textDiff(newBase, headSha, path), final.spans, final.hunks)) return false;
+          || oldOutside !== outsideEdits(await textDiff(git, newBase, headSha, path), final.spans, final.hunks)) return false;
         continue;
       }
       const after = await git('show', `${head}:${path}`);
       if (/[\0\uFFFD]/u.test(after) || after.includes(`<<<<<<< ${left}`) || after.includes(`>>>>>>> ${right}`)) return false;
-      const patch = await textDiff(tree, head, path);
+      const patch = await textDiff(git, tree, head, path);
       patchBytes += Buffer.byteLength(patch);
       if (patchBytes > 1024 * 1024) return false;
       const hunks = textHunks(patch);

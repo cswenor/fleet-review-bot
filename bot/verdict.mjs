@@ -171,8 +171,12 @@ export function findingsForPublication(review) {
     if (finding.closure) return finding;
     if (unverifiedWithdrawal(finding)) {
       const { disposition, withdrawal_citations, ...open } = finding;
+      const reason = review.withdrawalFailures?.[finding.id]
+        ?? (review.verdict?.withdrawalRejectedIds?.includes(finding.id)
+          ? 'the cited counter-evidence did not verify the proposed withdrawal'
+          : 'the withdrawal did not receive a verified judge decision');
       return { ...open, severity: 'blocking', status: 'still_open',
-        resolution_reason: 'The prior blocker remains open: the cited counter-evidence did not verify the proposed withdrawal.' };
+        resolution_reason: `The prior blocker remains open: ${reason}.` };
     }
     const reason = unsettled.has(finding.id) ? (review.result.freshPolicyReclassifiedIds?.includes(finding.id)
       ? 'the review did not receive a valid verdict' : 'the judge did not validate the proposed policy downgrade')

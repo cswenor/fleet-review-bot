@@ -100,11 +100,17 @@ export class VerdictService {
       // OMP 18.8.7 rejects pinned judge IDs. Use hosted TypeSafe without an alias
       // fallback; its credential remains in this trusted web process only.
       const response = await this.judgeImpl({ gatewayUrl: 'https://api.typesafe.ai', token: this.judgeToken, body, fetchImpl: this.fetchImpl });
-      return { ...response, request_ids: [response.requestId], thresholds,
-        ...score(review, response, thresholds, inputs, {
-          eligibleFixIds, policy: Object.keys(evidence.policyChanges),
-          baselines: evidence.trustedPolicy ? baselineIds : [],
-        }) };
+      const verdict = score(review, response, thresholds, inputs, {
+        eligibleFixIds, policy: Object.keys(evidence.policyChanges),
+        baselines: evidence.trustedPolicy ? baselineIds : [],
+      });
+      const withdrawalRejectedIds = Object.keys(evidence.withdrawalEvidence).filter((id) => {
+        const value = response.answers?.[`prior_resolved_${id}`]?.noul;
+        return Array.isArray(verdict.validatedCodeFixIds) && Number.isFinite(value)
+          && value >= 0 && value < thresholds.priorResolvedMin;
+      });
+      return { ...response, request_ids: [response.requestId], thresholds, ...verdict,
+        ...(withdrawalRejectedIds.length && { withdrawalRejectedIds }) };
     } catch (error) {
       // Provider/configuration errors are evidence of no verdict, not permission to approve.
       const options = { secrets: [this.token, this.judgeToken, ...this.secrets], limit: 500 };

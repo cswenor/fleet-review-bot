@@ -224,7 +224,7 @@ function readRanges(suffix) {
   });
 }
 
-function pinnedCitations(reason, files, readLines) {
+function pinnedCitations(reason, files, readLines, maxLines = MAX_WITHDRAWAL_LINES) {
   const citations = [];
   let citedLines = 0;
   for (const [, path, selector] of reason.matchAll(/(?:^|[\s`(])([^\s`()]+):(L?[+-]?\d[^\s`();]*)(?=$|[\s`();])/gu)) {
@@ -235,13 +235,15 @@ function pinnedCitations(reason, files, readLines) {
     if (citations.some((citation) => citation.path === path && citation.lines === lines)) continue;
     const ranges = readRanges(`:${lines}`);
     if (ranges.length !== lines.split(',').length) return null;
-    const read = readLines(path, lines);
-    for (const [start, end] of ranges) {
+    const read = readLines(path, lines).sort(([a], [b]) => a - b);
+    for (let [start, end] of ranges) {
       citedLines += end - start + 1;
-      if (citedLines > MAX_WITHDRAWAL_LINES) return null;
-      for (let line = start; line <= end; line++) {
-        if (!read.some(([first, last]) => line >= first && line <= last)) return null;
+      if (citedLines > maxLines) return null;
+      for (const [first, last] of read) {
+        if (first > start || start > end) break;
+        if (last >= start) start = last + 1;
       }
+      if (start <= end) return null;
     }
     citations.push({ path, lines });
   }
@@ -289,7 +291,8 @@ function completePriorFindings(report, priors, entries, inspected, readLines, di
       if (severity !== 'blocking' || prior.status === 'resolved' || finding.severity !== 'blocking'
         || prior.blocker_origin?.matches_current !== true || finding.file !== prior.file
         || finding.category !== prior.category || finding.title !== prior.title || finding.scenario !== prior.scenario) return false;
-      const citations = pinnedCitations(finding.resolution_reason, files, readLines);
+      // The mirror applies the withdrawal limit and reports the offending citation.
+      const citations = pinnedCitations(finding.resolution_reason, files, readLines, Infinity);
       if (!citations) return false;
       withdrawals.set(id, citations);
       return true;

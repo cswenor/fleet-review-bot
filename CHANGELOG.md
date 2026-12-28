@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A reviewer can withdraw a mistaken blocker using cited lines the diff shows are unchanged since the original review, even if edits elsewhere shifted their line numbers. The judge still verifies the withdrawal. If pinned excerpts changed, exceed the limits, or cannot be read, the review explains why they were not sent to the judge (Fleet TASK-692).
+
 ## 0.2.44
 
 - When two reviews of the same commit agree that a prior blocker was fixed and cite the fix, the bot can approve instead of asking for a human if the fix score is the only thing holding it back. The review notes which fixes were accepted by agreement, not by score (Fleet TASK-653).
