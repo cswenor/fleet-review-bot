@@ -199,9 +199,12 @@ function isReadSelector(suffix) {
 
 const citationMatches = (text) => text.matchAll(/(?:^|[\s`(])([^\s`(][^\s`]*):([1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)(?=$|[\s`),.;])/gu);
 
-export function* resolutionCitations(text, { includePrior = false } = {}) {
+export function* resolutionCitations(text, { includePrior = false, strictRanges = false } = {}) {
   if (typeof text !== 'string') return;
   for (const match of citationMatches(text)) {
+    // The comma may be prose punctuation, but do not credit a valid prefix of a malformed list.
+    const end = match.index + match[0].length;
+    if (strictRanges && text[end] === ',' && /[^\s`);.]/u.test(text[end + 1] ?? '')) continue;
     const path = match[1].replace(/^(?:\.\/)+/u, '').replace(/^\/work\/repo\//u, '');
     if (!path.includes('://') && (includePrior || !/^review\/(?:symlinks\/)?prior\//u.test(path)) && isReadSelector(`:${match[2]}`)) {
       yield { path, lines: match[2] };
@@ -536,10 +539,12 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
     for (const { id, status, disposition, resolution_reason } of effective.findings) {
       const file = paths.get(id);
       if (!file || status !== 'resolved' || disposition || baselineIds.includes(id)) continue;
-      // Only the exported PR-head blob can prove display for agreement.
-      for (const { path, lines } of resolutionCitations(resolution_reason)) {
+      // Only an exported PR-head blob can prove display for agreement, even for a deleted finding file.
+      for (const { path, lines } of resolutionCitations(resolution_reason, { strictRanges: true })) {
         const head = path.startsWith('review/head/') ? path : !path.startsWith('review/') ? `review/head/${path}` : null;
-        if (head && displayedLines(head, lines)) {
+        if (!head) continue;
+        const ranges = lines.split(',');
+        if (readRanges(`:${lines}`).length === ranges.length && ranges.some((range) => displayedLines(head, range))) {
           displayedFixCitationIds.push(id);
           break;
         }

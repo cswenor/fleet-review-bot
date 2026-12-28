@@ -752,6 +752,34 @@ function classifyWithdrawal(finding = withdrawal, prior = withdrawalPrior, rewri
 }
 const changedRead = (entries) => entries.find(({ data }) => data?.toolCallId === 'read-1').data.args;
 
+test('fix agreement credits any complete range of a valid citation; withdrawals still require all ranges', () => {
+  const path = 'review/head/src/example.mjs';
+  for (const [lines, shown, agrees, withdraws] of [
+    ['4,9', [4], true, false],
+    ['4,9', [3], false, false],
+    ['4-6', [4, 5], false, false],
+    ['4,x', [4], false, false],
+    ['4,9007199254740992', [4], false, false],
+    ['4,9', [4, 9], true, true],
+  ]) {
+    const rewrite = (entries) => {
+      changedRead(entries).path = `${path}:${shown.join(',')}`;
+      entries.find(({ message }) => message?.toolCallId === 'read-1').message.details = {
+        totalLines: shown.length, displayContent: { lineNumbers: shown },
+      };
+    };
+    const resolution_reason = `Guard at \`${path}:${lines}\`.`;
+    // A base citation admits the normal fix report even if the head citation is malformed.
+    const fix = classifyWithdrawal({ ...withdrawal, status: 'resolved',
+      resolution_reason: `${resolution_reason} Before: review/base/src/example.mjs:4` }, withdrawalPrior, rewrite);
+    assert.equal(fix.pass, true, lines);
+    assert.deepEqual(fix.displayedFixCitationIds, agrees ? ['F1'] : undefined, lines);
+    const withdrawn = classifyWithdrawal({ ...withdrawal, resolution_reason }, withdrawalPrior, rewrite);
+    assert.equal(withdrawn.pass, withdraws, lines);
+    if (withdraws) assert.deepEqual(withdrawn.findings[0].withdrawal_citations, [{ path, lines }]);
+  }
+});
+
 test('a withdrawal preserves the blocker identity and emits only checked pinned citations', () => {
   const result = classifyWithdrawal({ ...withdrawal, disposition: 'waived', closure: { reason: 'runner claim' },
     resolution_reason: 'Both `review/head/src/example.mjs:4-6,9` and `review/base/src/example.mjs:4-9` show the guard.',

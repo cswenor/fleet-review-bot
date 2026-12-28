@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- When two reviews agree a blocker is fixed, each can cite several line ranges together and show just one complete range, the same as citing those ranges separately (Fleet TASK-687).
 - A reviewer can withdraw a mistaken blocker using cited lines the diff shows are unchanged since the original review, even if edits elsewhere shifted their line numbers. The judge still verifies the withdrawal. If pinned excerpts changed, exceed the limits, or cannot be read, the review explains why they were not sent to the judge (Fleet TASK-692).
 
 ## 0.2.44

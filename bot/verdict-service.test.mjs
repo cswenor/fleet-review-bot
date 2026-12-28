@@ -7,6 +7,7 @@ import { Store } from './store.mjs';
 import { callJev, findingsForPublication } from './verdict.mjs';
 import { Publisher } from './publish.mjs';
 import { loadThresholds } from './mirror.mjs';
+import { classifyRun } from './transcript.mjs';
 const sha = 'a'.repeat(40), revision = 'b'.repeat(40);
 const thresholds = { model: 'jev-1.13.0', calibratedModel: 'jev-1.13.0', block: 0.5,
   approveBlockingMax: 0.3, approveSevereMax: 0.05, priorResolvedMin: 0.8 };
@@ -159,6 +160,39 @@ test('automatic exact-head re-review settles only corroborated low fixes and pub
   const changedThreshold = await service.carry(completed);
   assert.equal(changedThreshold.decision, 'ambiguous');
   assert.equal(changedThreshold.sameHeadFixAgreement, undefined);
+});
+
+test('two reviews settle a confirmed deletion when both show a cited line in another head file', async (t) => {
+  const { publish, store } = await agreementFixture(t);
+  const reviewDeletion = (review) => {
+    const [prior] = review.priorFindings;
+    const base = `review/base/${prior.file}`, head = 'review/head/src/replacement.mjs';
+    const patch = 'review/diff.patch';
+    const finding = { ...review.findings[0], category: 'correctness',
+      resolution_reason: `Removed ${base}:1; replacement guard at ${head}:4` };
+    const receipt = { servedModel: 'openai-codex/gpt-6.2-sol', stopReason: 'stop', usage: { totalTokens: 10 } };
+    const { findings, baseDeletionCandidates, ...result } = classifyRun({
+      exitCode: 0, stdout: '', stderr: '', headSha: sha, priorFindings: [prior],
+      inspectionTargets: { [prior.file]: [base], 'src/replacement.mjs': [head] }, exportedEntries: [patch, base, head],
+      session: { ...receipt, exitKind: 'normal', thinkingLevel: 'medium', reportReceipt: receipt,
+        assistantTurns: [receipt], modelChanges: [],
+        toolReads: [{ toolName: 'read', path: patch }, { toolName: 'read', path: `${base}:1`, displayed: [[1, 1]] },
+          { toolName: 'read', path: `${head}:4`, displayed: [[4, 4]] }],
+        json: { reviewed_sha: sha, inputs_sufficient: true, prior_findings_checked: true, findings: [finding], suggestions: [] },
+      },
+    });
+    // Model the mirror's confirmation of a regular base entry and no head entry.
+    assert.deepEqual(baseDeletionCandidates, [[prior.id, prior.file]]);
+    Object.assign(review, { result, findings, baseDeletionPaths: Object.fromEntries(baseDeletionCandidates) });
+  };
+  const first = await publish({ mutate: reviewDeletion });
+  assert.equal(first.review.verdict.decision, 'ambiguous');
+  const second = await publish({ attempt: 1, mutate: reviewDeletion });
+  assert.equal(second.conclusion, 'success');
+  assert.equal(second.review.verdict.decision, 'approve');
+  assert.deepEqual(second.review.verdict.sameHeadFixAgreement?.findingIds, ['F1']);
+  assert.deepEqual(second.review.rollback_removed_paths, ['src/example.mjs']);
+  assert.deepEqual(store.findings(1, true), []);
 });
 
 test('other review decisions and missing evidence never become agreement approvals', async (t) => {
