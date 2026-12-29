@@ -60,9 +60,9 @@ Stock read-only APIs cannot identify an active Delivery, so immediate relay-only
 without unsafe speculative consumption. Builder report summary rows show why
 Main woke; saved payloads remain complete.
 
-Configured coordinator sender + `[fleet ` body + `[urgent]` subject identifies the urgent
-bucket, never `builder_decision_request`; native question is purely a wake
-mechanism. Urgent rows carry `replyExpected: false` and
+Configured coordinator sender + `[fleet ` body + `[urgent]` subject identifies
+historical urgent relays, never `builder_decision_request`. These rows carry
+`replyExpected: false` and
 `triageNote: "no reply expected"`. Inspect every row; reply only to actual
 decision requests from the owning terminal with
 `orca orchestration reply --id MESSAGE_ID --body 'decision' --json`, and record
@@ -87,29 +87,21 @@ Inspect read-only legacy terminal history separately. Send proves durable enqueu
 not wake/read; verify a real background completion before cutting reports over.
 No model-turn polling or repeated status questions while a wait can block.
 
-Urgent supervisor relays use native type `question` and subject prefix
-`[urgent] `, not an unsupported native `urgent` type. `urgent.events` defaults
-to stalled, idle, wrong-model, stray-worktree, merge-group failure and PR-stuck
-conditions; `[]` disables upgrades. `urgent.pr_stuck_minutes` defaults to 45.
-The persisted timer starts at first observation and resets on state/head/
-merge-state/check/review progress, not comments or `updated_at`. Routine relays
-remain `status`. Urgency, classification and sender labels are advisory and
-unauthenticated, never authority or permission to act. Builders remain unbound
-to every Run.
-Idle alerts exclude positively completed boundaries only: matching current launch
-and terminal incarnation, canonical thread result, and Pad done or a verified
-post-publication handoff on a different next item. Next refs come from the result
-or finished-item comments. Unknown/unreadable evidence keeps the alert. Positive
-proof is process-memory-only per launch until replacement/restart; other health
-alerts and raw snapshot flags are unchanged. No supervisor Pad writes.
-Outside the [verified idle lane-free case](retirement-and-recovery.md), a settled canonical attempt
-with a verified next-ref handoff but no native ready message retains nonurgent
-`settled, no ready report` once
-per launch after `builder.ready_report_minutes` from settlement (positive finite,
-default 15). For legacy attempts without a settlement timestamp, the timer starts
-at the first verified handoff observation and persists in supervisor state.
-The fallback does not write Pad or schedule launches; absence of a message ID
-never proves a report was sent.
+Do not wait for supervisor turn-ceiling or worktree notices. Read turn counts
+and expected/stray classification from `fleet status --json` or the snapshot.
+Do not wait for PR, Actions or merge-group mail. For
+project-wide merge-group results, run `gh run list --repo OWNER/REPO --event merge_group`
+or check the GitHub Actions tab. A per-PR `watch-pr` reports only failures
+attributed to that PR.
+On `Stalled:` status, check the exact launch, task thread, PR and live lane before
+acknowledging. Coordinate the next step from Main; do not infer permission to
+send input, switch models or restart from a notice. The `builder` wake selection
+includes these notices but not routine supervisor status. A persistent stall
+may send a question to the configured escalation Run. Status flags alone do not
+send mail, and a quiet inbox does not prove health. Builders stay Run-unbound.
+Fleet no longer sends the legacy `settled, no ready report` fallback. Use
+the native [completion reports](retirement-and-recovery.md); a message ID
+proves enqueue, not wake or approval.
 Switch Main's wait during the coordinated deployment window only after deployed
 native support and real background wake/replay/ack behavior are proved; merge is
 not deployment approval. Preserve legacy diagnostics and process/ack full batches.
