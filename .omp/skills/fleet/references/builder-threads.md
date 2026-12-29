@@ -16,6 +16,13 @@ kind/PR/head. Await `thread wait`; do not duplicate via direct question.
 The same pending/ambiguous-question guards apply. Typed `result` does not
 settle the attempt; `thread result` remains final settlement.
 
+In log mode, add `--repo OWNER/REPO` for a PR hosted outside the launch repo.
+Fleet uses the same GitHub.com read auth as `watch-pr --repo` (configured
+App required if present; no snapshots). It verifies the named repository ID
+on both PR sides, the PR number and head, and the source branch prefix
+`<lowercase-primary-ref>-` instead of comparing the lane HEAD. The report
+payload and summary include `repo`. This does not change publication gates.
+
 Run anything that can exceed a few minutes (test suites, evals, profilers,
 CI waits) as an async background job with an explicit timeout sized to the
 expected runtime plus margin, and process its completion when it wakes you.
@@ -40,8 +47,7 @@ do not replace native decision waits or all-type inbox checks; sender IDs remain
 advisory, not authentication. Use the same project config throughout.
 On a background timeout or no progress, inspect (output size, stack/py-spy,
 logs) before re-running; a timeout is evidence, not a retry signal.
-Background jobs are exempt from the `stalled` alert, so the explicit timeout
-is the hang detector.
+Use the explicit job timeout to detect background hangs.
 
 Emergency only: configured Run-bound Main (or owner in that Main terminal) may
 use `fleet --config CONFIG thread stop TASK-N --reason TEXT [--timeout 120]`.
@@ -56,16 +62,11 @@ never resume interrupted work unless Main says so. This is not routine steering
 or cooperative PARK, and does not authorize restart/retirement.
 
 
-Run thread waits asynchronously. Do not bind a builder terminal to **any** Run.
-After recording a pending decision and finishing unaffected work, you may end
-your turn. With supervisor delivery and `coordinator.builder_wake` enabled
-(default true), Fleet wakes a positively idle, empty-composer builder only for
-native reply evidence on its exact pending-question subthread. It journals once
-per question/reply pair, including ambiguous input; unsafe panes never receive
-input and later relay `builder_reply_unwakeable` to Main. On wake, use the same
-`--config` for `thread check REF`, then `thread wait REF --timeout 600` to read
-and record the decision on Pad before continuing. `thread check` alone does not
-retrieve decision replies. No restart, interrupt or settlement rule changes.
+Do not bind a builder terminal to **any** Run. Keep a bounded asynchronous
+`thread wait REF --timeout 600` armed until Main's decision is recorded on Pad.
+Fleet does not submit decision reminders, and native enqueue does not prove wake.
+Run `thread check REF` between segments for steering, using the same `--config`;
+it does not read decision replies.
 Decision requests use **exactly one channel**: `fleet thread question`, which
 sends native type `question` to `run:<coordinator.run>` itself. Never also send a
 direct orca send/ask/question for the same decision. Success output confirms the
@@ -77,8 +78,7 @@ Thread wait returns the current native observation intact but privately indexes
 only the newest 64 task/subthread-related metadata rows per attempt, without bodies.
 Canonical question records retain decision bodies for Pad retries; every ledger
 write lazily compacts old indexes. Inspect unrelated native mail separately.
-Task locks wait at most 15s, then exit 4 with `thread busy` and holder metadata;
-supervisor wake uses nonblocking file-only task sections, outside native I/O.
+Task locks wait at most 15s, then exit 4 with `thread busy` and holder metadata.
 Thread wait copies the matching decision to Pad; after timeout/Pad failure,
 retry the same wait, not a duplicate question. Retain terminal until unseen
 replies are copied; terminal history is capped and expires on closure. Ambiguous
@@ -97,10 +97,23 @@ result use the continuation; ready still requires a merge after the original
 launch and a later handoff. Supervisor completion/ready memos distinguish attempts.
 
 
+## Keep the brief bounded
+
+Proceed on contained work. Before implementing or pushing a fix that crosses
+the briefed subsystem boundary or materially grows the diff, ask Main for a
+split or rebrief through `thread question`. Judge growth by added behavior,
+contracts and failure modes, not a byte or line limit. Give Main the original
+acceptance, new surface, and a narrower stock or existing-path option. Main
+records whether to keep the fix contained, split an independently useful
+piece, or revise the brief. Continue unaffected work and keep any PR watch
+armed. This checkpoint can fire in the first round; after two blocking rounds
+on the same mechanism the [review stop](review-policy.md#review-rounds-and-escalation)
+also applies, even if the diff has not grown.
+
 ## Rotate at a clean boundary
 
-Plan a fresh session between major review rounds or near the advisory
-`builder.max_turns` ceiling (300 assistant turns by default). Keep
+Use assistant-turn observations to plan a fresh session between major review
+rounds or at another clean boundary; do not wait for a supervisor notice. Keep
 `watch-pr` armed and keep handling the PR until Main approves a cooperative
 PARK and can cover the gap to a fresh builder. Defer rotation if coverage or
 fresh admission is uncertain, or a decision is still unanswered. Never freeze
@@ -118,9 +131,13 @@ armed; churn does not freeze a PR or change its publication gates.
 
 Implement the assigned scope; escalate decisions before affected work. Preserve
 unexpected edits. Verify the changed CLI/service/browser on the actual build:
-where applicable, probe both added behavior and removed behavior. Record the
-underlying command's exit code from logs, not the wrapper's, and list each
-unrun suite with its reason. After two green-test fixes leave the reported
+where applicable, probe both added behavior and removed behavior. Run the
+smallest checks that cover the change and its callers. Keep requested checks,
+named edge cases and necessary build/browser or other real-surface proof.
+Batch the verified changes into one push per candidate; let required remote
+CI run its full configured matrix instead of duplicating it locally by default.
+Record underlying exit codes, not wrapper status, and each unrun local suite
+with its reason. After two green-test fixes leave the reported
 symptom unchanged, stop patching, verify the target is running your build, and
 get one observation that distinguishes the remaining explanations.
 
