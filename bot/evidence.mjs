@@ -69,8 +69,9 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
     if (proposal.disposition !== 'withdrawn' || proposal.closure || findings[index].status !== 'still_open') continue;
     const { id } = proposal;
     const reason = review.withdrawalFailures?.[id] ?? (review.verdict?.withdrawalRejectedIds?.includes(id)
-      ? 'the cited counter-evidence did not verify the proposed withdrawal' : null);
-    if (reason) withdrawalNotices.push(
+      ? 'the cited counter-evidence did not verify the proposed withdrawal'
+      : 'the withdrawal did not receive a verified judge decision');
+    withdrawalNotices.push(
       `${id}: the reviewer withdrew this blocker, but the bot cannot accept that: ${reason.replace(/[\r\n]+/gu, ' ')}. Next: push a fix, post /rereview, or an approver posts /waive ${id} with a reason.`);
   }
   for (const finding of findings) {

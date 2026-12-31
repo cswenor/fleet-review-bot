@@ -132,6 +132,9 @@ Report contract; a report that breaks it cannot pass review:
   fresh evidence shows changed code makes the scenario newly reachable, use
   \`still_open\` on the same ID and explain the regression with source citations.
   Report distinct new findings normally. Do not copy the disposition field.${openBlocker ? `
+The per-finding diff applies when the original file survives on the reviewed head.
+For removed files, use the deletion evidence described below. An absent diff or
+an unavailable notice is not evidence that the file is unchanged.
 \`blocker_origin.sha\` is the commit where the finding was first reported. It is often older than the head you review, also when the last review was on this head. Before you choose between \`resolved\` and \`withdrawn\`, read \`review/original/<finding-ID>.diff\`. If a change shown there removed the defect, use \`resolved\` and cite the changed lines. Use \`withdrawn\` only if the claim was already wrong at \`blocker_origin.sha\`, and cite only lines that this diff does not show as changed.` : ''}
 - Propose \`status: "withdrawn"\` only when pinned source disproves the original blocker
   rather than showing a code fix, an unchanged baseline defect, or a policy change.

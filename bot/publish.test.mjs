@@ -67,6 +67,7 @@ test('refused withdrawals explain why and what to do on both GitHub surfaces', a
   for (const [failures, rejected, expected, resolved] of [
     [{ F4: 'the cited line changed' }, [], 'F4: the reviewer withdrew this blocker, but the bot cannot accept that: the cited line changed. Next: push a fix, post /rereview, or an approver posts /waive F4 with a reason.', false],
     [{}, ['F4'], 'F4: the reviewer withdrew this blocker, but the bot cannot accept that: the cited counter-evidence did not verify the proposed withdrawal. Next: push a fix, post /rereview, or an approver posts /waive F4 with a reason.', false],
+    [{}, [], 'F4: the reviewer withdrew this blocker, but the bot cannot accept that: the withdrawal did not receive a verified judge decision. Next: push a fix, post /rereview, or an approver posts /waive F4 with a reason.', false],
     [{}, [], null, true],
   ]) {
     const f = fixture();

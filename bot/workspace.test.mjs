@@ -83,7 +83,9 @@ test('open prior blockers get file diffs from their first review, even on a same
   assert.doesNotMatch(await read('original/F12.diff'), /oldChild/u);
 
   const guide = '`blocker_origin.sha` is the commit where the finding was first reported. It is often older than the head you review, also when the last review was on this head. Before you choose between `resolved` and `withdrawn`, read `review/original/<finding-ID>.diff`. If a change shown there removed the defect, use `resolved` and cite the changed lines. Use `withdrawn` only if the claim was already wrong at `blocker_origin.sha`, and cite only lines that this diff does not show as changed.';
-  assert.ok((await read('prompt.md')).includes(`${guide}\n- Propose \`status: "withdrawn"\``));
+  const prompt = await read('prompt.md');
+  assert.match(prompt, /For removed files, use the deletion evidence described below\. An absent diff or\nan unavailable notice is not evidence that the file is unchanged\./u);
+  assert.ok(prompt.includes(`${guide}\n- Propose \`status: "withdrawn"\``));
   const other = await workspace('without-priors', []);
   assert.doesNotMatch(await readFile(join(other.reviewDir, 'prompt.md'), 'utf8'), /review\/original\/<finding-ID>\.diff/u);
 });
