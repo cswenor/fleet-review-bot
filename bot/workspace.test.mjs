@@ -57,18 +57,19 @@ test('open prior blockers get file diffs from their first review, even on a same
   const headSha = git('rev-parse', 'HEAD');
   const finding = (id, file, sha = firstSha) => ({ id, file, severity: 'blocking', status: 'still_open',
     blocker_origin: { file, sha } });
-  const workspace = (name, findings) => exportWorkspace({
+  const workspace = (name, findings, maxExportBytes) => exportWorkspace({
     gitDir: join(root, '.git'), mainRef: 'HEAD', baseSha: headSha, headSha,
     pr: { repo: 'owner/repo', number: 1, title: 'change', body: 'body' },
-    priorFindings: { prior_head_sha: headSha, findings }, reviewPolicy: 'main criteria', outDir: join(root, name),
+    priorFindings: { prior_head_sha: headSha, findings }, reviewPolicy: 'main criteria', outDir: join(root, name), maxExportBytes,
   });
-  const result = await workspace('with-priors', [
+  const findings = [
     finding('F4', 'src/[guard].mjs'), finding('F7', 'src/unchanged.mjs'),
     finding('F8', 'src/removed.mjs'), finding('F9', 'src/large.mjs'),
     finding('F10', 'src/unchanged.mjs', 'f'.repeat(40)),
     { ...finding('F11', 'src/unchanged.mjs'), disposition: 'waived' },
     finding('F12', 'src/replaced'),
-  ]);
+  ];
+  const result = await workspace('with-priors', findings);
   const read = (path) => readFile(join(result.reviewDir, path), 'utf8');
   const patch = await read('original/F4.diff');
   assert.match(patch, /^-run\(\);\n\+if \(allowed\) run\(\);$/mu);
@@ -81,6 +82,21 @@ test('open prior blockers get file diffs from their first review, even on a same
   await assert.rejects(read('original/F11.diff'), { code: 'ENOENT' });
   assert.match(await read('original/F12.diff'), /^\+newFile\(\);$/mu);
   assert.doesNotMatch(await read('original/F12.diff'), /oldChild/u);
+
+  const archiveBytes = execFileSync('git', ['archive', headSha], { cwd: root }).length;
+  const reviewEntries = await readdir(result.reviewDir, { recursive: true, withFileTypes: true });
+  const reviewBytes = (await Promise.all(reviewEntries.filter((entry) => entry.isFile())
+    .map(async (entry) => (await readFile(join(entry.parentPath, entry.name))).length)))
+    .reduce((sum, size) => sum + size, 0);
+  const diffSizes = await Promise.all(['F4', 'F7', 'F9', 'F10', 'F12'].map(async (id) =>
+    Buffer.byteLength(await read(`original/${id}.diff`))));
+  const bytesBeforeDiffs = archiveBytes + Buffer.byteLength('main configmain overlay') + reviewBytes
+    - diffSizes.reduce((sum, size) => sum + size, 0);
+  // Never publish an apparently complete workspace when the hard cap cannot even fit the notices.
+  await assert.rejects(workspace('too-tight', findings, bytesBeforeDiffs), { code: 'workspace_too_large' });
+  const tight = await workspace('tight', findings, bytesBeforeDiffs + 5 * Buffer.byteLength('Diff exceeds export limits.\n'));
+  assert.equal(await readFile(join(tight.reviewDir, 'original/F4.diff'), 'utf8'), 'Diff exceeds export limits.\n');
+  assert.equal(await readFile(join(tight.reviewDir, 'original/F10.diff'), 'utf8'), 'Diff unavailable.\n');
 
   const guide = '`blocker_origin.sha` is the commit where the finding was first reported. It is often older than the head you review, also when the last review was on this head. Before you choose between `resolved` and `withdrawn`, read `review/original/<finding-ID>.diff`. If a change shown there removed the defect, use `resolved` and cite the changed lines. Use `withdrawn` only if the claim was already wrong at `blocker_origin.sha`, and cite only lines that this diff does not show as changed.';
   const prompt = await read('prompt.md');

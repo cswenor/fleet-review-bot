@@ -67,7 +67,7 @@ async function originalDiff(gitDir, headSha, id, file, sha, limit) {
     // The literal exclusion keeps files from a former directory of this name out of the patch.
     const patch = await run('git', [`--git-dir=${resolve(gitDir)}`, 'diff', '--no-color', '--no-ext-diff',
       '--no-textconv', '--no-renames', sha, headSha, '--', `:(top,literal)${file}`, `:(top,exclude,literal)${file}/`],
-      { maxBuffer: limit });
+      { maxBuffer: Math.max(limit, 1024) });
     const content = patch.length ? patch : `${file.replace(/[\r\n]/gu, ' ')} is unchanged since ${id} was first reported at ${sha}.\n`;
     return Buffer.byteLength(content) <= limit ? content : DIFF_TOO_LARGE;
   } catch (error) {
@@ -358,33 +358,22 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     if (entry.isDirectory()) exportedEntries.add(`${path}/`);
   });
   exportedEntries.add('review/inspection.json');
-  const inspection = () => JSON.stringify({ inspectionPatch, inspectionTargets,
+  if (originalDiffs.length) {
+    exportedEntries.add('review/original');
+    exportedEntries.add('review/original/');
+  }
+  for (const { path } of originalDiffs) exportedEntries.add(`review/${path}`);
+  await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets,
     ...(conflictScope && { conflictPatchLines: conflictDelta.patch.replace(/\n$/u, '').split('\n').length,
       conflictSourceRanges: conflictDelta.sourceRanges }),
-    exportedEntries: [...exportedEntries].sort() }, null, 2);
-  let inspectionText = inspection();
-  let selectedDiffs = 0;
-  let available = budget.limit - budget.used - Buffer.byteLength(inspectionText);
-  const inventoryBytes = (entry) => Buffer.byteLength(`    ${JSON.stringify(entry)},\n`);
-  // Diffs are context only. Reserve their inventory entries and at least a
-  // one-line notice per artifact before spending the remaining export budget.
-  for (const { path } of originalDiffs) {
-    const entry = `review/${path}`;
-    const directory = 'review/original/';
-    const bytes = inventoryBytes(entry) + DIFF_TOO_LARGE.length
-      + (exportedEntries.has(directory) ? 0 : inventoryBytes(directory));
-    if (bytes > available) break;
-    available -= bytes;
-    exportedEntries.add(directory);
-    exportedEntries.add(entry);
-    selectedDiffs++;
-  }
-  if (selectedDiffs) inspectionText = inspection();
-  await put('inspection.json', inspectionText);
-  for (let index = 0; index < selectedDiffs; index++) {
-    const { id, file, sha, path } = originalDiffs[index];
-    const remainingNotices = (selectedDiffs - index - 1) * DIFF_TOO_LARGE.length;
-    const limit = Math.min(MAX_FILE_BYTES, budget.limit - budget.used - remainingNotices);
+    exportedEntries: [...exportedEntries].sort() }, null, 2));
+  // Leave room for every notice before spending bytes on an individual patch.
+  // If even the notices cannot fit, refuse the workspace rather than omitting findings.
+  let reserved = originalDiffs.length * DIFF_TOO_LARGE.length;
+  if (reserved > budget.limit - budget.used) throw new SubprocessOutputLimitError(budget.limit);
+  for (const { id, file, sha, path } of originalDiffs) {
+    reserved -= DIFF_TOO_LARGE.length;
+    const limit = Math.min(MAX_FILE_BYTES, budget.limit - budget.used - reserved);
     await put(path, await originalDiff(gitDir, headSha, id, file, sha, limit));
   }
   return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries,
