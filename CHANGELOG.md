@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.46
 
 - Reviews of open blockers include a file diff from the first report so reviewers can distinguish a fix from a mistaken finding. If a withdrawal is refused, the check summary and PR review comment explain why and what to do next. Withdrawal acceptance rules are unchanged (Fleet TASK-716).
 
