@@ -5,6 +5,9 @@ import { buildPrompt } from './prompt.mjs';
 import { Transform, Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 
+const MAX_FILE_BYTES = 1024 * 1024;
+const DIFF_TOO_LARGE = 'Diff exceeds export limits.\n';
+
 export class WorkspaceExportError extends Error {
   constructor(command, cause) {
     super(`Workspace export failed: ${command}`, { cause });
@@ -55,6 +58,20 @@ async function lookupOriginalFile(git, sha, file) {
     if (tab < 0 || entry.slice(tab + 1) !== file) continue;
     const fields = entry.slice(0, tab).split(/ +/u);
     return fields[1] === 'tree' ? undefined : fields;
+  }
+}
+
+async function originalDiff(gitDir, headSha, id, file, sha, limit) {
+  if (!/^[0-9a-f]{40}$/u.test(sha ?? '')) return 'Diff unavailable.\n';
+  try {
+    // The literal exclusion keeps files from a former directory of this name out of the patch.
+    const patch = await run('git', [`--git-dir=${resolve(gitDir)}`, 'diff', '--no-color', '--no-ext-diff',
+      '--no-textconv', '--no-renames', sha, headSha, '--', `:(top,literal)${file}`, `:(top,exclude,literal)${file}/`],
+      { maxBuffer: limit });
+    const content = patch.length ? patch : `${file.replace(/[\r\n]/gu, ' ')} is unchanged since ${id} was first reported at ${sha}.\n`;
+    return Buffer.byteLength(content) <= limit ? content : DIFF_TOO_LARGE;
+  } catch (error) {
+    return error.code === 'subprocess_output_limit' ? DIFF_TOO_LARGE : 'Diff unavailable.\n';
   }
 }
 
@@ -257,7 +274,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
         continue;
       }
       const size = Number((await git('cat-file', '-s', entry[2])).toString());
-      if (size > 1024 * 1024) {
+      if (size > MAX_FILE_BYTES) {
         await put(`skipped/${side}/${path}`, 'File exceeds 1 MiB\n');
         uninspectablePaths.add(path);
         continue;
@@ -268,8 +285,13 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
   }
   const originalArtifactIds = [];
   const unknownOriginalSourceIds = [];
-  for (const { id, blocker_origin: origin } of blockers) {
+  const originalDiffs = [];
+  for (const { id, file: currentFile, blocker_origin: origin, status, disposition } of blockers) {
     const file = origin?.file;
+    const diffFile = file ?? currentFile;
+    if (headEntries.has(diffFile) && status !== 'resolved' && !disposition && /^F[1-9]\d*$/u.test(id)) {
+      originalDiffs.push({ id, file: diffFile, sha: origin?.sha, path: `original/${id}.diff` });
+    }
     if (headEntries.has(file)) continue;
     if (!/^F[1-9]\d*$/u.test(id) || !/^[0-9a-f]{40}$/u.test(origin?.sha ?? '')
       || typeof file !== 'string' || file.includes('\0')
@@ -286,7 +308,7 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
         if (!entry) continue; // Both pinned sides prove absence.
       }
       if (entry?.[1] === 'blob' && ['100644', '100755'].includes(entry[0])
-        && Number(entry[3]) <= Math.min(1024 * 1024, budget.limit - budget.used)) {
+        && Number(entry[3]) <= Math.min(MAX_FILE_BYTES, budget.limit - budget.used)) {
         content = await git('cat-file', 'blob', entry[2]);
       }
     } catch (error) {
@@ -336,10 +358,35 @@ async function exportWorkspaceData({ gitDir, mainRef, baseSha, headSha, pr, prio
     if (entry.isDirectory()) exportedEntries.add(`${path}/`);
   });
   exportedEntries.add('review/inspection.json');
-  await put('inspection.json', JSON.stringify({ inspectionPatch, inspectionTargets,
+  const inspection = () => JSON.stringify({ inspectionPatch, inspectionTargets,
     ...(conflictScope && { conflictPatchLines: conflictDelta.patch.replace(/\n$/u, '').split('\n').length,
       conflictSourceRanges: conflictDelta.sourceRanges }),
-    exportedEntries: [...exportedEntries].sort() }, null, 2));
+    exportedEntries: [...exportedEntries].sort() }, null, 2);
+  let inspectionText = inspection();
+  let selectedDiffs = 0;
+  let available = budget.limit - budget.used - Buffer.byteLength(inspectionText);
+  const inventoryBytes = (entry) => Buffer.byteLength(`    ${JSON.stringify(entry)},\n`);
+  // Diffs are context only. Reserve their inventory entries and at least a
+  // one-line notice per artifact before spending the remaining export budget.
+  for (const { path } of originalDiffs) {
+    const entry = `review/${path}`;
+    const directory = 'review/original/';
+    const bytes = inventoryBytes(entry) + DIFF_TOO_LARGE.length
+      + (exportedEntries.has(directory) ? 0 : inventoryBytes(directory));
+    if (bytes > available) break;
+    available -= bytes;
+    exportedEntries.add(directory);
+    exportedEntries.add(entry);
+    selectedDiffs++;
+  }
+  if (selectedDiffs) inspectionText = inspection();
+  await put('inspection.json', inspectionText);
+  for (let index = 0; index < selectedDiffs; index++) {
+    const { id, file, sha, path } = originalDiffs[index];
+    const remainingNotices = (selectedDiffs - index - 1) * DIFF_TOO_LARGE.length;
+    const limit = Math.min(MAX_FILE_BYTES, budget.limit - budget.used - remainingNotices);
+    await put(path, await originalDiff(gitDir, headSha, id, file, sha, limit));
+  }
   return { repoDir, reviewDir, mainSha, commits, changedPaths: paths, inspectionTargets, exportedEntries,
     originalArtifactIds, unknownOriginalSourceIds, delta, conflictScope };
 }

@@ -8,6 +8,8 @@ export function buildPrompt({ repo, pr, baseSha, headSha, commits, priorFindings
   reviewPolicy, delta = false, deltaContext = false, verifyPriorOnly = false, conflictScope = false }) {
   if (typeof reviewPolicy !== 'string' || !reviewPolicy.trim()) throw new Error('policy_unavailable');
   const freshDowngrades = delta ? [] : freshDowngradeSeverities(reviewPolicy);
+  const openBlocker = priorFindings?.findings?.some(({ severity, status, disposition }) =>
+    severity === 'blocking' && status !== 'resolved' && !disposition);
   const untrusted = JSON.stringify({ repo, pr, commits, priorFindings, replies }, null, 2)
     .replace(/@/gu, '\\u0040');
   const scope = delta ? `Read review/delta.patch first. Verify prior P0/P1 findings and inspect new regressions
@@ -129,7 +131,8 @@ Report contract; a report that breaks it cannot pass review:
   category, title and scenario, and use \`status: "disposition_unchanged"\`. If
   fresh evidence shows changed code makes the scenario newly reachable, use
   \`still_open\` on the same ID and explain the regression with source citations.
-  Report distinct new findings normally. Do not copy the disposition field.
+  Report distinct new findings normally. Do not copy the disposition field.${openBlocker ? `
+\`blocker_origin.sha\` is the commit where the finding was first reported. It is often older than the head you review, also when the last review was on this head. Before you choose between \`resolved\` and \`withdrawn\`, read \`review/original/<finding-ID>.diff\`. If a change shown there removed the defect, use \`resolved\` and cite the changed lines. Use \`withdrawn\` only if the claim was already wrong at \`blocker_origin.sha\`, and cite only lines that this diff does not show as changed.` : ''}
 - Propose \`status: "withdrawn"\` only when pinned source disproves the original blocker
   rather than showing a code fix, an unchanged baseline defect, or a policy change.
   Keep severity \`blocking\` and repeat the original ID, file, category, title and

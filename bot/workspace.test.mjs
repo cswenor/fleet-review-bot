@@ -29,6 +29,65 @@ function successfulReview(headSha, paths, conflictPatch) {
   ].map((entry) => JSON.stringify(entry)).join('\n'), conflictPatch);
 }
 
+test('open prior blockers get file diffs from their first review, even on a same-head re-review', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'review-original-diffs-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  const put = async (path, text) => {
+    await mkdir(dirname(join(root, path)), { recursive: true });
+    await writeFile(join(root, path), text);
+  };
+  git('init', '-q'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid');
+  await put('.omp/config.yml', 'main config');
+  await put('.omp/unadvised-review.yml', 'main overlay');
+  await put('src/[guard].mjs', 'run();\n');
+  await put('src/unchanged.mjs', 'check();\n');
+  await put('src/removed.mjs', 'obsolete();\n');
+  await put('src/large.mjs', `// ${'x'.repeat(1024 * 1024)}\n`);
+  await put('src/replaced/nested.mjs', 'oldChild();\n');
+  git('add', '.'); git('commit', '-qm', 'first finding head');
+  const firstSha = git('rev-parse', 'HEAD');
+  await put('src/[guard].mjs', 'if (allowed) run();\n');
+  await put('src/large.mjs', 'small();\n');
+  await put('src/g.mjs', 'unrelated();\n');
+  await rm(join(root, 'src/removed.mjs'));
+  await rm(join(root, 'src/replaced'), { recursive: true });
+  await put('src/replaced', 'newFile();\n');
+  git('add', '.'); git('commit', '-qm', 'reviewed head');
+  const headSha = git('rev-parse', 'HEAD');
+  const finding = (id, file, sha = firstSha) => ({ id, file, severity: 'blocking', status: 'still_open',
+    blocker_origin: { file, sha } });
+  const workspace = (name, findings) => exportWorkspace({
+    gitDir: join(root, '.git'), mainRef: 'HEAD', baseSha: headSha, headSha,
+    pr: { repo: 'owner/repo', number: 1, title: 'change', body: 'body' },
+    priorFindings: { prior_head_sha: headSha, findings }, reviewPolicy: 'main criteria', outDir: join(root, name),
+  });
+  const result = await workspace('with-priors', [
+    finding('F4', 'src/[guard].mjs'), finding('F7', 'src/unchanged.mjs'),
+    finding('F8', 'src/removed.mjs'), finding('F9', 'src/large.mjs'),
+    finding('F10', 'src/unchanged.mjs', 'f'.repeat(40)),
+    { ...finding('F11', 'src/unchanged.mjs'), disposition: 'waived' },
+    finding('F12', 'src/replaced'),
+  ]);
+  const read = (path) => readFile(join(result.reviewDir, path), 'utf8');
+  const patch = await read('original/F4.diff');
+  assert.match(patch, /^-run\(\);\n\+if \(allowed\) run\(\);$/mu);
+  assert.doesNotMatch(patch, /unrelated/u);
+  assert.equal(await read('original/F7.diff'), `src/unchanged.mjs is unchanged since F7 was first reported at ${firstSha}.\n`);
+  assert.equal(await read('original/F8.txt'), 'obsolete();\n');
+  await assert.rejects(read('original/F8.diff'), { code: 'ENOENT' });
+  assert.equal(await read('original/F9.diff'), 'Diff exceeds export limits.\n');
+  assert.equal(await read('original/F10.diff'), 'Diff unavailable.\n');
+  await assert.rejects(read('original/F11.diff'), { code: 'ENOENT' });
+  assert.match(await read('original/F12.diff'), /^\+newFile\(\);$/mu);
+  assert.doesNotMatch(await read('original/F12.diff'), /oldChild/u);
+
+  const guide = '`blocker_origin.sha` is the commit where the finding was first reported. It is often older than the head you review, also when the last review was on this head. Before you choose between `resolved` and `withdrawn`, read `review/original/<finding-ID>.diff`. If a change shown there removed the defect, use `resolved` and cite the changed lines. Use `withdrawn` only if the claim was already wrong at `blocker_origin.sha`, and cite only lines that this diff does not show as changed.';
+  assert.ok((await read('prompt.md')).includes(`${guide}\n- Propose \`status: "withdrawn"\``));
+  const other = await workspace('without-priors', []);
+  assert.doesNotMatch(await readFile(join(other.reviewDir, 'prompt.md'), 'utf8'), /review\/original\/<finding-ID>\.diff/u);
+});
+
 test('main policy wins; untrusted head policy remains available as review evidence', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'review-export-'));
   t.after(() => rm(root, { recursive: true, force: true }));

@@ -63,6 +63,35 @@ test('published ambiguity distinguishes automatic re-review, human override and 
   }
 });
 
+test('refused withdrawals explain why and what to do on both GitHub surfaces', async () => {
+  for (const [failures, rejected, expected, resolved] of [
+    [{ F4: 'the cited line changed' }, [], 'F4: the reviewer withdrew this blocker, but the bot cannot accept that: the cited line changed. Next: push a fix, post /rereview, or an approver posts /waive F4 with a reason.', false],
+    [{}, ['F4'], 'F4: the reviewer withdrew this blocker, but the bot cannot accept that: the cited counter-evidence did not verify the proposed withdrawal. Next: push a fix, post /rereview, or an approver posts /waive F4 with a reason.', false],
+    [{}, [], null, true],
+  ]) {
+    const f = fixture();
+    f.review.priorFindingIds = ['F4'];
+    f.review.findings = [{ ...finding, id: 'F4', severity: 'blocking', status: 'resolved', disposition: 'withdrawn' }];
+    f.review.withdrawalFailures = failures;
+    f.review.verdict = { decision: resolved ? 'approve' : 'block', withdrawalRejectedIds: rejected,
+      validatedCodeFixIds: resolved ? ['F4'] : [] };
+    assert.equal(await f.publisher.completed({ id: 1, check_run_id: 10 }, f.review, diff), resolved ? 'success' : 'failure');
+    const check = f.bodies.find((call) => call.path.endsWith('/check-runs/10')).body.output;
+    const comment = f.bodies.find((call) => call.path.endsWith('/reviews')).body.body;
+    for (const output of [check.summary, comment]) {
+      const lines = output.split('\n');
+      assert.deepEqual(lines.filter((line) => line.startsWith('F4: the reviewer withdrew')), expected ? [expected] : []);
+      if (expected) {
+        const notice = lines.indexOf(expected);
+        assert.equal(lines.slice(0, notice).filter(Boolean).at(-1), 'verdict.decision: block');
+        assert.ok(notice < lines.indexOf('| id | severity | status | file:line | title |'));
+      }
+    }
+    assert.equal(findingEnvelope(check)[0].status, resolved ? 'resolved' : 'still_open');
+    if (expected) assert.match(check.text, /^Resolution: The prior blocker remains open: /mu);
+  }
+});
+
 function churnFixture(t) {
   const f = fixture();
   const store = new Store(':memory:');
