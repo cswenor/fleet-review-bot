@@ -64,6 +64,16 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
   ];
   const table = ['| id | severity | status | file:line | title |', '|---|---|---|---|---|'];
   const details = [];
+  const withdrawalNotices = [];
+  for (const [index, proposal] of (review.findings ?? []).entries()) {
+    if (proposal.disposition !== 'withdrawn' || proposal.closure || findings[index].status !== 'still_open') continue;
+    const { id } = proposal;
+    const reason = review.withdrawalFailures?.[id] ?? (review.verdict?.withdrawalRejectedIds?.includes(id)
+      ? 'the cited counter-evidence did not verify the proposed withdrawal'
+      : 'the withdrawal did not receive a verified judge decision');
+    withdrawalNotices.push(
+      `${id}: the reviewer withdrew this blocker, but the bot cannot accept that: ${reason.replace(/[\r\n]+/gu, ' ')}. Next: push a fix, post /rereview, or an approver posts /waive ${id} with a reason.`);
+  }
   for (const finding of findings) {
     const { id, severity, status, resolution_reason, disposition, closure } = finding;
     const label = status === 'resolved' ? disposition ?? status : status;
@@ -97,7 +107,8 @@ export function buildCheckOutput(review, { secrets = [], blockerDescription } = 
         ? 'Review round cap reached: new findings below P0 are advisory.\n'
           + (findings.some(({ status, severity }) => status === 'new' && severity === 'blocking')
             ? `Project Main: triage the new P0 on this exact head (${review.head_sha}).\n\n` : '\n') : '')
-      + fields.map(([key, value]) => `${key}: ${clean(value)}`).join('\n')
+      + fields.map(([key, value]) => `${key}: ${clean(value)}`
+        + (key === 'verdict.decision' && withdrawalNotices.length ? `\n\n${withdrawalNotices.join('\n\n')}\n` : '')).join('\n')
       + (review.carried_forward_from ? `\ncarried_forward_from ${review.carried_forward_from}` : '')
       + (agreement ? `\n${agreement.findingIds.join(', ')} accepted by two reviews of ${agreement.headSha} (earlier review record ${agreement.priorReviewId}). The original fix scores did not meet the ${agreement.priorResolvedMin} threshold.` : '')
       + (review.waitingForHuman ? `\nverdict: ambiguous after re-review; waiting for a human (override: ${APPROVER_NAMES})`
