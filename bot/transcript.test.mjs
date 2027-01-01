@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseSession, classifyRun } from './transcript.mjs';
+import { Store } from './store.mjs';
 
 // Sanitized fixtures follow the real JSONL paths documented in transcript.mjs.
 const sha = 'a'.repeat(40);
@@ -184,7 +185,7 @@ test('a delta admits changed findings, known prior IDs and only the explicit blo
   const invalidSession = { ...session, json: { ...result, findings: result.findings.map((item) =>
     item.title === 'P1 on changed path' ? { ...item, id: 'F2' } : item) } };
   assert.ok(classify(invalidSession, { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch'],
-    priorFindings: [{ id: 'F1', severity: 'P2' }] }).reasons.includes('json_invalid'));
+    priorFindings: [{ id: 'F1', severity: 'P2' }] }).reasons.includes('json_invalid (new finding 4: id is invalid)'));
   const full = { inspectionTargets, exportedEntries: [...exportedEntries, 'review/delta.patch'],
     inspectionPatch: 'review/diff.patch', priorFindings: [{ id: 'F1', severity: 'P2' }] };
   assert.ok(classify(session, full).reasons.includes('no_source_inspection'), 'context patch does not prove full inspection');
@@ -216,7 +217,9 @@ test('a capped delta retains a P0 outage and rejects malformed priority without 
   for (const priority of [undefined, 'P1', 'P2']) {
     const invalid = adjudicate(priority);
     assert.equal(invalid.pass, false);
-    assert.ok(invalid.reasons.includes('json_invalid'));
+    assert.ok(invalid.reasons.includes(priority === undefined ? 'json_invalid (new finding 1: priority is missing)'
+      : priority === 'P1' ? 'json_invalid (new finding 1: p0_scope_exception is invalid)'
+        : 'json_invalid (new finding 1: priority is invalid)'));
     assert.equal(invalid.findings, undefined);
   }
 });
@@ -283,9 +286,77 @@ test('invalid fence, duplicate fences, schema and malformed JSONL fail closed', 
     assert.ok(classify(parseSession(fixture({ text }))).reasons.includes('json_invalid'));
   }
   assert.ok(classify(parseSession(fixture() + '\n{broken')).reasons.includes('json_invalid'));
-  for (const result of [{ ...report, findings: [null] }, { ...report, suggestions: [null] }]) {
-    assert.ok(classify(parseSession(fixture({ result }))).reasons.includes('json_invalid'));
+  assert.deepEqual(classify(parseSession(fixture({ result: { ...report, findings: [null] } }))).reasons,
+    ['json_invalid (finding 1: expected an object)']);
+  assert.deepEqual(classify(parseSession(fixture({ result: { ...report, suggestions: [null] } }))).reasons,
+    ['json_invalid']);
+});
+
+const scenarioPriors = [
+  { id: 'F1', status: 'still_open', severity: 'blocking', category: 'correctness', file: 'src/example.mjs',
+    line: 12, title: 'Retry skips an entry', scenario: 'An early retry advances the cursor.' },
+  { id: 'F2', status: 'still_open', severity: 'blocking', category: 'correctness', file: 'src/example.mjs',
+    line: 18, title: 'Retry keeps a stale lock', scenario: 'A cancelled retry leaves the lock held.' },
+];
+const resolvedWithoutScenario = ({ scenario, ...prior }) => ({
+  ...prior, status: 'resolved', resolution_reason: 'Fixed at src/example.mjs:12.',
+});
+const checkScenarioReport = (findings) => classify(parseSession(fixture({ result: { ...report, findings } })),
+  { priorFindings: scenarioPriors });
+
+test('restores and stores omitted scenarios for two known resolved findings', (t) => {
+  const { findings, suggestions, ...result } = checkScenarioReport(scenarioPriors.map(resolvedWithoutScenario));
+  assert.deepEqual(result.reasons, []);
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const seed = store.enqueue({ pr: 1, head_sha: 'b'.repeat(40), base_ref: 'main', due: 0, reason: 'opened' }, 0);
+  store.saveFindings(seed, scenarioPriors.map((prior) => ({ ...prior, id: null, status: 'new' })));
+  store.update(seed.id, { status: 'completed' });
+  const queued = store.enqueue({ pr: 1, head_sha: sha, base_ref: 'main', due: 0, reason: 'synchronize' }, 0);
+  const row = store.update(queued.id, { status: 'running', run_id: 'scenario-review' });
+  store.publicationIntent(row, { result, findings, suggestions });
+  const saved = JSON.parse(store.review(row.id).result_json);
+  assert.deepEqual(saved.findings.map(({ id, scenario }) => [id, scenario]), [
+    ['F1', 'An early retry advances the cursor.'],
+    ['F2', 'A cancelled retry leaves the lock held.'],
+  ]);
+  assert.deepEqual(store.findings(1, true).map(({ id }) => id), ['F1', 'F2'], 'validation does not settle blockers');
+});
+
+test('only an omitted scenario on a known resolved finding can be restored', () => {
+  const [first, second] = scenarioPriors.map(resolvedWithoutScenario);
+  const accept = checkScenarioReport([{ ...first, scenario: 'Reviewer supplied a different description.' }, second]);
+  assert.deepEqual(accept.reasons, []);
+  assert.equal(accept.findings[0].scenario, 'Reviewer supplied a different description.');
+  for (const [patch, detail] of [
+    [{ status: 'still_open' }, 'finding F1: scenario is missing'],
+    [{ status: 'withdrawn' }, 'finding F1: scenario is missing'],
+    [{ status: 'disposition_unchanged' }, 'finding F1: scenario is missing'],
+    [{ status: 'new', id: null }, 'new finding 1: scenario is missing'],
+    [{ id: 'F3' }, 'finding 1: scenario is missing'],
+    [{ status: undefined }, 'finding F1: status is missing'],
+    [{ scenario: null }, 'finding F1: scenario is invalid'],
+    [{ scenario: 123 }, 'finding F1: scenario is invalid'],
+    [{ title: undefined }, 'finding F1: title is missing'],
+  ]) {
+    const result = checkScenarioReport([{ ...first, ...patch }, second]);
+    assert.deepEqual(result.reasons, [`json_invalid (${detail})`, 'prior_findings_incomplete']);
+    assert.equal(result.findings, undefined);
   }
+});
+
+test('invalid report reasons show the first finding rule without quoting report text', () => {
+  const finding = { ...scenarioPriors[0], id: null, status: 'new' };
+  const secretText = 'Do not include this report text';
+  for (const [patch, reason] of [
+    [{ status: undefined, scenario: undefined }, 'json_invalid (new finding 2: status is missing)'],
+    [{ severity: secretText }, 'json_invalid (new finding 2: severity is invalid)'],
+    [{ status: 'resolved', id: secretText }, 'json_invalid (finding 2: id is invalid)'],
+  ]) {
+    const result = { ...report, findings: [finding, { ...finding, ...patch }] };
+    assert.deepEqual(classify(parseSession(fixture({ result }))).reasons, [reason]);
+  }
+  assert.deepEqual(classify(parseSession(fixture({ text: '```json\nnot JSON\n```' }))).reasons, ['json_invalid']);
 });
 
 test('open findings accept omitted or null resolution reasons, but resolved findings require a string', () => {
@@ -304,9 +375,12 @@ test('open findings accept omitted or null resolution reasons, but resolved find
     }
   }
   for (const resolution_reason of [undefined, null]) {
-    assert.ok(check([{ ...resolved, resolution_reason }]).reasons.includes('json_invalid'));
+    assert.equal(check([{ ...resolved, resolution_reason }]).reasons[0],
+      resolution_reason === undefined ? 'json_invalid (finding F1: resolution_reason is missing)'
+        : 'json_invalid (finding F1: resolution_reason is invalid)');
   }
-  assert.ok(check([{ ...resolved, status: 'still_open', resolution_reason: 42 }]).reasons.includes('json_invalid'));
+  assert.equal(check([{ ...resolved, status: 'still_open', resolution_reason: 42 }]).reasons[0],
+    'json_invalid (finding F1: resolution_reason is invalid)');
 });
 test('directory searches cannot substitute for reading diff and changed source', () => {
   const session = parseSession(fixture());
@@ -474,9 +548,10 @@ test('closure requires each supplied prior finding exactly once with an explicit
   const twoPrior = classify(parseSession(fixture({ result: { ...report, findings: [finding] } })),
     { priorFindings: [{ id: 'F1', severity: 'blocking' }, { id: 'F2', severity: 'blocking' }] });
   assert.ok(twoPrior.reasons.includes('prior_findings_incomplete'));
-  assert.ok(check([finding, { ...finding, id: 'F2' }]).reasons.includes('json_invalid'), 'extra unknown ID');
-  assert.ok(classify(parseSession(fixture({ result: { ...report, findings: [finding] } }))).reasons.includes('json_invalid'),
-    'full review with no known ID cannot attribute a finding to an existing one');
+  assert.deepEqual(check([finding, { ...finding, id: 'F2' }]).reasons,
+    ['json_invalid (finding 2: id is not a supplied prior)']);
+  assert.deepEqual(classify(parseSession(fixture({ result: { ...report, findings: [finding] } }))).reasons,
+    ['json_invalid (finding 1: id is not a supplied prior)']);
 });
 
 test('matters#151: a resolution can cite lines read in a head-only export', () => {
@@ -657,10 +732,13 @@ test('simplicity requires a replacement and introduction flag; open existing cod
   const check = (value) => classify(parseSession(fixture({ result: { ...report, findings: [value] } })));
   assert.equal(check(finding).pass, true);
   assert.equal(check({ ...finding, severity: 'P3', introduced_by_pr: false }).pass, true);
-  for (const patch of [{ category: undefined }, { category: 'other' }, { stock_replacement: '' },
-    { stock_replacement: '   ' }, { introduced_by_pr: undefined }, { introduced_by_pr: false },
-    { introduced_by_pr: false, severity: 'P2' }]) {
-    assert.ok(check({ ...finding, ...patch }).reasons.includes('json_invalid'));
+  for (const [patch, detail] of [
+    [{ category: undefined }, 'category is missing'], [{ category: 'other' }, 'category is invalid'],
+    [{ stock_replacement: '' }, 'stock_replacement is invalid'], [{ stock_replacement: '   ' }, 'stock_replacement is invalid'],
+    [{ introduced_by_pr: undefined }, 'introduced_by_pr is missing'], [{ introduced_by_pr: false }, 'introduced_by_pr is invalid'],
+    [{ introduced_by_pr: false, severity: 'P2' }, 'introduced_by_pr is invalid'],
+  ]) {
+    assert.deepEqual(check({ ...finding, ...patch }).reasons, [`json_invalid (new finding 1: ${detail})`]);
   }
 });
 
@@ -688,9 +766,10 @@ test('Email Sherpa #819 F10/F11: complexity alone stays advisory; proved Home br
     counterargument_checked: 'Catching the timeout in the page does not clear PostgreSQL’s aborted state.',
     blocking_impact: 'broken_core_acceptance' };
   assert.deepEqual(severities(check([coreFailure, overload], true)), ['blocking', 'P2']);
-  for (const blocking_impact of [undefined, 'maintenance_cost']) {
-    assert.deepEqual(check([{ ...coreFailure, blocking_impact }], true).reasons, ['json_invalid']);
-  }
+  assert.deepEqual(check([{ ...coreFailure, blocking_impact: undefined }], true).reasons,
+    ['json_invalid (new finding 1: blocking_impact is missing)']);
+  assert.deepEqual(check([{ ...coreFailure, blocking_impact: 'maintenance_cost' }], true).reasons,
+    ['json_invalid (new finding 1: blocking_impact is invalid)']);
   assert.deepEqual(severities(check([{ ...coreFailure, blocking_impact: undefined }], false)), ['blocking'],
     'old prompt attempts retain their contract');
 });
@@ -706,7 +785,7 @@ test('a delta P0 cannot disappear when the simplicity impact is explicitly rated
     return classify(session, { inspectionPatch: 'review/delta.patch', calibrateSimplicity: true,
       exportedEntries: ['review/delta.patch', 'review/head/src/example.mjs'] });
   };
-  assert.deepEqual(check('none').reasons, ['json_invalid']);
+  assert.deepEqual(check('none').reasons, ['json_invalid (new finding 1: blocking_impact is invalid)']);
   assert.deepEqual(check('data_loss_or_corruption').findings.map(({ severity }) => severity), ['blocking']);
 });
 
@@ -728,7 +807,8 @@ test('a baseline disposition requires an existing blocker, both scoped reads, an
   assert.equal(noBaseline.baselineIds, undefined);
 
   for (const baseline_base_line of [0, -1, 1.5, '12', Number.MAX_SAFE_INTEGER + 1]) {
-    assert.ok(check({ value: { ...finding, baseline_base_line } }).reasons.includes('json_invalid'));
+    assert.equal(check({ value: { ...finding, baseline_base_line } }).reasons[0],
+      'json_invalid (finding F1: baseline_base_line is invalid)');
   }
   for (const invalid of [{ baseRead: false }, { severity: 'P3' },
     { exportedEntries: ['review/diff.patch', 'review/head/src/example.mjs'] },

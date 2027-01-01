@@ -152,33 +152,66 @@ export function parseSession(jsonlText, conflictPatch) {
   return session;
 }
 
-function validReport(report, calibrateSimplicity, verifyPriorOnly) {
-  return report && /^[0-9a-f]{40}$/u.test(report.reviewed_sha)
-    && typeof report.inputs_sufficient === 'boolean' && typeof report.prior_findings_checked === 'boolean'
-    && Array.isArray(report.findings) && report.findings.every((finding) =>
-      (finding?.status === 'new' ? finding.id === null : typeof finding?.id === 'string' && /^F[1-9][0-9]*$/u.test(finding.id))
-      && ['blocking', 'P2', 'P3'].includes(finding.severity)
-      && (!verifyPriorOnly || finding.status !== 'new' || finding.severity !== 'blocking'
-        || (['P0', 'P1'].includes(finding.priority) && (finding.p0_scope_exception == null
-          || (finding.priority === 'P0' && P0_DELTA_EXCEPTIONS.includes(finding.p0_scope_exception)))))
-      && ['correctness', 'security', 'data_integrity', 'contract', 'test', 'simplicity'].includes(finding.category)
-      && (finding.category !== 'simplicity' || (typeof finding.stock_replacement === 'string'
-        && finding.stock_replacement.trim().length > 0 && typeof finding.introduced_by_pr === 'boolean'
-        && (finding.introduced_by_pr || finding.severity === 'P3'
-          || ['resolved', 'withdrawn', 'disposition_unchanged'].includes(finding.status))
-        && (!calibrateSimplicity || finding.status !== 'new' || finding.severity !== 'blocking'
-          || SIMPLICITY_BLOCKING_IMPACTS.includes(finding.blocking_impact))))
-      && ['new', 'still_open', 'resolved', 'withdrawn', 'disposition_unchanged'].includes(finding.status)
-      && (finding.baseline_base_line == null || (finding.status === 'resolved'
-        && finding.severity === 'blocking' && finding.introduced_by_pr === false
-        && Number.isSafeInteger(finding.baseline_base_line) && finding.baseline_base_line > 0))
-      && typeof finding.file === 'string' && Number.isInteger(finding.line) && finding.line >= 1
-      && typeof finding.title === 'string' && typeof finding.scenario === 'string'
-      && (typeof finding.resolution_reason === 'string'
-        || (!['resolved', 'withdrawn'].includes(finding.status) && finding.resolution_reason == null)))
-    && Array.isArray(report.suggestions) && report.suggestions.every((suggestion) =>
-      typeof suggestion?.file === 'string' && Number.isInteger(suggestion.line) && suggestion.line >= 0
-      && typeof suggestion.text === 'string');
+const isPriorId = (id) => typeof id === 'string' && /^F[1-9][0-9]*$/u.test(id);
+
+function restoreResolvedScenarios(report, priors) {
+  if (!Array.isArray(report?.findings)) return;
+  for (const finding of report.findings) {
+    if (finding?.status !== 'resolved' || !isPriorId(finding.id) || Object.hasOwn(finding, 'scenario')) continue;
+    const prior = priors.find(({ id }) => id === finding.id);
+    if (typeof prior?.scenario === 'string') finding.scenario = prior.scenario;
+  }
+}
+
+function invalidFindingField(finding, calibrateSimplicity, verifyPriorOnly) {
+  if (!['new', 'still_open', 'resolved', 'withdrawn', 'disposition_unchanged'].includes(finding.status)) return 'status';
+  if (!(finding.status === 'new' ? finding.id === null : isPriorId(finding.id))) return 'id';
+  if (!['blocking', 'P2', 'P3'].includes(finding.severity)) return 'severity';
+  if (verifyPriorOnly && finding.status === 'new' && finding.severity === 'blocking') {
+    if (!['P0', 'P1'].includes(finding.priority)) return 'priority';
+    if (finding.p0_scope_exception != null
+      && !(finding.priority === 'P0' && P0_DELTA_EXCEPTIONS.includes(finding.p0_scope_exception))) return 'p0_scope_exception';
+  }
+  if (!['correctness', 'security', 'data_integrity', 'contract', 'test', 'simplicity'].includes(finding.category)) return 'category';
+  if (finding.category === 'simplicity') {
+    if (typeof finding.stock_replacement !== 'string' || !finding.stock_replacement.trim()) return 'stock_replacement';
+    if (typeof finding.introduced_by_pr !== 'boolean' || (!finding.introduced_by_pr && finding.severity !== 'P3'
+      && !['resolved', 'withdrawn', 'disposition_unchanged'].includes(finding.status))) return 'introduced_by_pr';
+    if (calibrateSimplicity && finding.status === 'new' && finding.severity === 'blocking'
+      && !SIMPLICITY_BLOCKING_IMPACTS.includes(finding.blocking_impact)) return 'blocking_impact';
+  }
+  if (finding.baseline_base_line != null && !(finding.status === 'resolved' && finding.severity === 'blocking'
+    && finding.introduced_by_pr === false && Number.isSafeInteger(finding.baseline_base_line)
+    && finding.baseline_base_line > 0)) return 'baseline_base_line';
+  if (typeof finding.file !== 'string') return 'file';
+  if (!Number.isInteger(finding.line) || finding.line < 1) return 'line';
+  if (typeof finding.title !== 'string') return 'title';
+  if (typeof finding.scenario !== 'string') return 'scenario';
+  if (typeof finding.resolution_reason !== 'string'
+    && (['resolved', 'withdrawn'].includes(finding.status) || finding.resolution_reason != null)) return 'resolution_reason';
+  return null;
+}
+
+function reportError(report, priors, calibrateSimplicity, verifyPriorOnly) {
+  if (!report || !/^[0-9a-f]{40}$/u.test(report.reviewed_sha)
+    || typeof report.inputs_sufficient !== 'boolean' || typeof report.prior_findings_checked !== 'boolean'
+    || !Array.isArray(report.findings)) return 'json_invalid';
+  for (const [index, finding] of report.findings.entries()) {
+    if (!finding || typeof finding !== 'object' || Array.isArray(finding)) {
+      return `json_invalid (finding ${index + 1}: expected an object)`;
+    }
+    const field = invalidFindingField(finding, calibrateSimplicity, verifyPriorOnly);
+    if (field) {
+      const prior = priors.find(({ id }) => id === finding.id);
+      const label = finding.status === 'new' || finding.id === null ? `new finding ${index + 1}`
+        : `finding ${prior?.id ?? index + 1}`;
+      return `json_invalid (${label}: ${field} is ${Object.hasOwn(finding, field) ? 'invalid' : 'missing'})`;
+    }
+  }
+  if (!Array.isArray(report.suggestions) || !report.suggestions.every((suggestion) =>
+    typeof suggestion?.file === 'string' && Number.isInteger(suggestion.line) && suggestion.line >= 0
+    && typeof suggestion.text === 'string')) return 'json_invalid';
+  return null;
 }
 
 // omp://tools/read.md: recognize complete suffixes only. The full exported-entry
@@ -405,12 +438,15 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   if (!session.exitKind) reasons.push('no_session_exit');
   else if (session.exitKind !== 'normal') reasons.push('abnormal_exit');
   if (session.stopReason !== 'stop') reasons.push('stop_reason_not_stop');
-  const reportValid = validReport(session.json, calibrateSimplicity, verifyPriorOnly);
+  restoreResolvedScenarios(session.json, priorFindings);
+  const schemaError = reportError(session.json, priorFindings, calibrateSimplicity, verifyPriorOnly);
+  const unknownPriorIndex = schemaError ? -1 : session.json.findings.findIndex((finding) =>
+    finding.status !== 'new' && !priorFindings.some(({ id }) => id === finding.id));
   if (session.jsonState === 'missing') reasons.push('json_missing');
-  else if (session.malformed || !reportValid || session.json.findings.some((finding) =>
-    finding.status !== 'new' && !priorFindings.some(({ id }) => id === finding.id))) {
-    reasons.push('json_invalid');
-  } else {
+  else if (session.malformed) reasons.push('json_invalid');
+  else if (schemaError) reasons.push(schemaError);
+  else if (unknownPriorIndex >= 0) reasons.push(`json_invalid (finding ${unknownPriorIndex + 1}: id is not a supplied prior)`);
+  else {
     for (const finding of session.json.findings) {
       finding.resolution_reason ??= '';
       if (finding.baseline_base_line === null) delete finding.baseline_base_line;
@@ -479,7 +515,7 @@ export function classifyRun({ session, stdout, stderr = '', maxTimeExpired = fal
   const policyReclassifiedIds = [], baselineIds = [], freshPolicyReclassifiedIds = [], freshPolicyFallbackIds = [];
   const withdrawals = new Map(), reopens = new Map();
   if (session.json?.prior_findings_checked === false
-      || (priorFindings.length > 0 && (!reportValid || !completePriorFindings(session.json, priorFindings, entries,
+      || (priorFindings.length > 0 && (schemaError || !completePriorFindings(session.json, priorFindings, entries,
         inspected, readLines, displayedLines, reviewPolicyHash, reviewCriteriaHash, policyDirectiveLine, priorPolicies,
         policyReclassifiedIds, baselineIds, inspectionPatch === 'review/diff.patch' ? trustedFullReviewPolicy : undefined,
         freshPolicyReclassifiedIds, freshPolicyFallbackIds, withdrawals, reopens)))) {
